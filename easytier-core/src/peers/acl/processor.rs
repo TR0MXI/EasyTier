@@ -2,10 +2,11 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     str::FromStr as _,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use atomic_shim::AtomicU64;
 use quanta::Instant;
 
 use crate::foundation::{RapidDashMap, token_bucket::TokenBucket};
@@ -59,6 +60,30 @@ impl RuleId {
     }
 }
 
+#[derive(Debug, Default)]
+struct RuleCounters {
+    rule: Option<Rule>,
+    packet_count: AtomicU64,
+    byte_count: AtomicU64,
+}
+
+impl RuleCounters {
+    fn record(&self, packet_size: usize) {
+        self.packet_count.fetch_add(1, Relaxed);
+        self.byte_count.fetch_add(packet_size as u64, Relaxed);
+    }
+
+    fn snapshot(&self) -> RuleStats {
+        RuleStats {
+            rule: self.rule.clone(),
+            stat: Some(StatItem {
+                packet_count: self.packet_count.load(Relaxed),
+                byte_count: self.byte_count.load(Relaxed),
+            }),
+        }
+    }
+}
+
 // Fast lookup structures for performance optimization
 #[derive(Debug, Clone)]
 pub struct FastLookupRule {
@@ -75,7 +100,7 @@ pub struct FastLookupRule {
     pub stateful: bool,
     pub rate_limit: u32,
     pub burst_limit: u32,
-    pub rule_stats: Arc<RuleStats>,
+    rule_stats: Arc<RuleCounters>,
 }
 
 // Cache key combining packet info and chain type
@@ -115,7 +140,7 @@ pub(crate) struct AclCacheEntry {
     pub conn_track_key: Option<String>,
     pub rate_limit_keys: Vec<RateLimitKey>,
     pub acl_result: Option<AclResult>,
-    pub rule_stats_vec: Vec<Arc<RuleStats>>,
+    rule_stats: Arc<RuleCounters>,
 }
 
 // Packet info extracted for ACL processing
@@ -203,7 +228,7 @@ pub struct AclProcessor {
     default_outbound_action: Action,
     default_forward_action: Action,
 
-    default_rule_stats: Arc<RuleStats>,
+    default_rule_stats: Arc<RuleCounters>,
 
     // Connection tracking table - shared across different processor instances if needed
     conn_track: Arc<DashMap<String, ConnTrackEntry>>,
@@ -251,13 +276,7 @@ impl AclProcessor {
             default_outbound_action,
             default_forward_action,
 
-            default_rule_stats: Arc::new(RuleStats {
-                rule: None,
-                stat: Some(StatItem {
-                    packet_count: 0,
-                    byte_count: 0,
-                }),
-            }),
+            default_rule_stats: Arc::default(),
             conn_track: conn_track.unwrap_or_else(|| Arc::new(DashMap::new())),
             rate_limiters: rate_limiters.unwrap_or_default(),
             rule_cache: Arc::new(DashMap::new()), // Always start with fresh cache
@@ -446,34 +465,18 @@ impl AclProcessor {
             self.check_connection_state(conn_track_key, packet_info);
         }
 
-        self.inc_cache_entry_stats(cache_entry, packet_info);
+        cache_entry.rule_stats.record(packet_info.packet_size);
 
         cache_entry.acl_result.clone().unwrap()
     }
 
-    fn inc_cache_entry_stats(&self, cache_entry: &AclCacheEntry, packet_info: &PacketInfo) {
-        for rule_stats in cache_entry.rule_stats_vec.iter() {
-            // Use unsafe code to mutate the contents behind the Arc
-            let stat_ptr = rule_stats.stat.as_ref().unwrap() as *const StatItem as *mut StatItem;
-            unsafe {
-                (*stat_ptr).packet_count += 1;
-                (*stat_ptr).byte_count += packet_info.packet_size as u64;
-            }
-        }
-    }
-
     pub fn get_rules_stats(&self) -> Vec<RuleStats> {
-        let mut stats: Vec<RuleStats> = Vec::new();
-        for rule in self.inbound_rules.iter() {
-            stats.push((*rule.rule_stats).clone());
-        }
-        for rule in self.outbound_rules.iter() {
-            stats.push((*rule.rule_stats).clone());
-        }
-        for rule in self.forward_rules.iter() {
-            stats.push((*rule.rule_stats).clone());
-        }
-        stats
+        self.inbound_rules
+            .iter()
+            .chain(&self.outbound_rules)
+            .chain(&self.forward_rules)
+            .map(|rule| rule.rule_stats.snapshot())
+            .collect()
     }
 
     /// Process a packet through ACL rules - Now lock-free!
@@ -505,26 +508,25 @@ impl AclProcessor {
             }
         };
 
+        let matched_rule = rules
+            .iter()
+            .find(|rule| rule.enabled && self.rule_matches(rule, packet_info));
         let mut cache_entry = AclCacheEntry {
             matched_rule: RuleId::Default,
             last_access: Instant::now(),
             conn_track_key: None,
             rate_limit_keys: vec![],
             acl_result: None,
-            rule_stats_vec: vec![],
+            rule_stats: Arc::clone(
+                matched_rule.map_or(&self.default_rule_stats, |r| &r.rule_stats),
+            ),
         };
 
-        // Process rules in priority order
-        for rule in rules.iter() {
-            if !rule.enabled || !self.rule_matches(rule, packet_info) {
-                continue;
-            }
-
+        if let Some(rule) = matched_rule {
             // Check rate limiting if configured
             if rule.rate_limit > 0 {
                 let rule_key = RateLimitKey::new(chain_type, rule.priority);
                 cache_entry.rate_limit_keys.push(rule_key.clone());
-                cache_entry.rule_stats_vec.push(rule.rule_stats.clone());
                 if !self.check_rate_limit(&rule_key, rule.rate_limit, rule.burst_limit, true) {
                     // rate limited, drop packet
                     return AclResult {
@@ -540,7 +542,6 @@ impl AclProcessor {
             if rule.stateful && rule.action == Action::Allow {
                 let conn_track_key = self.conn_track_key(packet_info);
                 self.check_connection_state(&conn_track_key, packet_info);
-                cache_entry.rule_stats_vec.push(rule.rule_stats.clone());
                 cache_entry.matched_rule = RuleId::Stateful(rule.priority);
                 cache_entry.conn_track_key = Some(conn_track_key);
                 cache_entry.acl_result = Some(AclResult {
@@ -554,7 +555,6 @@ impl AclProcessor {
                 });
             } else {
                 // Rule matched, return action
-                cache_entry.rule_stats_vec.push(rule.rule_stats.clone());
                 cache_entry.matched_rule = RuleId::Priority(rule.priority);
                 cache_entry.acl_result = Some(AclResult {
                     action: rule.action,
@@ -570,7 +570,7 @@ impl AclProcessor {
 
             // Cache the result with rule info
             self.increment_stat(AclStatKey::RuleMatches);
-            self.inc_cache_entry_stats(&cache_entry, packet_info);
+            cache_entry.rule_stats.record(packet_info.packet_size);
             self.cache_result(&cache_key, cache_entry.clone());
             return cache_entry.acl_result.clone().unwrap();
         }
@@ -595,9 +595,6 @@ impl AclProcessor {
             AclLogContext::DefaultAllow
         };
 
-        cache_entry
-            .rule_stats_vec
-            .push(self.default_rule_stats.clone());
         cache_entry.matched_rule = RuleId::Default;
         cache_entry.acl_result = Some(AclResult {
             action: default_action,
@@ -607,7 +604,7 @@ impl AclProcessor {
         });
 
         // Cache the default result (no rule info)
-        self.inc_cache_entry_stats(&cache_entry, packet_info);
+        cache_entry.rule_stats.record(packet_info.packet_size);
         self.cache_result(&cache_key, cache_entry.clone());
         cache_entry.acl_result.clone().unwrap()
     }
@@ -848,12 +845,9 @@ impl AclProcessor {
             stateful: rule.stateful,
             rate_limit: rule.rate_limit,
             burst_limit: rule.burst_limit,
-            rule_stats: Arc::new(RuleStats {
+            rule_stats: Arc::new(RuleCounters {
                 rule: Some(rule.clone()),
-                stat: Some(StatItem {
-                    packet_count: 0,
-                    byte_count: 0,
-                }),
+                ..Default::default()
             }),
         }
     }
@@ -1313,6 +1307,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_flows_count_against_the_same_rule() {
+        let processor = AclProcessor::new(create_test_acl_config());
+        std::thread::scope(|scope| {
+            for port in 1..=4 {
+                let mut packet = create_test_packet_info();
+                packet.src_port = Some(port);
+                packet.packet_size = usize::from(port) * 100;
+                let processor = &processor;
+                scope.spawn(move || {
+                    for _ in 0..1_000 {
+                        processor.process_packet(&packet, ChainType::Inbound);
+                    }
+                });
+            }
+        });
+
+        let stats = processor.get_rules_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].rule.as_ref().unwrap().name, "allow_all");
+        let counts = stats[0].stat.as_ref().unwrap();
+        assert_eq!(counts.packet_count, 4_000);
+        assert_eq!(counts.byte_count, 1_000_000);
+    }
+
+    #[tokio::test]
     async fn test_lock_free_hot_reload_demo() {
         println!("\n=== ACL 优化演示：无锁热加载 ===");
 
@@ -1521,7 +1540,7 @@ mod tests {
                 action: Action::Allow as i32,
                 protocol: Protocol::Any as i32,
                 rate_limit: 1,  // Allow only 1 packet per second
-                burst_limit: 1, // Burst of 1 packet
+                burst_limit: 2, // Burst of 2 packets
                 ..Default::default()
             };
             acl_v1.chains[0].rules.push(rule);
@@ -1535,11 +1554,24 @@ mod tests {
         assert_eq!(result1.action, Action::Allow);
         assert_eq!(result1.matched_rule, Some(RuleId::Priority(200)));
 
-        // Second request should be rate limited and dropped immediately
+        // The cached rule admits the second packet from the burst.
+        assert_eq!(
+            processor
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
+            Action::Allow
+        );
+
+        // The next request is rate limited.
         let result2 = processor.process_packet(&packet_info, ChainType::Inbound);
         assert_eq!(result2.action, Action::Drop);
         assert_eq!(result2.matched_rule, Some(RuleId::Priority(200)));
         assert!(!result2.should_log);
+
+        let stats = processor.get_rules_stats();
+        let counts = stats[0].stat.as_ref().unwrap();
+        assert_eq!(counts.packet_count, 2);
+        assert_eq!(counts.byte_count, 2 * packet_info.packet_size as u64);
 
         // Verify the specific log context
         assert!(matches!(

@@ -125,8 +125,7 @@ decoding and delivery deduplication. Independent FEC frames share the byte-8
 discriminator position with ordinary peer packets; ordinary packet types
 must stay below 64. UDP sessions remain ordinary transports.
 The Implementation neither interprets inner traffic nor introduces feedback,
-congestion actions or an independent security protocol. See
-[the wire and lifecycle contract](docs/udp-fec-design.md).
+congestion actions or an independent security protocol.
 Performance validation separates erasure recovery from congestion: the
 2026-10-29 diagnosis traced TCP variance to pre-rate bursts overflowing a
 128-packet queue. Test-side pacing removed queue loss without changing FEC,
@@ -134,7 +133,6 @@ but does not establish product pacing policy or replace the failed A/B gate.
 Follow-up TUN/UDP accounting found the largest burst already present at TUN;
 the sender path spread it out. This does not isolate receiver recovery or
 ACK feedback, and does not justify changing the coding or repair trigger.
-See the performance evidence and comparison rules in the same design document.
 
 ## Web configuration consumers
 
