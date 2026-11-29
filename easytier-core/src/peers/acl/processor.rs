@@ -8,7 +8,7 @@ use std::{
 
 use quanta::Instant;
 
-use crate::foundation::token_bucket::TokenBucket;
+use crate::foundation::{RapidDashMap, token_bucket::TokenBucket};
 use dashmap::DashMap;
 use easytier_proto::acl::*;
 use tokio::task::JoinSet;
@@ -188,8 +188,8 @@ impl AclLogContext {
 
 pub type SharedState = (
     Arc<DashMap<String, ConnTrackEntry>>,
-    Arc<DashMap<RateLimitKey, RateLimitValue>>,
-    Arc<DashMap<AclStatKey, u64>>,
+    Arc<RapidDashMap<RateLimitKey, RateLimitValue>>,
+    Arc<RapidDashMap<AclStatKey, u64>>,
 );
 
 // High-performance ACL processor - No more internal locks!
@@ -209,7 +209,7 @@ pub struct AclProcessor {
     conn_track: Arc<DashMap<String, ConnTrackEntry>>,
 
     // Rate limiting buckets per rule using TokenBucket with optimized keys
-    rate_limiters: Arc<DashMap<RateLimitKey, RateLimitValue>>,
+    rate_limiters: Arc<RapidDashMap<RateLimitKey, RateLimitValue>>,
 
     // Rule lookup cache with LRU cleanup
     rule_cache: Arc<DashMap<AclCacheKey, AclCacheEntry>>,
@@ -217,7 +217,7 @@ pub struct AclProcessor {
     cache_cleanup_interval: Duration,
 
     // Statistics
-    stats: Arc<DashMap<AclStatKey, u64>>,
+    stats: Arc<RapidDashMap<AclStatKey, u64>>,
 
     tasks: JoinSet<()>,
 }
@@ -234,8 +234,8 @@ impl AclProcessor {
     pub fn new_with_shared_state(
         acl_config: Acl,
         conn_track: Option<Arc<DashMap<String, ConnTrackEntry>>>,
-        rate_limiters: Option<Arc<DashMap<RateLimitKey, RateLimitValue>>>,
-        stats: Option<Arc<DashMap<AclStatKey, u64>>>,
+        rate_limiters: Option<Arc<RapidDashMap<RateLimitKey, RateLimitValue>>>,
+        stats: Option<Arc<RapidDashMap<AclStatKey, u64>>>,
     ) -> Self {
         let (inbound_rules, outbound_rules, forward_rules) = Self::build_rules(&acl_config);
         let (default_inbound_action, default_outbound_action, default_forward_action) =
@@ -259,11 +259,11 @@ impl AclProcessor {
                 }),
             }),
             conn_track: conn_track.unwrap_or_else(|| Arc::new(DashMap::new())),
-            rate_limiters: rate_limiters.unwrap_or_else(|| Arc::new(DashMap::new())),
+            rate_limiters: rate_limiters.unwrap_or_default(),
             rule_cache: Arc::new(DashMap::new()), // Always start with fresh cache
             cache_max_size: 1024,                 // Limit cache to 1k entries
             cache_cleanup_interval: Duration::from_secs(20), // Cleanup every 5 minutes
-            stats: stats.unwrap_or_else(|| Arc::new(DashMap::new())),
+            stats: stats.unwrap_or_default(),
             tasks,
         };
 

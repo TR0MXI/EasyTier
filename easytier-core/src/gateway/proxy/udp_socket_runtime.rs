@@ -8,12 +8,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use dashmap::{DashMap, mapref::entry::Entry};
+use dashmap::mapref::entry::Entry;
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    foundation::time,
+    foundation::{RapidDashMap, time},
     socket::udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
 };
 
@@ -112,7 +112,7 @@ where
 }
 
 fn remove_entry_slot<S>(
-    entries: &DashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>,
+    entries: &RapidDashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>,
     entry_id: UdpNatEntryId,
     slot: &Arc<UdpSocketEntrySlot<S>>,
 ) where
@@ -129,7 +129,7 @@ struct UdpSocketCreationGuard<S>
 where
     S: VirtualUdpSocket,
 {
-    entries: Arc<DashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
+    entries: Arc<RapidDashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
     entry_id: UdpNatEntryId,
     slot: Arc<UdpSocketEntrySlot<S>>,
     armed: bool,
@@ -140,7 +140,7 @@ where
     S: VirtualUdpSocket,
 {
     fn new(
-        entries: Arc<DashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
+        entries: Arc<RapidDashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
         entry_id: UdpNatEntryId,
         slot: Arc<UdpSocketEntrySlot<S>>,
     ) -> Self {
@@ -245,7 +245,7 @@ where
     policy: Arc<P>,
     bind_options: UdpBindOptions,
     receive_timeout: Duration,
-    entries: Arc<DashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<F::Socket>>>>,
+    entries: Arc<RapidDashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<F::Socket>>>>,
     entries_capacity: MapCapacity,
     closing: AtomicBool,
 }
@@ -266,7 +266,7 @@ where
             policy,
             bind_options,
             receive_timeout,
-            entries: Arc::new(DashMap::new()),
+            entries: Arc::new(RapidDashMap::default()),
             entries_capacity: MapCapacity::default(),
             closing: AtomicBool::new(false),
         }

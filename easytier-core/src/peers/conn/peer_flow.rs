@@ -1,10 +1,12 @@
 //! Bounded flow bindings retained until idle or their connection closes.
 
 use std::{
-    collections::{HashMap, hash_map::RandomState},
+    collections::hash_map::RandomState,
     hash::BuildHasher,
     time::{Duration, Instant},
 };
+
+use rapidhash::RapidHashMap;
 
 use crate::packet::FlowKey;
 
@@ -18,7 +20,7 @@ pub(super) struct FlowBinding {
 #[derive(Default)]
 pub(super) struct FlowBindings {
     hash: RandomState,
-    pub buckets: HashMap<usize, FlowBinding>,
+    pub buckets: RapidHashMap<usize, FlowBinding>,
 }
 
 impl FlowBindings {

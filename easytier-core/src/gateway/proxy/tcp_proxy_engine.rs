@@ -12,7 +12,10 @@ use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, mapref::entry::Entry};
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
 
-use crate::packet::{PacketType, ZCPacket};
+use crate::{
+    foundation::RapidDashMap,
+    packet::{PacketType, ZCPacket},
+};
 
 use super::{cidr_table::ProxyCidrTable, map_capacity::MapCapacity};
 
@@ -154,7 +157,7 @@ pub(crate) struct TcpProxyEngine {
     next_translated_port: AtomicU16,
     flow_map: DashMap<TcpNatFlowKey, Arc<TcpNatEntry>>,
     translated_src_map: DashMap<SocketAddr, Arc<TcpNatEntry>>,
-    conn_map: DashMap<uuid::Uuid, Arc<TcpNatEntry>>,
+    conn_map: RapidDashMap<uuid::Uuid, Arc<TcpNatEntry>>,
     flow_capacity: MapCapacity,
     translated_src_capacity: MapCapacity,
     conn_capacity: MapCapacity,
@@ -168,7 +171,7 @@ impl TcpProxyEngine {
             next_translated_port: AtomicU16::new(1),
             flow_map: DashMap::new(),
             translated_src_map: DashMap::new(),
-            conn_map: DashMap::new(),
+            conn_map: RapidDashMap::default(),
             flow_capacity: MapCapacity::default(),
             translated_src_capacity: MapCapacity::default(),
             conn_capacity: MapCapacity::default(),

@@ -13,6 +13,7 @@ use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 
 use crate::{
     config::PeerId,
+    foundation::RapidDashMap,
     packet::{PacketType, ZCPacket},
 };
 
@@ -138,7 +139,7 @@ pub enum UdpProxyAction {
 pub struct UdpProxyEngine {
     cidr_table: Arc<ProxyCidrTable>,
     nat_table: DashMap<UdpNatKey, Arc<UdpNatEntry>>,
-    nat_ids: DashMap<UdpNatEntryId, UdpNatKey>,
+    nat_ids: RapidDashMap<UdpNatEntryId, UdpNatKey>,
     nat_capacity: MapCapacity,
     nat_ids_capacity: MapCapacity,
     ip_reassembler: IpReassembler,
@@ -151,7 +152,7 @@ impl UdpProxyEngine {
         Self {
             cidr_table,
             nat_table: DashMap::new(),
-            nat_ids: DashMap::new(),
+            nat_ids: RapidDashMap::default(),
             nat_capacity: MapCapacity::default(),
             nat_ids_capacity: MapCapacity::default(),
             ip_reassembler: IpReassembler::new(fragment_timeout),

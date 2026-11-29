@@ -15,6 +15,9 @@ pub(crate) mod task;
 pub(crate) mod time;
 pub(crate) mod token_bucket;
 
+/// Concurrent map for keys generated locally or bounded by configuration.
+pub(crate) type RapidDashMap<K, V> = dashmap::DashMap<K, V, rapidhash::fast::RandomState>;
+
 // Each network and peer owns several small maps. Cap their shard arrays to
 // avoid multiplying empty-map overhead on public servers, while retaining
 // DashMap's smaller default on single-CPU machines.
