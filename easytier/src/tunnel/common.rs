@@ -708,7 +708,7 @@ pub(crate) mod tests {
         }
         let metered = match (meter_base, meter) {
             (Some((metered, started)), Some(meter)) => {
-                Some((meter().saturating_sub(metered), now.elapsed() - started))
+                Some((meter().wrapping_sub(metered), now.elapsed() - started))
             }
             _ => None,
         };

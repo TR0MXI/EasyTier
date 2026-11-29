@@ -13,7 +13,7 @@ use crate::foundation::time;
 pub(crate) trait ByteLimiter: Send + Sync {
     fn try_consume(&self, bytes: u64) -> bool;
 
-    /// Bytes charged by this limiter so far.
+    /// Bytes charged by this limiter, modulo 2^64.
     fn metered_bytes(&self) -> u64 {
         0
     }
@@ -154,11 +154,11 @@ impl TokenBucket {
         }
 
         state.available_tokens -= tokens;
-        state.metered_bytes = state.metered_bytes.saturating_add(tokens);
+        state.metered_bytes = state.metered_bytes.wrapping_add(tokens);
         true
     }
 
-    /// Total bytes charged by this bucket so far.
+    /// Total bytes charged by this bucket, modulo 2^64.
     pub fn metered_bytes(&self) -> u64 {
         self.state.lock().metered_bytes
     }
@@ -185,10 +185,7 @@ impl TokenBucket {
 
             let sleep_dur = {
                 let mut state = self.state.lock();
-                self.refill(&mut state, Instant::now());
-                if state.available_tokens >= tokens {
-                    state.available_tokens -= tokens;
-                    state.metered_bytes = state.metered_bytes.saturating_add(tokens);
+                if self.try_consume_locked(&mut state, tokens, Instant::now()) {
                     return;
                 }
 
@@ -340,15 +337,19 @@ mod tests {
         // Same instant for every call: no refill can happen between them.
         let now = Instant::now();
         let mut state = bucket.state.lock();
+        state.metered_bytes = u64::MAX - 999;
 
         // First packet should succeed
         assert!(bucket.try_consume_locked(&mut state, 1000, now));
+        assert_eq!(state.metered_bytes, 0);
 
         // Second packet should fail (only 500 left)
         assert!(!bucket.try_consume_locked(&mut state, 600, now));
+        assert_eq!(state.metered_bytes, 0);
 
         // Should be able to take remaining tokens
         assert!(bucket.try_consume_locked(&mut state, 500, now));
+        assert_eq!(state.metered_bytes, 500);
     }
 
     #[tokio::test]
@@ -521,10 +522,12 @@ mod tests {
     #[tokio::test]
     async fn test_consume_oversized_packet_in_chunks() {
         let bucket = TokenBucket::new(10, 1_000_000);
+        bucket.state.lock().metered_bytes = u64::MAX - 9;
 
         timeout(Duration::from_millis(100), bucket.consume(25))
             .await
             .expect("oversized consume should be split into capacity-sized chunks");
+        assert_eq!(bucket.metered_bytes(), 15);
     }
 
     /// Test refill precision after elapsed time.
