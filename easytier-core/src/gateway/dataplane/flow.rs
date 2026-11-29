@@ -258,12 +258,7 @@ impl<V> FlowTable<V> {
     }
 
     fn increment_count(&self) -> FlowCountChange {
-        let previous = self
-            .count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_add(1)
-            })
-            .expect("flow count overflow");
+        let previous = self.count.fetch_add(1, Ordering::AcqRel);
         FlowCountChange {
             previous,
             current: previous + 1,
