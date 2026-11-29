@@ -342,6 +342,16 @@ struct PacketSocketStats {
     tp_drops: u32,
 }
 
+impl PacketSocketStats {
+    fn drop_rate(&self) -> f64 {
+        // Linux PACKET_STATISTICS includes dropped packets in tp_packets.
+        if self.tp_packets == 0 {
+            return 0.0;
+        }
+        f64::from(self.tp_drops) / f64::from(self.tp_packets)
+    }
+}
+
 fn set_socket_rcvbuf(fd: i32, desired_bytes: i32) -> io::Result<i32> {
     let ret = unsafe {
         libc::setsockopt(
@@ -543,20 +553,12 @@ impl LinuxBpfTun {
                                 total_packets = total_packets.wrapping_add(delta.tp_packets as u64);
                                 total_drops = total_drops.wrapping_add(delta.tp_drops as u64);
 
-                                let denom =
-                                    (delta.tp_packets as u64).saturating_add(delta.tp_drops as u64);
-                                let drop_rate = if denom == 0 {
-                                    0.0
-                                } else {
-                                    (delta.tp_drops as f64) / (denom as f64)
-                                };
-
                                 tracing::debug!(
                                     "{}: delta_packets = {}, delta_drops = {}, delta_drop_rate = {}, total_packets = {}, total_drops = {}, total_bytes = {}, dropped_by_queue_full = {}",
                                     interface_name_for_worker,
                                     delta.tp_packets,
                                     delta.tp_drops,
-                                    drop_rate,
+                                    delta.drop_rate(),
                                     total_packets,
                                     total_drops,
                                     total_bytes,
