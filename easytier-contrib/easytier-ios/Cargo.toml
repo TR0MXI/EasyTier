@@ -5,20 +5,26 @@ edition.workspace = true
 rust-version.workspace = true
 
 [lib]
-crate-type = ["staticlib", "rlib"]
+crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+easytier-ffi = {
+  workspace = true,
+  features = [
+    "c-abi",
+  ]
+}
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, default-features = true, features = ["env-filter"] }
-easytier-ffi = { workspace = true, features = [
-    "c-abi",
-] }
 
 [dev-dependencies]
-uuid.workspace = true
 easytier-core = { workspace = true, default-features = true }
-easytier-ffi = { workspace = true, features = [
+easytier-ffi = {
+  workspace = true,
+  features = [
     "c-abi",
     "ffi-dataplane",
-] }
+  ]
+}
+uuid.workspace = true

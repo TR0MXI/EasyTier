@@ -16,7 +16,7 @@ use easytier_core::{
     socket::SocketListener,
     tunnel::Tunnel,
 };
-use rand::{Rng, rngs::OsRng};
+use rand::RngExt;
 use tokio::{net::UdpSocket, task::JoinSet};
 use x25519_dalek::StaticSecret;
 
@@ -1371,14 +1371,14 @@ async fn subnet_proxy_test_udp(
     timeout: Duration,
 ) {
     use crate::tunnel::common::tests::_tunnel_pingpong_netns_with_timeout;
-    use rand::Rng;
+    use rand::RngExt;
 
     let udp_listener = core_udp_listener(format!("udp://{}:22233", listen_ip).parse().unwrap());
     let udp_connector = core_udp_dialer(format!("udp://{}:22233", target_ip).parse().unwrap());
 
     // NOTE: this should not excced udp tunnel max buffer size
     let mut buf = vec![0; 7 * 1024];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     let ns_name = if target_ip == "10.144.144.3" {
         network.namespace("net_c")
@@ -1402,7 +1402,7 @@ async fn subnet_proxy_test_udp(
     let udp_connector = core_udp_dialer(format!("udp://{}:22233", target_ip).parse().unwrap());
 
     let mut buf = vec![0; 1024];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     let result = _tunnel_pingpong_netns_with_timeout(
         udp_listener,
@@ -1423,13 +1423,13 @@ async fn subnet_proxy_test_tcp(
     timeout: Duration,
 ) {
     use crate::tunnel::common::tests::_tunnel_pingpong_netns_with_timeout;
-    use rand::Rng;
+    use rand::RngExt;
 
     let tcp_listener = core_tcp_listener(format!("tcp://{listen_ip}:22223").parse().unwrap());
     let tcp_connector = core_tcp_dialer(format!("tcp://{}:22223", connect_ip).parse().unwrap());
 
     let mut buf = vec![0; 32];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     let ns_name = if connect_ip == "10.144.144.3" {
         network.namespace("net_c")
@@ -2210,7 +2210,7 @@ pub async fn wireguard_vpn_portal(#[values(true, false)] test_v6: bool) {
 #[serial_test::serial]
 pub async fn wireguard_vpn_portal_multi_client() {
     let network = Arc::new(prepare_linux_namespaces());
-    use rand::Rng as _;
+    use rand::RngExt as _;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -2305,7 +2305,7 @@ pub async fn wireguard_vpn_portal_multi_client() {
     // TCP 数据面：node1 侧看到的连接源地址必须是 client-a 的虚拟 IP，
     // 并做一段随机数据回环，验证传输层校验和保持不变。
     let mut buf = vec![0u8; 1024];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
     let expected = buf.clone();
     let task_network = network.clone();
     let echo_task = tokio::spawn(async move {
@@ -2716,7 +2716,7 @@ pub async fn socks5_vpn_portal(
     #[values("10.144.144.1", "10.144.144.3", "10.1.2.4")] dst_addr: &str,
 ) {
     let network = Arc::new(prepare_linux_namespaces());
-    use rand::Rng as _;
+    use rand::RngExt as _;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -2739,7 +2739,7 @@ pub async fn socks5_vpn_portal(
     .await;
 
     let mut buf = vec![0u8; 1024];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     let buf_clone = buf.clone();
     let dst_addr_clone = dst_addr.to_owned();
@@ -3190,7 +3190,7 @@ pub async fn port_forward_test(
     let tcp_connector = core_tcp_dialer("tcp://127.0.0.1:23456".parse().unwrap());
 
     let mut buf = vec![0; buf_size as usize];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     // Allow the UDP connector's three-second handshake deadline to complete.
     // Echo and shutdown retain their separate one-second deadlines.
@@ -3210,7 +3210,7 @@ pub async fn port_forward_test(
     let tcp_connector = core_tcp_dialer("tcp://127.0.0.1:23457".parse().unwrap());
 
     let mut buf = vec![0; buf_size as usize];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     _tunnel_pingpong_netns_with_timeout(
         tcp_listener,
@@ -3227,7 +3227,7 @@ pub async fn port_forward_test(
     let udp_connector = core_udp_dialer("udp://127.0.0.1:23458".parse().unwrap());
 
     let mut buf = vec![0; buf_size as usize];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     _tunnel_pingpong_netns_with_timeout(
         udp_listener,
@@ -3244,7 +3244,7 @@ pub async fn port_forward_test(
     let udp_connector = core_udp_dialer("udp://127.0.0.1:23459".parse().unwrap());
 
     let mut buf = vec![0; buf_size as usize];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     _tunnel_pingpong_netns_with_timeout(
         udp_listener,
@@ -3373,7 +3373,7 @@ pub async fn port_forward_with_inbound_default_drop_acl_test(
             core_tcp_dialer(format!("tcp://127.0.0.1:{bind_port}").parse().unwrap());
 
         let mut buf = vec![0; 64];
-        rand::thread_rng().fill(&mut buf[..]);
+        rand::rng().fill(&mut buf[..]);
 
         let result = _tunnel_pingpong_netns_with_timeout(
             tcp_listener,
@@ -3681,7 +3681,7 @@ pub async fn acl_rule_test_inbound(
 ) {
     let network = prepare_linux_namespaces();
     use crate::tunnel::common::tests::_tunnel_pingpong_netns_with_timeout;
-    use rand::Rng;
+    use rand::RngExt;
     let insts = init_three_node_ex(
         &network,
         "udp",
@@ -3772,7 +3772,7 @@ pub async fn acl_rule_test_inbound(
 
         // 4. 构造测试数据
         let mut buf = vec![0; 32];
-        rand::thread_rng().fill(&mut buf[..]);
+        rand::rng().fill(&mut buf[..]);
 
         // 5. 8081 应该可以 pingpong 成功
         let result = _tunnel_pingpong_netns_with_timeout(
@@ -3830,7 +3830,7 @@ pub async fn acl_rule_test_inbound(
 
         // 3. 构造测试数据
         let mut buf = vec![0; 32];
-        rand::thread_rng().fill(&mut buf[..]);
+        rand::rng().fill(&mut buf[..]);
 
         // 4. 8081 应该可以 pingpong 成功
         let result = _tunnel_pingpong_netns_with_timeout(
@@ -3917,7 +3917,7 @@ pub async fn acl_rule_test_subnet_proxy(
 ) {
     let network = Arc::new(prepare_linux_namespaces());
     use crate::tunnel::common::tests::_tunnel_pingpong_netns_with_timeout;
-    use rand::Rng;
+    use rand::RngExt;
 
     let insts = init_three_node_ex(
         &network,
@@ -4025,7 +4025,7 @@ pub async fn acl_rule_test_subnet_proxy(
         let connector_8082 = core_tcp_dialer("tcp://10.1.2.4:8082".parse().unwrap());
 
         let mut buf = vec![0; 32];
-        rand::thread_rng().fill(&mut buf[..]);
+        rand::rng().fill(&mut buf[..]);
 
         // 8082 应该可以连接成功（不被 ACL 拦截）
         let result = _tunnel_pingpong_netns_with_timeout(
@@ -4084,7 +4084,7 @@ pub async fn acl_rule_test_subnet_proxy(
         let connector_8082 = core_udp_dialer("udp://10.1.2.4:8082".parse().unwrap());
 
         let mut buf = vec![0; 32];
-        rand::thread_rng().fill(&mut buf[..]);
+        rand::rng().fill(&mut buf[..]);
 
         // 8082 应该可以连接成功
         let result = _tunnel_pingpong_netns_with_timeout(
@@ -4278,7 +4278,7 @@ pub async fn acl_group_base_test(
 ) {
     let network = prepare_linux_namespaces();
     use crate::tunnel::common::tests::_tunnel_pingpong_netns_with_timeout;
-    use rand::Rng;
+    use rand::RngExt;
 
     // 构造 ACL 配置，包含组信息
     use crate::proto::acl::*;
@@ -4416,7 +4416,7 @@ pub async fn acl_group_base_test(
 
     // 构造测试数据
     let mut buf = vec![0; 32];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     // 测试1: inst1 (admin组) 访问8080 - 应该成功
     let result = _tunnel_pingpong_netns_with_timeout(
@@ -4712,7 +4712,7 @@ pub async fn acl_group_self_test(
 ) {
     let network = prepare_linux_namespaces();
     use crate::tunnel::common::tests::_tunnel_pingpong_netns_with_timeout;
-    use rand::Rng;
+    use rand::RngExt;
 
     // 构造 ACL 配置，包含组信息
     use crate::proto::acl::*;
@@ -4821,7 +4821,7 @@ pub async fn acl_group_self_test(
 
     // 构造测试数据
     let mut buf = vec![0; 32];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     // 测试1: inst1 (admin组) 访问inst3 (admin组) - 应该成功
     let result = _tunnel_pingpong_netns_with_timeout(
@@ -4904,7 +4904,7 @@ pub async fn whitelist_test(
     .await;
 
     use crate::tunnel::common::tests::_tunnel_pingpong_netns_with_timeout;
-    use rand::Rng;
+    use rand::RngExt;
 
     let make_listener =
         |protocol: &str, port: u16| -> Box<dyn SocketListener<Accepted = Box<dyn Tunnel>> + Sync> {
@@ -4932,7 +4932,7 @@ pub async fn whitelist_test(
     };
 
     let mut buf = vec![0; 32];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
 
     for p in &["tcp", "udp"] {
         _tunnel_pingpong_netns_with_timeout(
@@ -5126,7 +5126,7 @@ pub async fn config_patch_test() {
         .unwrap();
 
     let mut buf = vec![0; 32];
-    rand::thread_rng().fill(&mut buf[..]);
+    rand::rng().fill(&mut buf[..]);
     let tcp_listener = core_tcp_listener("tcp://0.0.0.0:23457".parse().unwrap());
     let tcp_connector = core_tcp_dialer("tcp://127.0.0.1:23458".parse().unwrap());
     let result = _tunnel_pingpong_netns_with_timeout(
@@ -5316,7 +5316,7 @@ pub fn generate_secure_mode_config_with_key(
 
 /// Generate SecureModeConfig with random x25519 keypair
 pub fn generate_secure_mode_config() -> SecureModeConfig {
-    let private = StaticSecret::random_from_rng(OsRng);
+    let private = StaticSecret::random();
     generate_secure_mode_config_with_key(&private)
 }
 

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rand::RngCore as _;
+use rand::Rng as _;
 use zerocopy::FromBytes as _;
 
 use crate::{
@@ -87,6 +87,7 @@ impl Encryptor for WasiHostAead {
         let text_len = payload_len - StandardAeadTail::SIZE;
         let tail = StandardAeadTail::ref_from_suffix(packet.payload())
             .unwrap()
+            .1
             .clone();
         let status = self.call(
             true,
@@ -128,7 +129,7 @@ impl Encryptor for WasiHostAead {
             Some(nonce) => {
                 nonce_bytes = nonce.try_into().map_err(|_| Error::EncryptionFailed)?;
             }
-            None => rand::thread_rng().fill_bytes(&mut nonce_bytes),
+            None => rand::rng().fill_bytes(&mut nonce_bytes),
         }
 
         let text_len = packet.payload().len();

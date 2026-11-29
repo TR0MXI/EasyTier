@@ -173,7 +173,7 @@ impl GatewayRuntimeFactory for NativeGatewayRuntimeFactory {
         config.set_flags(flags);
 
         if spec.secure_mode {
-            let private = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+            let private = x25519_dalek::StaticSecret::random();
             let public = x25519_dalek::PublicKey::from(&private);
             config.set_secure_mode(Some(easytier::proto::common::SecureModeConfig {
                 enabled: true,

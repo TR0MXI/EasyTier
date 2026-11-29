@@ -1,6 +1,6 @@
-use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, Key, KeyInit};
-use rand::{RngCore, rngs::OsRng};
-use zerocopy::{AsBytes, FromBytes};
+use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, aead::AeadInOut};
+use rand::{TryRng as _, rngs::SysRng};
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
 
@@ -36,13 +36,19 @@ impl Encryptor for ChaCha20Cipher {
 
         let tail = StandardAeadTail::ref_from_suffix(zc_packet.payload())
             .unwrap()
+            .1
             .clone();
 
         let nonce = tail.nonce.into();
         let tag = tail.tag.into();
 
         self.cipher
-            .decrypt_in_place_detached(&nonce, &[], &mut zc_packet.mut_payload()[..text_len], &tag)
+            .decrypt_inout_detached(
+                &nonce,
+                &[],
+                (&mut zc_packet.mut_payload()[..text_len]).into(),
+                &tag,
+            )
             .map_err(|_| Error::DecryptionFailed)?;
 
         let pm_header = zc_packet.mut_peer_manager_header().unwrap();
@@ -78,13 +84,15 @@ impl Encryptor for ChaCha20Cipher {
             .transpose()?
             .unwrap_or_else(|| {
                 let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
-                OsRng.fill_bytes(&mut nonce);
+                SysRng
+                    .try_fill_bytes(&mut nonce)
+                    .expect("system entropy unavailable");
                 nonce.into()
             });
 
         let tag = self
             .cipher
-            .encrypt_in_place_detached(&nonce, &[], zc_packet.mut_payload())
+            .encrypt_inout_detached(&nonce, &[], zc_packet.mut_payload().into())
             .map_err(|_| Error::EncryptionFailed)?;
 
         let tail = StandardAeadTail {
@@ -145,7 +153,9 @@ mod tests {
 
         assert_eq!(packet1.payload(), packet2.payload());
 
-        let tail = StandardAeadTail::ref_from_suffix(packet1.payload()).unwrap();
+        let tail = StandardAeadTail::ref_from_suffix(packet1.payload())
+            .unwrap()
+            .1;
         assert_eq!(tail.nonce, nonce);
 
         cipher.decrypt(&mut packet1).unwrap();

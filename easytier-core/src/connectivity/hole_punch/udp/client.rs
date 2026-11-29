@@ -8,7 +8,7 @@ use std::{
 
 use guarden::defer;
 use quanta::Instant;
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::RwLock;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -382,7 +382,7 @@ where
             return Err(anyhow::anyhow!("failed to get public ips").into());
         }
 
-        let tid = rand::thread_rng().r#gen();
+        let tid = rand::rng().random();
         let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
         udp_array.add_intreast_tid(tid);
         defer! { udp_array.remove_intreast_tid(tid); }
@@ -436,7 +436,7 @@ where
         if let Ok(Some(next_port_idx)) = punch_task_result {
             *last_port_idx = next_port_idx as usize;
         } else {
-            *last_port_idx = rand::random();
+            *last_port_idx = rand::random_range(..=usize::MAX);
         }
 
         Ok(ret_socket)

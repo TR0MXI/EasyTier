@@ -14,7 +14,7 @@ use easytier::{
 };
 use easytier_core::management::remote_client::{RemoteClientError, RemoteClientManager as _};
 use futures::{StreamExt as _, TryStreamExt as _};
-use rand::{RngCore as _, rngs::OsRng};
+use rand::{TryRng as _, rngs::SysRng};
 use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QueryOrder as _};
 use uuid::Uuid;
 
@@ -1256,13 +1256,15 @@ fn generated_network_name(display_name: &str) -> String {
     }
     let slug = slug.trim_matches('-');
     let base = if slug.is_empty() { "net" } else { slug };
-    let suffix = OsRng.next_u32();
+    let suffix = SysRng.try_next_u32().expect("system entropy unavailable");
     format!("{}-{suffix:08x}", base.chars().take(24).collect::<String>())
 }
 
 fn random_secret() -> String {
     let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
+    SysRng
+        .try_fill_bytes(&mut secret)
+        .expect("system entropy unavailable");
     base64::engine::general_purpose::STANDARD.encode(secret)
 }
 

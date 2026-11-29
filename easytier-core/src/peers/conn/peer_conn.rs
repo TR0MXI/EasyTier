@@ -22,7 +22,7 @@ use prost::Message;
 use tokio::{sync::broadcast, task::JoinSet};
 
 use tracing::Instrument;
-use zerocopy::AsBytes;
+use zerocopy::IntoBytes;
 
 use snow::{HandshakeState, params::NoiseParams};
 

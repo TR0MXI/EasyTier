@@ -199,7 +199,7 @@ impl CleanupManager {
         // 执行 ANALYZE
         match db
             .orm_db()
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "ANALYZE".to_string(),
             ))
@@ -218,7 +218,7 @@ impl CleanupManager {
         if vacuum_performed || analyze_performed {
             match db
                 .orm_db()
-                .execute(Statement::from_string(
+                .execute_raw(Statement::from_string(
                     DatabaseBackend::Sqlite,
                     "VACUUM".to_string(),
                 ))

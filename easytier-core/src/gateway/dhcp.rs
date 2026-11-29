@@ -2,7 +2,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use cidr::{Inet, Ipv4Inet, Ipv6Inet};
-use rand::Rng;
+use rand::{Rng, RngExt};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
@@ -127,7 +127,7 @@ impl DhcpAllocator<Ipv4Inet> {
         has_routes: bool,
         used: &HashSet<Ipv4Inet>,
     ) -> DhcpDecision<Ipv4Inet> {
-        self.evaluate_with_rng(has_routes, used, &mut rand::thread_rng())
+        self.evaluate_with_rng(has_routes, used, &mut rand::rng())
     }
 
     fn evaluate_with_rng(
@@ -146,7 +146,7 @@ impl DhcpAllocator<Ipv4Inet> {
                 // Spread simultaneous bootstrap allocations and conflict retries across
                 // the subnet. Existing route announcements still detect collisions.
                 let offset = if span > 1 && (used.is_empty() || retry) {
-                    rng.gen_range(1..span)
+                    rng.random_range(1..span)
                 } else {
                     1
                 };
@@ -166,7 +166,7 @@ impl DhcpAllocator<Ipv6Inet> {
         has_routes: bool,
         used: &HashSet<Ipv6Inet>,
     ) -> DhcpDecision<Ipv6Inet> {
-        self.evaluate_with_rng(has_routes, used, &mut rand::thread_rng())
+        self.evaluate_with_rng(has_routes, used, &mut rand::rng())
     }
 
     fn evaluate_with_rng(
@@ -191,7 +191,7 @@ impl DhcpAllocator<Ipv6Inet> {
                 }
                 // Reserve the subnet endpoints. In particular, older EasyTier peers
                 // flood packets addressed to the last address of an IPv6 subnet.
-                let mut offset = rng.gen_range(1..span);
+                let mut offset = rng.random_range(1..span);
                 // There can be at most used_ips.len() occupied candidates. This
                 // bound avoids ever walking an entire IPv6 subnet.
                 for _ in 0..(used_ips.len() as u128 + 1).min(span - 1) {
@@ -469,7 +469,7 @@ impl DhcpService {
             loop {
                 crate::foundation::time::sleep(next_sleep).await;
                 next_sleep = if service.reconcile_once().await {
-                    Duration::from_secs(rand::thread_rng().gen_range(5..10))
+                    Duration::from_secs(rand::rng().random_range(5..10))
                 } else {
                     Duration::from_secs(1)
                 };

@@ -19,7 +19,7 @@ use boringtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use easytier_core::gateway::vpn_portal::{PortalClientConfig, PortalSession};
-use rand::rngs::OsRng;
+use rand::{TryRng as _, rngs::SysRng};
 use tokio::{
     sync::{Mutex, mpsc, watch},
     task::JoinSet,
@@ -529,7 +529,11 @@ impl PortalEngine {
 }
 
 fn new_attached_identity_private_key() -> [u8; 32] {
-    StaticSecret::random_from_rng(OsRng).to_bytes()
+    let mut private_key = [0; 32];
+    SysRng
+        .try_fill_bytes(&mut private_key)
+        .expect("system entropy unavailable");
+    private_key
 }
 
 fn is_handshake_initiation(packet: &[u8]) -> bool {

@@ -8,16 +8,16 @@ rust-version.workspace = true
 exclude = ["/examples", "/webview-dist", "/webview-src", "/node_modules"]
 links = "tauri-plugin-vpnservice"
 
+[package.metadata.cargo-machete]
+ignored = [
+  # Called by build.rs to generate plugin permissions and bindings.
+  "tauri-plugin",
+]
+
 [dependencies]
-tauri.workspace = true
 serde.workspace = true
+tauri.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
-tauri-plugin = { version = "2.6.3", features = ["build"] }
-
-[package.metadata.cargo-machete]
-ignored = [
-    # Called by build.rs to generate plugin permissions and bindings.
-    "tauri-plugin",
-]
+tauri-plugin = { version = "2.8.0", features = ["build"] }

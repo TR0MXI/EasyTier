@@ -7,465 +7,13 @@ version = "2.7.1"
 edition.workspace = true
 rust-version.workspace = true
 authors = ["kkrainbow"]
-keywords = ["vpn", "p2p", "network", "easytier"]
-categories = ["network-programming", "command-line-utilities"]
+keywords = ["easytier", "network", "p2p", "vpn"]
+categories = ["command-line-utilities", "network-programming"]
 license-file = "LICENSE"
 readme = "README.md"
 build = "build/main.rs"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-[[bin]]
-name = "easytier-core"
-path = "src/easytier-core.rs"
-test = false
-required-features = ["management"]
-
-[[bin]]
-name = "easytier-cli"
-path = "src/easytier-cli.rs"
-required-features = ["management", "cli"]
-
-[lib]
-name = "easytier"
-path = "src/lib.rs"
-
-[[bench]]
-name = "packet_bytes_extraction"
-harness = false
-
-[dependencies]
-easytier-core.workspace = true
-easytier-proto = { workspace = true, features = ["api", "core"] }
-git-version = "0.3.9"
-
-tracing.workspace = true
-log = { workspace = true, features = ["std"] }
-tracing-subscriber = { workspace = true, features = [
-    "registry",
-], optional = true }
-derive_more = { version = "2.1.1", features = ["full"] }
-console-subscriber = { version = "0.5.0", optional = true }
-indoc.workspace = true
-paste = "1.0"
-thiserror.workspace = true
-crossbeam.workspace = true
-arc-swap.workspace = true
-toml.workspace = true
-chrono = { workspace = true, features = ["serde"] }
-
-guarden.workspace = true
-quanta.workspace = true
-
-strum = { workspace = true, features = ["derive"] }
-
-gethostname.workspace = true
-
-futures = { workspace = true, features = ["default", "bilock", "unstable"] }
-
-tokio = { workspace = true, features = [
-    "fs",
-    "io-util",
-    "macros",
-    "net",
-    "process",
-    "rt",
-    "rt-multi-thread",
-    "signal",
-    "sync",
-    "time",
-] }
-tokio-util = { workspace = true, features = ["codec", "net", "io", "rt"] }
-
-async-trait.workspace = true
-
-dashmap.workspace = true
-moka = { version = "0.12", features = ["future"] }
-# for full-path zero-copy
-zerocopy = { workspace = true, features = ["derive", "simd"] }
-bytes.workspace = true
-pin-project-lite.workspace = true
-
-atomic_refcell = "0.1.14"
-atomic-write-file = { version = "0.3.1", optional = true }
-
-quinn = { version = "0.11.12", optional = true, features = ["ring"] }
-quinn-proto = { version = "0.11.18", optional = true }
-seahash = { version = "4.1.0", optional = true }
-
-rustls = { workspace = true, features = [
-    "ring", "tls12"
-], optional = true }
-
-# for websocket
-tokio-websockets = { version = "0.13.2", git = "https://github.com/EasyTier/tokio-websockets", optional = true, features = [
-    "rustls-webpki-roots",
-    "client",
-    "server",
-    "fastrand",
-    "ring",
-] }
-forwarded-header-value = { version = "0.1.1", optional = true }
-http = { version = "1", default-features = false, features = [
-    "std",
-], optional = true }
-rcgen = { version = "0.14.10", optional = true }
-tokio-rustls = { workspace = true, optional = true }
-
-# for tap device
-tun = { package = "tun-easytier", git = "https://github.com/EasyTier/rust-tun", rev = "43621f70b02c47086b40d34fdde997719668a6c0", features = [
-    "async",
-], optional = true }
-# for net ns
-nix = { version = "0.31.3", features = [
-    "sched",
-    "socket",
-    "ioctl",
-    "net",
-    "fs",
-] }
-
-uuid = { workspace = true, features = [
-    "v4",
-    "v5",
-    "fast-rng",
-    "macro-diagnostics",
-    "serde",
-] }
-
-# for ring tunnel
-once_cell.workspace = true
-
-# for rpc
-prost.workspace = true
-prost-types.workspace = true
-anyhow.workspace = true
-
-url = { workspace = true, features = ["serde"] }
-percent-encoding.workspace = true
-
-# for tun packet
-byteorder = "1.5.0"
-
-# for proxy
-cidr = { workspace = true, features = ["serde"] }
-socket2 = { version = "0.6.5", features = ["all"] }
-
-# for hole punching
-rand.workspace = true
-
-serde = { workspace = true, features = ["derive"] }
-pnet_datalink = { version = "0.35.0", optional = true }
-smoltcp = { workspace = true, optional = true, features = [
-    "std",
-    "medium-ethernet",
-    "proto-ipv4",
-    "proto-ipv6",
-    "socket-raw",
-] }
-serde_json.workspace = true
-
-clap = { workspace = true, features = [
-    "string",
-    "unicode",
-    "derive",
-    "wrap_help",
-    "env",
-] }
-clap_complete = { version = "4.6.10" }
-clap_complete_nushell = { version = "4.6.2" }
-
-async-recursion = "1.1.1"
-
-network-interface = "2.0.5"
-
-# for wireguard
-boringtun = { package = "boringtun-easytier", version = "0.6.1", optional = true }
-# Share the workspace HMAC/SHA2 digest generation for WireGuard key derivation.
-hkdf = { version = "0.12.4", optional = true }
-sha2 = { workspace = true, optional = true }
-
-# for cli
-tabled = { version = "0.22", optional = true }
-humansize = { version = "2.1.3", optional = true }
-terminal_size = { version = "0.4", optional = true }
-unicode-width = { version = "0.2", optional = true }
-
-base64.workspace = true
-
-mimalloc = { workspace = true, optional = true }
-
-# mips
-atomic-shim.workspace = true
-
-parking_lot.workspace = true
-
-
-rust-i18n.workspace = true
-sys-locale.workspace = true
-
-
-service-manager = { git = "https://github.com/EasyTier/service-manager-rs.git", branch = "main" }
-
-kcp-sys = { git = "https://github.com/EasyTier/kcp-sys", rev = "268533568d734ae89dc89603078da3ca522effe1", optional = true }
-
-# for dns connector
-hickory-resolver = { version = "0.25.2", optional = true }
-hickory-proto = { version = "0.25.2", optional = true }
-
-# for magic dns
-hickory-client = { version = "0.25.2", optional = true }
-hickory-server = { version = "0.25.2", features = [
-    "resolver",
-], optional = true }
-
-bon.workspace = true
-derive_builder = { version = "0.20.2", optional = true }
-humantime-serde = { version = "1.1.1", optional = true }
-shellexpand = "3.1.2"
-
-# for fake tcp
-flume = { version = "0.12", optional = true }
-
-# for upnp
-http-body-util = { workspace = true, optional = true }
-hyper = { workspace = true, features = ["client", "http1"], optional = true }
-hyper-util = { workspace = true, features = ["tokio"], optional = true }
-natpmp = { version = "0.5.0", optional = true }
-xmltree = { version = "0.12", optional = true }
-
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))'.dependencies]
-machine-uid = "0.6.0"
-
-[target.'cfg(any(target_os = "linux"))'.dependencies]
-netlink-sys = { version = "0.9.0", optional = true }
-zbus = { version = "5.19.0", default-features = false, features = ["tokio", "blocking-api"], optional = true }
-[target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
-windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "adcc56d1550f7b5377ec2b3429f413ee24a77375", features = [
-    "static",
-] }
-
-[target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
-    "Win32_NetworkManagement_WindowsFirewall",
-    "Win32_Networking",
-    "Win32_System_Com",
-    "Win32_System_Diagnostics",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_Ole",
-    "Win32_System_Variant",
-    "Win32_Networking_WinSock",
-    "Win32_System_IO",
-    "Win32_System_Threading",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Devices_DeviceAndDriverInstallation",
-] }
-encoding = "0.2"
-winreg = "0.56"
-windows-service = "0.8.1"
-winapi = { workspace = true, features = ["impl-default"] }
-
-[target.'cfg(not(windows))'.dependencies]
-jemallocator = { package = "tikv-jemallocator", version = "0.7.0", optional = true, features = [
-    "unprefixed_malloc_on_supported_platforms",
-] }
-jemalloc-ctl = { package = "tikv-jemalloc-ctl", version = "0.7.0", optional = true, features = [
-    "use_std",
-] }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
-    "background_threads_runtime_support",
-    "background_threads",
-], optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1", features = [
-], optional = true }
-
-[build-dependencies]
-cfg_aliases = "0.2.2"
-globwalk = "0.9.1"
-regex = "1"
-thunk-rs = { workspace = true, features = [
-    "win7",
-] }
-
-
-[dev-dependencies]
-criterion = "0.8.2"
-easytier-core = { workspace = true, features = [
-    "test-utils",
-] }
-serial_test = "4.0.1"
-rstest = "0.27.0"
-maplit = "1.0.2"
-tempfile.workspace = true
-stun_codec.workspace = true
-bytecodec.workspace = true
-x25519-dalek = { workspace = true, features = ["static_secrets"] }
-smoltcp = { workspace = true, features = [
-    "std",
-    "medium-ethernet",
-    "proto-ipv4",
-    "proto-ipv6",
-    "socket-raw",
-] }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-defguard_wireguard_rs = "0.12.0"
-tokio-socks = "0.5.3"
-
-
-[features]
-default = [
-    "cli",
-    "wireguard",
-    "websocket",
-    "smoltcp",
-    "tun",
-    "socks5",
-    "kcp",
-    "quic",
-    "faketcp",
-    "magic-dns",
-    "zstd",
-    "lzo",
-    "upnp",
-    "icmp-proxy",
-    "management",
-    "endpoint-discovery",
-    "extended-services",
-    "linux-netlink",
-    "tcp-hole-punch",
-]
-full = [
-    "cli",
-    "websocket",
-    "wireguard",
-    "aes-gcm",
-    "openssl-crypto",
-    "smoltcp",
-    "tun",
-    "socks5",
-    "kcp",
-    "quic",
-    "faketcp",
-    "magic-dns",
-    "zstd",
-    "lzo",
-    "upnp",
-    "icmp-proxy",
-    "management",
-    "endpoint-discovery",
-    "extended-services",
-    "tcp-hole-punch",
-]
-cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
-wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "dep:sha2", "ring-crypto", "easytier-proto/wireguard"]
-quic = ["wrapped-transport", "easytier-core/proxy-packet", "dep:quinn", "dep:quinn-proto", "dep:seahash", "dep:rustls", "easytier-proto/quic"]
-kcp = ["wrapped-transport", "easytier-core/proxy-packet", "dep:kcp-sys"]
-mimalloc = ["dep:mimalloc"]
-aes-gcm = ["easytier-core/aes-gcm"]
-openssl-crypto = ["easytier-core/openssl-crypto"]
-ring-crypto = ["easytier-core/ring-crypto"]
-tun = ["dep:tun", "dep:smoltcp", "linux-netlink", "tokio/rt-multi-thread"]
-linux-netlink = ["dep:netlink-sys"]
-proxy-cidr-monitor = ["easytier-core/proxy-cidr-monitor"]
-websocket = [
-    "dep:tokio-websockets",
-    "dep:forwarded-header-value",
-    "dep:http",
-    "dep:rcgen",
-    "dep:tokio-rustls",
-    "dep:rustls",
-    "easytier-proto/websocket",
-]
-smoltcp = ["easytier-core/proxy-smoltcp-stack"]
-icmp-proxy = ["easytier-core/proxy-packet"]
-socks5 = ["smoltcp"]
-ffi-dataplane = ["socks5"]
-jemalloc = ["dep:jemallocator"]
-jemalloc-prof = [
-    "jemalloc",
-    "dep:jemalloc-ctl",
-    "jemalloc-ctl/stats",
-    "jemalloc-sys/profiling",
-    "jemalloc-sys/stats",
-]
-tracing = ["tokio/tracing", "dep:console-subscriber", "dep:tracing-subscriber"]
-tracing-log = ["tracing/log", "easytier-core/tracing-log"]
-logging = []
-dns-resolver = ["dep:hickory-proto", "dep:hickory-resolver"]
-magic-dns = [
-    "dep:derive_builder",
-    "dep:humantime-serde",
-    "dns-resolver",
-    "dep:hickory-client",
-    "dep:hickory-server",
-    "dep:zbus",
-    "easytier-core/proxy-packet",
-    "easytier-proto/magic-dns",
-]
-faketcp = [
-    "dep:flume",
-    "dep:pnet_datalink",
-    "dep:smoltcp",
-    "easytier-proto/faketcp",
-]
-zstd = ["easytier-core/zstd", "easytier-proto/zstd"]
-lzo = ["easytier-core/lzo", "easytier-proto/lzo"]
-upnp = [
-    "dep:http-body-util",
-    "dep:hyper",
-    "dep:hyper-util",
-    "dep:natpmp",
-    "dep:xmltree",
-]
-endpoint-discovery = [
-    "dns-resolver",
-    "dep:rustls",
-    "easytier-core/endpoint-discovery",
-]
-# Trust policy is opt-in, including when building with full features.
-system-certificates = ["endpoint-discovery", "easytier-core/system-certificates"]
-dhcp-ipv4 = ["easytier-core/dhcp-ipv4"]
-dhcp-ipv6 = ["easytier-core/dhcp-ipv6"]
-public-ipv6-provider = ["linux-netlink", "easytier-core/public-ipv6-provider"]
-vpn-portal = ["easytier-core/vpn-portal"]
-wrapped-transport = ["easytier-core/wrapped-transport"]
-extended-services = [
-    "dhcp-ipv4",
-    "dhcp-ipv6",
-    "public-ipv6-provider",
-    "vpn-portal",
-    "wrapped-transport",
-    "proxy-cidr-monitor",
-]
-management = [
-    "dep:atomic-write-file",
-    "web-client",
-    "logging",
-    "easytier-core/management",
-    "easytier-proto/json-rpc",
-    "easytier-proto/utils",
-    "tokio/full",
-]
-management-rpc = ["easytier-core/management-rpc"]
-web-client = ["management-rpc", "easytier-core/web-client"]
-tcp-hole-punch = ["easytier-core/tcp-hole-punch"]
-# Deprecated: hotpath profiling has been removed. These feature aliases are
-# retained as no-ops so existing build scripts using `--features hotpath*`
-# continue to work without pulling in any dependencies.
-hotpath = []
-hotpath-cpu = ["hotpath"]
-hotpath-alloc = ["hotpath"]
-# For Network Extension on macOS
-macos-ne = []
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ os-name }-{ target-arch }-v{ version }.zip"
@@ -515,12 +63,527 @@ bin-dir = "{ name }-freebsd-13.2-x86_64/{ bin }{ binary-ext }"
 
 [package.metadata.cargo-machete]
 ignored = [
-    # Used by build/main.rs, including the Windows-only thunk setup.
-    "cfg_aliases",
-    "globwalk",
-    "regex",
-    "thunk-rs",
-    # Referenced by serde attributes or enabled for allocator feature unification.
-    "humantime-serde",
-    "jemalloc-sys",
+  # Used by build/main.rs, including the Windows-only thunk setup.
+  "cfg_aliases",
+  "globwalk",
+  "regex",
+  "thunk-rs",
+  # Referenced by serde attributes or enabled for allocator feature unification.
+  "humantime-serde",
+  "jemalloc-sys",
 ]
+
+[features]
+default = [
+  "cli",
+  "endpoint-discovery",
+  "extended-services",
+  "faketcp",
+  "icmp-proxy",
+  "kcp",
+  "linux-netlink",
+  "lzo",
+  "magic-dns",
+  "management",
+  "quic",
+  "smoltcp",
+  "socks5",
+  "tcp-hole-punch",
+  "tun",
+  "upnp",
+  "websocket",
+  "wireguard",
+  "zstd",
+]
+aes-gcm = ["easytier-core/aes-gcm"]
+cli = ["dep:humansize", "dep:sha2", "dep:tabled", "dep:terminal_size", "dep:unicode-width", "management"]
+dhcp-ipv4 = ["easytier-core/dhcp-ipv4"]
+dhcp-ipv6 = ["easytier-core/dhcp-ipv6"]
+dns-resolver = ["dep:hickory-proto", "dep:hickory-resolver"]
+endpoint-discovery = [
+  "dep:rustls",
+  "dns-resolver",
+  "easytier-core/endpoint-discovery",
+]
+extended-services = [
+  "dhcp-ipv4",
+  "dhcp-ipv6",
+  "proxy-cidr-monitor",
+  "public-ipv6-provider",
+  "vpn-portal",
+  "wrapped-transport",
+]
+faketcp = [
+  "dep:flume",
+  "dep:pnet_datalink",
+  "dep:smoltcp",
+  "easytier-proto/faketcp",
+]
+ffi-dataplane = ["socks5"]
+full = [
+  "aes-gcm",
+  "cli",
+  "endpoint-discovery",
+  "extended-services",
+  "faketcp",
+  "icmp-proxy",
+  "kcp",
+  "lzo",
+  "magic-dns",
+  "management",
+  "openssl-crypto",
+  "quic",
+  "smoltcp",
+  "socks5",
+  "tcp-hole-punch",
+  "tun",
+  "upnp",
+  "websocket",
+  "wireguard",
+  "zstd",
+]
+# Deprecated: hotpath profiling has been removed. These feature aliases are
+# retained as no-ops so existing build scripts using `--features hotpath*`
+# continue to work without pulling in any dependencies.
+hotpath = []
+hotpath-alloc = ["hotpath"]
+hotpath-cpu = ["hotpath"]
+icmp-proxy = ["easytier-core/proxy-packet"]
+jemalloc = ["dep:jemallocator"]
+jemalloc-prof = [
+  "dep:jemalloc-ctl",
+  "jemalloc",
+  "jemalloc-ctl/stats",
+  "jemalloc-sys/profiling",
+  "jemalloc-sys/stats",
+]
+kcp = ["dep:kcp-sys", "easytier-core/proxy-packet", "wrapped-transport"]
+linux-netlink = ["dep:netlink-sys"]
+logging = []
+lzo = ["easytier-core/lzo", "easytier-proto/lzo"]
+# For Network Extension on macOS
+macos-ne = []
+magic-dns = [
+  "dep:derive_builder",
+  "dep:hickory-client",
+  "dep:hickory-server",
+  "dep:humantime-serde",
+  "dep:zbus",
+  "dns-resolver",
+  "easytier-core/proxy-packet",
+  "easytier-proto/magic-dns",
+]
+management = [
+  "dep:atomic-write-file",
+  "easytier-core/management",
+  "easytier-proto/json-rpc",
+  "easytier-proto/utils",
+  "logging",
+  "tokio/full",
+  "web-client",
+]
+management-rpc = ["easytier-core/management-rpc"]
+mimalloc = ["dep:mimalloc"]
+openssl-crypto = ["easytier-core/openssl-crypto"]
+proxy-cidr-monitor = ["easytier-core/proxy-cidr-monitor"]
+public-ipv6-provider = ["easytier-core/public-ipv6-provider", "linux-netlink"]
+quic = ["dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:seahash", "easytier-core/proxy-packet", "easytier-proto/quic", "wrapped-transport"]
+ring-crypto = ["easytier-core/ring-crypto"]
+smoltcp = ["easytier-core/proxy-smoltcp-stack"]
+socks5 = ["smoltcp"]
+# Trust policy is opt-in, including when building with full features.
+system-certificates = ["easytier-core/system-certificates", "endpoint-discovery"]
+tcp-hole-punch = ["easytier-core/tcp-hole-punch"]
+tracing = ["dep:console-subscriber", "dep:tracing-subscriber", "tokio/tracing"]
+tracing-log = ["easytier-core/tracing-log", "tracing/log"]
+tun = ["dep:smoltcp", "dep:tun", "linux-netlink", "tokio/rt-multi-thread"]
+upnp = [
+  "dep:http-body-util",
+  "dep:hyper",
+  "dep:hyper-util",
+  "dep:natpmp",
+  "dep:xmltree",
+]
+vpn-portal = ["easytier-core/vpn-portal"]
+web-client = ["easytier-core/web-client", "management-rpc"]
+websocket = [
+  "dep:forwarded-header-value",
+  "dep:http",
+  "dep:rcgen",
+  "dep:rustls",
+  "dep:tokio-rustls",
+  "dep:tokio-websockets",
+  "easytier-proto/websocket",
+]
+wireguard = ["dep:boringtun", "dep:hkdf", "dep:sha2", "easytier-proto/wireguard", "ring-crypto", "vpn-portal"]
+wrapped-transport = ["easytier-core/wrapped-transport"]
+zstd = ["easytier-core/zstd", "easytier-proto/zstd"]
+
+[lib]
+name = "easytier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "easytier-core"
+path = "src/easytier-core.rs"
+required-features = ["management"]
+test = false
+
+[[bin]]
+name = "easytier-cli"
+path = "src/easytier-cli.rs"
+required-features = ["cli", "management"]
+
+[[bench]]
+harness = false
+name = "packet_bytes_extraction"
+
+[dependencies]
+easytier-core.workspace = true
+easytier-proto = { workspace = true, features = ["api", "core"] }
+git-version = "0.3.9"
+
+arc-swap.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+console-subscriber = { version = "0.5.0", optional = true }
+crossbeam.workspace = true
+derive_more.workspace = true
+indoc.workspace = true
+log = { workspace = true, features = ["std"] }
+paste = "1.0.15"
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = {
+  workspace = true,
+  features = [
+    "registry",
+  ],
+  optional = true
+}
+
+guarden.workspace = true
+quanta.workspace = true
+
+strum = { workspace = true, features = ["derive"] }
+
+gethostname.workspace = true
+
+futures = { workspace = true, features = ["default", "bilock", "unstable"] }
+
+tokio = {
+  workspace = true,
+  features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+  ]
+}
+tokio-util = { workspace = true, features = ["codec", "io", "net", "rt"] }
+
+async-trait.workspace = true
+
+# for full-path zero-copy
+bytes.workspace = true
+dashmap.workspace = true
+moka = { version = "0.12.16", features = ["future"] }
+pin-project-lite.workspace = true
+
+atomic_refcell = "0.1.14"
+atomic-write-file = { version = "0.3.1", optional = true }
+
+quinn = { version = "0.11.12", features = ["ring"], optional = true }
+quinn-proto = { version = "0.11.19", optional = true }
+seahash = { version = "4.1.0", optional = true }
+
+rustls = { workspace = true, features = ["ring", "tls12"], optional = true }
+
+forwarded-header-value = { version = "0.1.1", optional = true }
+http = {
+  version = "1.5.0",
+  default-features = false,
+  features = [
+    "std",
+  ],
+  optional = true
+}
+rcgen = { version = "0.14.10", optional = true }
+tokio-rustls = { workspace = true, optional = true }
+# for websocket
+tokio-websockets = {
+  git = "https://github.com/EasyTier/tokio-websockets",
+  version = "0.13.2",
+  features = [
+    "client",
+    "fastrand",
+    "ring",
+    "rustls-webpki-roots",
+    "server",
+  ],
+  optional = true
+}
+
+# for net ns
+nix = {
+  version = "0.32.0",
+  features = [
+    "fs",
+    "ioctl",
+    "net",
+    "sched",
+    "socket",
+  ]
+}
+# for tap device
+tun = {
+  package = "tun-easytier",
+  git = "https://github.com/EasyTier/rust-tun",
+  rev = "43621f70b02c47086b40d34fdde997719668a6c0",
+  features = [
+    "async",
+  ],
+  optional = true
+}
+
+uuid = {
+  workspace = true,
+  features = [
+    "fast-rng",
+    "macro-diagnostics",
+    "serde",
+    "v4",
+    "v5",
+  ]
+}
+
+# for ring tunnel
+once_cell.workspace = true
+
+anyhow.workspace = true
+# for rpc
+prost.workspace = true
+prost-types.workspace = true
+
+percent-encoding.workspace = true
+url = { workspace = true, features = ["serde"] }
+
+# for tun packet
+byteorder = "1.5.0"
+
+# for proxy
+cidr = { workspace = true, features = ["serde"] }
+socket2 = { version = "0.6.5", features = ["all"] }
+
+# for hole punching
+rand.workspace = true
+
+pnet_datalink = { version = "0.35.0", optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+smoltcp = {
+  workspace = true,
+  features = [
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-raw",
+    "std",
+  ],
+  optional = true
+}
+
+clap = {
+  workspace = true,
+  features = [
+    "derive",
+    "env",
+    "string",
+    "unicode",
+    "wrap_help",
+  ]
+}
+clap_complete = { version = "4.6.12" }
+clap_complete_nushell = { version = "4.6.3" }
+
+async-recursion = "1.2.0"
+
+network-interface = "2.0.5"
+
+# for wireguard
+boringtun = { package = "boringtun-easytier", version = "0.6.1", optional = true }
+# Share the workspace HMAC/SHA2 digest generation for WireGuard key derivation.
+hkdf = { version = "0.13.0", optional = true }
+sha2 = { workspace = true, optional = true }
+
+humansize = { version = "2.1.3", optional = true }
+# for cli
+tabled = { version = "0.22.0", optional = true }
+terminal_size = { version = "0.4.4", optional = true }
+unicode-width = { version = "0.2.3", optional = true }
+
+base64.workspace = true
+
+mimalloc = { workspace = true, optional = true }
+
+# mips
+atomic-shim.workspace = true
+
+parking_lot.workspace = true
+
+rust-i18n.workspace = true
+sys-locale.workspace = true
+
+service-manager = { git = "https://github.com/EasyTier/service-manager-rs.git", branch = "main" }
+
+kcp-sys = { git = "https://github.com/EasyTier/kcp-sys", rev = "268533568d734ae89dc89603078da3ca522effe1", optional = true }
+
+hickory-proto = { workspace = true, default-features = true, optional = true }
+# for dns connector
+hickory-resolver = { version = "0.25.2", optional = true }
+
+# for magic dns
+hickory-client = { version = "0.25.2", optional = true }
+hickory-server = {
+  version = "0.25.2",
+  features = [
+    "resolver",
+  ],
+  optional = true
+}
+
+bon.workspace = true
+derive_builder = { version = "0.20.2", optional = true }
+humantime-serde = { version = "1.1.1", optional = true }
+shellexpand = "3.1.2"
+
+# for fake tcp
+flume = { version = "0.12.0", optional = true }
+
+# for upnp
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["client", "http1"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
+natpmp = { version = "0.5.0", optional = true }
+xmltree = { version = "0.12.0", optional = true }
+
+[dev-dependencies]
+bytecodec.workspace = true
+criterion = "0.8.2"
+easytier-core = {
+  workspace = true,
+  features = [
+    "test-utils",
+  ]
+}
+maplit = "1.0.2"
+rstest = "0.29.0"
+serial_test = "4.0.1"
+smoltcp = {
+  workspace = true,
+  features = [
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-raw",
+    "std",
+  ]
+}
+stun_codec.workspace = true
+tempfile.workspace = true
+x25519-dalek = { workspace = true, features = ["getrandom", "static_secrets"] }
+
+[build-dependencies]
+cfg_aliases = "0.2.2"
+globwalk = "0.9.1"
+regex = "1.13.2"
+thunk-rs = {
+  workspace = true,
+  features = [
+    "win7",
+  ]
+}
+
+[target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
+windivert = {
+  git = "https://github.com/EasyTier/windivert-rust.git",
+  rev = "adcc56d1550f7b5377ec2b3429f413ee24a77375",
+  features = [
+    "static",
+  ]
+}
+
+[target.'cfg(any(target_os = "linux"))'.dependencies]
+netlink-sys = { version = "0.9.0", optional = true }
+zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "tokio"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))'.dependencies]
+machine-uid = "0.6.0"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+jemalloc-sys = {
+  workspace = true,
+  features = [
+    "background_threads",
+    "background_threads_runtime_support",
+  ],
+  optional = true
+}
+
+[target."cfg(not(windows))".dependencies]
+jemalloc-ctl = {
+  package = "tikv-jemalloc-ctl",
+  version = "0.7.0",
+  features = [
+    "use_std",
+  ],
+  optional = true
+}
+jemallocator = {
+  package = "tikv-jemallocator",
+  version = "0.7.0",
+  features = [
+    "unprefixed_malloc_on_supported_platforms",
+  ],
+  optional = true
+}
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+defguard_wireguard_rs = "0.12.6"
+tokio-socks = "0.5.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+jemalloc-sys = { workspace = true, optional = true }
+
+[target."cfg(windows)".dependencies]
+encoding = "0.2.33"
+winapi = { workspace = true, features = ["impl-default"] }
+windows = {
+  workspace = true,
+  features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+  ]
+}
+windows-service = "0.8.1"
+winreg = "0.56.0"

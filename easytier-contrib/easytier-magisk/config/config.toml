@@ -1,12 +1,12 @@
 instance_name = "default"
 dhcp = false
-#ipv4="本机ip"
+# ipv4="本机ip"
 listeners = [
-    "tcp://0.0.0.0:11010",
-    "udp://0.0.0.0:11010",
-    "wg://0.0.0.0:11011",
-    "ws://0.0.0.0:11011/",
-    "wss://0.0.0.0:11012/",
+  "tcp://0.0.0.0:11010",
+  "udp://0.0.0.0:11010",
+  "wg://0.0.0.0:11011",
+  "ws://0.0.0.0:11011/",
+  "wss://0.0.0.0:11012/",
 ]
 mapped_listeners = []
 exit_nodes = []
@@ -16,8 +16,8 @@ rpc_portal = "0.0.0.0:15888"
 network_name = "default"
 network_secret = ""
 
-#[[peer]]
-#uri = "协议://中转ip:端口"
+# [[peer]]
+# uri = "协议://中转ip:端口"
 
 [flags]
 default_protocol = "tcp"
@@ -34,5 +34,3 @@ disable_p2p = false
 relay_all_peer_rpc = false
 disable_udp_hole_punching = false
 disable_tcp_hole_punching = false
-
-

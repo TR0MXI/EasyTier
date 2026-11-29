@@ -5,44 +5,37 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 tokio = { workspace = true, default-features = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, default-features = true, features = ["env-filter"] }
-anyhow.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-chrono = { workspace = true, features = ["serde"] }
-uuid = { workspace = true, features = ["v4", "serde"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
 
 # Axum web framework
 axum = { workspace = true, features = ["macros"] }
-axum-extra = { version = "0.12", features = ["query"] }
-tower-http = { workspace = true, features = ["cors", "compression-full"] }
+axum-extra = { version = "0.12.6", features = ["query"] }
+tower-http = { workspace = true, features = ["compression-full", "cors"] }
 
 # SeaORM dependencies
-sea-orm = { workspace = true, features = [
-    "sqlx-sqlite",
-    "runtime-tokio-rustls",
-    "macros",
-    "with-chrono",
-    "with-uuid",
-    "with-json"
-] }
+sea-orm = { workspace = true, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite", "with-chrono", "with-json", "with-uuid"] }
 sea-orm-migration.workspace = true
-sqlx = { workspace = true, features = ["sqlite", "runtime-tokio-rustls", "chrono", "uuid"] }
+sqlx = { workspace = true, features = ["chrono", "runtime-tokio", "sqlite", "tls-rustls-ring", "uuid"] }
 
-# Validation
-validator = { version = "0.21", features = ["derive"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 thiserror.workspace = true
-jsonwebtoken = { version = "11.0", features = ["rust_crypto"] }
+# Validation
+validator = { version = "0.21.0", features = ["derive"] }
 
 # Network and async
 async-trait.workspace = true
 tokio-util = { workspace = true, features = ["full"] }
 
+clap = { workspace = true, features = ["derive"] }
 # Additional utilities
 dashmap.workspace = true
-clap = { workspace = true, features = ["derive"] }
 
 # EasyTier core
 easytier = { workspace = true, default-features = true }

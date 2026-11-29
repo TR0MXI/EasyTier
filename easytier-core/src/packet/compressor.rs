@@ -1,4 +1,4 @@
-use zerocopy::{AsBytes as _, FromBytes as _};
+use zerocopy::{FromBytes as _, IntoBytes as _};
 
 use super::{COMPRESSOR_TAIL_SIZE, CompressorAlgo, CompressorTail, ZCPacket};
 
@@ -109,6 +109,7 @@ impl Compressor for DefaultCompressor {
 
         let tail = CompressorTail::ref_from_suffix(zc_packet.payload())
             .unwrap()
+            .1
             .clone();
 
         let algo = tail

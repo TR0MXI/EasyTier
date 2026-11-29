@@ -1,5 +1,5 @@
 use bytes::BytesMut;
-use rand::{Rng, SeedableRng};
+use rand::RngExt;
 use zerocopy::FromBytes as _;
 
 use super::{UDP_TUNNEL_HEADER_SIZE, UDPTunnelHeader, UdpPacketType, ZCPacket, ZCPacketType};
@@ -21,7 +21,7 @@ where
 }
 
 pub(crate) fn new_hole_punch_packet(tid: u32, buf_len: u16) -> ZCPacket {
-    let mut rng = rand::rngs::StdRng::from_entropy();
+    let mut rng = rand::make_rng::<rand::rngs::StdRng>();
     let mut buf = vec![0u8; buf_len as usize];
     rng.fill(&mut buf[..]);
     new_udp_packet(
@@ -39,7 +39,7 @@ pub(crate) fn hole_punch_packet_tid(data: &[u8], body_len: u16) -> Option<u32> {
         return None;
     }
 
-    let header = UDPTunnelHeader::ref_from_prefix(data)?;
+    let header = UDPTunnelHeader::ref_from_prefix(data).ok()?.0;
     let valid = header.msg_type == UdpPacketType::HolePunch as u8 && header.len.get() == body_len;
 
     valid.then(|| header.conn_id.get())

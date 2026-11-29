@@ -22,7 +22,6 @@ use tokio::{net::TcpListener, time::timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::either::Either;
 use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, ServerBuilder};
-use zerocopy::AsBytes as _;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -123,7 +122,7 @@ async fn map_from_ws_message(
         return Some(Err(TunnelError::InvalidPacket(message)));
     }
     Some(Ok(ZCPacket::new_from_buf(
-        BytesMut::from(message.into_payload().as_bytes()),
+        BytesMut::from(message.into_payload()),
         ZCPacketType::DummyTunnel,
     )))
 }

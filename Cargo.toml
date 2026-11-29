@@ -1,117 +1,114 @@
 [workspace]
 resolver = "2"
 members = [
-    "easytier-core",
-    "easytier-proto",
-    "easytier",
-    "easytier-web",
-    "easytier-gui/src-tauri",
-    "easytier-contrib/easytier-mini",
-    "easytier-contrib/easytier-ffi",
-    "easytier-contrib/easytier-uptime",
-    "easytier-contrib/easytier-android-jni",
-    "easytier-contrib/easytier-ios",
-    "easytier-contrib/easytier-ohrs", # it needs ohrs sdk
+  "easytier",
+  "easytier-contrib/easytier-android-jni",
+  "easytier-contrib/easytier-ffi",
+  "easytier-contrib/easytier-ios",
+  "easytier-contrib/easytier-mini",
+  "easytier-contrib/easytier-ohrs",  # it needs ohrs sdk
+  "easytier-contrib/easytier-uptime",
+  "easytier-core",
+  "easytier-gui/src-tauri",
+  "easytier-proto",
+  "easytier-web",
 ]
-default-members = ["easytier", "easytier-web"]
 exclude = []
+default-members = ["easytier", "easytier-web"]
 
 [workspace.package]
 edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
-optionize = "0.5"
 # Shared versions and sources; members select features and optional dependencies.
-anyhow = "1.0"
-arc-swap = "1.9"
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
 async-trait = "0.1.92"
 atomic-shim = "0.2.0"
-auto_impl = "1.3.0"
-axum = "0.8"
-# Match pbjson 0.9's base64 dependency; upgrade together to avoid two codecs.
-base64 = "0.22.1"
-bon = "3.10.1"
+auto_impl = "1.4.0"
+axum = "0.8.9"
+base64 = "0.23.1"
+bon = "3.10.3"
 bytecodec = "0.5.0"
-bytes = "1.12.1"
+bytes = "1.12.2"
 chrono = "0.4.45"
 cidr = "0.3.2"
-clap = "4.6.7"
+clap = "4.6.10"
 crossbeam = "0.8.5"
 crossbeam-utils = "0.8.23"
 dashmap = "6.2.1"
 delegate = "0.13.5"
 derive_more = { version = "2.1.1", features = ["full"] }
-educe = "0.8.1"
-easytier = { version = "2.7.1", path = "easytier", default-features = false }
-easytier-core = { version = "2.7.1", path = "easytier-core", default-features = false }
-easytier-ffi = { version = "0.1.0", path = "easytier-contrib/easytier-ffi", default-features = false }
-easytier-proto = { version = "2.7.1", path = "easytier-proto", default-features = false }
-futures = { version = "0.3", default-features = false }
-gethostname = "1.1"
-guarden = "0.3"
-# Keep HMAC/SHA2 on digest 0.10, shared by stun_codec 0.4 and snow 0.10.
-# Upgrade this crypto family together when those upstream constraints move.
-hmac = "0.12.1"
-http-body-util = "0.1"
-hyper = { version = "1", default-features = false }
-hyper-util = { version = "0.1", default-features = false }
-indoc = "2.0.7"
-log = "0.4"
-mimalloc = "*"
-once_cell = "1.21"
-parking_lot = "0.12.5"
+easytier = { path = "easytier", version = "2.7.1", default-features = false }
+easytier-core = { path = "easytier-core", version = "2.7.1", default-features = false }
+easytier-ffi = { path = "easytier-contrib/easytier-ffi", version = "0.1.0", default-features = false }
+easytier-proto = { path = "easytier-proto", version = "2.7.1", default-features = false }
+educe = "0.8.2"
+futures = { version = "0.3.34", default-features = false }
+gethostname = "1.1.0"
+guarden = "0.4.5"
+hickory-proto = { version = "0.25.2", default-features = false }
+hmac = "0.13.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", default-features = false }
+hyper-util = { version = "0.1.21", default-features = false }
+indoc = "2.0.8"
+jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1" }
+log = "0.4.35"
+mimalloc = "0.1.52"
+once_cell = "1.21.4"
+optionize = "0.6.0"
+parking_lot = "0.13.0"
 percent-encoding = "2.3.2"
-pin-project-lite = "0.2.17"
-prost = "0.14.4"
-prost-types = "0.14.4"
-quanta = "0.12"
-# rand 0.10 / x25519-dalek 3 require a coordinated RNG trait migration.
-rand = "0.8.8"
+pin-project-lite = "0.2.18"
+prost = "0.14.6"
+prost-reflect = "0.16.5"
+prost-types = "0.14.6"
+quanta = "0.13.0"
+rand = "0.10.4"
 reqwest = { version = "0.13.5", default-features = false }
-rust-i18n = "4"
-rustls = { version = "0.23.45", default-features = false }
-# tower-sessions-sqlx-store 0.15 requires SQLx 0.8; SeaORM 2 requires SQLx 0.9.
-sea-orm = "1.1.20"
-sea-orm-migration = "1.1.20"
+ring = "0.17.14"
+rust-i18n = "4.2.4"
+rustls = { version = "0.23.46", default-features = false }
+sea-orm = "2.0.4"
+sea-orm-migration = "2.0.4"
 serde = "1.0.229"
-serde_json = "1.0"
-# See the HMAC constraint above; SHA2 must use the same digest generation.
-sha2 = "0.10.9"
+serde_json = "1.0.154"
+sha2 = "0.11.2"
 smoltcp = { version = "0.14.0", default-features = false }
-sqlx = "0.8.6"
+sqlx = "0.9.1"
 strum = "0.28.0"
 stun_codec = "0.4.0"
-sys-locale = "0.3"
-tauri = "2.11.5"
+sys-locale = "0.3.2"
+tauri = "2.13.0"
 tempfile = "3.27.0"
-thiserror = "2.0"
+thiserror = "2.0.21"
 thunk-rs = { git = "https://github.com/EasyTier/thunk.git", default-features = false }
-tokio = { version = "1.53", default-features = false }
-tokio-rustls = { version = "0.26", default-features = false }
-tokio-util = "0.7.19"
-toml = "1.1.6"
-tower-http = "0.7"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false }
-url = "2.5"
-uuid = "1.26.1"
+tokio = { version = "1.54.1", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false }
+tokio-util = "0.7.20"
+toml = "1.2.3"
+tower-http = "0.7.1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false }
+url = "2.5.9"
+uuid = "1.29.3"
 winapi = "0.3.9"
-windows = "0.62"
-x25519-dalek = "2.0.1"
-# zerocopy 0.8 requires migrating the packet layout and casting APIs.
-zerocopy = "0.7.35"
+windows = "0.62.2"
+x25519-dalek = "3.0.0"
+zerocopy = "0.8.66"
 
 [profile.dev]
-panic = "unwind"
 debug = 2
+panic = "unwind"
 
 [profile.release]
-panic = "abort"
-lto = true
-codegen-units = 1
 opt-level = 3
 strip = true
+lto = true
+panic = "abort"
+codegen-units = 1
 
 [profile.mini]
 inherits = "release"

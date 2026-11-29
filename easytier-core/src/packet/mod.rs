@@ -14,10 +14,8 @@ use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
 use easytier_proto::common::CompressionAlgoPb;
-use zerocopy::AsBytes;
-use zerocopy::FromBytes;
-use zerocopy::FromZeroes;
 use zerocopy::byteorder::*;
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 use crate::peers::conn::peer_session::PeerSession;
 
@@ -29,13 +27,13 @@ const fn max(a: usize, b: usize) -> usize {
 
 // TCP TunnelHeader
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
 pub struct TCPTunnelHeader {
     pub len: U32<DefaultEndian>,
 }
 pub const TCP_TUNNEL_HEADER_SIZE: usize = std::mem::size_of::<TCPTunnelHeader>();
 
-#[derive(AsBytes, FromZeroes, Clone, Debug)]
+#[derive(IntoBytes, FromZeros, Immutable, Clone, Debug)]
 #[repr(u8)]
 pub enum UdpPacketType {
     Invalid = 0,
@@ -51,14 +49,14 @@ pub enum UdpPacketType {
 }
 
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
 pub struct V4HolePunchPacket {
     pub dst_ipv4: [u8; 4],
     pub dst_port: U16<DefaultEndian>,
 }
 
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
 pub struct V6HolePunchPacket {
     pub dst_ipv6: [u8; 16],
     pub dst_port: U16<DefaultEndian>,
@@ -67,7 +65,7 @@ pub struct V6HolePunchPacket {
 }
 
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
 pub struct UDPTunnelHeader {
     pub conn_id: U32<DefaultEndian>,
     pub msg_type: u8,
@@ -77,13 +75,13 @@ pub struct UDPTunnelHeader {
 pub const UDP_TUNNEL_HEADER_SIZE: usize = std::mem::size_of::<UDPTunnelHeader>();
 
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
 pub struct WGTunnelHeader {
     pub ipv4_header: [u8; 20],
 }
 pub const WG_TUNNEL_HEADER_SIZE: usize = std::mem::size_of::<WGTunnelHeader>();
 
-#[derive(AsBytes, FromZeroes, Copy, Clone, Debug)]
+#[derive(IntoBytes, FromZeros, Immutable, Copy, Clone, Debug)]
 #[repr(u8)]
 // Keep ordinary peer packet types below 64. The UDP FEC envelope reserves
 // the high two bits at this field's wire offset (byte 8) to distinguish its
@@ -144,7 +142,7 @@ bitflags::bitflags! {
 }
 
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
 pub struct PeerManagerHeader {
     pub from_peer_id: U32<DefaultEndian>,
     pub to_peer_id: U32<DefaultEndian>,
@@ -310,7 +308,7 @@ impl PeerManagerHeader {
 }
 
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
 pub struct ForeignNetworkPacketHeader {
     pub header_len: U16<DefaultEndian>,
     pub dst_peer_id: U32<DefaultEndian>,
@@ -351,7 +349,7 @@ impl ForeignNetworkPacketHeader {
 
 // reserve space for AEAD authentication tag and nonce
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug)]
 pub struct AeadTail<const TAG_SIZE: usize, const NONCE_SIZE: usize> {
     pub tag: [u8; TAG_SIZE],
     pub nonce: [u8; NONCE_SIZE],
@@ -366,7 +364,7 @@ impl<const TAG_SIZE: usize, const NONCE_SIZE: usize> AeadTail<TAG_SIZE, NONCE_SI
 
 pub type StandardAeadTail = AeadTail<16, 12>;
 
-#[derive(AsBytes, FromZeroes, Clone, Debug, Copy, PartialEq, Hash, Eq)]
+#[derive(IntoBytes, FromZeros, Immutable, Clone, Debug, Copy, PartialEq, Hash, Eq)]
 #[repr(u8)]
 pub enum CompressorAlgo {
     None = 0,
@@ -424,7 +422,7 @@ impl TryFrom<CompressorAlgo> for CompressionAlgoPb {
 }
 
 #[repr(C, packed)]
-#[derive(AsBytes, FromBytes, FromZeroes, Clone, Debug, Default)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
 pub struct CompressorTail {
     pub algo: u8,
 }
@@ -752,6 +750,8 @@ impl ZCPacket {
             .peer_manager_header_offset;
         let bytes = self.mut_bytes_from_offset(offset)?;
         PeerManagerHeader::mut_from_prefix(bytes)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     pub fn mut_tcp_tunnel_header(&mut self) -> Option<&mut TCPTunnelHeader> {
@@ -761,6 +761,8 @@ impl ZCPacket {
             .tcp_tunnel_header_offset;
         let bytes = self.mut_bytes_from_offset(offset)?;
         TCPTunnelHeader::mut_from_prefix(bytes)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     pub fn mut_udp_tunnel_header(&mut self) -> Option<&mut UDPTunnelHeader> {
@@ -770,6 +772,8 @@ impl ZCPacket {
             .udp_tunnel_header_offset;
         let bytes = self.mut_bytes_from_offset(offset)?;
         UDPTunnelHeader::mut_from_prefix(bytes)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     pub fn mut_wg_tunnel_header(&mut self) -> Option<&mut WGTunnelHeader> {
@@ -779,6 +783,8 @@ impl ZCPacket {
             .wg_tunnel_header_offset;
         let bytes = self.mut_bytes_from_offset(offset)?;
         WGTunnelHeader::mut_from_prefix(bytes)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     // ref versions
@@ -798,6 +804,8 @@ impl ZCPacket {
             .peer_manager_header_offset;
         let bytes = self.bytes_from_offset(offset)?;
         PeerManagerHeader::ref_from_prefix(bytes)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     pub fn udp_tunnel_header(&self) -> Option<&UDPTunnelHeader> {
@@ -807,6 +815,8 @@ impl ZCPacket {
             .udp_tunnel_header_offset;
         let bytes = self.bytes_from_offset(offset)?;
         UDPTunnelHeader::ref_from_prefix(bytes)
+            .ok()
+            .map(|(header, _)| header)
     }
 
     pub fn udp_payload(&self) -> &[u8] {
@@ -950,6 +960,8 @@ impl ZCPacket {
         if self.peer_manager_header().unwrap().packet_type == PacketType::ForeignNetworkPacket as u8
         {
             ForeignNetworkPacketHeader::ref_from_prefix(self.payload())
+                .ok()
+                .map(|(header, _)| header)
         } else {
             None
         }
@@ -966,9 +978,9 @@ impl ZCPacket {
         }
 
         let payload = self.payload();
-        let hdr = ForeignNetworkPacketHeader::ref_from_prefix(payload)?;
+        let hdr = ForeignNetworkPacketHeader::ref_from_prefix(payload).ok()?.0;
         let inner_packet = payload.get(hdr.get_header_len()..)?;
-        let peer_manager_header = PeerManagerHeader::ref_from_prefix(inner_packet)?;
+        let peer_manager_header = PeerManagerHeader::ref_from_prefix(inner_packet).ok()?.0;
         let payload_len = inner_packet.len() - PEER_MANAGER_HEADER_SIZE;
         Some((peer_manager_header, payload_len))
     }
@@ -1029,6 +1041,8 @@ mod tests {
                 .tcp_tunnel_header_offset;
             let bytes = self.bytes_from_offset(offset)?;
             TCPTunnelHeader::ref_from_prefix(bytes)
+                .ok()
+                .map(|(header, _)| header)
         }
     }
 

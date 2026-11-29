@@ -37,7 +37,7 @@ use easytier_core::{
     tunnel::wrapper::TunnelWrapper,
 };
 use futures::{SinkExt, StreamExt};
-use rand::RngCore;
+use rand::Rng;
 use tokio::{
     sync::{Mutex, mpsc::unbounded_channel},
     task::JoinSet,
@@ -409,7 +409,7 @@ impl WgPeer {
                 PublicKey::from(<[u8; 32]>::try_from(config.peer_public_key()).unwrap()),
                 None,
                 None,
-                rand::thread_rng().next_u32(),
+                rand::rng().next_u32(),
                 None,
             ))),
 

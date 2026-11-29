@@ -8,71 +8,73 @@ rust-version.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
-[lib]
-name = "app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
-
-
-[dependencies]
-# wry 0.47 may crash on android, see https://github.com/EasyTier/EasyTier/issues/527
-tauri = { workspace = true, features = [
-    "tray-icon",
-    "image-png",
-    "image-ico",
-    "devtools",
-] }
-
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-
-easytier = { workspace = true, default-features = true }
-easytier-core = { workspace = true, default-features = true }
-tokio = { workspace = true, default-features = true, features = ["full"] }
-anyhow.workspace = true
-
-once_cell.workspace = true
-dashmap.workspace = true
-
-
-tauri-plugin-shell = "2.3.6"
-tauri-plugin-process = "2.3.1"
-tauri-plugin-clipboard-manager = "2.3.3"
-tauri-plugin-vpnservice = { path = "../../tauri-plugin-vpnservice" }
-tauri-plugin-os = "2.3.2"
-
-uuid.workspace = true
-async-trait.workspace = true
-
-url = { workspace = true, features = ["serde"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-winapi = { workspace = true, features = ["securitybaseapi", "processthreadsapi"] }
-
-[target.'cfg(target_family = "unix")'.dependencies]
-libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework-sys = "2.17.0"
-
-
-[build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
-thunk-rs = { workspace = true, features = [
-    "win7",
-] }
-
+[package.metadata.cargo-machete]
+ignored = [
+  # Called by build.rs; thunk is only used on Windows.
+  "tauri-build",
+  "thunk-rs",
+]
 
 [features]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!
 custom-protocol = ["tauri/custom-protocol"]
 
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri-plugin-single-instance = "2.4.4"
+[lib]
+crate-type = ["cdylib", "rlib", "staticlib"]
+name = "app_lib"
 
-[package.metadata.cargo-machete]
-ignored = [
-    # Called by build.rs; thunk is only used on Windows.
-    "tauri-build",
-    "thunk-rs",
-]
+[dependencies]
+# wry 0.47 may crash on android, see https://github.com/EasyTier/EasyTier/issues/527
+tauri = {
+  workspace = true,
+  features = [
+    "devtools",
+    "image-ico",
+    "image-png",
+    "tray-icon",
+  ]
+}
+
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+anyhow.workspace = true
+easytier = { workspace = true, default-features = true }
+easytier-core = { workspace = true, default-features = true }
+tokio = { workspace = true, default-features = true, features = ["full"] }
+
+dashmap.workspace = true
+once_cell.workspace = true
+
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-os = "2.4.0"
+tauri-plugin-process = "2.4.0"
+tauri-plugin-shell = "2.6.0"
+tauri-plugin-vpnservice = { path = "../../tauri-plugin-vpnservice" }
+
+async-trait.workspace = true
+uuid.workspace = true
+
+url = { workspace = true, features = ["serde"] }
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+thunk-rs = {
+  workspace = true,
+  features = [
+    "win7",
+  ]
+}
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2.5.5"
+
+[target.'cfg(target_family = "unix")'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework-sys = "2.17.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winapi = { workspace = true, features = ["processthreadsapi", "securitybaseapi"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
