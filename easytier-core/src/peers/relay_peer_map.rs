@@ -361,10 +361,10 @@ impl RelayPeerMap {
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    self.register_handshake_failure(dst_peer_id, attempt);
+                    let backoff = Duration::from_millis(HANDSHAKE_RETRY_BASE_MS * (1 << attempt));
+                    self.register_handshake_failure(dst_peer_id, backoff);
                     if attempt + 1 < HANDSHAKE_MAX_ATTEMPTS {
-                        let backoff = HANDSHAKE_RETRY_BASE_MS.saturating_mul(1 << attempt);
-                        crate::foundation::time::sleep(Duration::from_millis(backoff)).await;
+                        crate::foundation::time::sleep(backoff).await;
                     }
                 }
             }
@@ -508,11 +508,10 @@ impl RelayPeerMap {
         entry.next_retry_at = None;
     }
 
-    fn register_handshake_failure(&self, dst_peer_id: PeerId, attempt: u32) {
+    fn register_handshake_failure(&self, dst_peer_id: PeerId, backoff: Duration) {
         let mut entry = self.states.entry(dst_peer_id).or_default();
         entry.failure_count = entry.failure_count.saturating_add(1);
-        let backoff = HANDSHAKE_RETRY_BASE_MS.saturating_mul(1 << attempt);
-        entry.next_retry_at = Some(Instant::now() + Duration::from_millis(backoff));
+        entry.next_retry_at = Some(Instant::now() + backoff);
     }
 
     fn decode_handshake_message<MsgT: Message + Default>(
