@@ -155,13 +155,10 @@ impl RotatingLog {
         if event.is_empty() {
             return Ok(());
         }
-        if self.active_bytes > 0
-            && self.active_bytes.saturating_add(event.len() as u64) > MAX_LOG_BYTES
-        {
+        let event = &event[..event.len().min(MAX_LOG_BYTES as usize)];
+        if self.active_bytes > MAX_LOG_BYTES - event.len() as u64 {
             self.rotate()?;
         }
-        let remaining = MAX_LOG_BYTES.saturating_sub(self.active_bytes) as usize;
-        let event = &event[..event.len().min(remaining)];
         if let Some(active) = self.active.as_mut() {
             active.write_all(event)?;
             self.active_bytes += event.len() as u64;

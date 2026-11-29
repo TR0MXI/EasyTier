@@ -2,7 +2,6 @@
 
 use chrono::prelude::*;
 use std::{
-    convert::TryFrom,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
     path::Path,
@@ -152,11 +151,9 @@ where
         }
         self.open_writer_if_needed()?;
         if let Some(writer) = self.writer_opt.as_mut() {
-            let buf_len = buf.len();
-            writer.write_all(buf).map(|_| {
-                self.current_filesize += u64::try_from(buf_len).unwrap_or(u64::MAX);
-                buf_len
-            })
+            writer.write_all(buf)?;
+            self.current_filesize += buf.len() as u64;
+            Ok(buf.len())
         } else {
             Err(io::Error::other("unexpected condition: writer is missing"))
         }
