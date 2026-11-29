@@ -69,6 +69,7 @@ pub(crate) trait UdpProxyRuntime: ProxyRuntimeInfo {
     ) -> Result<(), ProxyRuntimeError>;
 
     fn close_udp_socket(&self, entry_id: UdpNatEntryId);
+    fn maintain_socket_capacity(&self);
 }
 
 pub trait TcpProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}

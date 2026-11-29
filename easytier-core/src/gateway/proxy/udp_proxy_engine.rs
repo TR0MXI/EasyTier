@@ -19,6 +19,7 @@ use crate::{
 use super::{
     cidr_table::ProxyCidrTable,
     ip_reassembler::{ComposeIpv4PacketArgs, IpReassembler, compose_ipv4_packet},
+    map_capacity::MapCapacity,
     traits::UdpProxyRuntime,
 };
 
@@ -138,6 +139,8 @@ pub struct UdpProxyEngine {
     cidr_table: Arc<ProxyCidrTable>,
     nat_table: DashMap<UdpNatKey, Arc<UdpNatEntry>>,
     nat_ids: DashMap<UdpNatEntryId, UdpNatKey>,
+    nat_capacity: MapCapacity,
+    nat_ids_capacity: MapCapacity,
     ip_reassembler: IpReassembler,
     entry_ttl: Duration,
     next_ip_id: AtomicU16,
@@ -149,6 +152,8 @@ impl UdpProxyEngine {
             cidr_table,
             nat_table: DashMap::new(),
             nat_ids: DashMap::new(),
+            nat_capacity: MapCapacity::default(),
+            nat_ids_capacity: MapCapacity::default(),
             ip_reassembler: IpReassembler::new(fragment_timeout),
             entry_ttl: Duration::from_secs(180),
             next_ip_id: AtomicU16::new(1),
@@ -172,9 +177,12 @@ impl UdpProxyEngine {
                 false
             }
         });
-        self.nat_table.shrink_to_fit();
-        self.nat_ids.shrink_to_fit();
         removed
+    }
+
+    pub(super) fn maintain_capacity(&self) {
+        self.nat_capacity.shrink_if_sparse(&self.nat_table);
+        self.nat_ids_capacity.shrink_if_sparse(&self.nat_ids);
     }
 
     pub fn remove_entry(&self, entry_id: UdpNatEntryId) {
@@ -437,6 +445,8 @@ mod tests {
         }
 
         fn close_udp_socket(&self, _entry_id: UdpNatEntryId) {}
+
+        fn maintain_socket_capacity(&self) {}
     }
 
     #[test]

@@ -14,7 +14,7 @@ use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
 
 use crate::packet::{PacketType, ZCPacket};
 
-use super::cidr_table::ProxyCidrTable;
+use super::{cidr_table::ProxyCidrTable, map_capacity::MapCapacity};
 
 pub(crate) type TcpNatEntryId = uuid::Uuid;
 
@@ -155,6 +155,9 @@ pub(crate) struct TcpProxyEngine {
     flow_map: DashMap<TcpNatFlowKey, Arc<TcpNatEntry>>,
     translated_src_map: DashMap<SocketAddr, Arc<TcpNatEntry>>,
     conn_map: DashMap<uuid::Uuid, Arc<TcpNatEntry>>,
+    flow_capacity: MapCapacity,
+    translated_src_capacity: MapCapacity,
+    conn_capacity: MapCapacity,
 }
 
 impl TcpProxyEngine {
@@ -166,6 +169,9 @@ impl TcpProxyEngine {
             flow_map: DashMap::new(),
             translated_src_map: DashMap::new(),
             conn_map: DashMap::new(),
+            flow_capacity: MapCapacity::default(),
+            translated_src_capacity: MapCapacity::default(),
+            conn_capacity: MapCapacity::default(),
         }
     }
 
@@ -478,15 +484,6 @@ impl TcpProxyEngine {
             return;
         };
         self.remove_indices(&entry);
-        if self.conn_map.capacity() - self.conn_map.len() > 16 {
-            self.conn_map.shrink_to_fit();
-        }
-        if self.flow_map.capacity() - self.flow_map.len() > 16 {
-            self.flow_map.shrink_to_fit();
-        }
-        if self.translated_src_map.capacity() - self.translated_src_map.len() > 16 {
-            self.translated_src_map.shrink_to_fit();
-        }
     }
 
     pub fn clear(&self) {
@@ -515,8 +512,10 @@ impl TcpProxyEngine {
             }
             !expired
         });
-        self.flow_map.shrink_to_fit();
-        self.translated_src_map.shrink_to_fit();
+        self.flow_capacity.shrink_if_sparse(&self.flow_map);
+        self.translated_src_capacity
+            .shrink_if_sparse(&self.translated_src_map);
+        self.conn_capacity.shrink_if_sparse(&self.conn_map);
     }
 
     pub fn is_tcp_proxy_flow(&self, src: SocketAddr, mapped_dst: SocketAddr) -> bool {
@@ -776,6 +775,40 @@ mod tests {
             assert_eq!(tcp.src_port(), expected_source.port());
             assert_eq!(tcp.dst_port(), src.port());
         }
+    }
+
+    #[test]
+    fn closed_tcp_indices_reclaim_capacity_on_the_second_cleanup_tick() {
+        let engine = tcp_engine();
+        let dst = SocketAddr::from(([127, 0, 0, 42], 80));
+        let mut ids = Vec::new();
+        for port in 10000..14096 {
+            let flow = TcpNatFlowKey {
+                src: SocketAddr::from(([10, 0, 0, 1], port)),
+                mapped_dst: dst,
+            };
+            let (entry, _) = engine.entry_for_syn(flow, dst).unwrap();
+            engine
+                .accept_connection(entry.translated_src, None)
+                .unwrap();
+            ids.push(entry.id());
+        }
+        for id in ids {
+            engine.remove_entry(id);
+        }
+        let capacities = || {
+            [
+                engine.flow_map.capacity(),
+                engine.translated_src_map.capacity(),
+                engine.conn_map.capacity(),
+            ]
+        };
+        let after_close = capacities();
+        assert!(after_close.iter().all(|capacity| *capacity >= 1024));
+        engine.cleanup_expired_syn(Duration::ZERO);
+        assert_eq!(capacities(), after_close);
+        engine.cleanup_expired_syn(Duration::ZERO);
+        assert_eq!(capacities(), [0; 3]);
     }
 
     #[test]

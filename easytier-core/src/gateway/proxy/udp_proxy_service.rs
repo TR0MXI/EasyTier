@@ -95,6 +95,8 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
                 for entry_id in service.engine.remove_expired_entries() {
                     service.runtime.close_udp_socket(entry_id);
                 }
+                service.engine.maintain_capacity();
+                service.runtime.maintain_socket_capacity();
             }
         });
 

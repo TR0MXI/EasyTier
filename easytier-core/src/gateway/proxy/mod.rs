@@ -17,6 +17,8 @@ pub(crate) mod icmp_proxy_service;
 #[cfg(feature = "proxy-packet")]
 pub(crate) mod ip_reassembler;
 #[cfg(feature = "proxy-packet")]
+mod map_capacity;
+#[cfg(feature = "proxy-packet")]
 pub mod tcp_proxy_engine;
 #[cfg(feature = "proxy-packet")]
 pub(crate) mod tcp_proxy_service;

@@ -18,6 +18,7 @@ use crate::{
 };
 
 use super::{
+    map_capacity::MapCapacity,
     traits::{
         ProxyRuntimeError, ProxyRuntimeInfo, ProxyRuntimeSnapshot, UdpProxyPolicy,
         UdpProxyResponseSink, UdpProxyRuntime,
@@ -245,6 +246,7 @@ where
     bind_options: UdpBindOptions,
     receive_timeout: Duration,
     entries: Arc<DashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<F::Socket>>>>,
+    entries_capacity: MapCapacity,
     closing: AtomicBool,
 }
 
@@ -265,6 +267,7 @@ where
             bind_options,
             receive_timeout,
             entries: Arc::new(DashMap::new()),
+            entries_capacity: MapCapacity::default(),
             closing: AtomicBool::new(false),
         }
     }
@@ -396,7 +399,10 @@ where
         if let Some((_, slot)) = self.entries.remove(&entry_id) {
             slot.close();
         }
-        self.entries.shrink_to_fit();
+    }
+
+    fn maintain_socket_capacity(&self) {
+        self.entries_capacity.shrink_if_sparse(&self.entries);
     }
 }
 
@@ -563,6 +569,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(factory.options.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn closing_a_burst_releases_slots_before_reclaiming_index_capacity() {
+        let runtime = UdpSocketProxyRuntime::new(
+            Arc::new(RecordingFactory::default()),
+            Arc::new(TestPolicy),
+            UdpBindOptions::proxy_nat(),
+            Duration::from_secs(120),
+        );
+        let ids: Vec<_> = (0..4096).map(|_| UdpNatEntryId::new()).collect();
+        for id in &ids {
+            runtime.entries.insert(*id, UdpSocketEntrySlot::new());
+        }
+        let first = runtime.entries.get(&ids[0]).unwrap().clone();
+        for id in ids {
+            runtime.close_udp_socket(id);
+        }
+        assert!(first.closed.load(Ordering::Acquire));
+        assert!(runtime.entries.is_empty());
+        let capacity = runtime.entries.capacity();
+        assert!(capacity >= 1024);
+        runtime.maintain_socket_capacity();
+        assert_eq!(runtime.entries.capacity(), capacity);
+        runtime.maintain_socket_capacity();
+        assert_eq!(runtime.entries.capacity(), 0);
     }
 
     #[tokio::test]
