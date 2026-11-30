@@ -20,52 +20,46 @@ use easytier_core::{
     packet::{TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
     tunnel::{
         StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
-        framed::{FramedWriter, ZCPacketToBytes, reserve_buf},
+        framed::{FramedWriter, ZCPacketToBytes},
         wrapper::TunnelWrapper,
     },
 };
 
 use byteorder::{NativeEndian, NetworkEndian, WriteBytesExt as _};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BytesMut};
 use cidr::{Ipv4Inet, Ipv6Inet};
-use futures::{SinkExt, Stream, StreamExt, lock::BiLock, ready};
-use pin_project_lite::pin_project;
+use futures::{SinkExt, Stream, StreamExt, ready};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::AsyncWrite,
     sync::{Mutex, Notify},
     task::JoinSet,
 };
 use tokio_util::bytes::Bytes;
 #[cfg(target_os = "windows")]
 use tokio_util::task::AbortOnDropHandle;
-use tun::{AbstractDevice, AsyncDevice, Configuration, Layer};
+use tun_rs::AsyncDevice;
 
 #[cfg(target_os = "windows")]
 use crate::common::ifcfg::RegistryManager;
 
 use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMember};
 
-pin_project! {
-    pub struct TunStream {
-        #[pin]
-        l: BiLock<AsyncDevice>,
-        cur_buf: BytesMut,
-        has_packet_info: bool,
-        payload_offset: usize,
-    }
+const TUN_READ_SIZE: usize = 2500;
+const TUN_BLOCK_SIZE: usize = 4096;
+
+pub struct TunStream {
+    device: Arc<AsyncDevice>,
+    buf: BytesMut,
+    prefix_len: usize,
 }
 
 impl TunStream {
-    pub fn new(l: BiLock<AsyncDevice>, has_packet_info: bool) -> Self {
-        let mut payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
-        if has_packet_info {
-            payload_offset -= 4;
-        }
+    pub fn new(device: Arc<AsyncDevice>, has_packet_info: bool) -> Self {
+        let offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
         Self {
-            l,
-            cur_buf: BytesMut::new(),
-            has_packet_info,
-            payload_offset,
+            device,
+            buf: BytesMut::new(),
+            prefix_len: if has_packet_info { offset - 4 } else { offset },
         }
     }
 }
@@ -74,36 +68,38 @@ impl Stream for TunStream {
     type Item = StreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
-        let self_mut = self.project();
-        let mut g = ready!(self_mut.l.poll_lock(cx));
-        reserve_buf(self_mut.cur_buf, 2500, 4 * 1024);
-        if self_mut.cur_buf.is_empty() {
-            unsafe {
-                self_mut.cur_buf.set_len(*self_mut.payload_offset);
-            }
+        let this = self.get_mut();
+        let prefix = this.prefix_len;
+        let end = prefix + TUN_READ_SIZE;
+        let required = end + TAIL_RESERVED_SIZE;
+        if this.buf.capacity() < required {
+            // Discard the unused suffix so reserve can reclaim a full 4 KiB
+            // block once downstream has released its packets.
+            this.buf.clear();
+            this.buf.reserve(TUN_BLOCK_SIZE);
         }
-        let buf = self_mut.cur_buf.chunk_mut().as_mut_ptr();
-        let buf = unsafe { std::slice::from_raw_parts_mut(buf, 2500) };
-        let mut buf = ReadBuf::new(buf);
-
-        let ret = ready!(g.as_pin_mut().poll_read(cx, &mut buf));
-        let len = buf.filled().len();
-        if len == 0 {
-            return Poll::Ready(None);
-        }
-        unsafe { self_mut.cur_buf.advance_mut(len + TAIL_RESERVED_SIZE) };
-
-        let mut ret_buf = self_mut.cur_buf.split();
-        let cur_len = ret_buf.len();
-        ret_buf.truncate(cur_len - TAIL_RESERVED_SIZE);
-
-        match ret {
-            Ok(_) => Poll::Ready(Some(Ok(ZCPacket::new_from_buf(ret_buf, ZCPacketType::NIC)))),
+        // Keep the initialized suffix across packets and Pending polls.
+        this.buf.resize(required, 0);
+        let n = match ready!(this.device.poll_recv(cx, &mut this.buf[prefix..end])) {
+            Ok(0) => return Poll::Ready(None),
+            Ok(n) => n,
             Err(err) => {
-                tracing::error!("tun stream error: {:?}", err);
-                Poll::Ready(None)
+                tracing::error!(%err, "tun stream error");
+                return Poll::Ready(None);
             }
+        };
+        let len = prefix + n;
+        if len < ZCPacketType::NIC.get_packet_offsets().payload_offset {
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short TUN packet information header",
+            )
+            .into())));
         }
+        let mut packet = this.buf.split_to(len + TAIL_RESERVED_SIZE);
+        packet.truncate(len);
+        packet[..prefix].fill(0);
+        Poll::Ready(Some(Ok(ZCPacket::new_from_buf(packet, ZCPacketType::NIC))))
     }
 }
 
@@ -145,9 +141,9 @@ impl PacketProtocol {
 
 /// Infer the protocol based on the first nibble in the packet buffer.
 fn infer_proto(buf: &[u8]) -> PacketProtocol {
-    match buf[0] >> 4 {
-        4 => PacketProtocol::IPv4,
-        6 => PacketProtocol::IPv6,
+    match buf.first().map(|b| b >> 4) {
+        Some(4) => PacketProtocol::IPv4,
+        Some(6) => PacketProtocol::IPv6,
         _ => PacketProtocol::Other,
     }
 }
@@ -197,49 +193,43 @@ impl ZCPacketToBytes for TunZCPacketToBytes {
     }
 }
 
-pin_project! {
-    pub struct TunAsyncWrite {
-        #[pin]
-        l: BiLock<AsyncDevice>,
-    }
-}
+struct TunAsyncWrite(Arc<AsyncDevice>);
 
 impl AsyncWrite for TunAsyncWrite {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> Poll<Result<usize, io::Error>> {
-        let self_mut = self.project();
-        let mut g = ready!(self_mut.l.poll_lock(cx));
-        g.as_pin_mut().poll_write(cx, buf)
+    ) -> Poll<io::Result<usize>> {
+        let n = ready!(self.0.poll_send(cx, buf))?;
+        if n != buf.len() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "incomplete TUN packet write",
+            )));
+        }
+        Poll::Ready(Ok(n))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        let self_mut = self.project();
-        let mut g = ready!(self_mut.l.poll_lock(cx));
-        g.as_pin_mut().poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        let self_mut = self.project();
-        let mut g = ready!(self_mut.l.poll_lock(cx));
-        g.as_pin_mut().poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
+}
 
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<Result<usize, io::Error>> {
-        let self_mut = self.project();
-        let mut g = ready!(self_mut.l.poll_lock(cx));
-        g.as_pin_mut().poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        true
-    }
+fn tun_tunnel(device: AsyncDevice, has_packet_info: bool) -> Box<dyn Tunnel> {
+    let device = Arc::new(device);
+    Box::new(TunnelWrapper::new(
+        TunStream::new(device.clone(), has_packet_info),
+        FramedWriter::new_with_converter(
+            TunAsyncWrite(device),
+            TunZCPacketToBytes::new(has_packet_info),
+        ),
+        None,
+    ))
 }
 
 pub struct VirtualNicConfig {
@@ -524,9 +514,9 @@ impl VirtualNic {
         Ok(())
     }
 
-    async fn create_tun(&mut self) -> Result<tun::platform::Device, Error> {
-        let mut config = Configuration::default();
-        config.layer(Layer::L3);
+    #[cfg(any(not(mobile), target_os = "macos"))]
+    async fn create_tun(&mut self) -> Result<AsyncDevice, Error> {
+        let builder = tun_rs::DeviceBuilder::new().enable(true);
 
         // FreeBSD specific: Check and restore TUN interfaces before creating new one
         #[cfg(target_os = "freebsd")]
@@ -540,24 +530,20 @@ impl VirtualNic {
         }
 
         #[cfg(target_os = "linux")]
-        {
-            // Check and create TUN device node if necessary (Linux only)
+        let builder = {
             Self::ensure_tun_device_node().await;
-
-            let dev_name = self.config.dev_name.clone();
-            if !dev_name.is_empty() {
-                config.tun_name(&dev_name);
+            if self.config.dev_name.is_empty() {
+                builder
+            } else {
+                builder.name(&self.config.dev_name)
             }
-        }
+        };
 
-        #[cfg(all(target_os = "macos", not(feature = "macos-ne")))]
-        config.platform_config(|config| {
-            // disable packet information so we can process the header by ourselves, see tun2 impl for more details
-            config.packet_information(false);
-        });
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let builder = builder.associate_route(false).packet_information(true);
 
         #[cfg(target_os = "windows")]
-        {
+        let builder = {
             if self.name_reservation.is_none() {
                 let (name, reservation) =
                     crate::arch::windows::reserve_tun_name(&self.config.dev_name)?;
@@ -576,23 +562,15 @@ impl VirtualNic {
                 }
             }
 
-            config.tun_name(&dev_name);
-            config.platform_config(|config| {
-                // Wintun uses the GUID for Windows network profile identity.
-                // Include the name so explicitly shared NICs use the same GUID.
-                config.device_guid(crate::arch::windows::tun_device_guid(&dev_name).as_u128());
-                config.skip_config(true);
-                config.ring_cap(Some(std::cmp::min(
-                    config.min_ring_cap() * 32,
-                    config.max_ring_cap(),
-                )));
-            });
-        }
-
-        config.up();
+            builder
+                .name(&dev_name)
+                .description(&dev_name)
+                .device_guid(crate::arch::windows::tun_device_guid(&dev_name).as_u128())
+                .ring_capacity(2 * 1024 * 1024)
+        };
 
         let _g = self.config.net_ns.guard();
-        Ok(tun::create(&config)?)
+        Ok(builder.build_async()?)
     }
 
     #[cfg(any(mobile, all(test, unix)))]
@@ -606,48 +584,45 @@ impl VirtualNic {
         tun_fd: std::os::fd::RawFd,
     ) -> Result<Box<dyn Tunnel>, Error> {
         tracing::debug!(%tun_fd);
-        let mut config = Configuration::default();
-        config.layer(Layer::L3);
-
-        #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "macos-ne")))]
-        config.platform_config(|config| {
-            // disable packet information so we can process the header by ourselves, see tun2 impl for more details
-            config.packet_information(false);
-        });
-
-        config.raw_fd(tun_fd);
-        config.close_fd_on_drop(false);
-        config.up();
-
+        // The VPN service owns tun_fd. Give the device an independent fd so
+        // cancellation, setup errors and shutdown cannot close the service's fd.
+        // SAFETY: fcntl checks the raw fd and returns EBADF for an invalid descriptor.
+        let fd = unsafe { nix::libc::fcntl(tun_fd, nix::libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: the descriptor is a newly owned duplicate of the VPN TUN.
+        let dev = unsafe { AsyncDevice::from_fd(fd) }?;
         let has_packet_info = cfg!(any(
             target_os = "ios",
             all(target_os = "macos", feature = "macos-ne")
         ));
-        let dev = tun::create(&config)?;
-        let dev = AsyncDevice::new(dev)?;
-        let (a, b) = BiLock::new(dev);
-        let ft = TunnelWrapper::new(
-            TunStream::new(a, has_packet_info),
-            FramedWriter::new_with_converter(
-                TunAsyncWrite { l: b },
-                TunZCPacketToBytes::new(has_packet_info),
-            ),
-            None,
-        );
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        dev.set_ignore_packet_info(!has_packet_info);
 
         self.set_mobile_tun_fd_name(tun_fd);
 
-        Ok(Box::new(ft))
+        Ok(tun_tunnel(dev, has_packet_info))
     }
 
+    #[cfg(all(mobile, not(target_os = "macos")))]
+    pub async fn create_dev(&mut self) -> Result<Box<dyn Tunnel>, Error> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a VPN service file descriptor is required",
+        )
+        .into())
+    }
+
+    #[cfg(any(not(mobile), target_os = "macos"))]
     pub async fn create_dev(&mut self) -> Result<Box<dyn Tunnel>, Error> {
         let dev = self.create_tun().await?;
 
         #[cfg(not(target_os = "freebsd"))]
-        let ifname = dev.tun_name()?;
+        let ifname = dev.name()?;
 
         #[cfg(target_os = "freebsd")]
-        let mut ifname = dev.tun_name()?;
+        let mut ifname = dev.name()?;
         self.ifcfg.wait_interface_show(ifname.as_str()).await?;
 
         // FreeBSD TUN interface rename functionality
@@ -664,60 +639,33 @@ impl VirtualNic {
         }
 
         #[cfg(target_os = "windows")]
-        {
-            if let Ok(guid) = RegistryManager::find_interface_guid(&ifname) {
-                if let Err(e) = RegistryManager::disable_dynamic_updates(&guid) {
-                    tracing::error!(
-                        "Failed to disable dhcp for interface {} {}: {}",
-                        ifname,
-                        guid,
-                        e
-                    );
-                }
+        if let Ok(guid) = RegistryManager::find_interface_guid(&ifname) {
+            if let Err(e) = RegistryManager::disable_dynamic_updates(&guid) {
+                tracing::error!(
+                    "Failed to disable dhcp for interface {} {}: {}",
+                    ifname,
+                    guid,
+                    e
+                );
+            }
 
-                // Disable NetBIOS over TCP/IP
-                if let Err(e) = RegistryManager::disable_netbios(&guid) {
-                    tracing::error!(
-                        "Failed to disable netbios for interface {} {}: {}",
-                        ifname,
-                        guid,
-                        e
-                    );
-                }
+            // Disable NetBIOS over TCP/IP
+            if let Err(e) = RegistryManager::disable_netbios(&guid) {
+                tracing::error!(
+                    "Failed to disable netbios for interface {} {}: {}",
+                    ifname,
+                    guid,
+                    e
+                );
             }
         }
 
-        let dev = AsyncDevice::new(dev)?;
-
         {
-            // set mtu by ourselves, rust-tun does not handle it correctly on windows
             let _g = self.config.net_ns.guard();
             self.ifcfg.set_mtu(ifname.as_str(), self.config.mtu).await?;
         }
 
-        #[cfg(any(
-            all(target_os = "macos", not(feature = "macos-ne")),
-            target_os = "freebsd"
-        ))]
-        {
-            // remove the 10.0.0.0/24 route (which is added by rust-tun by default)
-            let _ = self
-                .ifcfg
-                .remove_ipv4_route(&ifname, "10.0.0.0".parse().unwrap(), 24)
-                .await;
-        }
-
-        let has_packet_info = cfg!(all(target_os = "macos", not(feature = "macos-ne")));
-        let (a, b) = BiLock::new(dev);
-        let ft = TunnelWrapper::new(
-            TunStream::new(a, has_packet_info),
-            FramedWriter::new_with_converter(
-                TunAsyncWrite { l: b },
-                TunZCPacketToBytes::new(has_packet_info),
-            ),
-            None,
-        );
-
+        let has_packet_info = cfg!(any(target_os = "macos", target_os = "freebsd"));
         self.ifname = Some(ifname.to_owned());
 
         #[cfg(target_os = "windows")]
@@ -743,7 +691,7 @@ impl VirtualNic {
             }
         }
 
-        Ok(Box::new(ft))
+        Ok(tun_tunnel(dev, has_packet_info))
     }
 
     pub fn ifname(&self) -> &str {
@@ -1760,6 +1708,50 @@ mod tests {
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
     use super::{NicCtx, VirtualNic};
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn mobile_tun_preserves_datagrams_and_service_fd() {
+        use std::{
+            os::{fd::AsRawFd, unix::net::UnixDatagram},
+            time::Duration,
+        };
+
+        use easytier_core::packet::ZCPacket;
+        use futures::{SinkExt, StreamExt};
+
+        let (service, peer) = UnixDatagram::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut nic = VirtualNic::new(NicCtx::virtual_nic_config(&get_mock_global_ctx()));
+        assert!(nic.create_dev_for_mobile(-1).await.is_err());
+        {
+            let tunnel = nic
+                .create_dev_for_mobile(service.as_raw_fd())
+                .await
+                .unwrap();
+            let (mut rx, mut tx) = tunnel.split();
+            let packets = [
+                (nix::libc::AF_INET, [0x45, 1, 2]),
+                (nix::libc::AF_INET6, [0x60, 3, 4]),
+            ];
+            for (_, payload) in packets {
+                tx.feed(ZCPacket::new_with_payload(&payload)).await.unwrap();
+            }
+            tx.flush().await.unwrap();
+            for (family, payload) in packets {
+                let mut wire = [0; 16];
+                let n = peer.recv(&mut wire).unwrap();
+                assert_eq!(&wire[..4], &family.to_be_bytes());
+                assert_eq!(&wire[4..n], &payload);
+                peer.send(&wire[..n]).unwrap();
+                assert_eq!(rx.next().await.unwrap().unwrap().payload(), payload);
+            }
+        }
+        service.send(b"still open").unwrap();
+        let mut buf = [0; 10];
+        assert_eq!(peer.recv(&mut buf).unwrap(), buf.len());
+        assert_eq!(&buf, b"still open");
+    }
 
     #[test]
     fn udp_fec_mtu_reserves_overhead_once() {

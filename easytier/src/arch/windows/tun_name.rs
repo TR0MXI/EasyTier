@@ -68,7 +68,7 @@ fn interface_name_conflicts(name: &str) -> anyhow::Result<bool> {
     for guid in network.enum_keys() {
         let guid = guid?;
         // The caller holds the name reservation, so another EasyTier instance
-        // cannot use this identity. Let rust-tun reopen or recreate it even if
+        // cannot use this identity. Let Wintun reopen or recreate it even if
         // Windows retained an incomplete Connection key.
         if guid.eq_ignore_ascii_case(&expected_guid) {
             continue;

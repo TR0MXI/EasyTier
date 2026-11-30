@@ -196,7 +196,7 @@ system-certificates = ["easytier-core/system-certificates", "endpoint-discovery"
 tcp-hole-punch = ["easytier-core/tcp-hole-punch"]
 tracing = ["dep:console-subscriber", "dep:tracing-subscriber", "tokio/tracing"]
 tracing-log = ["easytier-core/tracing-log", "tracing/log"]
-tun = ["dep:smoltcp", "dep:tun", "linux-netlink", "tokio/rt-multi-thread"]
+tun = ["dep:smoltcp", "dep:tun-rs", "linux-netlink", "tokio/rt-multi-thread"]
 upnp = [
   "dep:http-body-util",
   "dep:hyper",
@@ -269,7 +269,7 @@ strum = { workspace = true, features = ["derive"] }
 
 gethostname.workspace = true
 
-futures = { workspace = true, features = ["default", "bilock", "unstable"] }
+futures = { workspace = true, features = ["default"] }
 
 tokio = {
   workspace = true,
@@ -341,16 +341,7 @@ nix = {
     "socket",
   ]
 }
-# for tap device
-tun = {
-  package = "tun-easytier",
-  git = "https://github.com/EasyTier/rust-tun",
-  rev = "43621f70b02c47086b40d34fdde997719668a6c0",
-  features = [
-    "async",
-  ],
-  optional = true
-}
+tun-rs = { version = "2.8.18", default-features = false, features = ["async_tokio"], optional = true }
 
 uuid = {
   workspace = true,

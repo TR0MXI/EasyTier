@@ -1,7 +1,6 @@
 use bytes::{BufMut, BytesMut};
 use derive_more::{AsMut, AsRef, Deref, DerefMut, From, Into};
 use std::mem::{MaybeUninit, take};
-use std::ptr::copy_nonoverlapping;
 
 pub use easytier_core::tunnel::buf::BufList;
 
@@ -20,11 +19,7 @@ impl BufMargins {
 
 /// A reusable packet buffer pool.
 ///
-/// # Initialization contract
-///
-/// Buffers may contain uninitialized bytes in their [`BufMargins::header`] and
-/// [`BufMargins::trailer`] regions. These regions must be fully initialized
-/// before they are read or otherwise consumed.
+/// Each chunk is surrounded by zero-initialized header and trailer bytes.
 #[derive(Debug)]
 pub struct BufPool {
     pool: BytesMut,
@@ -48,9 +43,6 @@ impl BufPool {
     }
 
     /// Returns the accumulated buffer.
-    ///
-    /// The caller must ensure all reserved header and trailer regions have been
-    /// initialized before reading or consuming the returned buffer.
     #[inline(always)]
     pub fn split(&mut self) -> BytesMut {
         self.pool.split()
@@ -60,22 +52,12 @@ impl BufPool {
     pub fn write(&mut self, chunk: &[u8], margins: BufMargins) {
         let len = margins.size().checked_add(chunk.len()).unwrap();
         self.reserve(len);
-        // Header and trailer are intentionally left uninitialized. Users of this
-        // buffer must initialize both regions before reading or consuming it.
-        unsafe {
-            copy_nonoverlapping(
-                chunk.as_ptr(),
-                self.pool.chunk_mut().as_mut_ptr().add(margins.header),
-                chunk.len(),
-            );
-            self.pool.advance_mut(len);
-        }
+        self.pool.put_bytes(0, margins.header);
+        self.pool.extend_from_slice(chunk);
+        self.pool.put_bytes(0, margins.trailer);
     }
 
     /// Writes `chunk` with the requested margins and returns the resulting buffer.
-    ///
-    /// The header and trailer regions are left uninitialized and must be filled
-    /// before the returned buffer is read or consumed.
     #[inline(always)]
     pub fn buf(&mut self, chunk: &[u8], margins: BufMargins) -> BytesMut {
         self.write(chunk, margins);
@@ -95,11 +77,6 @@ impl BufPool {
 }
 
 /// A writer into a [`BufPool`].
-///
-/// # Initialization contract
-///
-/// Committing data does not initialize the reserved header or trailer regions.
-/// They must be fully initialized before the resulting buffer is read or consumed.
 #[derive(Debug)]
 pub struct BufPoolWriter<'t> {
     pool: &'t mut BufPool,
@@ -116,9 +93,6 @@ impl<'t> BufPoolWriter<'t> {
     }
 
     /// Returns the accumulated buffer.
-    ///
-    /// Reserved header and trailer regions must be initialized before the returned
-    /// buffer is read or consumed.
     #[inline(always)]
     pub fn split(&mut self) -> BytesMut {
         self.pool.split()
@@ -140,13 +114,20 @@ impl<'t> BufPoolWriter<'t> {
         }
     }
 
+    /// Appends the written payload with zero-initialized margins.
+    ///
+    /// # Safety
+    /// The first `written` bytes of the current [`Self::as_slice`] must be
+    /// initialized. Call `reserve` before writing, since it can move the buffer.
     #[inline(always)]
-    pub fn commit(&mut self, written: usize) {
+    pub unsafe fn commit(&mut self, written: usize) {
         let len = self.margins.size().checked_add(written).unwrap();
         assert!(self.capacity >= len);
         self.capacity -= len;
-        // `commit` marks the margins as part of the buffer without initializing them.
-        // They must be initialized before the resulting buffer is consumed.
+        let spare = &mut self.pool.pool.spare_capacity_mut()[..len];
+        spare[..self.margins.header].fill(MaybeUninit::new(0));
+        spare[self.margins.header + written..].fill(MaybeUninit::new(0));
+        // SAFETY: the caller initialized the payload and we initialized both margins.
         unsafe {
             self.pool.pool.advance_mut(len);
         }
@@ -202,9 +183,12 @@ mod tests {
         };
         let data = b"hello world";
         pool.write(data, margins);
+        pool.write(&[], margins);
         let buf = pool.split();
-        assert_eq!(buf.len(), 4 + data.len() + 2);
+        assert_eq!(buf.len(), 4 + data.len() + 2 + 6);
+        assert_eq!(&buf[..4], &[0; 4]);
         assert_eq!(&buf[4..4 + data.len()], data);
+        assert_eq!(&buf[4 + data.len()..], &[0; 8]);
     }
 
     #[test]
@@ -218,13 +202,16 @@ mod tests {
         let slice = writer.as_slice();
         assert_eq!(slice.len(), 64 - 10 - 6);
         let data = b"packet content";
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), slice.as_mut_ptr() as *mut u8, data.len());
-        }
-        writer.commit(data.len());
+        slice[..data.len()].write_copy_of_slice(data);
+        // SAFETY: the first data.len() payload bytes were initialized above.
+        unsafe { writer.commit(data.len()) };
+        // SAFETY: an empty payload needs no initialization.
+        unsafe { writer.commit(0) };
         let buf = writer.split();
-        assert_eq!(buf.len(), 10 + data.len() + 6);
+        assert_eq!(buf.len(), 10 + data.len() + 6 + 16);
+        assert_eq!(&buf[..10], &[0; 10]);
         assert_eq!(&buf[10..10 + data.len()], data);
+        assert_eq!(&buf[10 + data.len()..], &[0; 22]);
     }
 
     #[test]

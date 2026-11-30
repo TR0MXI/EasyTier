@@ -3,13 +3,12 @@ use crate::proto::peer_rpc::KcpConnData as QuicConnData;
 use crate::tunnel::quic::{
     QUIC_VERSION_ETQ1, client_config, endpoint_config, etq1_client_config, server_config,
 };
-use crate::utils::buf::{BufMargins, BufPool};
 use anyhow::{Context, Error, anyhow, ensure};
 use atomic_refcell::AtomicRefCell;
 use bytes::{BufMut, Bytes, BytesMut};
 use derive_more::{Constructor, Deref, DerefMut, From, Into};
 use easytier_core::config::PeerId;
-use easytier_core::packet::{PacketType, TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType};
+use easytier_core::packet::{PacketType, TAIL_RESERVED_SIZE, ZCPacketType};
 use moka::future::Cache;
 use prost::Message;
 use quinn::udp::{EcnCodepoint, RecvMeta, Transmit};
@@ -17,7 +16,6 @@ use quinn::{
     AsyncUdpSocket, Connection, ConnectionError, Endpoint, RecvStream, SendStream, UdpPoller,
     WriteError, default_runtime,
 };
-use std::cmp::min;
 use std::future::Future;
 use std::io::IoSliceMut;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -47,20 +45,66 @@ use easytier_core::{
 
 //region packet
 #[derive(Debug, Constructor)]
-struct QuicPacket {
+struct QuicPacket<T = BytesMut> {
     addr: SocketAddr,
-    payload: BytesMut,
-    segment: Option<usize>,
+    payload: T,
     ecn: Option<EcnCodepoint>,
 }
 
-type PacketMargins = BufMargins;
+#[derive(Debug)]
+struct QuicSegments {
+    first: BytesMut,
+    rest: Vec<BytesMut>,
+}
+
+impl QuicSegments {
+    fn new(contents: &[u8], segment_size: Option<usize>) -> std::io::Result<Self> {
+        let segment_size = segment_size.unwrap_or(contents.len().max(1));
+        if segment_size == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "zero QUIC segment size",
+            ));
+        }
+        let header_len = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        let overhead = header_len + TAIL_RESERVED_SIZE;
+        let mut chunks = contents.chunks(segment_size);
+        let capacity = chunks
+            .len()
+            .max(1)
+            .checked_mul(overhead)
+            .and_then(|padding| contents.len().checked_add(padding))
+            .filter(|&len| len <= isize::MAX as usize)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "QUIC batch too large")
+            })?;
+        let mut storage = BytesMut::with_capacity(capacity);
+        // Each segment owns its headroom and tail capacity within the batch allocation.
+        let mut encode = |chunk: &[u8]| {
+            let capacity = chunk.len() + overhead;
+            let mut packet = std::mem::take(&mut storage);
+            if packet.capacity() > capacity {
+                storage = packet.split_off(capacity);
+            }
+            packet.resize(header_len, 0);
+            packet.extend_from_slice(chunk);
+            packet
+        };
+        let first = encode(chunks.next().unwrap_or_default());
+        let rest = chunks.map(encode).collect();
+        Ok(Self { first, rest })
+    }
+
+    fn into_segments(self) -> impl Iterator<Item = BytesMut> {
+        std::iter::once(self.first).chain(self.rest)
+    }
+}
 //endregion
 
 //region socket
 #[derive(Debug)]
 struct QuicSocketPoller {
-    tx: PollSender<QuicPacket>,
+    tx: PollSender<QuicPacket<QuicSegments>>,
 }
 
 impl UdpPoller for QuicSocketPoller {
@@ -83,8 +127,7 @@ impl UdpPoller for QuicSocketPoller {
 pub struct QuicSocket {
     addr: SocketAddr,
     rx: AtomicRefCell<Receiver<QuicPacket>>,
-    tx: Sender<QuicPacket>,
-    margins: PacketMargins,
+    tx: Sender<QuicPacket<QuicSegments>>,
 }
 
 impl AsyncUdpSocket for QuicSocket {
@@ -105,20 +148,9 @@ impl AsyncUdpSocket for QuicSocket {
                     TrySendError::Closed(_) => std::io::ErrorKind::BrokenPipe,
                 })?;
 
-                let segment_size = transmit.segment_size.unwrap_or(len);
-                let chunks = transmit.contents.chunks(segment_size);
-                let segment = segment_size + self.margins.size();
-
-                // The length of the last chunk could be smaller than segment_size
-                let mut payload = BufPool::new(chunks.len() * segment);
-                for chunk in chunks {
-                    payload.write(chunk, self.margins);
-                }
-
                 permit.send(QuicPacket {
                     addr: transmit.destination,
-                    payload: payload.split(),
-                    segment: Some(segment),
+                    payload: QuicSegments::new(transmit.contents, transmit.segment_size)?,
                     ecn: transmit.ecn,
                 });
 
@@ -432,11 +464,7 @@ impl QuicProxyRole {
 #[derive(Debug)]
 struct QuicPacketSender {
     datagrams: Sender<WrappedTransportDatagram>,
-    rx: Receiver<QuicPacket>,
-
-    header: Bytes,
-    zc_packet_type: ZCPacketType,
-    margins: PacketMargins,
+    rx: Receiver<QuicPacket<QuicSegments>>,
 }
 
 impl QuicPacketSender {
@@ -448,24 +476,15 @@ impl QuicPacketSender {
                 continue;
             };
 
-            let mut payload = packet.payload;
-            let segment = packet
-                .segment
-                .expect("segment size must be set for outgoing quic packet");
-
-            while !payload.is_empty() {
-                let len = min(payload.len(), segment);
-                let mut payload = payload.split_to(len);
-                payload[..self.margins.header].copy_from_slice(&self.header);
-                payload.truncate(len - self.margins.trailer);
-                let role = match addr.packet_type {
-                    PacketType::QuicSrc => WrappedTransportRole::Source,
-                    PacketType::QuicDst => WrappedTransportRole::Destination,
-                    packet_type => {
-                        error!(?packet_type, "invalid QUIC proxy output packet type");
-                        continue;
-                    }
-                };
+            let role = match addr.packet_type {
+                PacketType::QuicSrc => WrappedTransportRole::Source,
+                PacketType::QuicDst => WrappedTransportRole::Destination,
+                packet_type => {
+                    error!(?packet_type, "invalid QUIC proxy output packet type");
+                    continue;
+                }
+            };
+            for payload in packet.payload.into_segments() {
                 if self
                     .datagrams
                     .send(WrappedTransportDatagram {
@@ -474,7 +493,7 @@ impl QuicPacketSender {
                         peer_id: addr.peer_id,
                         buffer: WrappedTransportDatagramBuffer::from_packet_buffer(
                             payload,
-                            self.zc_packet_type,
+                            ZCPacketType::NIC,
                         ),
                     })
                     .await
@@ -674,18 +693,6 @@ impl QuicProxy {
             return;
         }
 
-        let (header, zc_packet_type) = {
-            let header = ZCPacket::new_with_payload(&[]);
-            let zc_packet_type = header.packet_type();
-            let payload_offset = header.payload_offset();
-            (
-                header.inner().split_to(payload_offset).freeze(),
-                zc_packet_type,
-            )
-        };
-
-        let margins = (header.len(), TAIL_RESERVED_SIZE).into();
-
         let (in_tx, in_rx) = channel(1024);
         let in_tx = Arc::new(in_tx);
         self.input_tx = Some(in_tx.clone());
@@ -695,7 +702,6 @@ impl QuicProxy {
             addr: SocketAddr::new(Ipv4Addr::from(my_peer_id).into(), 0),
             rx: AtomicRefCell::new(in_rx),
             tx: out_tx,
-            margins,
         };
 
         let mut endpoint = Endpoint::new_with_abstract_socket(
@@ -715,9 +721,6 @@ impl QuicProxy {
             QuicPacketSender {
                 datagrams,
                 rx: out_rx,
-                header,
-                zc_packet_type,
-                margins,
             }
             .run(),
         );
@@ -854,7 +857,6 @@ impl WrappedTransportEngine for QuicProxyService {
             QuicAddr::new(from_peer_id, role.outgoing()).into(),
             payload.into(),
             None,
-            None,
         ))
         .map_err(|error| anyhow!("failed to inject QUIC datagram: {error}"))
     }
@@ -902,29 +904,25 @@ mod tests {
 
         // Bidirectional channels: A->B and B->A
         // Sufficient capacity to prevent packet loss during high concurrency
-        let (tx_a_out, rx_a_out) = channel::<QuicPacket>(50_000);
+        let (tx_a_out, rx_a_out) = channel::<QuicPacket<QuicSegments>>(50_000);
         let (tx_b_in, rx_b_in) = channel::<QuicPacket>(50_000);
 
-        let (tx_b_out, rx_b_out) = channel::<QuicPacket>(50_000);
+        let (tx_b_out, rx_b_out) = channel::<QuicPacket<QuicSegments>>(50_000);
         let (tx_a_in, rx_a_in) = channel::<QuicPacket>(50_000);
 
-        let margins = (20, 25).into();
-
-        forward(rx_a_out, tx_b_in, addr_a, margins);
-        forward(rx_b_out, tx_a_in, addr_b, margins);
+        forward(rx_a_out, tx_b_in, addr_a);
+        forward(rx_b_out, tx_a_in, addr_b);
 
         let socket_a = QuicSocket {
             addr: addr_a,
             rx: AtomicRefCell::new(rx_a_in),
             tx: tx_a_out,
-            margins,
         };
 
         let socket_b = QuicSocket {
             addr: addr_b,
             rx: AtomicRefCell::new(rx_b_in),
             tx: tx_b_out,
-            margins,
         };
 
         (socket_a, socket_b)
@@ -964,32 +962,24 @@ mod tests {
     }
 
     fn forward(
-        mut rx: Receiver<QuicPacket>,
+        mut rx: Receiver<QuicPacket<QuicSegments>>,
         tx: Sender<QuicPacket>,
         addr: SocketAddr,
-        margins: PacketMargins,
     ) {
-        const BATCH_SIZE: usize = 128;
         tokio::spawn(async move {
-            // Key optimization: use buffer for batch processing
-            let mut buffer = Vec::with_capacity(BATCH_SIZE);
-
-            // recv_many wakes up when data is available, taking up to 100 packets at a time
-            // This reduces context switch overhead by 99 times compared to taking 1 packet at a time
-            while rx.recv_many(&mut buffer, BATCH_SIZE).await > 0 {
-                for packet in buffer.iter_mut() {
-                    // [Filter Logic]: Modify address here
-                    packet.addr = addr;
-                    packet.payload.advance(margins.header);
-                    packet
-                        .payload
-                        .truncate(packet.payload.len() - margins.trailer);
-                }
-                // Batch forward
-                for packet in buffer.drain(..) {
-                    if let Err(e) = tx.send(packet).await {
-                        info!("{:?}", e);
-                        return; // Channel closed
+            let mut batch = Vec::with_capacity(128);
+            let header_len = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+            while rx.recv_many(&mut batch, 128).await > 0 {
+                for packet in batch.drain(..) {
+                    for mut payload in packet.payload.into_segments() {
+                        payload.advance(header_len);
+                        if tx
+                            .send(QuicPacket::new(addr, payload, packet.ecn))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -1261,54 +1251,50 @@ mod tests {
 
     #[tokio::test]
     async fn test_gso() {
-        let margins = PacketMargins {
-            header: 20,
-            trailer: 25,
-        };
-        let (tx, rx) = channel(10);
-
+        let (tx, mut sent) = channel(1);
         let socket = QuicSocket {
             addr: "127.0.0.1:0".parse().unwrap(),
-            rx: AtomicRefCell::new(rx),
+            rx: AtomicRefCell::new(channel(1).1),
             tx,
-            margins,
         };
-
-        let total_len = 3000;
-        let segment_size = 1000;
-        let mut contents = Vec::with_capacity(total_len);
-
-        contents.extend(vec![1u8; 1000]);
-        contents.extend(vec![2u8; 1000]);
-        contents.extend(vec![3u8; 1000]);
-
-        let transmit = Transmit {
-            destination: "127.0.0.1:8000".parse().unwrap(),
-            ecn: None,
-            contents: &contents,
-            segment_size: Some(segment_size),
-            src_ip: None,
-        };
-
-        socket.try_send(&transmit).unwrap();
-
-        let mut rx = socket.rx.into_inner();
-        let packet = rx.recv().await.unwrap();
-
-        let actual_segment_size = segment_size + margins.size();
-        let payload = packet.payload;
-
-        let chunk1_start = margins.header;
-        let chunk1_data = &payload[chunk1_start..chunk1_start + segment_size];
-        assert_eq!(chunk1_data[0], 1u8, "Chunk 1 corrupted");
-
-        let chunk2_start = actual_segment_size + margins.header;
-        let chunk2_data = &payload[chunk2_start..chunk2_start + segment_size];
-        assert_eq!(chunk2_data[0], 2u8, "Chunk 2 corrupted");
-
-        let chunk3_start = actual_segment_size * 2 + margins.header;
-        let chunk3_data = &payload[chunk3_start..chunk3_start + segment_size];
-        assert_eq!(chunk3_data[0], 3u8, "Chunk 3 corrupted");
+        let header_len = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        for (len, segment_size) in [
+            (64, None),
+            (3000, Some(1000)),
+            (2173, Some(1000)),
+            (0, None),
+        ] {
+            let contents: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            let transmit = Transmit {
+                destination: "127.0.0.1:8000".parse().unwrap(),
+                ecn: Some(EcnCodepoint::Ect0),
+                contents: &contents,
+                segment_size,
+                src_ip: None,
+            };
+            socket.try_send(&transmit).unwrap();
+            let packet = sent.recv().await.unwrap();
+            assert_eq!(packet.addr, transmit.destination);
+            assert_eq!(packet.ecn, transmit.ecn);
+            let mut packets = packet.payload.into_segments();
+            let stride = segment_size.unwrap_or(len.max(1));
+            for i in 0..len.div_ceil(stride).max(1) {
+                let mut packet = packets.next().unwrap();
+                assert_eq!(&packet[..header_len], vec![0; header_len]);
+                assert_eq!(
+                    &packet[header_len..],
+                    &contents[i * stride..len.min((i + 1) * stride)]
+                );
+                let ptr = packet.as_ptr();
+                packet.extend_from_slice(&[0; TAIL_RESERVED_SIZE]);
+                assert_eq!(ptr, packet.as_ptr());
+            }
+            assert!(packets.next().is_none());
+        }
+        assert_eq!(
+            QuicSegments::new(&[1], Some(0)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 
     fn endpoint_pair_with_configs(

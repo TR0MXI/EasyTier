@@ -9,8 +9,8 @@ use std::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{Sink, Stream};
 use pin_project_lite::pin_project;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::io::poll_write_buf;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::io::{poll_read_buf, poll_write_buf};
 use zerocopy::FromBytes as _;
 
 use crate::{
@@ -112,17 +112,8 @@ where
 
             reserve_buf(this.buf, *this.max_packet_size, *this.max_packet_size * 2);
 
-            let cap = this.buf.capacity() - this.buf.len();
-            let buf = this.buf.chunk_mut().as_mut_ptr();
-            let buf = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
-            let mut buf = ReadBuf::new(buf);
-
-            let ret = ready!(this.reader.as_mut().poll_read(cx, &mut buf));
-            let len = buf.filled().len();
-            unsafe { this.buf.advance_mut(len) };
-
-            match ret {
-                Ok(_) if len == 0 => return Poll::Ready(None),
+            match ready!(poll_read_buf(this.reader.as_mut(), cx, this.buf)) {
+                Ok(0) => return Poll::Ready(None),
                 Ok(_) => {}
                 Err(error) => return Poll::Ready(Some(Err(TunnelError::IOError(error)))),
             }
@@ -371,5 +362,40 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(&*slices[0], b"abc");
         assert_eq!(&*slices[1], b"defg");
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn reads_fragmented_and_buffered_frames() {
+        let (reader, mut writer) = tokio::io::duplex(256);
+        let mut frames = FramedReader::new(reader, 64);
+        let encode = |payload: &[u8]| {
+            TcpZCPacketToBytes
+                .zcpacket_into_bytes(ZCPacket::new_with_payload(payload))
+                .unwrap()
+        };
+        let first = encode(&[1; 64 - PEER_MANAGER_HEADER_SIZE]);
+        let second = encode(b"second");
+
+        writer.write_all(&first[..1]).await.unwrap();
+        assert!(futures::poll!(frames.next()).is_pending());
+        writer.write_all(&first[1..64]).await.unwrap();
+        assert!(futures::poll!(frames.next()).is_pending());
+        writer.write_all(&first[64..]).await.unwrap();
+        writer.write_all(&second).await.unwrap();
+        drop(writer);
+
+        assert_eq!(
+            frames.next().await.unwrap().unwrap().payload(),
+            &[1; 64 - PEER_MANAGER_HEADER_SIZE]
+        );
+        assert_eq!(frames.next().await.unwrap().unwrap().payload(), b"second");
+        assert!(frames.next().await.is_none());
     }
 }

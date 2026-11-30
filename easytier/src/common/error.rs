@@ -5,12 +5,8 @@ use easytier_core::tunnel::TunnelError;
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("io error")]
+    #[error("io error: {0}")]
     IOError(#[from] io::Error),
-
-    #[cfg(feature = "tun")]
-    #[error("rust tun error {0}")]
-    TunError(#[from] tun::Error),
 
     #[error("tunnel error {0}")]
     TunnelError(#[from] TunnelError),
