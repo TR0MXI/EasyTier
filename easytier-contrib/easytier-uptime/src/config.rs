@@ -52,26 +52,15 @@ pub struct SecurityConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self::from_env().unwrap_or_else(|_| Self::default_config())
-    }
-}
-
-impl AppConfig {
-    pub fn from_env() -> Result<Self, env::VarError> {
+        let host = env::var("SERVER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let port = env::var("SERVER_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(8080);
         let server_config = ServerConfig {
-            host: env::var("SERVER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
-            port: env::var("SERVER_PORT")
-                .map(|s| s.parse().unwrap_or(8080))
-                .unwrap_or(8080),
-            addr: SocketAddr::from((
-                env::var("SERVER_HOST")
-                    .unwrap_or_else(|_| "127.0.0.1".to_string())
-                    .parse::<IpAddr>()
-                    .unwrap(),
-                env::var("SERVER_PORT")
-                    .map(|s| s.parse().unwrap_or(8080))
-                    .unwrap_or(8080),
-            )),
+            addr: SocketAddr::new(host.parse::<IpAddr>().expect("invalid SERVER_HOST"), port),
+            host,
+            port,
         };
 
         let database_config = DatabaseConfig {
@@ -95,14 +84,15 @@ impl AppConfig {
                 .unwrap_or(3),
         };
 
+        let log_level = env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
         let logging_config = LoggingConfig {
             file_logger: Some(FileLoggerConfig {
-                level: Some(env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string())),
+                level: Some(log_level.clone()),
                 file: Some("easytier-uptime.log".to_string()),
                 ..Default::default()
             }),
             console_logger: Some(ConsoleLoggerConfig {
-                level: Some(env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string())),
+                level: Some(log_level),
             }),
         };
 
@@ -136,66 +126,18 @@ impl AppConfig {
             admin_password: env::var("ADMIN_PASSWORD").unwrap_or_else(|_| "admin123".to_string()),
         };
 
-        Ok(AppConfig {
+        Self {
             server: server_config,
             database: database_config,
             health_check: health_check_config,
             logging: logging_config,
             cors: cors_config,
             security: security_config,
-        })
-    }
-
-    pub fn default_config() -> Self {
-        Self {
-            server: ServerConfig {
-                host: "127.0.0.1".to_string(),
-                port: 8080,
-                addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
-            },
-            database: DatabaseConfig {
-                path: PathBuf::from("uptime.db"),
-                max_connections: 10,
-            },
-            health_check: HealthCheckConfig {
-                interval_seconds: 30,
-                timeout_seconds: 10,
-                max_retries: 3,
-            },
-            logging: LoggingConfig {
-                file_logger: Some(FileLoggerConfig {
-                    level: Some("info".to_string()),
-                    file: Some("easytier-uptime.log".to_string()),
-                    ..Default::default()
-                }),
-                console_logger: Some(ConsoleLoggerConfig {
-                    level: Some("info".to_string()),
-                }),
-            },
-            cors: CorsConfig {
-                allowed_origins: vec![
-                    "http://localhost:3000".to_string(),
-                    "http://localhost:8080".to_string(),
-                ],
-                allowed_methods: vec![
-                    "GET".to_string(),
-                    "POST".to_string(),
-                    "PUT".to_string(),
-                    "DELETE".to_string(),
-                    "OPTIONS".to_string(),
-                ],
-                allowed_headers: vec!["content-type".to_string(), "authorization".to_string()],
-                enabled: true,
-            },
-            security: SecurityConfig {
-                enable_compression: true,
-                secret_key: "default-secret-key".to_string(),
-                jwt_secret: "default-jwt-secret".to_string(),
-                admin_password: "admin123".to_string(),
-            },
         }
     }
+}
 
+impl AppConfig {
     pub fn is_development(&self) -> bool {
         env::var("NODE_ENV").unwrap_or_else(|_| "development".to_string()) == "development"
     }

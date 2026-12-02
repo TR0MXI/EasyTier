@@ -62,26 +62,28 @@ struct RepositoryState {
 }
 
 impl<B: SnapshotBackend> SnapshotRepository<B> {
-    /// One-way, retryable migration: after the first successful commit legacy UI data
-    /// is never read again. Corruption and unknown versions stop initialization.
-    pub fn open(backend: B, legacy: ApplicationSnapshot) -> anyhow::Result<Self> {
+    /// Opens the committed snapshot, or imports legacy UI data on first use.
+    /// Returns `None` when both are absent. Corruption and unknown versions are errors.
+    pub fn open(backend: B, legacy: Option<ApplicationSnapshot>) -> anyhow::Result<Option<Self>> {
         let snapshot = if let Some(raw) = backend.read()? {
             let existing: ApplicationSnapshot = serde_json::from_str(&raw)
                 .map_err(|_| anyhow::anyhow!("Invalid application storage"))?;
             existing.validate()?;
             existing
-        } else {
+        } else if let Some(legacy) = legacy {
             legacy.validate()?;
             backend.write(&serde_json::to_string(&legacy)?)?;
             legacy
+        } else {
+            return Ok(None);
         };
-        Ok(Self {
+        Ok(Some(Self {
             backend,
             state: Mutex::new(RepositoryState {
                 snapshot,
                 needs_refresh: false,
             }),
-        })
+        }))
     }
 
     fn refresh(&self, state: &mut RepositoryState) -> anyhow::Result<()> {
@@ -176,6 +178,13 @@ mod tests {
         fail_after_commit: Arc<AtomicBool>,
         fail_read: Arc<AtomicBool>,
     }
+    impl MemoryBackend {
+        fn open_with_legacy(&self, legacy: ApplicationSnapshot) -> SnapshotRepository<Self> {
+            SnapshotRepository::open(self.clone(), Some(legacy))
+                .unwrap()
+                .expect("supplied a legacy snapshot")
+        }
+    }
     impl SnapshotBackend for MemoryBackend {
         fn read(&self) -> anyhow::Result<Option<String>> {
             anyhow::ensure!(
@@ -197,7 +206,7 @@ mod tests {
     #[test]
     fn uncertain_commit_is_reloaded_before_next_update() {
         let backend = MemoryBackend::default();
-        let repo = SnapshotRepository::open(backend.clone(), snapshot()).unwrap();
+        let repo = backend.open_with_legacy(snapshot());
         backend.fail_after_commit.store(true, Ordering::SeqCst);
         assert!(
             repo.save_preferences(serde_json::json!({"mode":"remote"}), None)
@@ -210,7 +219,7 @@ mod tests {
     #[test]
     fn unreadable_uncertain_commit_blocks_stale_writes() {
         let backend = MemoryBackend::default();
-        let repo = SnapshotRepository::open(backend.clone(), snapshot()).unwrap();
+        let repo = backend.open_with_legacy(snapshot());
         backend.fail_after_commit.store(true, Ordering::SeqCst);
         assert!(
             repo.save_preferences(serde_json::json!({"mode":"remote"}), None)
@@ -243,11 +252,16 @@ mod tests {
     #[test]
     fn migration_is_once_and_ignores_stale_webview_data() {
         let backend = MemoryBackend::default();
-        let original = snapshot();
-        let repo = SnapshotRepository::open(backend.clone(), original.clone()).unwrap();
+        assert!(
+            SnapshotRepository::open(backend.clone(), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.read().unwrap().is_none());
+        let repo = backend.open_with_legacy(snapshot());
         let mut stale = snapshot();
         stale.schema_version = 999;
-        let reopened = SnapshotRepository::open(backend, stale).unwrap();
+        let reopened = backend.open_with_legacy(stale);
         assert_eq!(
             repo.snapshot().unwrap().configs[0].config.instance_id(),
             reopened.snapshot().unwrap().configs[0].config.instance_id()
@@ -261,10 +275,14 @@ mod tests {
     fn failed_migration_is_retryable() {
         let backend = MemoryBackend::default();
         backend.fail.store(true, Ordering::SeqCst);
-        assert!(SnapshotRepository::open(backend.clone(), snapshot()).is_err());
+        assert!(SnapshotRepository::open(backend.clone(), Some(snapshot())).is_err());
         assert!(backend.read().unwrap().is_none());
         backend.fail.store(false, Ordering::SeqCst);
-        assert!(SnapshotRepository::open(backend, snapshot()).is_ok());
+        assert!(
+            SnapshotRepository::open(backend, Some(snapshot()))
+                .unwrap()
+                .is_some()
+        );
     }
     #[test]
     fn corrupt_or_future_data_is_never_replaced_by_legacy() {
@@ -275,14 +293,14 @@ mod tests {
         }] {
             let backend = MemoryBackend::default();
             *backend.data.lock().unwrap() = Some(raw.clone());
-            assert!(SnapshotRepository::open(backend.clone(), snapshot()).is_err());
+            assert!(SnapshotRepository::open(backend.clone(), Some(snapshot())).is_err());
             assert_eq!(backend.read().unwrap(), Some(raw));
         }
     }
     #[test]
     fn write_failure_does_not_publish_uncommitted_preferences() {
         let backend = MemoryBackend::default();
-        let repo = SnapshotRepository::open(backend.clone(), snapshot()).unwrap();
+        let repo = backend.open_with_legacy(snapshot());
         backend.fail.store(true, Ordering::SeqCst);
         assert!(
             repo.save_preferences(serde_json::json!({"mode":"remote"}), None)
@@ -297,11 +315,12 @@ mod tests {
             let mut legacy = snapshot();
             legacy.profile =
                 serde_json::json!({"mode":mode,"config_server_url":"wss://example.invalid/token"});
-            let repo = SnapshotRepository::open(backend.clone(), legacy.clone()).unwrap();
+            let repo = backend.open_with_legacy(legacy.clone());
             assert_eq!(repo.snapshot().unwrap().profile, legacy.profile);
             assert_eq!(
-                SnapshotRepository::open(backend, snapshot())
+                SnapshotRepository::open(backend, None)
                     .unwrap()
+                    .expect("snapshot was committed")
                     .snapshot()
                     .unwrap()
                     .profile,
@@ -311,7 +330,7 @@ mod tests {
     }
     #[test]
     fn deletion_prunes_desired_and_selected_state_in_same_commit() {
-        let repo = SnapshotRepository::open(MemoryBackend::default(), snapshot()).unwrap();
+        let repo = MemoryBackend::default().open_with_legacy(snapshot());
         let id = repo.snapshot().unwrap().configs[0]
             .config
             .instance_id()

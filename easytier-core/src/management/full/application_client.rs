@@ -977,7 +977,7 @@ mod tests {
         let repository = Arc::new(
             SnapshotRepository::open(
                 backend.clone(),
-                ApplicationSnapshot {
+                Some(ApplicationSnapshot {
                     schema_version: 1,
                     configs: vec![
                         StoredConfig {
@@ -992,9 +992,10 @@ mod tests {
                     desired_enabled: vec![removed_id.to_string(), retained_id.to_string()],
                     profile: serde_json::json!({"mode": "normal"}),
                     selected_network: Some(removed_id.to_string()),
-                },
+                }),
             )
-            .unwrap(),
+            .unwrap()
+            .expect("supplied a legacy snapshot"),
         );
         let mut slot = None;
         let (tunnel, _peer) = create_ring_tunnel_pair();

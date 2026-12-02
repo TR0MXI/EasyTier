@@ -34,22 +34,11 @@ pub async fn bootstrap_android_management(
             return repo.snapshot().map(Some).map_err(|e| e.to_string());
         }
         let backend = AndroidSnapshotBackend(app.clone());
-        if legacy.is_none() && backend.read().map_err(|e| e.to_string())?.is_none() {
+        let Some(repo) = Repository::open(backend, legacy).map_err(|e| e.to_string())? else {
             return Ok(None);
-        }
-        let legacy = legacy.unwrap_or(ApplicationSnapshot {
-            schema_version: 1,
-            configs: vec![],
-            desired_enabled: vec![],
-            profile: serde_json::json!({"mode": "normal"}),
-            selected_network: None,
-        });
-        let repo = Arc::new(
-            Repository::open(AndroidSnapshotBackend(app.clone()), legacy)
-                .map_err(|e| e.to_string())?,
-        );
+        };
         let snapshot = repo.snapshot().map_err(|e| e.to_string())?;
-        app.manage(repo);
+        app.manage(Arc::new(repo));
         Ok(Some(snapshot))
     })
     .await

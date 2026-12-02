@@ -59,22 +59,8 @@ pub async fn get_nodes(
     }
 
     // 标签过滤（支持单标签与多标签 OR）
-    let mut filtered_ids: Option<Vec<i32>> = None;
     if !filters.tags.is_empty() {
-        let ids_any =
-            NodeOperations::filter_node_ids_by_tags_any(&app_state.db, &filters.tags).await?;
-        filtered_ids = match filtered_ids {
-            Some(mut existing) => {
-                // 合并去重
-                existing.extend(ids_any);
-                existing.sort();
-                existing.dedup();
-                Some(existing)
-            }
-            None => Some(ids_any),
-        };
-    }
-    if let Some(ids) = filtered_ids {
+        let ids = NodeOperations::filter_node_ids_by_tags_any(&app_state.db, &filters.tags).await?;
         if ids.is_empty() {
             let response = PaginatedResponse::new(Vec::new(), 0, page, per_page);
             return Ok(Json(ApiResponse::success(response)));
