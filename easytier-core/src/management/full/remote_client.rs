@@ -13,7 +13,7 @@ use easytier_proto::{
     rpc_types::controller::BaseController,
 };
 
-use crate::config::{api_input::NetworkConfigExt as _, toml::ConfigSource};
+use crate::config::toml::{ConfigSource, TomlConfig};
 
 use super::{config_source_from_rpc, config_source_to_rpc};
 
@@ -57,8 +57,7 @@ where
             let mut config = stored
                 .get_network_config()
                 .map_err(RemoteClientError::PersistentError)?;
-            let candidate = config
-                .gen_config()
+            let candidate = TomlConfig::try_from(&config)
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
             super::config_patch::apply_vpn_portal_client_patches(&candidate, patches.clone())
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
@@ -71,8 +70,7 @@ where
                 &super::config_patch::runtime_config_from_normalized(&normalized),
             )
             .map_err(|e| RemoteClientError::Other(e.to_string()))?;
-            let updated = NetworkConfig::new_from_config(&candidate)
-                .map_err(|e| RemoteClientError::Other(e.to_string()))?;
+            let updated = NetworkConfig::from(candidate);
             // Keep pending saved changes, including the listener and key.
             // Only the requested device changes belong to this operation.
             config.vpn_portal_config.as_mut().unwrap().clients =

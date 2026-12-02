@@ -26,9 +26,8 @@ use easytier::proto::api::manage::{
 use easytier::proto::rpc_types::controller::BaseController;
 use easytier::web_client::{self, WebClient};
 use easytier::{
-    common::config::{NetworkConfig, NetworkConfigExt},
     common::{
-        config::{ConfigLoader, FileLoggerConfig, LoggingConfig, TomlConfigLoader},
+        config::{ConfigLoader, FileLoggerConfig, LoggingConfig, NetworkConfig, TomlConfig},
         log,
     },
     instance::factory::{MobileTunConfig, NativeInstanceManager, native_instance_manager},
@@ -115,15 +114,15 @@ fn set_dock_visibility(app: tauri::AppHandle, visible: bool) -> Result<(), Strin
 
 #[tauri::command]
 fn parse_network_config(cfg: NetworkConfig) -> Result<String, String> {
-    let toml = cfg.gen_config().map_err(|e| e.to_string())?;
+    let toml = TomlConfig::try_from(&cfg).map_err(|e| e.to_string())?;
     Ok(toml.dump())
 }
 
 #[tauri::command]
 fn generate_network_config(toml_config: String) -> Result<NetworkConfig, String> {
-    let config = TomlConfigLoader::new_from_str(&toml_config).map_err(|e| e.to_string())?;
-    let cfg = NetworkConfig::new_from_config(&config).map_err(|e| e.to_string())?;
-    Ok(cfg)
+    TomlConfig::new_from_str(&toml_config)
+        .map(NetworkConfig::from)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

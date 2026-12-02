@@ -16,7 +16,7 @@ use axum::routing::{delete, post};
 use axum::{Extension, Json, Router, extract::State, routing::get};
 use axum_login::tower_sessions::{ExpiredDeletion, SessionManagerLayer};
 use axum_login::{AuthManagerLayerBuilder, AuthUser, login_required};
-use easytier::common::config::{ConfigLoader, NetworkConfig, NetworkConfigExt, TomlConfigLoader};
+use easytier::common::config::{ConfigLoader, NetworkConfig, TomlConfig};
 use easytier::proto::rpc_types;
 use network::NetworkApi;
 use sea_orm::DbErr;
@@ -240,7 +240,7 @@ impl RestfulServer {
     async fn handle_generate_config(
         Json(req): Json<GenerateConfigRequest>,
     ) -> Result<Json<GenerateConfigResponse>, HttpHandleError> {
-        let config = req.config.gen_config();
+        let config = TomlConfig::try_from(&req.config);
         match config {
             Ok(c) => Ok(GenerateConfigResponse {
                 error: None,
@@ -258,8 +258,7 @@ impl RestfulServer {
     async fn handle_parse_config(
         Json(req): Json<ParseConfigRequest>,
     ) -> Result<Json<ParseConfigResponse>, HttpHandleError> {
-        let config = TomlConfigLoader::new_from_str(&req.toml_config)
-            .and_then(|config| NetworkConfig::new_from_config(&config));
+        let config = TomlConfig::new_from_str(&req.toml_config).map(NetworkConfig::from);
         match config {
             Ok(c) => Ok(ParseConfigResponse {
                 error: None,

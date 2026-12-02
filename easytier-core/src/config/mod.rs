@@ -1,7 +1,5 @@
 //! Static configuration schema plus the live runtime configuration store.
 
-#[cfg(feature = "web-client")]
-pub mod api;
 #[cfg(any(feature = "web-client", feature = "browser-config"))]
 pub mod api_input;
 #[cfg(all(

@@ -890,10 +890,7 @@ mod tests {
     async fn internal_runtime_only_write_reconciles_the_already_applied_revision() {
         use std::{future::Future, time::Duration};
 
-        use easytier::{
-            common::config::NetworkConfigExt as _, instance::factory::native_instance_manager,
-            web_client::WebClient,
-        };
+        use easytier::{instance::factory::native_instance_manager, web_client::WebClient};
         use easytier_core::{
             connectivity::protocol::raw::TunnelDialer,
             socket::SocketListener,
@@ -1127,7 +1124,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         wait_until(|| async {
             core.config(instance_id)
-                .and_then(|config| NetworkConfig::new_from_config(&config).ok())
+                .map(NetworkConfig::from)
                 .is_some_and(|config| config.network_name.as_deref() == Some("managed-network"))
         })
         .await;

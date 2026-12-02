@@ -660,10 +660,7 @@ mod tests {
 
     use axum::{Json, Router, extract::State, routing::post};
     use easytier::{
-        common::{
-            MachineIdOptions,
-            config::{ConfigSource, NetworkConfigExt},
-        },
+        common::{MachineIdOptions, config::ConfigSource},
         instance::factory::{
             NativeInstanceManager, native_compact_instance_manager_with_runtime,
             native_instance_manager,
@@ -1028,7 +1025,7 @@ mod tests {
             loop {
                 if let Some(config) = manager
                     .config(inst_id)
-                    .and_then(|config| NetworkConfig::new_from_config(&config).ok())
+                    .map(NetworkConfig::from)
                     .filter(|config| predicate(config))
                 {
                     break config;

@@ -1,9 +1,8 @@
 use anyhow::Context as _;
 use easytier::{
     common::config::{
-        ConfigLoader, EncryptionAlgorithm, NetworkConfigExt,
-        PortForwardConfig as RuntimePortForwardConfig, TomlConfig,
-        VpnPortalClientConfig as RuntimeVpnPortalClientConfig,
+        ConfigLoader, EncryptionAlgorithm, PortForwardConfig as RuntimePortForwardConfig,
+        TomlConfig, VpnPortalClientConfig as RuntimeVpnPortalClientConfig,
     },
     proto::{
         acl::Acl,
@@ -51,10 +50,10 @@ fn instance_identifier(inst_id: &str) -> anyhow::Result<InstanceIdentifier> {
     })
 }
 
-fn hot_patch_base(input: &NetworkConfig, runtime: &TomlConfig) -> anyhow::Result<NetworkConfig> {
+fn hot_patch_base(input: &NetworkConfig, runtime: &TomlConfig) -> NetworkConfig {
     // Compare effective flags. The original input retains field presence for patch decisions.
     runtime.set_flags(runtime.get_flags());
-    let mut config = NetworkConfig::new_from_config(runtime)?;
+    let mut config = NetworkConfig::from(runtime);
     let is_credential_mode = config.network_secret.is_none()
         && config
             .secure_mode
@@ -83,7 +82,7 @@ fn hot_patch_base(input: &NetworkConfig, runtime: &TomlConfig) -> anyhow::Result
     config.data_compress_algo = normalized_data_compress_algo(input.data_compress_algo);
     config.encryption_algorithm =
         normalized_encryption_algorithm(input.encryption_algorithm.clone());
-    Ok(config)
+    config
 }
 
 #[allow(deprecated)]
@@ -287,10 +286,10 @@ fn web_source_runtime_patch(
     support_manual_routes_patch: bool,
     support_dns_config_patch: bool,
 ) -> anyhow::Result<Option<InstanceConfigPatch>> {
-    let current_runtime = current.gen_config()?;
-    let desired_runtime = desired.gen_config()?;
-    let mut current_base = hot_patch_base(current, &current_runtime)?;
-    let mut desired_base = hot_patch_base(desired, &desired_runtime)?;
+    let current_runtime = TomlConfig::try_from(current)?;
+    let desired_runtime = TomlConfig::try_from(desired)?;
+    let mut current_base = hot_patch_base(current, &current_runtime);
+    let mut desired_base = hot_patch_base(desired, &desired_runtime);
     if desired.dev_name.is_none()
         || (desired.dev_name.as_deref() == Some("")
             && current

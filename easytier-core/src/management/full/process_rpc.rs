@@ -19,8 +19,7 @@ use easytier_proto::{
 
 use crate::{
     config::{
-        api::network_config_from_toml,
-        api_input::NetworkConfigExt as _,
+        api_input::NetworkConfig,
         toml::{ConfigLoader as _, ConfigSource, TomlConfig},
     },
     instance::{CoreInstance, CoreInstanceHost, manager::InstanceFactory},
@@ -577,7 +576,7 @@ where
         request: ValidateConfigRequest,
     ) -> rpc_types::error::Result<ValidateConfigResponse> {
         Ok(ValidateConfigResponse {
-            toml_config: request.config.unwrap_or_default().gen_config()?.dump(),
+            toml_config: TomlConfig::try_from(&request.config.unwrap_or_default())?.dump(),
         })
     }
 
@@ -588,8 +587,9 @@ where
     ) -> rpc_types::error::Result<RunNetworkInstanceResponse> {
         let config = request
             .config
-            .ok_or_else(|| anyhow::anyhow!("config is required"))?
-            .gen_config()?;
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("config is required"))?;
+        let config = TomlConfig::try_from(config)?;
         let requested_id = request.inst_id.map(Into::into);
         let requested_source = config_source_from_rpc(request.source);
         let management = self.management.clone();
@@ -721,7 +721,7 @@ where
                 .management
                 .instances
                 .config(instance_id)
-                .map(|config| network_config_from_toml(&config)),
+                .map(NetworkConfig::from),
             source: config_source_to_rpc(
                 self.management
                     .instances

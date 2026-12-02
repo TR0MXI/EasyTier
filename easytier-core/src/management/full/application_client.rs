@@ -1,7 +1,7 @@
 //! Application-level network ownership and configuration rules, independent of any UI host.
 use super::application_rpc::{InstanceControl, RpcInstanceControl};
-use crate::config::api_input::{NetworkConfig, NetworkConfigExt};
-use crate::config::toml::{ConfigLoader, ConfigSource};
+use crate::config::api_input::NetworkConfig;
+use crate::config::toml::{ConfigLoader, ConfigSource, TomlConfig};
 use crate::management::config_source_to_rpc;
 use crate::management::remote_client::PersistentConfig;
 use crate::management::remote_client::{ListNetworkProps, RemoteClientManager, Storage};
@@ -504,7 +504,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
                 return Err("Cannot start another network while runtime state is unknown".into());
             }
         }
-        let toml = config.gen_config().map_err(|e| e.to_string())?;
+        let toml = TomlConfig::try_from(&config).map_err(|e| e.to_string())?;
         self.pre_run_network_instance_hook(app, &toml, source)
             .await?;
         self.storage.desired_networks.insert(toml.get_id());
@@ -676,12 +676,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         // Persist required configuration before VPN preparation or instance replacement.
         // Storage failure must leave the running networks untouched.
         self.storage
-            .save_config(
-                app,
-                instance_id,
-                NetworkConfig::new_from_config(cfg).map_err(|e| e.to_string())?,
-                source,
-            )
+            .save_config(app, instance_id, NetworkConfig::from(cfg), source)
             .map_err(|e| e.to_string())?;
 
         if !cfg.get_flags().no_tun {
@@ -800,7 +795,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
                 let Some((config, source)) = config else {
                     continue;
                 };
-                let toml_config = config.gen_config()?;
+                let toml_config = TomlConfig::try_from(&config)?;
                 self.pre_run_network_instance_hook(&app, &toml_config, source)
                     .await
                     .map_err(|e| anyhow::anyhow!(e))?;
@@ -947,7 +942,7 @@ mod tests {
         (client, control, repository)
     }
     fn config() -> NetworkConfig {
-        NetworkConfig::new_from_config(crate::config::toml::TomlConfigLoader::default()).unwrap()
+        NetworkConfig::from(crate::config::toml::TomlConfigLoader::default())
     }
 
     #[derive(Clone, Default)]

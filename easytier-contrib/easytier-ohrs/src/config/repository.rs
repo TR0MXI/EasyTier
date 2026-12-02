@@ -1,7 +1,6 @@
-use easytier::common::config::{ConfigLoader, TomlConfigLoader};
+use easytier::common::config::{ConfigLoader, TomlConfig};
 use easytier::proto::api::manage::NetworkConfig;
 use easytier::proto::common::CompressionAlgoPb;
-use easytier_core::config::api_input::NetworkConfigExt;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -61,7 +60,7 @@ pub fn get_runtime_config_snapshot(config_id: &str) -> Option<RuntimeConfigSnaps
 }
 
 pub fn get_default_config_json() -> Option<String> {
-    let mut config = NetworkConfig::new_from_config(TomlConfigLoader::default()).ok()?;
+    let mut config = NetworkConfig::from(TomlConfig::default());
     config.data_compress_algo = Some(CompressionAlgoPb::None as i32);
     serde_json::to_string(&config).ok()
 }
@@ -77,26 +76,21 @@ pub fn normalize_config_json(config_json: &str, config_id: Option<&str>) -> Resu
     {
         validate_config_id(existing_id)?;
     }
-    config
-        .gen_config()
-        .map_err(|e| format!("generate config failed: {e}"))?;
+    TomlConfig::try_from(&config).map_err(|e| format!("generate config failed: {e}"))?;
     serde_json::to_string(&config).map_err(|e| format!("serialize config failed: {e}"))
 }
 
 pub fn convert_network_config_to_toml(config_json: &str) -> Result<String, String> {
     let config = serde_json::from_str::<NetworkConfig>(config_json)
         .map_err(|e| format!("parse config json failed: {e}"))?;
-    let toml = config
-        .gen_config()
-        .map_err(|e| format!("generate toml failed: {e}"))?;
+    let toml = TomlConfig::try_from(&config).map_err(|e| format!("generate toml failed: {e}"))?;
     Ok(toml.dump())
 }
 
 pub fn convert_toml_to_network_config(toml_text: &str) -> Result<String, String> {
     let loader =
-        TomlConfigLoader::new_from_str(toml_text).map_err(|e| format!("parse toml failed: {e}"))?;
-    let config = NetworkConfig::new_from_config(loader)
-        .map_err(|e| format!("convert toml to network config failed: {e}"))?;
+        TomlConfig::new_from_str(toml_text).map_err(|e| format!("parse toml failed: {e}"))?;
+    let config = NetworkConfig::from(loader);
     serde_json::to_string(&config).map_err(|e| format!("serialize network config failed: {e}"))
 }
 

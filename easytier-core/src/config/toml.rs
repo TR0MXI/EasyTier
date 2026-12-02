@@ -1451,7 +1451,7 @@ socket_mark = 66
         .unwrap();
         assert_eq!(cfg.get_flags().socket_mark, Some(66));
 
-        // set_flags(None) must serialize back through gen_config without
+        // set_flags(None) must round-trip through TOML without
         // resurrecting a value (guards the gen_flags merge against dropping
         // the key when the serialized default is null).
         cfg.set_flags(Flags {

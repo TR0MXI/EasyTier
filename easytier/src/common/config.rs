@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt as _;
 use easytier_core::config::MappedListenerPolicy;
 #[cfg(feature = "management")]
 pub use easytier_core::config::api_input::{
-    NetworkConfig, NetworkConfigExt, NetworkingMethod, add_proxy_network_to_config,
+    NetworkConfig, NetworkingMethod, add_proxy_network_to_config,
 };
 pub use easytier_core::config::toml::*;
 

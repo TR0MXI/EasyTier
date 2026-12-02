@@ -497,7 +497,7 @@ mod tests {
     use std::collections::HashSet;
 
     use easytier::{
-        common::config::{ConfigLoader as _, ConfigSource, NetworkConfigExt},
+        common::config::{ConfigLoader as _, ConfigSource, TomlConfig},
         proto::api::manage::{ConfigSource as RpcConfigSource, NetworkConfig, NetworkMeta},
     };
     use easytier_core::management::remote_client::ListNetworkProps;
@@ -1183,7 +1183,7 @@ mod tests {
         assert_eq!(config.disable_relay_data, Some(false));
         assert_eq!(config.port_forwards.len(), 1);
 
-        let runtime_config = config.gen_config().unwrap();
+        let runtime_config = TomlConfig::try_from(&config).unwrap();
         let flags = runtime_config.get_flags();
         assert!(flags.no_tun);
         assert!(flags.private_mode);

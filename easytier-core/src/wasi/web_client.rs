@@ -7,7 +7,7 @@ use tokio::runtime::Builder;
 use url::Url;
 
 use crate::{
-    config::{api_input::NetworkConfigExt, toml::ConfigLoader},
+    config::toml::{ConfigLoader, TomlConfig},
     connectivity::{
         connector_host::{ConnectorHost, new_connector_host},
         manual::{
@@ -218,7 +218,7 @@ impl Handler for HostManagementHandler {
             WebClientServiceMethodDescriptor::ValidateConfig => {
                 let request = ValidateConfigRequest::decode(input)?;
                 let network_config = request.config.unwrap_or_default();
-                let config = hosted_network_config(&network_config).gen_config()?;
+                let config = TomlConfig::try_from(&hosted_network_config(&network_config))?;
                 Ok(ValidateConfigResponse {
                     toml_config: config.dump(),
                 }
@@ -231,7 +231,7 @@ impl Handler for HostManagementHandler {
                     .config
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("config is required"))?;
-                let config = hosted_network_config(&network_config).gen_config()?;
+                let config = TomlConfig::try_from(&hosted_network_config(network_config))?;
                 let instance_id = request
                     .inst_id
                     .map(Into::into)

@@ -38,11 +38,10 @@ use config::share_link::{
     parse_config_share_link as parse_config_share_link_inner,
 };
 use easytier::common::MachineIdOptions;
-use easytier::common::config::ConfigLoader;
+use easytier::common::config::{ConfigLoader, TomlConfig};
 use easytier::common::constants::EASYTIER_VERSION;
 use easytier::proto::api::manage::{NetworkConfig, NetworkingMethod};
 use easytier::web_client::{WebClient, WebClientHooks, run_web_client};
-use easytier_core::config::api_input::NetworkConfigExt;
 use easytier_core::instance::manager::ConfigFileControl;
 #[cfg(not(test))]
 use napi_derive_ohos::napi;
@@ -348,9 +347,7 @@ fn stop_runtime_inner() -> bool {
 
 fn parse_network_config_inner(cfg_json: &str) -> bool {
     serde_json::from_str::<NetworkConfig>(cfg_json)
-        .ok()
-        .and_then(|cfg| cfg.gen_config().ok())
-        .is_some()
+        .is_ok_and(|cfg| TomlConfig::try_from(&cfg).is_ok())
 }
 
 pub(crate) fn run_network_instance_from_json(cfg_json: &str, display_name: Option<String>) -> bool {
@@ -377,7 +374,7 @@ pub(crate) fn run_network_instance_from_json(cfg_json: &str, display_name: Optio
         return started;
     }
 
-    let cfg = match config.gen_config() {
+    let cfg = match TomlConfig::try_from(&config) {
         Ok(toml) => toml,
         Err(e) => {
             ohrs_log_error!("[Rust] parse config failed {}", e);

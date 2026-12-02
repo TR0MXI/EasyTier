@@ -15,7 +15,7 @@ use optionize::{Optionizable, Optionized};
 use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,
     toml::{
-        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
+        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfig, TomlConfigLoader,
         VpnPortalClientConfig, VpnPortalConfig,
     },
 };
@@ -58,7 +58,7 @@ pub fn add_proxy_network_to_config(
 pub type NetworkingMethod = easytier_proto::api::manage::NetworkingMethod;
 pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
 
-pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
+fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.latency_first = flags.latency_first;
     result.dev_name = flags.dev_name;
     result.use_smoltcp = flags.use_smoltcp;
@@ -111,11 +111,6 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
         .unwrap_or_default();
 }
 
-pub trait NetworkConfigExt {
-    fn gen_config(&self) -> Result<TomlConfigLoader, anyhow::Error>;
-    fn new_from_config(config: impl ConfigLoader) -> Result<NetworkConfig, anyhow::Error>;
-}
-
 #[cfg(all(
     feature = "browser-config",
     any(test, all(target_arch = "wasm32", target_os = "unknown"))
@@ -154,7 +149,7 @@ pub(crate) fn merge_network_config_toml(
     original_toml: &str,
     config: &NetworkConfig,
 ) -> Result<String, anyhow::Error> {
-    let generated_toml = config.gen_config()?.dump();
+    let generated_toml = TomlConfig::try_from(config)?.dump();
     let mut original = toml::from_str::<toml::Table>(original_toml)
         .context("failed to parse the original TOML document")?;
     let mut generated = toml::from_str::<toml::Table>(&generated_toml)
@@ -247,43 +242,49 @@ fn parse_peer_urls(peer_urls: &[String]) -> Result<Vec<PeerConfig>, anyhow::Erro
     Ok(peers)
 }
 
-impl NetworkConfigExt for NetworkConfig {
+impl TryFrom<&NetworkConfig> for TomlConfig {
+    type Error = anyhow::Error;
+
     #[allow(deprecated)]
-    fn gen_config(&self) -> Result<TomlConfigLoader, anyhow::Error> {
-        if let Some(dns) = &self.dns {
+    fn try_from(config: &NetworkConfig) -> Result<Self, Self::Error> {
+        if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }
-        let cfg = TomlConfigLoader::default();
-        cfg.set_dns(self.dns.clone());
+        let cfg = Self::default();
+        cfg.set_dns(config.dns.clone());
         cfg.set_id(
-            self.instance_id
+            config
+                .instance_id
                 .clone()
                 .unwrap_or(uuid::Uuid::new_v4().to_string())
                 .parse()
-                .with_context(|| format!("failed to parse instance id: {:?}", self.instance_id))?,
+                .with_context(|| {
+                    format!("failed to parse instance id: {:?}", config.instance_id)
+                })?,
         );
-        cfg.set_hostname(self.hostname.clone());
-        cfg.set_dhcp(self.dhcp.unwrap_or(self.dhcp_ipv4_cidr.is_some()));
+        cfg.set_hostname(config.hostname.clone());
+        cfg.set_dhcp(config.dhcp.unwrap_or(config.dhcp_ipv4_cidr.is_some()));
         if cfg.get_dhcp()
-            && let Some(cidr) = &self.dhcp_ipv4_cidr
+            && let Some(cidr) = &config.dhcp_ipv4_cidr
         {
             cfg.set_dhcp_config(super::DhcpConfig::from_cidr(cidr)?);
         }
-        cfg.set_dhcpv6(self.dhcpv6.unwrap_or(self.dhcp_ipv6_cidr.is_some()));
+        cfg.set_dhcpv6(config.dhcpv6.unwrap_or(config.dhcp_ipv6_cidr.is_some()));
         if cfg.get_dhcpv6()
-            && let Some(cidr) = &self.dhcp_ipv6_cidr
+            && let Some(cidr) = &config.dhcp_ipv6_cidr
         {
             cfg.set_dhcpv6_config(super::DhcpConfig::from_cidr(cidr)?);
         }
-        cfg.set_inst_name(self.network_name.clone().unwrap_or_default());
+        cfg.set_inst_name(config.network_name.clone().unwrap_or_default());
 
         // The web UI does not expose credential inputs directly, but imported/saved
         // NetworkConfig objects still need to preserve credential-mode instances via
         // secure_mode.local_private_key + empty network_secret.
-        let credential_secret = if self.network_secret.is_some() {
+        let credential_secret = if config.network_secret.is_some() {
             None
         } else {
-            self.secure_mode
+            config
+                .secure_mode
                 .as_ref()
                 .and_then(|mode| mode.local_private_key.clone())
                 .filter(|s| !s.is_empty())
@@ -291,37 +292,37 @@ impl NetworkConfigExt for NetworkConfig {
 
         if credential_secret.is_some() {
             cfg.set_network_identity(NetworkIdentity::new_credential(
-                self.network_name.clone().unwrap_or_default(),
+                config.network_name.clone().unwrap_or_default(),
             ));
         } else {
             cfg.set_network_identity(NetworkIdentity::new(
-                self.network_name.clone().unwrap_or_default(),
-                self.network_secret.clone().unwrap_or_default(),
+                config.network_name.clone().unwrap_or_default(),
+                config.network_secret.clone().unwrap_or_default(),
             ));
         }
 
         if !cfg.get_dhcp() {
-            let virtual_ipv4 = self.virtual_ipv4.clone().unwrap_or_default();
+            let virtual_ipv4 = config.virtual_ipv4.clone().unwrap_or_default();
             if !virtual_ipv4.is_empty() {
-                let ip = format!("{}/{}", virtual_ipv4, self.network_length.unwrap_or(24))
+                let ip = format!("{}/{}", virtual_ipv4, config.network_length.unwrap_or(24))
                     .parse()
                     .with_context(|| {
                         format!(
                             "failed to parse ipv4 inet address: {}, {:?}",
-                            virtual_ipv4, self.network_length
+                            virtual_ipv4, config.network_length
                         )
                     })?;
                 cfg.set_ipv4(Some(ip));
             }
         }
 
-        match NetworkingMethod::try_from(self.networking_method.unwrap_or_default())
+        match NetworkingMethod::try_from(config.networking_method.unwrap_or_default())
             .unwrap_or_default()
         {
             NetworkingMethod::PublicServer => {
-                let peers = parse_peers(&self.peers)?;
+                let peers = parse_peers(&config.peers)?;
                 if peers.is_empty() {
-                    let public_server_url = self.public_server_url.clone().unwrap_or_default();
+                    let public_server_url = config.public_server_url.clone().unwrap_or_default();
                     cfg.set_peers(vec![PeerConfig {
                         uri: public_server_url.parse().with_context(|| {
                             format!("failed to parse public server uri: {}", public_server_url)
@@ -333,9 +334,9 @@ impl NetworkConfigExt for NetworkConfig {
                 }
             }
             NetworkingMethod::Manual => {
-                let mut peers = parse_peers(&self.peers)?;
+                let mut peers = parse_peers(&config.peers)?;
                 if peers.is_empty() {
-                    peers = parse_peer_urls(&self.peer_urls)?;
+                    peers = parse_peer_urls(&config.peer_urls)?;
                 }
                 if !peers.is_empty() {
                     cfg.set_peers(peers);
@@ -345,7 +346,7 @@ impl NetworkConfigExt for NetworkConfig {
         }
 
         let mut listener_urls = vec![];
-        for listener_url in self.listener_urls.iter() {
+        for listener_url in config.listener_urls.iter() {
             if listener_url.is_empty() {
                 continue;
             }
@@ -357,13 +358,14 @@ impl NetworkConfigExt for NetworkConfig {
         }
         cfg.set_listeners(listener_urls);
 
-        for n in self.proxy_cidrs.iter() {
+        for n in config.proxy_cidrs.iter() {
             add_proxy_network_to_config(n, &cfg)?;
         }
 
-        if !self.port_forwards.is_empty() {
+        if !config.port_forwards.is_empty() {
             cfg.set_port_forwards(
-                self.port_forwards
+                config
+                    .port_forwards
                     .iter()
                     .filter(|pf| !pf.bind_ip.is_empty() && !pf.dst_ip.is_empty())
                     .filter_map(|pf| {
@@ -385,13 +387,13 @@ impl NetworkConfigExt for NetworkConfig {
             );
         }
 
-        if self.enable_vpn_portal == Some(true) {
+        if config.enable_vpn_portal == Some(true) {
             anyhow::bail!(
                 "legacy VPN portal configuration is no longer supported; configure vpn_portal_config with named clients"
             );
         }
 
-        if let Some(vpn_config) = &self.vpn_portal_config {
+        if let Some(vpn_config) = &config.vpn_portal_config {
             cfg.set_vpn_portal_config(VpnPortalConfig {
                 enabled: vpn_config.enabled,
                 wireguard_listen: vpn_config.wireguard_listen.parse().with_context(|| {
@@ -420,9 +422,9 @@ impl NetworkConfigExt for NetworkConfig {
             });
         }
 
-        if self.enable_manual_routes.unwrap_or_default() {
-            let mut routes = Vec::<cidr::Ipv4Cidr>::with_capacity(self.routes.len());
-            for route in self.routes.iter() {
+        if config.enable_manual_routes.unwrap_or_default() {
+            let mut routes = Vec::<cidr::Ipv4Cidr>::with_capacity(config.routes.len());
+            for route in config.routes.iter() {
                 routes.push(
                     route
                         .parse()
@@ -432,9 +434,9 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_routes(Some(routes));
         }
 
-        if !self.exit_nodes.is_empty() {
-            let mut exit_nodes = Vec::<std::net::IpAddr>::with_capacity(self.exit_nodes.len());
-            for node in self.exit_nodes.iter() {
+        if !config.exit_nodes.is_empty() {
+            let mut exit_nodes = Vec::<std::net::IpAddr>::with_capacity(config.exit_nodes.len());
+            for node in config.exit_nodes.iter() {
                 exit_nodes.push(
                     node.parse()
                         .with_context(|| format!("failed to parse exit node: {}", node))?,
@@ -443,20 +445,20 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_exit_nodes(exit_nodes);
         }
 
-        if self.enable_socks5.unwrap_or_default()
-            && let Some(socks5_port) = self.socks5_port
+        if config.enable_socks5.unwrap_or_default()
+            && let Some(socks5_port) = config.socks5_port
         {
             cfg.set_socks5_portal(Some(
                 format!("socks5://0.0.0.0:{}", socks5_port).parse().unwrap(),
             ));
         }
 
-        if !self.mapped_listeners.is_empty() {
-            let mapped_listeners = parse_mapped_listener_urls(&self.mapped_listeners)?;
+        if !config.mapped_listeners.is_empty() {
+            let mapped_listeners = parse_mapped_listener_urls(&config.mapped_listeners)?;
             cfg.set_mapped_listeners(Some(mapped_listeners));
         }
 
-        if let Some(credential_file) = self
+        if let Some(credential_file) = config
             .credential_file
             .as_ref()
             .filter(|path| !path.is_empty())
@@ -465,7 +467,8 @@ impl NetworkConfigExt for NetworkConfig {
         }
 
         cfg.set_managed_credentials(
-            self.managed_credentials
+            config
+                .managed_credentials
                 .iter()
                 .map(|credential| credential.clone().upgrade())
                 .collect::<Result<Vec<_>, _>>()?,
@@ -481,22 +484,23 @@ impl NetworkConfigExt for NetworkConfig {
             )?));
         } else {
             cfg.set_secure_mode(
-                self.secure_mode
+                config
+                    .secure_mode
                     .clone()
                     .map(normalize_secure_mode_config)
                     .transpose()?,
             );
         }
 
-        if let Some(ipv6_public_addr_provider) = self.ipv6_public_addr_provider {
+        if let Some(ipv6_public_addr_provider) = config.ipv6_public_addr_provider {
             cfg.set_ipv6_public_addr_provider(ipv6_public_addr_provider);
         }
 
-        if let Some(ipv6_public_addr_auto) = self.ipv6_public_addr_auto {
+        if let Some(ipv6_public_addr_auto) = config.ipv6_public_addr_auto {
             cfg.set_ipv6_public_addr_auto(ipv6_public_addr_auto);
         }
 
-        if let Some(ipv6_public_addr_prefix) = self
+        if let Some(ipv6_public_addr_prefix) = config
             .ipv6_public_addr_prefix
             .as_ref()
             .filter(|prefix| !prefix.is_empty())
@@ -506,69 +510,71 @@ impl NetworkConfigExt for NetworkConfig {
             )?));
         }
 
-        if let Some(acl) = self.acl.as_ref()
+        if let Some(acl) = config.acl.as_ref()
             && !acl.is_empty()
         {
             cfg.set_acl(Some(acl.clone()));
         }
 
         cfg.patch_flags(FlagsPatch {
-            dev_name: self.dev_name.clone(),
-            enable_ipv6: self.disable_ipv6.map(|disabled| !disabled),
-            socket_mark: self.socket_mark,
-            enable_encryption: self.disable_encryption.map(|disabled| !disabled),
-            relay_network_whitelist: self.enable_relay_network_whitelist.map(|enabled| {
+            dev_name: config.dev_name.clone(),
+            enable_ipv6: config.disable_ipv6.map(|disabled| !disabled),
+            socket_mark: config.socket_mark,
+            enable_encryption: config.disable_encryption.map(|disabled| !disabled),
+            relay_network_whitelist: config.enable_relay_network_whitelist.map(|enabled| {
                 if enabled {
-                    self.relay_network_whitelist.join(" ")
+                    config.relay_network_whitelist.join(" ")
                 } else {
                     "*".to_owned()
                 }
             }),
-            accept_dns: self.enable_magic_dns,
+            accept_dns: config.enable_magic_dns,
             #[allow(deprecated)]
-            tld_dns_zone: self.tld_dns_zone.clone(),
-            mtu: self
+            tld_dns_zone: config.tld_dns_zone.clone(),
+            mtu: config
                 .mtu
                 .map(u32::try_from)
                 .transpose()
                 .context("invalid mtu: expected a non-negative integer")?,
-            private_mode: self.enable_private_mode,
-            encryption_algorithm: self.encryption_algorithm.clone(),
-            data_compress_algo: self.data_compress_algo.map(|algorithm| algorithm.max(1)),
-            latency_first: self.latency_first,
-            use_smoltcp: self.use_smoltcp,
-            enable_kcp_proxy: self.enable_kcp_proxy,
-            disable_kcp_input: self.disable_kcp_input,
-            enable_quic_proxy: self.enable_quic_proxy,
-            disable_quic_input: self.disable_quic_input,
-            disable_p2p: self.disable_p2p,
-            p2p_only: self.p2p_only,
-            lazy_p2p: self.lazy_p2p,
-            bind_device: self.bind_device,
-            no_tun: self.no_tun,
-            enable_exit_node: self.enable_exit_node,
-            relay_all_peer_rpc: self.relay_all_peer_rpc,
-            need_p2p: self.need_p2p,
-            multi_thread: self.multi_thread,
-            proxy_forward_by_system: self.proxy_forward_by_system,
-            disable_tcp_hole_punching: self.disable_tcp_hole_punching,
-            disable_udp_hole_punching: self.disable_udp_hole_punching,
-            disable_upnp: self.disable_upnp,
-            disable_relay_data: self.disable_relay_data,
-            prefer_peer_relay: self.prefer_peer_relay,
-            enable_udp_broadcast_relay: self.enable_udp_broadcast_relay,
-            enable_udp_fec: self.enable_udp_fec,
-            enable_udp_fec_kcp: self.enable_udp_fec_kcp,
-            enable_udp_fec_quic: self.enable_udp_fec_quic,
-            disable_sym_hole_punching: self.disable_sym_hole_punching,
-            instance_recv_bps_limit: self.instance_recv_bps_limit,
+            private_mode: config.enable_private_mode,
+            encryption_algorithm: config.encryption_algorithm.clone(),
+            data_compress_algo: config.data_compress_algo.map(|algorithm| algorithm.max(1)),
+            latency_first: config.latency_first,
+            use_smoltcp: config.use_smoltcp,
+            enable_kcp_proxy: config.enable_kcp_proxy,
+            disable_kcp_input: config.disable_kcp_input,
+            enable_quic_proxy: config.enable_quic_proxy,
+            disable_quic_input: config.disable_quic_input,
+            disable_p2p: config.disable_p2p,
+            p2p_only: config.p2p_only,
+            lazy_p2p: config.lazy_p2p,
+            bind_device: config.bind_device,
+            no_tun: config.no_tun,
+            enable_exit_node: config.enable_exit_node,
+            relay_all_peer_rpc: config.relay_all_peer_rpc,
+            need_p2p: config.need_p2p,
+            multi_thread: config.multi_thread,
+            proxy_forward_by_system: config.proxy_forward_by_system,
+            disable_tcp_hole_punching: config.disable_tcp_hole_punching,
+            disable_udp_hole_punching: config.disable_udp_hole_punching,
+            disable_upnp: config.disable_upnp,
+            disable_relay_data: config.disable_relay_data,
+            prefer_peer_relay: config.prefer_peer_relay,
+            enable_udp_broadcast_relay: config.enable_udp_broadcast_relay,
+            enable_udp_fec: config.enable_udp_fec,
+            enable_udp_fec_kcp: config.enable_udp_fec_kcp,
+            enable_udp_fec_quic: config.enable_udp_fec_quic,
+            disable_sym_hole_punching: config.disable_sym_hole_punching,
+            instance_recv_bps_limit: config.instance_recv_bps_limit,
             ..Default::default()
         });
         Ok(cfg)
     }
+}
 
-    fn new_from_config(config: impl ConfigLoader) -> Result<Self, anyhow::Error> {
-        let default_config = TomlConfigLoader::default();
+impl From<&TomlConfig> for NetworkConfig {
+    fn from(config: &TomlConfig) -> Self {
+        let default_config = TomlConfig::default();
 
         let mut result = Self {
             ..Default::default()
@@ -589,7 +595,7 @@ impl NetworkConfigExt for NetworkConfig {
             .map(|cidr| cidr.to_string());
 
         let network_identity = config.get_network_identity();
-        result.network_name = Some(network_identity.network_name.clone());
+        result.network_name = Some(network_identity.network_name);
         result.network_secret = network_identity.network_secret;
 
         if let Some(ipv4) = config.get_ipv4() {
@@ -703,7 +709,13 @@ impl NetworkConfigExt for NetworkConfig {
         set_network_flags(&mut result, config.get_flags_patch());
         result.acl = config.get_acl();
 
-        Ok(result)
+        result
+    }
+}
+
+impl From<TomlConfig> for NetworkConfig {
+    fn from(config: TomlConfig) -> Self {
+        Self::from(&config)
     }
 }
 
@@ -735,7 +747,7 @@ mod tests {
             );
             #[cfg(feature = "browser-config")]
             {
-                let api = NetworkConfig::new_from_config(&config).unwrap();
+                let api = NetworkConfig::from(&config);
                 let merged = merge_network_config_toml(dns, &api).unwrap();
                 let restored = TomlConfigLoader::new_from_str(&merged).unwrap();
                 assert_eq!(restored.get_dns(), expected);
@@ -766,7 +778,7 @@ records = [
         ] {
             let config = TomlConfigLoader::new_from_str(input).unwrap();
             let expected = config.get_dns();
-            let network = NetworkConfig::new_from_config(&config).unwrap();
+            let network = NetworkConfig::from(&config);
             assert_eq!(network.dns, expected, "{input}");
             let json = serde_json::to_value(&network).unwrap();
             if let Some(records) = expected.as_ref().and_then(|dns| dns.zone.as_ref()) {
@@ -779,7 +791,7 @@ records = [
                 assert_eq!(json["dns"]["domain"].as_str(), Some(domain));
             }
             let network: NetworkConfig = serde_json::from_value(json).unwrap();
-            let restored = network.gen_config().unwrap();
+            let restored = TomlConfig::try_from(&network).unwrap();
             assert_eq!(restored.get_dns(), expected, "{input}");
             assert_eq!(
                 TomlConfigLoader::new_from_str(&restored.dump())
@@ -790,11 +802,6 @@ records = [
             let merged = merge_network_config_toml(input, &network).unwrap();
             assert_eq!(
                 TomlConfigLoader::new_from_str(&merged).unwrap().get_dns(),
-                expected
-            );
-            #[cfg(feature = "web-client")]
-            assert_eq!(
-                crate::config::api::network_config_from_toml(&config).dns,
                 expected
             );
         }
@@ -810,8 +817,7 @@ records = [
         assert!(empty.zone.unwrap().items.is_empty());
 
         let input = "[[dns.zone]]\norigin = 'example.test.'\nrecords = []\n";
-        let mut network =
-            NetworkConfig::new_from_config(TomlConfigLoader::new_from_str(input).unwrap()).unwrap();
+        let mut network = NetworkConfig::from(TomlConfigLoader::new_from_str(input).unwrap());
         network.dns = None;
         let cleared = merge_network_config_toml(input, &network).unwrap();
         assert!(
@@ -883,7 +889,10 @@ records = [
                     "[[dns.zone]]\norigin = 'example.test.'\nrecords = [\
                      {{ name = 'svc', type = '{kind}', value = '{value}' }}]\n"
                 );
-                for result in [network.gen_config(), TomlConfigLoader::new_from_str(&file)] {
+                for result in [
+                    TomlConfig::try_from(&network),
+                    TomlConfigLoader::new_from_str(&file),
+                ] {
                     if valid {
                         assert!(result.is_ok(), "{kind} {value}: {result:?}");
                     } else {
@@ -942,7 +951,7 @@ records = [
                 enable_udp_fec_quic: enabled[2],
                 ..standalone_config()
             };
-            let config = input.gen_config().unwrap();
+            let config = TomlConfig::try_from(&input).unwrap();
             let patch = config.get_flags_patch();
             assert_eq!(
                 [
@@ -964,12 +973,9 @@ records = [
             #[cfg(feature = "config-write")]
             {
                 let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
-                assert_eq!(
-                    values(&NetworkConfig::new_from_config(restored).unwrap()),
-                    enabled
-                );
+                assert_eq!(values(&NetworkConfig::from(restored)), enabled);
             }
-            let output = NetworkConfig::new_from_config(config).unwrap();
+            let output = NetworkConfig::from(config);
             assert_eq!(values(&output), enabled);
         }
     }
@@ -981,34 +987,28 @@ records = [
                 let mut input = standalone_config();
                 input.enable_manual_routes = enabled;
                 input.routes = routes.clone();
-                let config = input.gen_config().unwrap();
+                let config = TomlConfig::try_from(&input).unwrap();
                 let expected = if enabled == Some(true) {
                     Some(routes.iter().map(|route| route.parse().unwrap()).collect())
                 } else {
                     None
                 };
                 assert_eq!(config.get_routes(), expected);
-                let readback = NetworkConfig::new_from_config(config.clone()).unwrap();
+                let readback = NetworkConfig::from(&config);
                 assert_eq!(
                     readback.enable_manual_routes,
                     enabled.filter(|value| *value)
                 );
-                assert_eq!(readback.gen_config().unwrap().get_routes(), expected);
+                assert_eq!(
+                    TomlConfig::try_from(&readback).unwrap().get_routes(),
+                    expected
+                );
                 assert_eq!(
                     TomlConfigLoader::new_from_str(&config.dump())
                         .unwrap()
                         .get_routes(),
                     expected
                 );
-                #[cfg(feature = "web-client")]
-                {
-                    let projected = super::super::api::network_config_from_toml(&config);
-                    assert_eq!(
-                        projected.enable_manual_routes,
-                        readback.enable_manual_routes
-                    );
-                    assert_eq!(projected.routes, readback.routes);
-                }
             }
         }
     }
@@ -1019,9 +1019,9 @@ records = [
         input.dhcp_ipv4_cidr = Some("192.168.100.0/24".to_owned());
         for enabled in [None, Some(true), Some(false)] {
             input.dhcp = enabled;
-            let config = input.gen_config().unwrap();
+            let config = TomlConfig::try_from(&input).unwrap();
             assert_eq!(config.get_dhcp(), enabled.unwrap_or(true));
-            let readback = NetworkConfig::new_from_config(config.clone()).unwrap();
+            let readback = NetworkConfig::from(&config);
             let expected_cidr = if enabled == Some(false) {
                 None
             } else {
@@ -1032,12 +1032,7 @@ records = [
                 TomlConfigLoader::new_from_str(&config.dump())
                     .unwrap()
                     .get_dhcp_config(),
-                readback.gen_config().unwrap().get_dhcp_config()
-            );
-            #[cfg(feature = "web-client")]
-            assert_eq!(
-                super::super::api::network_config_from_toml(&config).dhcp_ipv4_cidr,
-                expected_cidr
+                TomlConfig::try_from(&readback).unwrap().get_dhcp_config()
             );
         }
     }
@@ -1051,9 +1046,9 @@ records = [
         };
         for enabled in [None, Some(true), Some(false)] {
             input.dhcpv6 = enabled;
-            let config = input.gen_config().unwrap();
+            let config = TomlConfig::try_from(&input).unwrap();
             assert_eq!(config.get_dhcpv6(), enabled.unwrap_or(true));
-            let readback = NetworkConfig::new_from_config(&config).unwrap();
+            let readback = NetworkConfig::from(&config);
             assert_eq!(readback.dhcpv6, Some(enabled.unwrap_or(true)));
             assert_eq!(
                 readback.dhcp_ipv6_cidr,
@@ -1064,12 +1059,8 @@ records = [
                 }
             );
             assert_eq!(
-                readback.gen_config().unwrap().get_dhcpv6_config(),
+                TomlConfig::try_from(&readback).unwrap().get_dhcpv6_config(),
                 config.get_dhcpv6_config()
-            );
-            assert_eq!(
-                super::super::api::network_config_from_toml(&config).dhcp_ipv6_cidr,
-                readback.dhcp_ipv6_cidr
             );
         }
     }
@@ -1086,7 +1077,7 @@ records = [
             "192.168.100.1/32",
         ] {
             input.dhcp_ipv4_cidr = Some(value.to_owned());
-            assert!(input.gen_config().is_err(), "accepted {value}");
+            assert!(TomlConfig::try_from(&input).is_err(), "accepted {value}");
         }
     }
 
@@ -1165,9 +1156,9 @@ records = [
                     instance_recv_bps_limit: Some(u64::MAX),
                     ..standalone_config()
                 };
-                let config = input.gen_config().unwrap();
+                let config = TomlConfig::try_from(&input).unwrap();
                 let config = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
-                let output = NetworkConfig::new_from_config(&config).unwrap();
+                let output = NetworkConfig::from(&config);
                 assert_eq!(output.disable_encryption, disabled);
                 assert_eq!(output.enable_relay_network_whitelist, whitelist);
                 assert_eq!(output.latency_first, Some(false));
@@ -1178,11 +1169,10 @@ records = [
             }
         }
         assert!(
-            NetworkConfig {
+            TomlConfig::try_from(&NetworkConfig {
                 mtu: Some(-1),
                 ..standalone_config()
-            }
-            .gen_config()
+            })
             .is_err()
         );
     }
@@ -1194,7 +1184,7 @@ records = [
             ..standalone_config()
         };
 
-        let config = input.gen_config().unwrap();
+        let config = TomlConfig::try_from(&input).unwrap();
         let portal = config.get_vpn_portal_config().unwrap();
         assert_eq!(portal.wireguard_listen, "0.0.0.0:51820".parse().unwrap());
         assert_eq!(
@@ -1205,7 +1195,7 @@ records = [
         assert_eq!(portal.clients[0].virtual_ip.to_string(), "10.144.144.10/16");
         assert_eq!(portal.clients[0].groups, vec!["staff".to_owned()]);
 
-        let output = NetworkConfig::new_from_config(&config).unwrap();
+        let output = NetworkConfig::from(&config);
         assert_eq!(output.vpn_portal_config, input.vpn_portal_config);
         assert_eq!(output.enable_vpn_portal, None);
     }
@@ -1218,9 +1208,9 @@ records = [
             vpn_portal_config: Some(portal),
             ..standalone_config()
         };
-        let config = input.gen_config().unwrap();
+        let config = TomlConfig::try_from(&input).unwrap();
         let restored = crate::config::toml::TomlConfig::new_from_str(&config.dump()).unwrap();
-        let output = NetworkConfig::new_from_config(&restored).unwrap();
+        let output = NetworkConfig::from(&restored);
         assert_eq!(output.vpn_portal_config, input.vpn_portal_config);
         assert!(
             crate::instance::CoreInstanceConfig::from_toml(&restored)
@@ -1234,6 +1224,35 @@ records = [
         restored.set_vpn_portal_config(portal);
         let runtime = crate::instance::CoreInstanceConfig::from_toml(&restored).unwrap();
         assert_eq!(runtime.vpn_portal.unwrap().clients[0].name, "alice");
+    }
+
+    #[test]
+    fn includes_managed_credentials() {
+        let config = TomlConfigLoader::default();
+        config.set_managed_credentials(vec![crate::config::toml::ManagedCredentialConfig {
+            credential_id: "managed-a".to_owned(),
+            credential_secret: "credential-secret".to_owned(),
+            groups: vec!["ops".to_owned()],
+            allow_relay: true,
+            allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
+            expiry_unix: 2_000_000_000,
+            reusable: false,
+        }]);
+
+        let projected = NetworkConfig::from(config);
+
+        assert_eq!(
+            projected.managed_credentials,
+            vec![manage::ManagedCredentialConfig {
+                credential_id: "managed-a".to_owned(),
+                credential_secret: "credential-secret".to_owned(),
+                groups: vec!["ops".to_owned()],
+                allow_relay: true,
+                allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
+                expiry_unix: 2_000_000_000,
+                reusable: Some(false),
+            }]
+        );
     }
 
     #[test]
@@ -1251,8 +1270,8 @@ records = [
             ..standalone_config()
         };
 
-        let config = input.gen_config().unwrap();
-        let output = NetworkConfig::new_from_config(&config).unwrap();
+        let config = TomlConfig::try_from(&input).unwrap();
+        let output = NetworkConfig::from(&config);
         assert_eq!(output.managed_credentials[0].credential_id, "managed-a");
         assert_eq!(output.managed_credentials[0].reusable, Some(true));
     }
@@ -1265,23 +1284,22 @@ records = [
             ..standalone_config()
         };
 
-        let config = input.gen_config().unwrap();
+        let config = TomlConfig::try_from(&input).unwrap();
         let flags = config.get_flags();
         assert!(!flags.disable_relay_data);
         assert!(flags.prefer_peer_relay);
 
-        let output = NetworkConfig::new_from_config(&config).unwrap();
+        let output = NetworkConfig::from(&config);
         assert_eq!(output.disable_relay_data, Some(false));
         assert_eq!(output.prefer_peer_relay, Some(true));
     }
 
     #[test]
     fn legacy_enabled_vpn_portal_config_reports_migration_error() {
-        let error = NetworkConfig {
+        let error = TomlConfig::try_from(&NetworkConfig {
             enable_vpn_portal: Some(true),
             ..standalone_config()
-        }
-        .gen_config()
+        })
         .unwrap_err()
         .to_string();
 
@@ -1290,14 +1308,13 @@ records = [
 
     #[test]
     fn legacy_disabled_vpn_portal_defaults_are_ignored() {
-        let config = NetworkConfig {
+        let config = TomlConfig::try_from(&NetworkConfig {
             enable_vpn_portal: Some(false),
             vpn_portal_listen_port: Some(0),
             vpn_portal_client_network_addr: Some(String::new()),
             vpn_portal_client_network_len: Some(0),
             ..standalone_config()
-        }
-        .gen_config()
+        })
         .unwrap();
 
         assert!(config.get_vpn_portal_config().is_none());
@@ -1361,7 +1378,7 @@ default_protocol = "udp"
 disable_p2p = true
 "#;
         let parsed = TomlConfigLoader::new_from_str(original).unwrap();
-        let mut network_config = NetworkConfig::new_from_config(&parsed).unwrap();
+        let mut network_config = NetworkConfig::from(&parsed);
         network_config.network_name = Some("edited-network".to_owned());
         network_config.disable_p2p = Some(false);
 
@@ -1393,7 +1410,7 @@ enableEncryption = false
 foreignRelayBpsLimit = 1234
 "#;
         let parsed_orig = TomlConfigLoader::new_from_str(original).unwrap();
-        let mut network_config = NetworkConfig::new_from_config(&parsed_orig).unwrap();
+        let mut network_config = NetworkConfig::from(&parsed_orig);
         network_config.disable_p2p = Some(false);
 
         let merged = merge_network_config_toml(original, &network_config).unwrap();

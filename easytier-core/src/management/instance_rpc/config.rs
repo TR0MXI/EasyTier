@@ -6,7 +6,7 @@ use easytier_proto::{
 };
 
 use crate::{
-    config::{api::network_config_from_toml, toml::ConfigLoader as _},
+    config::{api_input::NetworkConfig, toml::ConfigLoader as _},
     management::apply_config_patch,
 };
 
@@ -41,7 +41,7 @@ where
             .toml_config()
             .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))?;
         Ok(GetConfigResponse {
-            config: Some(network_config_from_toml(&config)),
+            config: Some(NetworkConfig::from(&config)),
             toml_config: config.dump(),
         })
     }

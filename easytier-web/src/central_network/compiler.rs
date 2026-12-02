@@ -4,7 +4,7 @@ use std::{
 };
 
 use easytier::{
-    common::config::{NetworkConfig, NetworkConfigExt, NetworkingMethod},
+    common::config::{NetworkConfig, NetworkingMethod, TomlConfig},
     proto::{
         acl::{Acl, AclPortRange, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule},
         api::manage::ManagedCredentialConfig,
@@ -170,7 +170,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
 }
 
 fn validate_member_config(config: &NetworkConfig) -> anyhow::Result<()> {
-    let normalized = CoreInstanceConfig::from_toml(&config.gen_config()?)?;
+    let normalized = CoreInstanceConfig::from_toml(&TomlConfig::try_from(config)?)?;
     if let Some(portal) = &normalized.vpn_portal {
         validate_clients(
             portal,
