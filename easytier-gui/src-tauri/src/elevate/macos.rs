@@ -21,14 +21,14 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Output};
 
-use std::ffi::{CString, OsString};
+use std::ffi::{CStr, CString, OsString, c_void};
 use std::io;
 use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use libc::{EINTR, SHUT_WR, fileno, wait};
 use security_framework_sys::authorization::{
@@ -75,88 +75,110 @@ macro_rules! make_cstring {
     };
 }
 
-unsafe fn gui_runas(prog: *const i8, argv: *const *const i8) -> io::Result<ExitStatus> {
+struct Authorization(NonNull<c_void>);
+
+impl Drop for Authorization {
+    fn drop(&mut self) {
+        // SAFETY: This guard owns a reference returned by AuthorizationCreate.
+        unsafe { AuthorizationFree(self.0.as_ptr(), kAuthorizationFlagDestroyRights) };
+    }
+}
+
+struct CommunicationPipe(NonNull<libc::FILE>);
+
+impl Drop for CommunicationPipe {
+    fn drop(&mut self) {
+        // SAFETY: This guard owns the stream returned by the authorization API.
+        unsafe { libc::fclose(self.0.as_ptr()) };
+    }
+}
+
+fn gui_runas(prog: &CStr, args: &[CString]) -> io::Result<ExitStatus> {
+    let mut argv: Vec<_> = args.iter().map(|arg| arg.as_ptr().cast_mut()).collect();
+    argv.push(ptr::null_mut());
+
     let mut authref: AuthorizationRef = ptr::null_mut();
-    let mut pipe: *mut libc::FILE = ptr::null_mut();
-
-    if AuthorizationCreate(
-        ptr::null(),
-        ptr::null(),
-        kAuthorizationFlagDefaults,
-        &mut authref,
-    ) != errAuthorizationSuccess
-    {
-        return Err(io::Error::last_os_error());
+    // SAFETY: The optional inputs are null and authref is writable.
+    let status = unsafe {
+        AuthorizationCreate(
+            ptr::null(),
+            ptr::null(),
+            kAuthorizationFlagDefaults,
+            &mut authref,
+        )
+    };
+    if status != errAuthorizationSuccess {
+        return Err(io::Error::other(format!(
+            "AuthorizationCreate failed (OSStatus {status})"
+        )));
     }
-    if AuthorizationExecuteWithPrivileges(
-        authref,
-        prog,
-        kAuthorizationFlagDefaults,
-        argv as *const *mut _,
-        &mut pipe,
-    ) != errAuthorizationSuccess
-    {
-        AuthorizationFree(authref, kAuthorizationFlagDestroyRights);
-        return Err(io::Error::last_os_error());
-    }
+    let auth = Authorization(
+        NonNull::new(authref)
+            .ok_or_else(|| io::Error::other("AuthorizationCreate returned no reference"))?,
+    );
 
-    let fd = fileno(pipe);
+    let mut pipe = ptr::null_mut();
+    // SAFETY: The guard keeps the authorization live, prog and argv contain
+    // live C strings, argv ends with null, and pipe is a writable out parameter.
+    let status = unsafe {
+        AuthorizationExecuteWithPrivileges(
+            auth.0.as_ptr(),
+            prog.as_ptr(),
+            kAuthorizationFlagDefaults,
+            argv.as_ptr(),
+            &mut pipe,
+        )
+    };
+    if status != errAuthorizationSuccess {
+        return Err(io::Error::other(format!(
+            "AuthorizationExecuteWithPrivileges failed (OSStatus {status})"
+        )));
+    }
+    let pipe =
+        CommunicationPipe(NonNull::new(pipe).ok_or_else(|| {
+            io::Error::other("AuthorizationExecuteWithPrivileges returned no pipe")
+        })?);
+
+    // SAFETY: The guard keeps the stream (and its descriptor) open.
+    let fd = unsafe { fileno(pipe.0.as_ptr()) };
     if fd == -1 {
-        AuthorizationFree(authref, kAuthorizationFlagDestroyRights);
         return Err(io::Error::last_os_error());
     }
 
-    // We never send input to the elevated GUI. Close the parent write half so
-    // the child sees EOF on stdin instead of waiting forever.
-    if libc::shutdown(fd, SHUT_WR) == -1 {
-        let err = io::Error::last_os_error();
-        libc::fclose(pipe);
-        AuthorizationFree(authref, kAuthorizationFlagDestroyRights);
-        return Err(err);
+    // SAFETY: fd is a live descriptor owned by the communication stream.
+    if unsafe { libc::shutdown(fd, SHUT_WR) } == -1 {
+        return Err(io::Error::last_os_error());
     }
 
-    // AuthorizationExecuteWithPrivileges wires the tool's stdin/stdout to a
-    // bidirectional pipe. Drain stdout so the child can't block on a full pipe.
-    let read_fd = libc::dup(fd);
+    // SAFETY: The stream still owns fd. dup creates a separately owned descriptor.
+    let read_fd = unsafe { libc::dup(fd) };
     if read_fd == -1 {
-        let err = io::Error::last_os_error();
-        libc::fclose(pipe);
-        AuthorizationFree(authref, kAuthorizationFlagDestroyRights);
-        return Err(err);
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: A successful dup returned a new descriptor owned by this function.
     let mut pipe_file = unsafe { File::from_raw_fd(read_fd) };
+
     let mut sink = [0_u8; 8192];
     loop {
         match pipe_file.read(&mut sink) {
             Ok(0) => break,
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                libc::fclose(pipe);
-                AuthorizationFree(authref, kAuthorizationFlagDestroyRights);
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         }
     }
 
     let mut status = 0;
     loop {
-        let r = wait(&mut status);
-        if r == -1 && io::Error::last_os_error().raw_os_error() == Some(EINTR) {
-            continue;
-        } else if r == -1 {
-            let err = io::Error::last_os_error();
-            libc::fclose(pipe);
-            AuthorizationFree(authref, kAuthorizationFlagDestroyRights);
+        // SAFETY: status points to writable storage for the wait status.
+        if unsafe { wait(&mut status) } != -1 {
+            return Ok(ExitStatus::from_raw(status));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(EINTR) {
             return Err(err);
-        } else {
-            break;
         }
     }
-
-    libc::fclose(pipe);
-    AuthorizationFree(authref, kAuthorizationFlagDestroyRights);
-    Ok(ExitStatus::from_raw(status))
 }
 
 fn runas_root_gui(cmd: &Command) -> io::Result<ExitStatus> {
@@ -171,10 +193,7 @@ fn runas_root_gui(cmd: &Command) -> io::Result<ExitStatus> {
     for arg in cmd.cmd.get_args() {
         args.push(make_cstring!(arg))
     }
-    let mut argv: Vec<_> = args.iter().map(|x| x.as_ptr()).collect();
-    argv.push(ptr::null());
-
-    unsafe { gui_runas(prog.as_ptr(), argv.as_ptr()) }
+    gui_runas(&prog, &args)
 }
 
 /// The implementation of state check and elevated executing varies on each platform

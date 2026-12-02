@@ -1600,7 +1600,7 @@ impl NicCtx {
         Ok(())
     }
 
-    #[cfg(any(mobile, test))]
+    #[cfg(any(mobile, all(test, target_os = "linux")))]
     pub(crate) async fn mobile_tun_claims(
         global_ctx: &ArcGlobalCtx,
         packet_plane: &CorePacketPlane,
@@ -1646,7 +1646,7 @@ impl NicCtx {
         }
     }
 
-    #[cfg(any(mobile, test))]
+    #[cfg(any(mobile, all(test, target_os = "linux")))]
     async fn apply_mobile_tun_claims(
         &self,
         claims: super::shared_virtual_nic::SharedIfConfigClaims,
@@ -1657,7 +1657,7 @@ impl NicCtx {
         member.replace_claims(claims).await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     async fn configure_mobile_tun(&mut self) -> Result<(), Error> {
         let claims = Self::mobile_tun_claims(&self.global_ctx, &self.packet_plane).await;
         self.apply_mobile_tun_claims(claims).await?;

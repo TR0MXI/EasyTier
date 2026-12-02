@@ -79,7 +79,7 @@ impl SharedVirtualNic {
         self.valid.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn ifcfg(&self) -> &SharedIfConfig {
         &self.ifcfg
     }
@@ -590,7 +590,7 @@ impl SharedVirtualNicMember {
         self.shared_nic.lock().await.ifcfg.claims_of(self.member_id)
     }
 
-    #[cfg(any(mobile, test))]
+    #[cfg(any(mobile, all(test, target_os = "linux")))]
     pub(crate) async fn replace_claims(
         &self,
         mut claims: SharedIfConfigClaims,

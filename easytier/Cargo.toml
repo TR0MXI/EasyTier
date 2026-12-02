@@ -6,7 +6,6 @@ repository = "https://github.com/EasyTier/EasyTier"
 version = "2.7.1"
 edition.workspace = true
 rust-version.workspace = true
-authors = ["kkrainbow"]
 keywords = ["easytier", "network", "p2p", "vpn"]
 categories = ["command-line-utilities", "network-programming"]
 license-file = "LICENSE"

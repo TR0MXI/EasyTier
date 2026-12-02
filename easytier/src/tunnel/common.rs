@@ -255,7 +255,9 @@ pub(crate) mod tests {
     use std::{sync::Arc, time::Instant};
 
     use anyhow::Context as _;
-    use futures::{Future, SinkExt, StreamExt};
+    #[cfg(target_os = "linux")]
+    use futures::Future;
+    use futures::{SinkExt, StreamExt};
     use tokio::net::{TcpListener, TcpSocket, UdpSocket};
     use tokio_util::bytes::{BufMut, Bytes, BytesMut};
     use tokio_util::task::AbortOnDropHandle;
@@ -726,6 +728,7 @@ pub(crate) mod tests {
         (bps as usize, metered)
     }
 
+    #[cfg(target_os = "linux")]
     pub async fn wait_for_condition<F, FRet>(condition: F, timeout: std::time::Duration)
     where
         F: FnMut() -> FRet + Send,
@@ -735,6 +738,7 @@ pub(crate) mod tests {
     }
 
     /// Like [`wait_for_condition`], but the panic names the gate that timed out.
+    #[cfg(target_os = "linux")]
     pub async fn wait_for_condition_named<F, FRet>(
         mut condition: F,
         timeout: std::time::Duration,

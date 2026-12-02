@@ -2,20 +2,22 @@
 
 use std::sync::Arc;
 
+#[cfg(all(target_os = "linux", feature = "upnp"))]
+use easytier_core::connectivity::stun::StunSocketMapper;
 use easytier_core::{
-    config::toml::TomlConfig, connectivity::stun::StunSocketMapper, instance::CoreInstance,
-    process_runtime::CoreProcessRuntime,
+    config::toml::TomlConfig, instance::CoreInstance, process_runtime::CoreProcessRuntime,
 };
 
 #[cfg(feature = "tun")]
 use crate::instance::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicRegistry};
+#[cfg(all(target_os = "linux", feature = "upnp"))]
+use crate::socket::udp::RuntimeUdpSocket;
 use crate::{
     common::global_ctx::{ArcGlobalCtx, GlobalCtx},
     instance::{
         composition::{NativeCoreInstance, runtime_core_host_adapters_with_packet_egress},
         runtime_host::NativeInstanceRuntimeHost,
     },
-    socket::udp::RuntimeUdpSocket,
 };
 #[cfg(feature = "tun")]
 use tokio::sync::Mutex;
@@ -39,7 +41,7 @@ impl TestInstance {
         )
     }
 
-    #[cfg(feature = "tun")]
+    #[cfg(all(feature = "tun", any(target_os = "linux", target_os = "windows")))]
     pub fn new_with_process_runtime_and_shared_virtual_nic_registry(
         config: TomlConfig,
         process_runtime: Arc<CoreProcessRuntime>,
@@ -53,6 +55,7 @@ impl TestInstance {
         Arc::new(Mutex::new(SharedVirtualNicRegistry::new()))
     }
 
+    #[cfg(all(target_os = "linux", feature = "upnp"))]
     pub fn new_with_process_runtime_and_stun_provider(
         config: TomlConfig,
         process_runtime: Arc<CoreProcessRuntime>,
@@ -98,10 +101,12 @@ impl TestInstance {
         Self { core, global_ctx }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub async fn run(&mut self) -> anyhow::Result<()> {
         self.core.start().await
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub async fn clear_resources(&mut self) {
         self.core.stop().await;
     }
@@ -114,6 +119,7 @@ impl TestInstance {
         self.global_ctx.clone()
     }
 
+    #[cfg(target_os = "linux")]
     pub fn get_config_patcher(&self) -> TestConfigPatcher {
         TestConfigPatcher {
             core: self.core.clone(),
@@ -121,10 +127,12 @@ impl TestInstance {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct TestConfigPatcher {
     core: Arc<NativeCoreInstance>,
 }
 
+#[cfg(target_os = "linux")]
 impl TestConfigPatcher {
     pub async fn apply_patch(
         &self,

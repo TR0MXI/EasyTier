@@ -231,16 +231,23 @@ fn iowr<T>(group: u8, num: u8) -> libc::c_ulong {
     ioc(IOC_INOUT, group, num, mem::size_of::<T>() as u32)
 }
 
+/// # Safety
+/// The caller must keep `fd` open for the call and provide an argument, including
+/// any memory it points to, with the layout and access required by `req`.
 unsafe fn ioctl_ptr<T>(fd: libc::c_int, req: libc::c_ulong, arg: *mut T) -> io::Result<()> {
-    let ret = libc::ioctl(fd, req, arg);
+    // SAFETY: The caller provides the descriptor and argument required by the request.
+    let ret = unsafe { libc::ioctl(fd, req, arg) };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
+/// # Safety
+/// The caller must keep `fd` open for the call and pass a request that takes no argument.
 unsafe fn ioctl_void(fd: libc::c_int, req: libc::c_ulong) -> io::Result<()> {
-    let ret = libc::ioctl(fd, req);
+    // SAFETY: The caller guarantees that this request takes no third argument.
+    let ret = unsafe { libc::ioctl(fd, req) };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
