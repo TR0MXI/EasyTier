@@ -72,24 +72,26 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&config_dir).await?;
 
     // 创建健康检查器和管理器
-    let health_checker = Arc::new(HealthChecker::new(db.clone()));
-    let health_checker_manager = HealthCheckerManager::new(health_checker, db.clone())
-        .with_monitor_interval(Duration::from_secs(1)); // 每30秒检查一次节点变化
+    let health_checker = HealthChecker::new(db.clone());
+    let health_checker_manager = Arc::new(
+        HealthCheckerManager::new(health_checker, db.clone())
+            .with_monitor_interval(Duration::from_secs(1)),
+    );
 
     let cleanup_manager = CleanupManager::new(db.clone(), CleanupConfig::default());
     cleanup_manager.start_auto_cleanup().await?;
 
     // 启动节点监控
-    health_checker_manager.start_monitoring().await?;
+    Arc::clone(&health_checker_manager).start_monitoring();
     tracing::info!("Health checker manager started successfully!");
 
-    let monitored_count = health_checker_manager.get_monitored_node_count().await;
+    let monitored_count = health_checker_manager.get_monitored_node_count();
     tracing::info!("Currently monitoring {} nodes", monitored_count);
 
     // 创建应用状态
     let app_state = crate::api::handlers::AppState {
         db: db.clone(),
-        health_checker_manager: Arc::new(health_checker_manager),
+        health_checker_manager,
     };
 
     // 创建 API 路由

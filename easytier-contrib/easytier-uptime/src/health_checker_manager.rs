@@ -1,8 +1,8 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
-use tokio::time::{Interval, interval};
-use tracing::{error, info};
+use tokio::time::interval;
+use tracing::error;
 
 use crate::{
     db::{Db, entity::shared_nodes, operations::NodeOperations},
@@ -11,19 +11,17 @@ use crate::{
 
 /// HealthChecker的封装器，用于监控数据库中节点的添加和删除
 pub struct HealthCheckerManager {
-    health_checker: Arc<HealthChecker>,
+    health_checker: HealthChecker,
     db: Db,
-    current_nodes: Arc<tokio::sync::RwLock<HashSet<i32>>>,
     monitor_interval: Duration,
 }
 
 impl HealthCheckerManager {
     /// 创建新的HealthCheckerManager实例
-    pub fn new(health_checker: Arc<HealthChecker>, db: Db) -> Self {
+    pub fn new(health_checker: HealthChecker, db: Db) -> Self {
         Self {
             health_checker,
             db,
-            current_nodes: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             monitor_interval: Duration::from_secs(1), // 默认每1秒检查一次
         }
     }
@@ -35,93 +33,52 @@ impl HealthCheckerManager {
     }
 
     /// 启动监控任务
-    pub async fn start_monitoring(&self) -> anyhow::Result<()> {
-        // 启动定期检查任务
-        let health_checker = Arc::clone(&self.health_checker);
-        let db = self.db.clone();
-        let current_nodes = Arc::clone(&self.current_nodes);
-        let monitor_interval = self.monitor_interval;
-
+    pub fn start_monitoring(self: Arc<Self>) {
         tokio::spawn(async move {
-            let mut ticker = interval(monitor_interval);
+            let mut ticker = interval(self.monitor_interval);
             loop {
-                if let Err(e) = Self::check_node_changes(&health_checker, &db, &current_nodes).await
-                {
-                    tracing::error!("Error checking node changes: {}", e);
-                }
                 ticker.tick().await;
+                if let Err(e) = self.refresh_nodes().await {
+                    error!("Error checking node changes: {}", e);
+                }
             }
         });
-
-        Ok(())
     }
 
     /// 检查节点变化并更新监控
-    async fn check_node_changes(
-        health_checker: &Arc<HealthChecker>,
-        db: &Db,
-        current_nodes: &Arc<tokio::sync::RwLock<HashSet<i32>>>,
-    ) -> anyhow::Result<()> {
-        // 获取数据库中当前的所有节点
-        let db_nodes = NodeOperations::get_all_nodes(db)
+    async fn refresh_nodes(&self) -> anyhow::Result<()> {
+        let db_nodes = NodeOperations::get_all_nodes(&self.db)
             .await
             .with_context(|| "Failed to get all nodes from database")?;
 
-        let db_node_ids: HashSet<i32> = db_nodes.iter().map(|node| node.id).collect();
-
-        let mut current_nodes_guard = current_nodes.write().await;
-
-        // 检查新增的节点
-        for &node_id in &db_node_ids {
-            if !current_nodes_guard.contains(&node_id) {
-                // 新节点，添加到监控
-                if let Err(e) = health_checker.add_node(node_id).await {
-                    error!("Failed to add node {} to health checker: {}", node_id, e);
-                    continue;
-                }
-                current_nodes_guard.insert(node_id);
-                info!("Added new node {} to health monitoring", node_id);
-            } else if let Err(e) = health_checker.try_update_node(node_id).await {
-                error!("Failed to add node {} to health checker: {}", node_id, e);
+        let mut removed_nodes: HashSet<_> = self.health_checker.monitored_node_ids().collect();
+        for node in &db_nodes {
+            removed_nodes.remove(&node.id);
+            if let Err(e) = self.health_checker.sync_node(node).await {
+                error!("Failed to monitor node {}: {e:#}", node.id);
             }
         }
 
-        // 检查删除的节点
-        let nodes_to_remove: Vec<i32> = current_nodes_guard
-            .iter()
-            .filter(|&&node_id| !db_node_ids.contains(&node_id))
-            .copied()
-            .collect();
-
-        for node_id in nodes_to_remove {
-            // 节点已删除，从监控中移除
-            if let Err(e) = health_checker.remove_node(node_id).await {
+        for node_id in removed_nodes {
+            if let Err(e) = self.health_checker.remove_node(node_id).await {
                 error!(
                     "Failed to remove node {} from health checker: {}",
                     node_id, e
                 );
-                continue;
             }
-            current_nodes_guard.remove(&node_id);
-            info!("Removed node {} from health monitoring", node_id);
         }
 
         Ok(())
     }
 
-    /// 手动触发节点变化检查
-    pub async fn refresh_nodes(&self) -> anyhow::Result<()> {
-        Self::check_node_changes(&self.health_checker, &self.db, &self.current_nodes).await
-    }
-
     /// 获取当前监控的节点数量
-    pub async fn get_monitored_node_count(&self) -> usize {
-        self.current_nodes.read().await.len()
+    pub fn get_monitored_node_count(&self) -> usize {
+        self.health_checker.monitored_node_ids().count()
     }
 
     /// 获取当前监控的节点ID列表
-    pub async fn get_monitored_nodes(&self) -> Vec<i32> {
-        self.current_nodes.read().await.iter().copied().collect()
+    pub fn get_monitored_nodes(&self) -> Vec<i32> {
+        self.health_checker.monitored_node_ids().collect()
     }
 
     /// 获取节点的内存健康记录
