@@ -50,27 +50,24 @@ jobs:
             await validate({ github, context, core });
 
       - name: Download Core Artifact
-        uses: dawidd6/action-download-artifact@v11
+        uses: actions/download-artifact@v5
         with:
-          github_token: ${{secrets.GITHUB_TOKEN}}
-          run_id: ${{ inputs.core_run_id }}
-          repo: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.core_run_id }}
           path: release_assets
 
       - name: Download GUI Artifact
-        uses: dawidd6/action-download-artifact@v11
+        uses: actions/download-artifact@v5
         with:
-          github_token: ${{secrets.GITHUB_TOKEN}}
-          run_id: ${{ inputs.gui_run_id }}
-          repo: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.gui_run_id }}
           path: release_assets_nozip
 
       - name: Download Mobile Artifact
-        uses: dawidd6/action-download-artifact@v11
+        uses: actions/download-artifact@v5
         with:
-          github_token: ${{secrets.GITHUB_TOKEN}}
-          run_id: ${{ inputs.mobile_run_id }}
-          repo: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.mobile_run_id }}
           path: release_assets_nozip
 
       - name: Zip release assets
