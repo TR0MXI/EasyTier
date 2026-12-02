@@ -69,7 +69,8 @@ quanta = "0.13.0"
 rand = "0.10.4"
 reqwest = { version = "0.13.5", default-features = false }
 ring = "0.17.14"
-rust-i18n = "4.2.4"
+# MIPS targets lack AtomicU64, which rust-i18n requires starting at 4.2.3.
+rust-i18n = "=4.2.2"
 rustls = { version = "0.23.46", default-features = false }
 sea-orm = "2.0.4"
 sea-orm-migration = "2.0.4"

@@ -346,6 +346,7 @@ impl BusDaemon {
         let socket = directory.path().join("bus.sock");
         let address = format!("unix:path={}", socket.display());
         let child = Command::new("dbus-daemon")
+            .env("XDG_RUNTIME_DIR", directory.path())
             .arg("--session")
             .arg("--nofork")
             .arg("--nopidfile")
