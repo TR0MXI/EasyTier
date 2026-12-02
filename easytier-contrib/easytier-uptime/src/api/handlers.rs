@@ -34,10 +34,7 @@ pub async fn get_nodes(
     Query(pagination): Query<PaginationParams>,
     Query(filters): Query<NodeFilterParams>,
 ) -> ApiResult<Json<ApiResponse<PaginatedResponse<NodeResponse>>>> {
-    let page = pagination.page.unwrap_or(1);
-    let per_page = pagination.per_page.unwrap_or(20);
-
-    let offset = (page - 1) * per_page;
+    let (page, per_page, offset) = pagination.resolve(20)?;
 
     let mut query = entity::shared_nodes::Entity::find();
 
@@ -79,27 +76,25 @@ pub async fn get_nodes(
     }
     if let Some(ids) = filtered_ids {
         if ids.is_empty() {
-            return Ok(Json(ApiResponse::success(PaginatedResponse {
-                items: vec![],
-                total: 0,
-                page,
-                per_page,
-                total_pages: 0,
-            })));
+            let response = PaginatedResponse::new(Vec::new(), 0, page, per_page);
+            return Ok(Json(ApiResponse::success(response)));
         }
         query = query.filter(entity::shared_nodes::Column::Id.is_in(ids));
     }
 
     let total = query.clone().count(app_state.db.orm_db()).await?;
+    if offset >= total {
+        let response = PaginatedResponse::new(Vec::new(), total, page, per_page);
+        return Ok(Json(ApiResponse::success(response)));
+    }
     let nodes = query
         .order_by_asc(entity::shared_nodes::Column::Id)
-        .limit(Some(per_page as u64))
-        .offset(Some(offset as u64))
+        .limit(u64::from(per_page.get()))
+        .offset(offset)
         .all(app_state.db.orm_db())
         .await?;
 
     let mut node_responses: Vec<NodeResponse> = nodes.into_iter().map(NodeResponse::from).collect();
-    let total_pages = total.div_ceil(per_page as u64);
 
     // 补充标签
     let ids: Vec<i32> = node_responses.iter().map(|n| n.id).collect();
@@ -153,13 +148,8 @@ pub async fn get_nodes(
         node.mail = None;
     });
 
-    Ok(Json(ApiResponse::success(PaginatedResponse {
-        items: node_responses,
-        total,
-        page,
-        per_page,
-        total_pages: total_pages as u32,
-    })))
+    let response = PaginatedResponse::new(node_responses, total, page, per_page);
+    Ok(Json(ApiResponse::success(response)))
 }
 
 pub async fn create_node(
@@ -209,9 +199,7 @@ pub async fn get_node_health(
     Query(pagination): Query<PaginationParams>,
     Query(filters): Query<HealthFilterParams>,
 ) -> ApiResult<Json<ApiResponse<PaginatedResponse<HealthRecordResponse>>>> {
-    let page = pagination.page.unwrap_or(1);
-    let per_page = pagination.per_page.unwrap_or(20);
-    let offset = (page - 1) * per_page;
+    let (page, per_page, offset) = pagination.resolve(20)?;
 
     let mut query = entity::health_records::Entity::find()
         .filter(entity::health_records::Column::NodeId.eq(node_id));
@@ -225,10 +213,14 @@ pub async fn get_node_health(
     }
 
     let total = query.clone().count(app_state.db.orm_db()).await?;
+    if offset >= total {
+        let response = PaginatedResponse::new(Vec::new(), total, page, per_page);
+        return Ok(Json(ApiResponse::success(response)));
+    }
     let records = query
         .order_by_desc(entity::health_records::Column::CheckedAt)
-        .limit(Some(per_page as u64))
-        .offset(Some(offset as u64))
+        .limit(u64::from(per_page.get()))
+        .offset(offset)
         .all(app_state.db.orm_db())
         .await?;
 
@@ -236,15 +228,9 @@ pub async fn get_node_health(
         .into_iter()
         .map(HealthRecordResponse::from)
         .collect();
-    let total_pages = total.div_ceil(per_page as u64);
 
-    Ok(Json(ApiResponse::success(PaginatedResponse {
-        items: record_responses,
-        total,
-        page,
-        per_page,
-        total_pages: total_pages as u32,
-    })))
+    let response = PaginatedResponse::new(record_responses, total, page, per_page);
+    Ok(Json(ApiResponse::success(response)))
 }
 
 pub async fn get_node_health_stats(
@@ -335,9 +321,7 @@ pub async fn admin_get_nodes(
 ) -> ApiResult<Json<ApiResponse<PaginatedResponse<NodeResponse>>>> {
     verify_admin_token(&headers)?;
 
-    let page = pagination.page.unwrap_or(1);
-    let per_page = pagination.per_page.unwrap_or(200);
-    let offset = (page - 1) * per_page;
+    let (page, per_page, offset) = pagination.resolve(200)?;
 
     let mut query = entity::shared_nodes::Entity::find();
 
@@ -384,23 +368,22 @@ pub async fn admin_get_nodes(
     }
     if let Some(ids) = filtered_ids {
         if ids.is_empty() {
-            return Ok(Json(ApiResponse::success(PaginatedResponse {
-                items: vec![],
-                total: 0,
-                page,
-                per_page,
-                total_pages: 0,
-            })));
+            let response = PaginatedResponse::new(Vec::new(), 0, page, per_page);
+            return Ok(Json(ApiResponse::success(response)));
         }
         query = query.filter(entity::shared_nodes::Column::Id.is_in(ids));
     }
 
     let total = query.clone().count(app_state.db.orm_db()).await?;
+    if offset >= total {
+        let response = PaginatedResponse::new(Vec::new(), total, page, per_page);
+        return Ok(Json(ApiResponse::success(response)));
+    }
 
     let nodes = query
         .order_by(entity::shared_nodes::Column::CreatedAt, Order::Desc)
-        .offset(offset as u64)
-        .limit(per_page as u64)
+        .offset(offset)
+        .limit(u64::from(per_page.get()))
         .all(app_state.db.orm_db())
         .await?;
 
@@ -413,15 +396,8 @@ pub async fn admin_get_nodes(
         n.tags = tags_map.get(&n.id).cloned().unwrap_or_default();
     }
 
-    let total_pages = (total as f64 / per_page as f64).ceil() as u32;
-
-    Ok(Json(ApiResponse::success(PaginatedResponse {
-        items: node_responses,
-        total,
-        page,
-        per_page,
-        total_pages,
-    })))
+    let response = PaginatedResponse::new(node_responses, total, page, per_page);
+    Ok(Json(ApiResponse::success(response)))
 }
 
 pub async fn admin_approve_node(

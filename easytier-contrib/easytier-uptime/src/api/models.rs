@@ -1,3 +1,6 @@
+use std::num::NonZeroU32;
+
+use crate::api::error::{ApiError, ApiResult};
 use crate::db::entity;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -46,7 +49,20 @@ pub struct PaginatedResponse<T> {
     pub total: u64,
     pub page: u32,
     pub per_page: u32,
-    pub total_pages: u32,
+    pub total_pages: u64,
+}
+
+impl<T> PaginatedResponse<T> {
+    pub fn new(items: Vec<T>, total: u64, page: u32, per_page: NonZeroU32) -> Self {
+        let per_page = per_page.get();
+        Self {
+            items,
+            total,
+            page,
+            per_page,
+            total_pages: total.div_ceil(u64::from(per_page)),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -55,12 +71,16 @@ pub struct PaginationParams {
     pub per_page: Option<u32>,
 }
 
-impl Default for PaginationParams {
-    fn default() -> Self {
-        Self {
-            page: Some(1),
-            per_page: Some(20),
+impl PaginationParams {
+    pub fn resolve(self, default_per_page: u32) -> ApiResult<(u32, NonZeroU32, u64)> {
+        let page = self.page.unwrap_or(1);
+        if page == 0 {
+            return Err(ApiError::BadRequest("page must be at least 1".into()));
         }
+        let per_page = NonZeroU32::new(self.per_page.unwrap_or(default_per_page))
+            .ok_or_else(|| ApiError::BadRequest("per_page must be at least 1".into()))?;
+        let offset = (u64::from(page) - 1) * u64::from(per_page.get());
+        Ok((page, per_page, offset))
     }
 }
 
