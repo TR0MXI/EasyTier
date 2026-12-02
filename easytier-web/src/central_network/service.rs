@@ -1056,12 +1056,7 @@ impl CentralNetworkService {
         &self,
         user_id: UserIdInDb,
     ) -> Result<(), CentralNetworkServiceError> {
-        use crate::db::entity::networks;
-        let networks = networks::Entity::find()
-            .filter(networks::Column::UserId.eq(user_id))
-            .order_by_asc(networks::Column::Id)
-            .all(self.db.orm_db())
-            .await?;
+        let intents = self.db.load_central_network_intents(user_id, None).await?;
         let mut configs_by_device =
             BTreeMap::<Uuid, Vec<crate::webhook::ManagedNetworkConfig>>::new();
         let devices = sqlx::query_scalar::<_, String>(
@@ -1087,26 +1082,21 @@ impl CentralNetworkService {
         }
         // Build the entire snapshot before sending any Full. A failed load must
         // never look like a removed network and erase its last published config.
-        let mut intents = Vec::with_capacity(networks.len());
-        for network in networks {
-            let network_id = Uuid::parse_str(&network.id)
-                .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?;
-            let intent = self.load(user_id, network_id).await?;
-            let compiled = super::compiler::compile(&intent)
+        for intent in &intents {
+            let compiled = super::compiler::compile(intent)
                 .map_err(|error| CentralNetworkServiceError::Invalid(error.to_string()))?;
             for member in compiled.members {
                 let device_id = Uuid::parse_str(&member.device_id)
                     .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?;
                 configs_by_device.entry(device_id).or_default().push(
                     crate::webhook::ManagedNetworkConfig {
-                        instance_id: network_id.to_string(),
+                        instance_id: intent.id.to_string(),
                         network_config: serde_json::to_value(member.network_config).map_err(
                             |error| CentralNetworkServiceError::Database(error.to_string()),
                         )?,
                     },
                 );
             }
-            intents.push(intent);
         }
         if let Some(instances) = &self.network_instances {
             let gateway_ids = intents

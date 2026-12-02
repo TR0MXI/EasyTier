@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::Engine as _;
+use futures::TryStreamExt as _;
 use sha2::{Digest as _, Sha256};
-use sqlx::Sqlite;
+use sqlx::{Row as _, Sqlite};
 use uuid::Uuid;
 
 use crate::central_network::{
@@ -25,6 +26,12 @@ pub(crate) enum CentralIntentError {
     InvalidDeviceId(String),
     #[error("invalid persisted central network intent: {0}")]
     InvalidStoredData(String),
+}
+
+impl From<sqlx::Error> for CentralIntentError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(sqlx_db_error(error))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,8 +164,9 @@ pub(super) async fn remove_device_from_central_intents(
         let network_id = Uuid::parse_str(&network_id).map_err(|_| {
             CentralIntentError::InvalidStoredData(format!("invalid network id {network_id}"))
         })?;
-        let mut intent = load_intent(transaction, user_id, network_id)
+        let mut intent = load_intents(transaction, user_id, Some(network_id))
             .await?
+            .pop()
             .ok_or_else(|| {
                 CentralIntentError::InvalidStoredData(format!(
                     "network {network_id} disappeared while deleting device {device_id}"
@@ -326,8 +334,19 @@ impl Db {
         user_id: UserIdInDb,
         network_id: Uuid,
     ) -> Result<Option<CentralNetworkIntent>, CentralIntentError> {
+        Ok(self
+            .load_central_network_intents(user_id, Some(network_id))
+            .await?
+            .pop())
+    }
+
+    pub(crate) async fn load_central_network_intents(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Option<Uuid>,
+    ) -> Result<Vec<CentralNetworkIntent>, CentralIntentError> {
         let mut transaction = self.db.begin().await.map_err(sqlx_db_error)?;
-        let result = load_intent(&mut transaction, user_id, network_id).await;
+        let result = load_intents(&mut transaction, user_id, network_id).await;
         match result {
             Ok(intent) => {
                 transaction.commit().await.map_err(sqlx_db_error)?;
@@ -530,196 +549,164 @@ async fn persist_intent(
     Ok(())
 }
 
-async fn load_intent(
+fn stored_json<T: serde::de::DeserializeOwned>(
+    value: &str,
+    field: &str,
+) -> Result<T, CentralIntentError> {
+    serde_json::from_str(value)
+        .map_err(|error| CentralIntentError::InvalidStoredData(format!("invalid {field}: {error}")))
+}
+
+async fn load_intents(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     user_id: UserIdInDb,
-    network_id: Uuid,
-) -> Result<Option<CentralNetworkIntent>, CentralIntentError> {
-    type NetworkRow = (
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-        Option<String>,
-        bool,
-        Option<String>,
-    );
-    let row: Option<NetworkRow> = sqlx::query_as(
-        r#"
-        SELECT display_name, network_name, network_secret, networking_method,
-            public_server_url, peer_urls, virtual_cidr, secure_mode, acl_policy
-        FROM networks WHERE user_id = ? AND id = ?
-        "#,
-    )
-    .bind(user_id)
-    .bind(network_id.to_string())
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(sqlx_db_error)?;
-    let Some((
-        display_name,
-        network_name,
-        network_secret,
-        networking_method,
-        public_server_url,
-        peer_urls,
-        virtual_cidr,
-        secure_mode,
-        acl_policy,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    let peer_urls: Vec<String> = serde_json::from_str(&peer_urls).map_err(|error| {
-        CentralIntentError::InvalidStoredData(format!("invalid peer URLs: {error}"))
-    })?;
-    let mode = match networking_method.as_str() {
-        "PublicServer" => NetworkMode::PublicServer {
-            url: public_server_url.ok_or_else(|| {
-                CentralIntentError::InvalidStoredData("missing public server URL".to_owned())
-            })?,
-        },
-        "Manual" => NetworkMode::Manual { peer_urls },
-        "Standalone" => NetworkMode::Standalone,
-        "Gateway" => NetworkMode::Gateway {
-            peer_url: peer_urls.into_iter().next().ok_or_else(|| {
-                CentralIntentError::InvalidStoredData("missing Gateway peer URL".to_owned())
-            })?,
-        },
-        other => {
-            return Err(CentralIntentError::InvalidStoredData(format!(
-                "unknown networking method {other}"
-            )));
+    network_id: Option<Uuid>,
+) -> Result<Vec<CentralNetworkIntent>, CentralIntentError> {
+    let network_id = network_id.map(|id| id.to_string());
+    let select = |sql: &'static str, network_column: &'static str| {
+        let mut query = sqlx::QueryBuilder::<Sqlite>::new(sql);
+        query.push(" WHERE user_id = ").push_bind(user_id);
+        if let Some(id) = &network_id {
+            query
+                .push(" AND ")
+                .push(network_column)
+                .push(" = ")
+                .push_bind(id);
         }
+        query
     };
-    let acl_policy = acl_policy
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|error| {
-            CentralIntentError::InvalidStoredData(format!("invalid ACL policy: {error}"))
-        })?;
-
-    type CredentialRow = (String, String, i64, String, bool, String, bool);
-    let credential_rows: Vec<CredentialRow> = sqlx::query_as(
-        r#"
-        SELECT credential_id, credential_secret, expiry_unix, acl_groups,
-            allow_relay, allowed_proxy_cidrs, reusable
-        FROM network_credentials
-        WHERE user_id = ? AND network_id = ?
-        ORDER BY credential_id
-        "#,
-    )
-    .bind(user_id)
-    .bind(network_id.to_string())
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(sqlx_db_error)?;
-    let credentials = credential_rows
-        .into_iter()
-        .map(
-            |(id, secret, expiry_unix, acl_groups, allow_relay, allowed_proxy_cidrs, reusable)| {
-                Ok(NetworkCredentialIntent {
-                    id,
-                    secret,
-                    expiry_unix,
-                    grant: CredentialGrant {
-                        acl_groups: serde_json::from_str(&acl_groups).map_err(|error| {
-                            CentralIntentError::InvalidStoredData(format!(
-                                "invalid credential ACL groups: {error}"
-                            ))
-                        })?,
-                        allow_relay,
-                        allowed_proxy_cidrs: serde_json::from_str(&allowed_proxy_cidrs).map_err(
-                            |error| {
-                                CentralIntentError::InvalidStoredData(format!(
-                                    "invalid credential proxy CIDRs: {error}"
-                                ))
-                            },
-                        )?,
-                        reusable,
-                    },
+    let mut intents = BTreeMap::new();
+    {
+        let mut query = select(
+            "SELECT id, display_name, network_name, network_secret, networking_method,
+                    public_server_url, peer_urls, virtual_cidr, secure_mode, acl_policy FROM networks",
+            "id",
+        );
+        let mut rows = query.build().fetch(&mut **transaction);
+        while let Some(row) = rows.try_next().await? {
+            let network_id: String = row.try_get("id")?;
+            let id = Uuid::parse_str(&network_id)
+                .ok()
+                .filter(|id| {
+                    id.as_hyphenated().encode_lower(&mut Uuid::encode_buffer())
+                        == network_id.as_str()
                 })
-            },
-        )
-        .collect::<Result<Vec<_>, CentralIntentError>>()?;
-
-    type MemberRow = (
-        Option<String>,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let member_rows: Vec<MemberRow> = sqlx::query_as(
-        r#"
-        SELECT allocated_ipv4, id, device_id, hostname_override, virtual_ipv4,
-            override_config, credential_id, acl_group_secret
-        FROM network_members
-        WHERE user_id = ? AND network_id = ?
-        ORDER BY id
-        "#,
-    )
-    .bind(user_id)
-    .bind(network_id.to_string())
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(sqlx_db_error)?;
-    let members = member_rows
-        .into_iter()
-        .map(
-            |(
-                allocated_ipv4,
-                id,
-                device_id,
-                hostname,
-                virtual_ipv4,
-                override_config,
-                credential_id,
-                acl_group_secret,
-            )| {
-                Ok(NetworkMemberIntent {
-                    id: Uuid::parse_str(&id).map_err(|_| {
-                        CentralIntentError::InvalidStoredData(format!("invalid member id {id}"))
+                .ok_or_else(|| {
+                    CentralIntentError::InvalidStoredData(format!(
+                        "invalid network id {network_id}"
+                    ))
+                })?;
+            let peer_urls: Vec<String> = stored_json(row.try_get("peer_urls")?, "peer URLs")?;
+            let mode = match row.try_get("networking_method")? {
+                "PublicServer" => NetworkMode::PublicServer {
+                    url: row
+                        .try_get::<Option<String>, _>("public_server_url")?
+                        .ok_or_else(|| {
+                            CentralIntentError::InvalidStoredData(
+                                "missing public server URL".to_owned(),
+                            )
+                        })?,
+                },
+                "Manual" => NetworkMode::Manual { peer_urls },
+                "Standalone" => NetworkMode::Standalone,
+                "Gateway" => NetworkMode::Gateway {
+                    peer_url: peer_urls.into_iter().next().ok_or_else(|| {
+                        CentralIntentError::InvalidStoredData("missing Gateway peer URL".to_owned())
                     })?,
-                    device_id,
-                    hostname,
-                    virtual_ipv4,
-                    allocated_ipv4,
-                    config_override: override_config
-                        .as_deref()
-                        .map(serde_json::from_str)
-                        .transpose()
-                        .map_err(|error| {
-                            CentralIntentError::InvalidStoredData(format!(
-                                "invalid member override: {error}"
-                            ))
-                        })?,
-                    credential_id,
-                    acl_group_secret,
-                })
-            },
-        )
-        .collect::<Result<Vec<_>, CentralIntentError>>()?;
-
-    Ok(Some(CentralNetworkIntent {
-        id: network_id,
-        user_id,
-        display_name,
-        network_name,
-        network_secret,
-        mode,
-        virtual_cidr,
-        secure_mode,
-        members,
-        credentials,
-        acl_policy,
-    }))
+                },
+                other => {
+                    return Err(CentralIntentError::InvalidStoredData(format!(
+                        "unknown networking method {other}"
+                    )));
+                }
+            };
+            intents.insert(
+                network_id,
+                CentralNetworkIntent {
+                    id,
+                    user_id,
+                    display_name: row.try_get("display_name")?,
+                    network_name: row.try_get("network_name")?,
+                    network_secret: row.try_get("network_secret")?,
+                    mode,
+                    virtual_cidr: row.try_get("virtual_cidr")?,
+                    secure_mode: row.try_get("secure_mode")?,
+                    members: Vec::new(),
+                    credentials: Vec::new(),
+                    acl_policy: row
+                        .try_get::<Option<&str>, _>("acl_policy")?
+                        .map(|value| stored_json(value, "ACL policy"))
+                        .transpose()?,
+                },
+            );
+        }
+    }
+    if intents.is_empty() {
+        return Ok(Vec::new());
+    }
+    {
+        let mut query = select(
+            "SELECT network_id, credential_id, credential_secret, expiry_unix, acl_groups,
+                    allow_relay, allowed_proxy_cidrs, reusable FROM network_credentials",
+            "network_id",
+        );
+        query.push(" ORDER BY network_id, credential_id");
+        let mut rows = query.build().fetch(&mut **transaction);
+        while let Some(row) = rows.try_next().await? {
+            let network_id: &str = row.try_get("network_id")?;
+            let intent = intents.get_mut(network_id).ok_or_else(|| {
+                CentralIntentError::InvalidStoredData(format!(
+                    "credential references missing network {network_id}"
+                ))
+            })?;
+            intent.credentials.push(NetworkCredentialIntent {
+                id: row.try_get("credential_id")?,
+                secret: row.try_get("credential_secret")?,
+                expiry_unix: row.try_get("expiry_unix")?,
+                grant: CredentialGrant {
+                    acl_groups: stored_json(row.try_get("acl_groups")?, "credential ACL groups")?,
+                    allow_relay: row.try_get("allow_relay")?,
+                    allowed_proxy_cidrs: stored_json(
+                        row.try_get("allowed_proxy_cidrs")?,
+                        "credential proxy CIDRs",
+                    )?,
+                    reusable: row.try_get("reusable")?,
+                },
+            });
+        }
+    }
+    let mut query = select(
+        "SELECT network_id, id, device_id, hostname_override, virtual_ipv4,
+                allocated_ipv4, override_config, credential_id, acl_group_secret FROM network_members",
+        "network_id",
+    );
+    query.push(" ORDER BY network_id, id");
+    let mut rows = query.build().fetch(&mut **transaction);
+    while let Some(row) = rows.try_next().await? {
+        let network_id: &str = row.try_get("network_id")?;
+        let intent = intents.get_mut(network_id).ok_or_else(|| {
+            CentralIntentError::InvalidStoredData(format!(
+                "member references missing network {network_id}"
+            ))
+        })?;
+        let id: &str = row.try_get("id")?;
+        intent.members.push(NetworkMemberIntent {
+            id: Uuid::parse_str(id).map_err(|_| {
+                CentralIntentError::InvalidStoredData(format!("invalid member id {id}"))
+            })?,
+            device_id: row.try_get("device_id")?,
+            hostname: row.try_get("hostname_override")?,
+            virtual_ipv4: row.try_get("virtual_ipv4")?,
+            allocated_ipv4: row.try_get("allocated_ipv4")?,
+            config_override: row
+                .try_get::<Option<&str>, _>("override_config")?
+                .map(|value| stored_json(value, "member override"))
+                .transpose()?,
+            credential_id: row.try_get("credential_id")?,
+            acl_group_secret: row.try_get("acl_group_secret")?,
+        });
+    }
+    Ok(intents.into_values().collect())
 }
 
 #[cfg(test)]
