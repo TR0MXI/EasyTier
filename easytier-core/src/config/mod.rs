@@ -451,7 +451,7 @@ fn decode_ipv6_prefix(prefix: pb::IpPrefix) -> Result<Ipv6Inet, ConfigError> {
 fn decode_ip_prefix(prefix: pb::IpPrefix) -> Result<IpInet, ConfigError> {
     let address = prefix_address(&prefix)?;
     let length = prefix.prefix_len;
-    checked_inet(address, length).ok_or_else(|| match address {
+    checked_inet(address, length).ok_or(match address {
         IpAddr::V4(_) => ConfigError::InvalidIpv4Prefix(address, length),
         IpAddr::V6(_) => ConfigError::InvalidIpv6Prefix(address, length),
     })
