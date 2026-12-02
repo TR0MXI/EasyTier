@@ -50,7 +50,7 @@ where
         .into_iter()
         .map(Into::into)
         .collect::<Vec<_>>();
-    let peer_route_pairs = list_peer_route_pair(peers.clone(), routes.clone());
+    let peer_route_pairs = list_peer_route_pair(&peers, routes.iter().cloned());
     let dev_name = instance
         .toml_config()
         .map(|config| config.get_flags().dev_name)

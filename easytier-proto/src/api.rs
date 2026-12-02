@@ -70,6 +70,7 @@ pub mod config {
 }
 
 pub mod instance {
+    use std::collections::HashMap;
     use std::fmt::{Display, Formatter};
 
     include!(concat!(env!("OUT_DIR"), "/api.instance.rs"));
@@ -287,18 +288,23 @@ pub mod instance {
         }
     }
 
-    pub fn list_peer_route_pair(peers: Vec<PeerInfo>, routes: Vec<Route>) -> Vec<PeerRoutePair> {
-        let mut pairs: Vec<PeerRoutePair> = vec![];
-
-        for route in routes.iter() {
-            let peer = peers.iter().find(|peer| peer.peer_id == route.peer_id);
-            let pair = PeerRoutePair {
-                route: Some(route.clone()),
-                peer: peer.cloned(),
-            };
-
-            pairs.push(pair);
+    pub fn list_peer_route_pair(
+        peers: impl AsRef<[PeerInfo]>,
+        routes: impl IntoIterator<Item = Route>,
+    ) -> Vec<PeerRoutePair> {
+        let peers = peers.as_ref();
+        let mut peers_by_id = HashMap::with_capacity(peers.len());
+        for peer in peers {
+            peers_by_id.entry(peer.peer_id).or_insert(peer);
         }
+
+        let mut pairs: Vec<_> = routes
+            .into_iter()
+            .map(|route| PeerRoutePair {
+                peer: peers_by_id.get(&route.peer_id).copied().cloned(),
+                route: Some(route),
+            })
+            .collect();
 
         pairs.sort_by(|a, b| {
             let a_is_public_server = a
