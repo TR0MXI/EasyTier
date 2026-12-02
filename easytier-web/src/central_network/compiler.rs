@@ -3,6 +3,7 @@ use std::{
     net::Ipv4Addr,
 };
 
+use cidr::{Ipv4Cidr, Ipv4Inet};
 use easytier::{
     common::config::{NetworkConfig, NetworkingMethod, TomlConfig},
     proto::{
@@ -88,10 +89,20 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
             .then_with(|| left.id.cmp(&right.id))
     });
     let credentials = normalized_credentials(&intent.credentials)?;
-    validate_members(intent, &members, &credentials)?;
+    let credentials_by_id: HashMap<_, _> = credentials
+        .iter()
+        .map(|credential| (credential.id.as_str(), *credential))
+        .collect();
+    validate_members(intent, &members, &credentials_by_id)?;
     validate_acl(intent.acl_policy.as_ref(), &members, &credentials)?;
 
-    let addresses = assign_addresses(intent.virtual_cidr.as_deref(), &members)?;
+    let subnet = intent
+        .virtual_cidr
+        .as_deref()
+        .map(parse_ipv4_cidr)
+        .transpose()?;
+    let addresses = assign_addresses(subnet, &members)?;
+    let network_length = subnet.map_or(24, |subnet| i32::from(subnet.network_length()));
     let acl = compile_acl(intent.acl_policy.as_ref(), &members);
     let (networking_method, public_server_url, peer_urls) = compile_mode(&intent.mode)?;
     let managed_credentials: Vec<ManagedCredentialConfig> = credentials
@@ -105,22 +116,15 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
             let credential = member
                 .credential_id
                 .as_deref()
-                .map(|credential_id| credentials_by_id(&credentials)[credential_id]);
+                .map(|credential_id| credentials_by_id[credential_id]);
             let temporary = credential.is_some();
             let address = addresses.get(&member.id).copied().flatten();
-            let network_length = intent
-                .virtual_cidr
-                .as_deref()
-                .map(parse_ipv4_cidr)
-                .transpose()?
-                .map(|subnet| i32::from(subnet.prefix))
-                .or(Some(24));
 
             let base_config = NetworkConfig {
                 instance_id: Some(intent.id.to_string()),
                 dhcp: Some(address.is_none()),
                 virtual_ipv4: address.map(|address| address.to_string()),
-                network_length,
+                network_length: Some(network_length),
                 hostname: member.hostname.clone(),
                 network_name: Some(intent.network_name.clone()),
                 network_secret: (!temporary).then(|| intent.network_secret.clone()),
@@ -313,22 +317,12 @@ fn normalized_credentials(
     Ok(credentials)
 }
 
-fn credentials_by_id<'a>(
-    credentials: &'a [&NetworkCredentialIntent],
-) -> HashMap<&'a str, &'a NetworkCredentialIntent> {
-    credentials
-        .iter()
-        .map(|credential| (credential.id.as_str(), *credential))
-        .collect()
-}
-
 fn validate_members(
     intent: &CentralNetworkIntent,
     members: &[&NetworkMemberIntent],
-    credentials: &[&NetworkCredentialIntent],
+    credentials_by_id: &HashMap<&str, &NetworkCredentialIntent>,
 ) -> Result<(), CompileError> {
     let mut device_ids = HashSet::new();
-    let credential_by_id = credentials_by_id(credentials);
 
     for member in members {
         if member.device_id.trim().is_empty() || !device_ids.insert(member.device_id.as_str()) {
@@ -357,7 +351,7 @@ fn validate_members(
                 reason: "temporary members require secure mode".to_owned(),
             });
         }
-        let credential = credential_by_id.get(credential_id).copied().ok_or(
+        let credential = credentials_by_id.get(credential_id).copied().ok_or(
             CompileError::InvalidMemberCredential {
                 member_id: member.id,
                 reason: format!("credential {credential_id} does not exist"),
@@ -380,44 +374,24 @@ fn validate_members(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct Ipv4Subnet {
-    network: u32,
-    broadcast: u32,
-    prefix: u8,
-}
-
-fn parse_ipv4_cidr(value: &str) -> Result<Ipv4Subnet, CompileError> {
-    let (address, prefix) = value
-        .split_once('/')
-        .ok_or_else(|| CompileError::InvalidVirtualSubnet(value.to_owned()))?;
-    let address: Ipv4Addr = address
-        .parse()
-        .map_err(|_| CompileError::InvalidVirtualSubnet(value.to_owned()))?;
-    let prefix: u8 = prefix
-        .parse()
-        .ok()
-        .filter(|prefix| *prefix <= 32)
-        .ok_or_else(|| CompileError::InvalidVirtualSubnet(value.to_owned()))?;
-    let mask = if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    let network = u32::from(address) & mask;
-    Ok(Ipv4Subnet {
-        network,
-        broadcast: network | !mask,
-        prefix,
-    })
+fn parse_ipv4_cidr(value: &str) -> Result<Ipv4Cidr, CompileError> {
+    if !value.contains('/') {
+        return Err(CompileError::InvalidVirtualSubnet(value.to_owned()));
+    }
+    value
+        .parse::<Ipv4Inet>()
+        .map(|inet| inet.network())
+        .map_err(|_| CompileError::InvalidVirtualSubnet(value.to_owned()))
 }
 
 fn assign_addresses(
-    virtual_cidr: Option<&str>,
+    subnet: Option<Ipv4Cidr>,
     members: &[&NetworkMemberIntent],
 ) -> Result<HashMap<Uuid, Option<Ipv4Addr>>, CompileError> {
-    let subnet = virtual_cidr.map(parse_ipv4_cidr).transpose()?;
-    let mut used = HashSet::new();
+    let mut host_range = subnet.map(|subnet| {
+        u32::from(subnet.first_address()).saturating_add(1)..u32::from(subnet.last_address())
+    });
+    let mut reserved = HashSet::new();
     let mut result = HashMap::new();
 
     for member in members {
@@ -428,16 +402,16 @@ fn assign_addresses(
             member_id: member.id,
             address: value.to_owned(),
         })?;
-        if let Some(subnet) = subnet {
-            let raw = u32::from(address);
-            if raw <= subnet.network || raw >= subnet.broadcast {
-                return Err(CompileError::InvalidMemberIp {
-                    member_id: member.id,
-                    address: value.to_owned(),
-                });
-            }
+        if host_range
+            .as_ref()
+            .is_some_and(|hosts| !hosts.contains(&u32::from(address)))
+        {
+            return Err(CompileError::InvalidMemberIp {
+                member_id: member.id,
+                address: value.to_owned(),
+            });
         }
-        if !used.insert(address) {
+        if !reserved.insert(address) {
             return Err(CompileError::DuplicateMemberIp(address));
         }
         result.insert(member.id, Some(address));
@@ -445,7 +419,7 @@ fn assign_addresses(
 
     // Explicit addresses take precedence over previous automatic allocations.
     // Reserve every reusable allocation before assigning any new address.
-    if let Some(subnet) = subnet {
+    if let Some(hosts) = &host_range {
         for member in members {
             if result.contains_key(&member.id) {
                 continue;
@@ -457,8 +431,7 @@ fn assign_addresses(
             else {
                 continue;
             };
-            let raw = u32::from(address);
-            if raw > subnet.network && raw < subnet.broadcast && used.insert(address) {
+            if hosts.contains(&u32::from(address)) && reserved.insert(address) {
                 result.insert(member.id, Some(address));
             }
         }
@@ -468,15 +441,14 @@ fn assign_addresses(
         if result.contains_key(&member.id) {
             continue;
         }
-        let Some(subnet) = subnet else {
+        let Some(hosts) = &mut host_range else {
             result.insert(member.id, None);
             continue;
         };
-        let address = (subnet.network.saturating_add(1)..subnet.broadcast)
+        let address = hosts
             .map(Ipv4Addr::from)
-            .find(|candidate| !used.contains(candidate))
+            .find(|candidate| !reserved.contains(candidate))
             .ok_or(CompileError::SubnetExhausted(member.id))?;
-        used.insert(address);
         result.insert(member.id, Some(address));
     }
     Ok(result)
