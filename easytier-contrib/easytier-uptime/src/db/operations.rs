@@ -67,25 +67,23 @@ impl NodeOperations {
     pub async fn update_node_status(
         db: &Db,
         id: i32,
-        is_active: bool,
-        current_connections: Option<i32>,
-    ) -> Result<shared_nodes::Model, DbErr> {
-        let mut node = shared_nodes::Entity::find_by_id(id)
-            .one(db.orm_db())
-            .await?
-            .ok_or(DbErr::RecordNotFound("Node not found".to_string()))?;
-
-        let mut node = node.into_active_model();
-
-        node.is_active = Set(is_active);
-        if let Some(connections) = current_connections {
+        online: Option<(String, i32)>,
+    ) -> Result<(), DbErr> {
+        let mut node = shared_nodes::ActiveModel {
+            id: Set(id),
+            is_active: Set(online.is_some()),
+            updated_at: Set(chrono::Utc::now().fixed_offset()),
+            ..Default::default()
+        };
+        if let Some((version, connections)) = online {
+            node.version = Set(version);
             node.current_connections = Set(connections);
         }
-        node.updated_at = Set(chrono::Utc::now().fixed_offset());
 
-        let updated_node = shared_nodes::Entity::update(node).exec(db.orm_db()).await?;
-
-        Ok(updated_node)
+        shared_nodes::Entity::update(node)
+            .exec_without_returning(db.orm_db())
+            .await?;
+        Ok(())
     }
 
     /// 删除节点
@@ -121,26 +119,6 @@ impl NodeOperations {
 
         Ok(count > 0)
     }
-
-    pub async fn update_node_version(
-        db: &Db,
-        node_id: i32,
-        version: String,
-    ) -> Result<shared_nodes::Model, DbErr> {
-        let mut node = shared_nodes::Entity::find_by_id(node_id)
-            .one(db.orm_db())
-            .await?
-            .ok_or(DbErr::RecordNotFound("Node not found".to_string()))?;
-
-        let mut node = node.into_active_model();
-
-        node.version = Set(version);
-        node.updated_at = Set(chrono::Utc::now().fixed_offset());
-
-        let updated_node = shared_nodes::Entity::update(node).exec(db.orm_db()).await?;
-
-        Ok(updated_node)
-    }
 }
 
 /// 健康记录操作
@@ -154,20 +132,14 @@ impl HealthOperations {
         status: HealthStatus,
         response_time: Option<i32>,
         error_message: Option<String>,
-    ) -> Result<health_records::Model, DbErr> {
+    ) -> Result<(), DbErr> {
         let record =
             health_records::Model::new_active_model(node_id, status, response_time, error_message);
 
-        let insert_result = health_records::Entity::insert(record)
-            .exec(db.orm_db())
+        health_records::Entity::insert(record)
+            .exec_without_returning(db.orm_db())
             .await?;
-
-        health_records::Entity::find_by_id(insert_result.last_insert_id)
-            .one(db.orm_db())
-            .await?
-            .ok_or(DbErr::RecordNotFound(
-                "Failed to retrieve created health record".to_string(),
-            ))
+        Ok(())
     }
 
     /// 获取节点的健康记录
@@ -386,20 +358,31 @@ mod tests {
         assert!(!node.is_active);
         assert!(!node.is_approved);
 
-        let node = NodeOperations::update_node_status(&db, node.id, true, Some(1))
+        NodeOperations::update_node_status(&db, node.id, Some(("2.0".into(), 1)))
             .await
             .unwrap();
-        assert!(node.is_active);
-        assert_eq!(node.current_connections, 1);
 
         // 测试获取节点
-        let found_node = NodeOperations::get_node_by_id(&db, node.id).await.unwrap();
-        assert!(found_node.is_some());
-        assert_eq!(found_node.unwrap().id, node.id);
+        let found_node = NodeOperations::get_node_by_id(&db, node.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_node.id, node.id);
+        assert!(found_node.is_active);
+        assert_eq!(found_node.current_connections, 1);
+        assert_eq!(found_node.version, "2.0");
+
+        NodeOperations::update_node_status(&db, node.id, None)
+            .await
+            .unwrap();
 
         // 测试获取所有节点
         let all_nodes = NodeOperations::get_all_nodes(&db).await.unwrap();
         assert_eq!(all_nodes.len(), 1);
+        let offline_node = &all_nodes[0];
+        assert!(!offline_node.is_active);
+        assert_eq!(offline_node.current_connections, 1);
+        assert_eq!(offline_node.version, "2.0");
 
         // 测试节点存在性检查
         let exists = NodeOperations::node_exists(&db, "test.example.com", 11010, "tcp")
@@ -435,7 +418,7 @@ mod tests {
         // 创建测试节点
         let node = NodeOperations::create_node(&db, req).await.unwrap();
         // 测试创建健康记录
-        let record = HealthOperations::create_health_record(
+        HealthOperations::create_health_record(
             &db,
             node.id,
             HealthStatus::Healthy,
@@ -445,15 +428,15 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(record.node_id, node.id);
-        assert!(record.is_healthy());
-        assert_eq!(record.response_time, 100);
-
         // 测试获取健康记录
         let records = HealthOperations::get_node_health_records(&db, node.id, None, None)
             .await
             .unwrap();
         assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.node_id, node.id);
+        assert!(record.is_healthy());
+        assert_eq!(record.response_time, 100);
 
         // 测试获取最新状态
         let latest = HealthOperations::get_latest_health_status(&db, node.id)

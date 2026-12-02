@@ -626,8 +626,7 @@ impl HealthChecker {
                     if let Err(e) = NodeOperations::update_node_status(
                         &db,
                         node_id,
-                        true,
-                        Some(conn_count as i32),
+                        Some((version, conn_count as i32)),
                     )
                     .await
                     {
@@ -643,17 +642,9 @@ impl HealthChecker {
                         None,
                     )
                     .await;
-
-                    // update node version
-                    if let Err(e) = NodeOperations::update_node_version(&db, node_id, version).await
-                    {
-                        error!("Failed to update node version for node {}: {}", node_id, e);
-                    }
                 }
                 Err(e) => {
-                    if let Err(e) =
-                        NodeOperations::update_node_status(&db, node_id, false, None).await
-                    {
+                    if let Err(e) = NodeOperations::update_node_status(&db, node_id, None).await {
                         error!("Failed to update node status for node {}: {}", node_id, e);
                     }
 
