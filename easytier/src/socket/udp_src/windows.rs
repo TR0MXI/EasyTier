@@ -32,11 +32,6 @@ pub(crate) fn enable_recv_pktinfo(socket: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn enable_recv_pktinfo(_socket: &UdpSocket) -> io::Result<()> {
-    Ok(())
-}
-
 pub(crate) async fn recv_from_with_dst_ip(
     socket: &UdpSocket,
     buf: &mut [u8],
@@ -59,15 +54,6 @@ pub(crate) async fn recv_from_with_dst_ip(
             }
         })
         .await
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) async fn recv_from_with_dst_ip(
-    socket: &UdpSocket,
-    buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
-    let (len, addr) = socket.recv_from(buf).await?;
-    Ok((len, addr, None))
 }
 
 fn windows_cmsghdr_align(length: usize) -> usize {
@@ -260,21 +246,6 @@ fn recv_from_with_dst_ip_once(
     Ok((len as usize, remote_addr, dst_ip))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) async fn send_to_with_src_ip(
-    socket: &UdpSocket,
-    src_ip: IpAddr,
-    dst_addr: SocketAddr,
-    buf: &[u8],
-) -> io::Result<usize> {
-    socket
-        .async_io(tokio::io::Interest::WRITABLE, || {
-            send_to_with_src_ip_raw(socket, src_ip, dst_addr, buf)
-        })
-        .await
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) async fn send_to_with_src_ip(
     socket: &UdpSocket,
     src_ip: IpAddr,
@@ -316,7 +287,6 @@ pub(crate) async fn send_to_with_src_ip(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn send_to_with_src_ipv4_to_addr(
     socket: &UdpSocket,
     src_ip: Ipv4Addr,
@@ -345,188 +315,6 @@ fn send_to_with_src_ipv4_mapped_v6(
     buf: &[u8],
 ) -> io::Result<usize> {
     send_to_with_src_ipv4_windows(socket, src_ip, SocketAddr::V6(dst_addr), buf)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-fn send_to_with_src_ipv4_mapped_v6(
-    socket: &UdpSocket,
-    src_ip: Ipv4Addr,
-    dst_addr: SocketAddrV6,
-    mapped_dst: Ipv4Addr,
-    buf: &[u8],
-) -> io::Result<usize> {
-    send_to_with_src_ipv4(
-        socket,
-        src_ip,
-        SocketAddrV4::new(mapped_dst, dst_addr.port()),
-        buf,
-    )
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn send_to_with_src_ip_raw(
-    socket: &UdpSocket,
-    src_ip: IpAddr,
-    dst_addr: SocketAddr,
-    buf: &[u8],
-) -> io::Result<usize> {
-    match (src_ip, dst_addr) {
-        (IpAddr::V4(src), SocketAddr::V4(dst)) => send_to_with_src_ipv4(socket, src, dst, buf),
-        (IpAddr::V4(src), SocketAddr::V6(dst)) => {
-            let Some(mapped_dst) = dst.ip().to_ipv4_mapped() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("source address {src} does not match destination {dst} family"),
-                ));
-            };
-            send_to_with_src_ipv4(socket, src, SocketAddrV4::new(mapped_dst, dst.port()), buf)
-        }
-        (IpAddr::V6(src), SocketAddr::V6(dst)) => send_to_with_src_ipv6(socket, src, 0, dst, buf),
-        (src, dst) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("source address {src} does not match destination {dst} family"),
-        )),
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn send_to_with_src_ipv4(
-    socket: &UdpSocket,
-    src_ip: Ipv4Addr,
-    dst_addr: SocketAddrV4,
-    buf: &[u8],
-) -> io::Result<usize> {
-    use std::{mem, os::fd::AsRawFd, ptr};
-
-    use nix::libc;
-
-    #[repr(align(8))]
-    struct ControlBuffer([u8; 128]);
-
-    let pktinfo = libc::in_pktinfo {
-        ipi_ifindex: 0,
-        ipi_spec_dst: libc::in_addr {
-            s_addr: u32::from(src_ip).to_be(),
-        },
-        ipi_addr: libc::in_addr { s_addr: 0 },
-    };
-    let mut iov = libc::iovec {
-        iov_base: buf.as_ptr() as *mut libc::c_void,
-        iov_len: buf.len(),
-    };
-    let dst_addr = socket2::SockAddr::from(std::net::SocketAddr::V4(dst_addr));
-    let control_len =
-        unsafe { libc::CMSG_SPACE(mem::size_of::<libc::in_pktinfo>() as libc::c_uint) as usize };
-    let mut control = ControlBuffer([0u8; 128]);
-    if control_len > control.0.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "IPv4 packet info control buffer is too small",
-        ));
-    }
-
-    let mut msg = unsafe { mem::zeroed::<libc::msghdr>() };
-    msg.msg_name = dst_addr.as_ptr() as *mut libc::c_void;
-    msg.msg_namelen = dst_addr.len() as _;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = control_len as _;
-
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IPv4 packet info control buffer is invalid",
-            ));
-        }
-        (*cmsg).cmsg_level = libc::IPPROTO_IP;
-        (*cmsg).cmsg_type = libc::IP_PKTINFO;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::in_pktinfo>() as libc::c_uint) as _;
-        ptr::write(libc::CMSG_DATA(cmsg) as *mut libc::in_pktinfo, pktinfo);
-
-        let ret = libc::sendmsg(socket.as_raw_fd(), &msg, 0);
-        if ret < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(ret as usize)
-        }
-    }
-}
-
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "macos",
-    target_os = "ios"
-))]
-fn send_to_with_src_ipv4(
-    socket: &UdpSocket,
-    src_ip: Ipv4Addr,
-    dst_addr: SocketAddrV4,
-    buf: &[u8],
-) -> io::Result<usize> {
-    use std::{mem, os::fd::AsRawFd, ptr};
-
-    use nix::libc;
-
-    #[repr(align(8))]
-    struct ControlBuffer([u8; 128]);
-
-    if let Ok(SocketAddr::V4(local_addr)) = socket.local_addr() {
-        if !local_addr.ip().is_unspecified() {
-            return socket.try_send_to(buf, SocketAddr::V4(dst_addr));
-        }
-    }
-
-    let src_addr = libc::in_addr {
-        s_addr: u32::from(src_ip).to_be(),
-    };
-    let mut iov = libc::iovec {
-        iov_base: buf.as_ptr() as *mut libc::c_void,
-        iov_len: buf.len(),
-    };
-    let dst_addr = socket2::SockAddr::from(std::net::SocketAddr::V4(dst_addr));
-    let control_len =
-        unsafe { libc::CMSG_SPACE(mem::size_of::<libc::in_addr>() as libc::c_uint) as usize };
-    let mut control = ControlBuffer([0u8; 128]);
-    if control_len > control.0.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "IPv4 source address control buffer is too small",
-        ));
-    }
-
-    let mut msg = unsafe { mem::zeroed::<libc::msghdr>() };
-    msg.msg_name = dst_addr.as_ptr() as *mut libc::c_void;
-    msg.msg_namelen = dst_addr.len() as _;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = control_len as _;
-
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IPv4 source address control buffer is invalid",
-            ));
-        }
-        (*cmsg).cmsg_level = libc::IPPROTO_IP;
-        (*cmsg).cmsg_type = libc::IP_RECVDSTADDR;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::in_addr>() as libc::c_uint) as _;
-        ptr::write(libc::CMSG_DATA(cmsg) as *mut libc::in_addr, src_addr);
-
-        let ret = libc::sendmsg(socket.as_raw_fd(), &msg, 0);
-        if ret < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(ret as usize)
-        }
-    }
 }
 
 fn send_to_with_src_ipv4(
@@ -614,25 +402,6 @@ fn send_to_with_src_ipv4_windows(
     }
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "macos",
-    target_os = "ios",
-    windows
-)))]
-fn send_to_with_src_ipv4(
-    socket: &UdpSocket,
-    _src_ip: Ipv4Addr,
-    dst_addr: SocketAddrV4,
-    buf: &[u8],
-) -> io::Result<usize> {
-    socket.try_send_to(buf, SocketAddr::V4(dst_addr))
-}
-
 pub(crate) fn send_to_with_src_ipv6(
     socket: &UdpSocket,
     src_ip: Ipv6Addr,
@@ -707,18 +476,4 @@ pub(crate) fn send_to_with_src_ipv6(
         }
         Ok(sent as usize)
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn send_to_with_src_ipv6(
-    _socket: &UdpSocket,
-    _src_ip: Ipv6Addr,
-    _src_ifindex: u32,
-    _dst_addr: SocketAddrV6,
-    _buf: &[u8],
-) -> io::Result<usize> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "sending UDP with a selected IPv6 source is not supported on this platform",
-    ))
 }

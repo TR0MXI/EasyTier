@@ -47,11 +47,6 @@ pub(crate) fn enable_recv_pktinfo(socket: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn enable_recv_pktinfo(_socket: &UdpSocket) -> io::Result<()> {
-    Ok(())
-}
-
 pub(crate) async fn recv_from_with_dst_ip(
     socket: &UdpSocket,
     buf: &mut [u8],
@@ -96,15 +91,6 @@ pub(crate) async fn recv_datagram_with_dst_ip(
         payload.set_len(len);
     }
     Ok((payload, remote_addr, dst_ip))
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) async fn recv_from_with_dst_ip(
-    socket: &UdpSocket,
-    buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
-    let (len, addr) = socket.recv_from(buf).await?;
-    Ok((len, addr, None))
 }
 
 fn recv_from_with_dst_ip_once(
@@ -305,7 +291,7 @@ fn send_to_with_src_ipv4_to_addr(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn send_to_with_src_ipv4_mapped_v6(
     socket: &UdpSocket,
     src_ip: Ipv4Addr,
@@ -494,8 +480,7 @@ fn send_to_with_src_ipv4(
     target_os = "openbsd",
     target_os = "netbsd",
     target_os = "macos",
-    target_os = "ios",
-    windows
+    target_os = "ios"
 )))]
 fn send_to_with_src_ipv4(
     socket: &UdpSocket,
@@ -594,18 +579,4 @@ pub(crate) fn send_to_with_src_ipv6(
             }
         }
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn send_to_with_src_ipv6(
-    _socket: &UdpSocket,
-    _src_ip: Ipv6Addr,
-    _src_ifindex: u32,
-    _dst_addr: SocketAddrV6,
-    _buf: &[u8],
-) -> io::Result<usize> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "sending UDP with a selected IPv6 source is not supported on this platform",
-    ))
 }
