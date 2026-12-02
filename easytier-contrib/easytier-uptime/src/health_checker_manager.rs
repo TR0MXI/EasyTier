@@ -6,7 +6,7 @@ use tracing::error;
 
 use crate::{
     db::{Db, entity::shared_nodes, operations::NodeOperations},
-    health_checker::HealthChecker,
+    health_checker::{HealthChecker, NodeHealthSnapshot},
 };
 
 /// HealthChecker的封装器，用于监控数据库中节点的添加和删除
@@ -82,21 +82,8 @@ impl HealthCheckerManager {
         self.health_checker.monitored_node_ids().collect()
     }
 
-    /// 获取节点的内存健康记录
-    pub fn get_node_memory_record(
-        &self,
-        node_id: i32,
-    ) -> Option<crate::health_checker::HealthyMemRecord> {
-        self.health_checker.get_node_memory_record(node_id)
-    }
-
-    /// 获取节点的健康统计信息
-    pub fn get_node_health_stats(
-        &self,
-        node_id: i32,
-        hours: u64,
-    ) -> Option<crate::db::HealthStats> {
-        self.health_checker.get_node_health_stats(node_id, hours)
+    pub fn node_health_snapshot(&self, node_id: i32) -> NodeHealthSnapshot {
+        self.health_checker.node_health_snapshot(node_id)
     }
 
     /// 获取所有节点的当前健康状态

@@ -1,10 +1,10 @@
 use std::{
-    ops::{DerefMut, Div},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use easytier::{
     common::config::{
@@ -13,7 +13,6 @@ use easytier::{
     instance::factory::{NativeInstanceManager, native_instance_manager},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::any;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -53,211 +52,147 @@ impl Drop for InstanceCleanupGuard {
     }
 }
 
-const HEALTH_CHECK_RING_GRANULARITY_SEC: usize = 60 * 15; // 15分钟
-const HEALTH_CHECK_RING_MAX_DURATION_SEC: usize = 60 * 60 * 24; // 最多一天
+const BUCKET_SECONDS: i64 = 15 * 60;
+const HEALTH_CHECK_RING_MAX_DURATION_SEC: i64 = 24 * 60 * 60;
+const BUCKET_COUNT: usize = (HEALTH_CHECK_RING_MAX_DURATION_SEC / BUCKET_SECONDS) as usize;
 
-// const HEALTH_CHECK_RING_GRANULARITY_SEC: usize = 10;
-// const HEALTH_CHECK_RING_MAX_DURATION_SEC: usize = 60;
-
-const HEALTH_CHECK_RING_SIZE: usize =
-    HEALTH_CHECK_RING_MAX_DURATION_SEC / HEALTH_CHECK_RING_GRANULARITY_SEC;
-
-#[derive(Debug, Default, Clone)]
-struct RingItem {
-    counter: u64,
-    round: u64,
+fn bucket_id(time: DateTime<Utc>) -> i64 {
+    time.timestamp().div_euclid(BUCKET_SECONDS)
 }
 
-impl RingItem {
-    fn try_update_round(&mut self, timestamp: u64) {
-        let cur_round =
-            timestamp.div((HEALTH_CHECK_RING_GRANULARITY_SEC * HEALTH_CHECK_RING_SIZE) as u64);
-        if self.round != cur_round {
-            self.round = cur_round;
-            self.counter = 0;
-        }
-    }
-
-    fn inc(&mut self, timestamp: u64) {
-        self.try_update_round(timestamp);
-        self.counter += 1;
-    }
-
-    fn get(&mut self, timestamp: u64) -> u64 {
-        self.try_update_round(timestamp);
-        self.counter
-    }
+fn bucket_index(id: i64) -> usize {
+    id.rem_euclid(BUCKET_COUNT as i64) as usize
 }
 
-#[derive(Debug, Clone)]
-pub struct HealthyMemRecord {
+#[derive(Default, Copy, Clone)]
+struct HealthBucket {
+    id: i64,
+    total: u64,
+    healthy: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct NodeHealthSnapshot {
+    pub current_health_status: Option<String>,
+    pub last_check_time: Option<DateTime<Utc>>,
+    pub last_response_time: Option<i32>,
+    pub health_percentage_24h: Option<f64>,
+    pub health_record_total_counter_ring: Vec<u64>,
+    pub health_record_healthy_counter_ring: Vec<u64>,
+    pub ring_granularity: u32,
+    pub ring_start_time: Option<DateTime<Utc>>,
+}
+
+struct HealthyMemRecord {
     node_id: i32,
     current_health_status: HealthStatus,
     last_error_info: Option<String>,
-    last_check_time: chrono::DateTime<chrono::Utc>,
+    last_check_time: DateTime<Utc>,
     last_response_time: Option<i32>,
-
-    // the current time is corresponding to the index by modulo with UNIX-timestamp.
-    total_check_counter_ring: Vec<RingItem>,
-    healthy_counter_ring: Vec<RingItem>,
+    buckets: Vec<HealthBucket>,
 }
 
 impl HealthyMemRecord {
-    pub fn new(node_id: i32) -> Self {
+    fn new(node_id: i32) -> Self {
         Self {
             node_id,
             current_health_status: HealthStatus::Unknown,
             last_error_info: None,
-            last_check_time: chrono::Utc::now(),
+            last_check_time: Utc::now(),
             last_response_time: None,
-            total_check_counter_ring: vec![Default::default(); HEALTH_CHECK_RING_SIZE],
-            healthy_counter_ring: vec![Default::default(); HEALTH_CHECK_RING_SIZE],
+            buckets: vec![HealthBucket::default(); BUCKET_COUNT],
         }
     }
 
-    /// 从数据库记录初始化内存记录
-    pub fn from_db_records(
-        node_id: i32,
-        records: &[crate::db::entity::health_records::Model],
-    ) -> Self {
+    fn from_db_records(node_id: i32, records: &[crate::db::entity::health_records::Model]) -> Self {
+        let now = Utc::now();
+        let newest = bucket_id(now);
         let mut mem_record = Self::new(node_id);
+        let mut history = records
+            .iter()
+            .skip_while(|record| record.checked_at > now)
+            .peekable();
 
-        if let Some(latest) = records.first() {
+        // The database returns the most recent check first.
+        if let Some(latest) = history.peek() {
             mem_record.current_health_status = latest.get_status();
             mem_record.last_check_time = latest.checked_at.to_utc();
-            mem_record.last_response_time = if latest.response_time == 0 {
-                None
-            } else {
-                Some(latest.response_time)
-            };
-            mem_record.last_error_info = if latest.error_message.is_empty() {
-                None
-            } else {
-                Some(latest.error_message.clone())
-            };
+            mem_record.last_response_time =
+                (latest.response_time != 0).then_some(latest.response_time);
+            mem_record.last_error_info =
+                (!latest.error_message.is_empty()).then(|| latest.error_message.clone());
         }
-
-        // 填充环形缓冲区
-        mem_record.populate_ring_from_records(records);
+        for record in history {
+            let id = bucket_id(record.checked_at.to_utc());
+            if id <= newest - BUCKET_COUNT as i64 {
+                break;
+            }
+            mem_record.count_check(id, record.is_healthy());
+        }
         mem_record
     }
 
-    /// 从历史记录填充环形缓冲区
-    fn populate_ring_from_records(&mut self, records: &[crate::db::entity::health_records::Model]) {
-        let now = chrono::Utc::now().timestamp() as usize;
-
-        for record in records {
-            let record_time = record.checked_at.to_utc().timestamp() as usize;
-            let time_diff = now.saturating_sub(record_time);
-
-            // 只处理在环形缓冲区时间范围内的记录
-            if time_diff < HEALTH_CHECK_RING_MAX_DURATION_SEC {
-                let ring_index =
-                    (record_time / HEALTH_CHECK_RING_GRANULARITY_SEC) % HEALTH_CHECK_RING_SIZE;
-                self.total_check_counter_ring[ring_index].inc(record_time as u64);
-
-                if record.get_status() == HealthStatus::Healthy {
-                    self.healthy_counter_ring[ring_index].inc(record_time as u64);
-                }
-            }
+    fn count_check(&mut self, id: i64, healthy: bool) {
+        let bucket = &mut self.buckets[bucket_index(id)];
+        if bucket.id != id {
+            *bucket = HealthBucket {
+                id,
+                ..Default::default()
+            };
         }
+        bucket.total += 1;
+        bucket.healthy += u64::from(healthy);
     }
 
-    /// 更新健康状态并记录到环形缓冲区
-    pub fn update_health_status(
+    fn update_health_status(
         &mut self,
         status: HealthStatus,
         response_time: Option<i32>,
         error_message: Option<String>,
     ) {
-        self.current_health_status = status.clone();
-        self.last_check_time = chrono::Utc::now();
+        let now = Utc::now();
+        self.count_check(bucket_id(now), status == HealthStatus::Healthy);
+        self.current_health_status = status;
+        self.last_check_time = now;
         self.last_response_time = response_time;
         self.last_error_info = error_message;
-
-        // 更新环形缓冲区
-        let now = chrono::Utc::now().timestamp() as usize;
-        let ring_index = (now / HEALTH_CHECK_RING_GRANULARITY_SEC) % HEALTH_CHECK_RING_SIZE;
-
-        self.total_check_counter_ring[ring_index].inc(now as u64);
-        self.healthy_counter_ring[ring_index].try_update_round(now as u64);
-        if status == HealthStatus::Healthy {
-            self.healthy_counter_ring[ring_index].inc(now as u64);
-        }
     }
 
-    /// 获取健康统计信息
-    pub fn get_health_stats(&self, hours: u64) -> crate::db::HealthStats {
-        let now = chrono::Utc::now().timestamp() as usize;
-
+    fn snapshot(&self, now: DateTime<Utc>) -> NodeHealthSnapshot {
+        let newest = bucket_id(now);
+        let oldest = newest - BUCKET_COUNT as i64 + 1;
+        let mut totals = Vec::with_capacity(BUCKET_COUNT);
+        let mut healthy = Vec::with_capacity(BUCKET_COUNT);
         let mut total_checks = 0;
-        let mut healthy_count = 0;
+        let mut healthy_checks = 0;
 
-        for ring_index in 0..HEALTH_CHECK_RING_SIZE {
-            total_checks += self.total_check_counter_ring[ring_index].counter;
-            healthy_count += self.healthy_counter_ring[ring_index].counter;
+        for id in (oldest..=newest).rev() {
+            let bucket = &self.buckets[bucket_index(id)];
+            let (total, successes) = if bucket.id == id {
+                (bucket.total, bucket.healthy)
+            } else {
+                (0, 0)
+            };
+            totals.push(total);
+            healthy.push(successes);
+            total_checks += total;
+            healthy_checks += successes;
         }
 
-        let health_percentage = if total_checks > 0 {
-            (healthy_count as f64 / total_checks as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        crate::db::HealthStats {
-            total_checks,
-            healthy_count,
-            unhealthy_count: total_checks - healthy_count,
-            health_percentage,
-            average_response_time: self.last_response_time.map(|rt| rt as f64),
-            uptime_percentage: health_percentage,
+        NodeHealthSnapshot {
+            current_health_status: Some(self.current_health_status.to_string()),
             last_check_time: Some(self.last_check_time),
-            last_status: Some(self.current_health_status.clone()),
+            last_response_time: self.last_response_time,
+            health_percentage_24h: Some(if total_checks == 0 {
+                0.0
+            } else {
+                healthy_checks as f64 / total_checks as f64 * 100.0
+            }),
+            health_record_total_counter_ring: totals,
+            health_record_healthy_counter_ring: healthy,
+            ring_granularity: BUCKET_SECONDS as u32,
+            ring_start_time: DateTime::from_timestamp(oldest * BUCKET_SECONDS, 0),
         }
-    }
-
-    /// 获取当前健康状态
-    pub fn get_current_health_status(&self) -> &HealthStatus {
-        &self.current_health_status
-    }
-
-    /// 获取最后检查时间
-    pub fn get_last_check_time(&self) -> chrono::DateTime<chrono::Utc> {
-        self.last_check_time
-    }
-
-    /// 获取最后响应时间
-    pub fn get_last_response_time(&self) -> Option<i32> {
-        self.last_response_time
-    }
-
-    /// 获取最后错误信息
-    pub fn get_last_error_info(&self) -> &Option<String> {
-        &self.last_error_info
-    }
-
-    pub fn get_counter_ring(&mut self) -> (Vec<u64>, Vec<u64>) {
-        let now = self.last_check_time.timestamp() as usize;
-
-        let mut total_ring = vec![0; HEALTH_CHECK_RING_SIZE];
-        let mut healthy_ring = vec![0; HEALTH_CHECK_RING_SIZE];
-
-        let mut total_checks = 0;
-        let mut healthy_count = 0;
-
-        for i in 0..HEALTH_CHECK_RING_SIZE {
-            let ring_time = now - (i * HEALTH_CHECK_RING_GRANULARITY_SEC);
-            let ring_index =
-                ring_time.div_euclid(HEALTH_CHECK_RING_GRANULARITY_SEC) % HEALTH_CHECK_RING_SIZE;
-            total_ring[i] = self.total_check_counter_ring[ring_index].get(ring_time as u64);
-            healthy_ring[i] = self.healthy_counter_ring[ring_index].counter;
-        }
-
-        (total_ring, healthy_ring)
-    }
-
-    pub fn get_ring_granularity(&self) -> u32 {
-        HEALTH_CHECK_RING_GRANULARITY_SEC as u32
     }
 }
 
@@ -297,7 +232,7 @@ impl HealthChecker {
             .with_context(|| "Failed to get all nodes from database")?;
 
         let from_date = chrono::Utc::now().naive_utc()
-            - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC as i64);
+            - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC);
 
         for node in nodes {
             // 获取每个节点最近的健康记录（用于初始化环形缓冲区）
@@ -327,20 +262,11 @@ impl HealthChecker {
         Ok(())
     }
 
-    /// 获取节点的内存健康记录
-    pub fn get_node_memory_record(&self, node_id: i32) -> Option<HealthyMemRecord> {
-        self.node_records.get(&node_id).map(|entry| entry.clone())
-    }
-
-    /// 获取节点的健康统计信息（从内存）
-    pub fn get_node_health_stats(
-        &self,
-        node_id: i32,
-        hours: u64,
-    ) -> Option<crate::db::HealthStats> {
+    pub fn node_health_snapshot(&self, node_id: i32) -> NodeHealthSnapshot {
         self.node_records
             .get(&node_id)
-            .map(|record| record.get_health_stats(hours))
+            .map(|record| record.snapshot(Utc::now()))
+            .unwrap_or_default()
     }
 
     /// 获取所有节点的当前健康状态（从内存）
@@ -448,7 +374,7 @@ impl HealthChecker {
         if !self.node_records.contains_key(&node_id) {
             // 从数据库加载历史记录
             let from_date = chrono::Utc::now().naive_utc()
-                - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC as i64);
+                - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC);
             if let Ok(records) =
                 HealthOperations::get_node_health_records(&self.db, node_id, Some(from_date), None)
                     .await
@@ -662,5 +588,87 @@ impl HealthChecker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::entity::health_records;
+
+    #[test]
+    fn snapshot_expires_both_counts_even_without_another_probe() {
+        let mut record = HealthyMemRecord::new(1);
+        let now = record.last_check_time;
+        let id = bucket_id(now);
+        record.count_check(bucket_id(now - chrono::Duration::hours(25)), true);
+        record.count_check(id, false);
+
+        let snapshot = record.snapshot(now);
+        assert_eq!(snapshot.health_percentage_24h, Some(0.0));
+        assert_eq!(snapshot.health_record_total_counter_ring[0], 1);
+        assert_eq!(
+            snapshot
+                .health_record_total_counter_ring
+                .iter()
+                .sum::<u64>(),
+            1
+        );
+        assert_eq!(
+            snapshot.health_record_healthy_counter_ring,
+            vec![0; BUCKET_COUNT]
+        );
+
+        let idle = record.snapshot(now + chrono::Duration::hours(24));
+        assert_eq!(idle.last_check_time, Some(now));
+        assert_eq!(idle.health_record_total_counter_ring, vec![0; BUCKET_COUNT]);
+        assert_eq!(
+            idle.health_record_healthy_counter_ring,
+            vec![0; BUCKET_COUNT]
+        );
+        assert_eq!(idle.health_percentage_24h, Some(0.0));
+    }
+
+    #[test]
+    fn restored_and_live_counts_use_the_same_window_across_wraparound() {
+        let now = Utc::now();
+        let id = bucket_id(now);
+        let check = |bucket, status: HealthStatus| health_records::Model {
+            id: 0,
+            node_id: 1,
+            status: status.to_string(),
+            response_time: 0,
+            error_message: String::new(),
+            checked_at: DateTime::from_timestamp(bucket * BUCKET_SECONDS, 0)
+                .unwrap()
+                .fixed_offset(),
+        };
+        let records = [
+            check(id, HealthStatus::Healthy),
+            check(id - 1, HealthStatus::Unhealthy),
+            check(id - BUCKET_COUNT as i64, HealthStatus::Healthy),
+        ];
+        let mut record = HealthyMemRecord::from_db_records(1, &records);
+        record.count_check(id, false);
+        record.count_check(id, false);
+        let snapshot = record.snapshot(now);
+        assert_eq!(&snapshot.health_record_total_counter_ring[..2], &[3, 1]);
+        assert_eq!(&snapshot.health_record_healthy_counter_ring[..2], &[1, 0]);
+        assert_eq!(snapshot.health_percentage_24h, Some(25.0));
+        assert_eq!(
+            bucket_id(snapshot.ring_start_time.unwrap()),
+            id - BUCKET_COUNT as i64 + 1
+        );
+
+        record.count_check(id + BUCKET_COUNT as i64, false);
+        let next_day = record.snapshot(now + chrono::Duration::hours(24));
+        assert_eq!(
+            next_day
+                .health_record_total_counter_ring
+                .iter()
+                .sum::<u64>(),
+            1
+        );
+        assert_eq!(next_day.health_percentage_24h, Some(0.0));
     }
 }

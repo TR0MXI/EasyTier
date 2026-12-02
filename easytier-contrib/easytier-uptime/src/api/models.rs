@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 
 use crate::api::error::{ApiError, ApiResult};
 use crate::db::entity;
+use crate::health_checker::NodeHealthSnapshot;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
@@ -207,15 +208,8 @@ pub struct NodeResponse {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub address: String,
     pub usage_percentage: f64,
-    // 健康状态相关字段
-    pub current_health_status: Option<String>,
-    pub last_check_time: Option<chrono::DateTime<chrono::Utc>>,
-    pub last_response_time: Option<i32>,
-    pub health_percentage_24h: Option<f64>,
-
-    pub health_record_total_counter_ring: Vec<u64>,
-    pub health_record_healthy_counter_ring: Vec<u64>,
-    pub ring_granularity: u32,
+    #[serde(flatten)]
+    pub health: NodeHealthSnapshot,
 
     // 联系方式字段
     pub qq_number: Option<String>,
@@ -245,15 +239,7 @@ impl From<entity::shared_nodes::Model> for NodeResponse {
             updated_at: node.updated_at.into(),
             address: format!("{}://{}:{}", node.protocol, node.host, node.port),
             usage_percentage: node.current_connections as f64 / node.max_connections as f64 * 100.0,
-            // 健康状态字段初始化为 None，将在 handlers 中填充
-            current_health_status: None,
-            last_check_time: None,
-            last_response_time: None,
-            health_percentage_24h: None,
-
-            health_record_healthy_counter_ring: Vec::new(),
-            health_record_total_counter_ring: Vec::new(),
-            ring_granularity: 0,
+            health: NodeHealthSnapshot::default(),
 
             // 联系方式字段
             qq_number: if node.qq_number.is_empty() {

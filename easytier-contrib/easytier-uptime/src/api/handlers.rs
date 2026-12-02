@@ -93,28 +93,9 @@ pub async fn get_nodes(
 
     // 为每个节点添加健康状态信息
     for node_response in &mut node_responses {
-        if let Some(mut health_record) = app_state
+        node_response.health = app_state
             .health_checker_manager
-            .get_node_memory_record(node_response.id)
-        {
-            node_response.current_health_status =
-                Some(health_record.get_current_health_status().to_string());
-            node_response.last_check_time = Some(health_record.get_last_check_time());
-            node_response.last_response_time = health_record.get_last_response_time();
-
-            // 获取24小时健康统计
-            if let Some(stats) = app_state
-                .health_checker_manager
-                .get_node_health_stats(node_response.id, 24)
-            {
-                node_response.health_percentage_24h = Some(stats.health_percentage);
-            }
-
-            let (total_ring, healthy_ring) = health_record.get_counter_ring();
-            node_response.health_record_total_counter_ring = total_ring;
-            node_response.health_record_healthy_counter_ring = healthy_ring;
-            node_response.ring_granularity = health_record.get_ring_granularity();
-        }
+            .node_health_snapshot(node_response.id);
     }
 
     // remove sensitive information

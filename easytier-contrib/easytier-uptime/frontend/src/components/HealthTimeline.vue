@@ -50,7 +50,7 @@
       <!-- 统计信息 -->
       <div class="health-summary">
         <div class="summary-item">
-          <span class="summary-value">{{ uptimePercentage }}%</span>
+          <span class="summary-value">{{ uptimePercentage }}</span>
           <span class="summary-label">在线率</span>
         </div>
         <div class="summary-item">
@@ -88,11 +88,11 @@ const avg_response_time = ref(0)
 // 时间标签（24小时，每4小时一个标签）
 const timeLabels = computed(() => {
   const nodeInfo = props.nodeInfo
+  if (!nodeInfo.ring_start_time) return []
   const granularity = nodeInfo.ring_granularity
   const total_ring = nodeInfo.health_record_total_counter_ring
   const totalDuration = granularity * total_ring.length
-  const now = dayjs(nodeInfo.last_check_time)
-  const startTime = now.subtract(totalDuration, 'second')
+  const startTime = dayjs(nodeInfo.ring_start_time)
 
   const labelCount = 6
   const labelIntervalDuration = totalDuration / (labelCount - 1)
@@ -112,18 +112,6 @@ const total_checks = computed(() => {
     total += props.nodeInfo.health_record_total_counter_ring[i]
   }
   return total
-})
-
-const healthy_checks = computed(() => {
-  let total = 0
-  for (let i = 0; i < props.nodeInfo.health_record_healthy_counter_ring.length; i++) {
-    total += props.nodeInfo.health_record_healthy_counter_ring[i]
-  }
-  return total
-})
-
-const uptime_percentage = computed(() => {
-  return (healthy_checks.value / total_checks.value) * 100
 })
 
 // 根据成功率获取颜色
@@ -152,13 +140,12 @@ const healthSegments = computed(() => {
   const totalDuration = granularity * total_ring.length
 
   const segments = []
-  const now = dayjs(nodeInfo.last_check_time)
-  const startTime = now.subtract(totalDuration, 'second')
+  const startTime = dayjs(nodeInfo.ring_start_time)
 
   for (let i = total_ring.length - 1; i >= 0; i--) {
     const total_counter = total_ring[i]
     const healthy_counter = healthy_ring[i]
-    const currentTime = startTime.subtract((i + 1) * granularity, 'second')
+    const currentTime = startTime.add((total_ring.length - 1 - i) * granularity, 'second')
     const currentEndTime = currentTime.add(granularity, 'second')
 
     let successRate = 0
@@ -197,7 +184,8 @@ const healthSegments = computed(() => {
 
 // 统计数据
 const uptimePercentage = computed(() => {
-  return uptime_percentage.value.toFixed(1) || '0.0'
+  const percentage = props.nodeInfo.health_percentage_24h
+  return percentage == null ? '—' : `${percentage.toFixed(1)}%`
 })
 
 const avgResponseTime = computed(() => {
