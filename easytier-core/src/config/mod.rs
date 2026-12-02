@@ -185,12 +185,6 @@ impl NetworkIdentity {
     }
 }
 
-#[derive(Eq, PartialEq, Hash)]
-struct NetworkIdentityWithOnlyDigest {
-    network_name: String,
-    network_secret_digest: Option<NetworkSecretDigest>,
-}
-
 fn generate_digest_from_str(str1: &str, str2: &str, digest: &mut [u8]) {
     let mut hasher = DefaultHasher::new();
     hasher.write(str1.as_bytes());
@@ -211,20 +205,9 @@ fn network_secret_digest(network_name: &str, network_secret: &str) -> NetworkSec
     digest
 }
 
-impl From<NetworkIdentity> for NetworkIdentityWithOnlyDigest {
-    fn from(identity: NetworkIdentity) -> Self {
-        Self {
-            network_secret_digest: identity.secret_digest(),
-            network_name: identity.network_name,
-        }
-    }
-}
-
 impl PartialEq for NetworkIdentity {
     fn eq(&self, other: &Self) -> bool {
-        let self_with_digest = NetworkIdentityWithOnlyDigest::from(self.clone());
-        let other_with_digest = NetworkIdentityWithOnlyDigest::from(other.clone());
-        self_with_digest == other_with_digest
+        self.network_name == other.network_name && self.secret_digest() == other.secret_digest()
     }
 }
 
@@ -232,8 +215,8 @@ impl Eq for NetworkIdentity {}
 
 impl Hash for NetworkIdentity {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let self_with_digest = NetworkIdentityWithOnlyDigest::from(self.clone());
-        self_with_digest.hash(state);
+        self.network_name.hash(state);
+        self.secret_digest().hash(state);
     }
 }
 
