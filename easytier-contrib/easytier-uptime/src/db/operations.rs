@@ -6,6 +6,30 @@ use crate::db::entity::*;
 use sea_orm::*;
 use std::collections::{HashMap, HashSet};
 
+#[derive(DerivePartialModel, PartialEq, Eq)]
+#[sea_orm(entity = "shared_nodes::Entity")]
+pub struct ProbeTarget {
+    pub id: i32,
+    pub protocol: String,
+    pub host: String,
+    pub port: i32,
+    pub network_name: String,
+    pub network_secret: String,
+}
+
+impl From<&shared_nodes::Model> for ProbeTarget {
+    fn from(node: &shared_nodes::Model) -> Self {
+        Self {
+            id: node.id,
+            protocol: node.protocol.clone(),
+            host: node.host.clone(),
+            port: node.port,
+            network_name: node.network_name.clone(),
+            network_secret: node.network_secret.clone(),
+        }
+    }
+}
+
 /// 节点管理操作
 pub struct NodeOperations;
 
@@ -61,6 +85,14 @@ impl NodeOperations {
     /// 根据ID获取节点
     pub async fn get_node_by_id(db: &Db, id: i32) -> Result<Option<shared_nodes::Model>, DbErr> {
         shared_nodes::Entity::find_by_id(id).one(db.orm_db()).await
+    }
+
+    pub async fn get_probe_targets(db: &Db) -> Result<Vec<ProbeTarget>, DbErr> {
+        shared_nodes::Entity::find()
+            .order_by_asc(shared_nodes::Column::Id)
+            .into_partial_model::<ProbeTarget>()
+            .all(db.orm_db())
+            .await
     }
 
     /// 更新节点状态

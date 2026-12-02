@@ -47,15 +47,16 @@ impl HealthCheckerManager {
 
     /// 检查节点变化并更新监控
     async fn refresh_nodes(&self) -> anyhow::Result<()> {
-        let db_nodes = NodeOperations::get_all_nodes(&self.db)
+        let targets = NodeOperations::get_probe_targets(&self.db)
             .await
-            .with_context(|| "Failed to get all nodes from database")?;
+            .context("Failed to get probe targets from database")?;
 
         let mut removed_nodes: HashSet<_> = self.health_checker.monitored_node_ids().collect();
-        for node in &db_nodes {
-            removed_nodes.remove(&node.id);
-            if let Err(e) = self.health_checker.sync_node(node).await {
-                error!("Failed to monitor node {}: {e:#}", node.id);
+        for target in targets {
+            let node_id = target.id;
+            removed_nodes.remove(&node_id);
+            if let Err(e) = self.health_checker.sync_node(target).await {
+                error!("Failed to monitor node {node_id}: {e:#}");
             }
         }
 

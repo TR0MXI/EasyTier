@@ -20,7 +20,7 @@ use tracing::{debug, error, info, instrument, warn};
 use crate::db::{
     Db, HealthStatus,
     entity::shared_nodes,
-    operations::{HealthOperations, NodeOperations},
+    operations::{HealthOperations, NodeOperations, ProbeTarget},
 };
 
 pub struct HealthCheckOneNode {
@@ -261,12 +261,17 @@ impl HealthyMemRecord {
     }
 }
 
+struct MonitoredNode {
+    target: ProbeTarget,
+    instance_id: uuid::Uuid,
+    task: AbortOnDropHandle<()>,
+}
+
 pub struct HealthChecker {
     db: Db,
     instance_mgr: Arc<NativeInstanceManager>,
-    node_tasks: DashMap<i32, AbortOnDropHandle<()>>,
+    monitored_nodes: DashMap<i32, MonitoredNode>,
     node_records: Arc<DashMap<i32, HealthyMemRecord>>,
-    node_cfg: DashMap<i32, TomlConfigLoader>,
 }
 
 impl HealthChecker {
@@ -275,9 +280,8 @@ impl HealthChecker {
         Self {
             db,
             instance_mgr,
-            node_tasks: DashMap::new(),
+            monitored_nodes: DashMap::new(),
             node_records: Arc::new(DashMap::new()),
-            node_cfg: DashMap::new(),
         }
     }
 
@@ -353,45 +357,34 @@ impl HealthChecker {
     }
 
     pub fn monitored_node_ids(&self) -> impl Iterator<Item = i32> + '_ {
-        self.node_cfg.iter().map(|entry| *entry.key())
+        self.monitored_nodes.iter().map(|entry| *entry.key())
     }
 
-    pub async fn sync_node(&self, node: &shared_nodes::Model) -> anyhow::Result<()> {
-        let old_cfg = self
-            .node_cfg
-            .get(&node.id)
-            .map(|entry| entry.value().clone());
-        let cfg = Self::get_node_cfg_with_model(node, old_cfg.as_ref().map(|cfg| cfg.get_id()))?;
-        if let Some(old_cfg) = old_cfg {
-            if cfg.dump() == old_cfg.dump() {
-                return Ok(());
-            }
-            self.remove_node(node.id).await?;
-            cfg.set_id(uuid::Uuid::new_v4());
+    pub async fn sync_node(&self, target: ProbeTarget) -> anyhow::Result<()> {
+        if self
+            .monitored_nodes
+            .get(&target.id)
+            .is_some_and(|node| node.target == target)
+        {
+            return Ok(());
         }
-        self.start_node(node.id, cfg).await
+        let cfg = Self::probe_config(&target)?;
+        self.remove_node(target.id).await?;
+        self.start_node(target, cfg).await
     }
 
-    fn get_node_cfg_with_model(
-        node_info: &shared_nodes::Model,
-        inst_id: Option<uuid::Uuid>,
-    ) -> anyhow::Result<TomlConfigLoader> {
+    fn probe_config(target: &ProbeTarget) -> anyhow::Result<TomlConfigLoader> {
         let cfg = TomlConfigLoader::default();
         cfg.set_peers(vec![PeerConfig {
-            uri: format!(
-                "{}://{}:{}",
-                node_info.protocol, node_info.host, node_info.port
-            )
-            .parse()
-            .with_context(|| "failed to parse peer uri")?,
+            uri: format!("{}://{}:{}", target.protocol, target.host, target.port)
+                .parse()
+                .with_context(|| "failed to parse peer uri")?,
             peer_public_key: None,
         }]);
 
-        let inst_id = inst_id.unwrap_or_else(uuid::Uuid::new_v4);
-        cfg.set_id(inst_id);
         cfg.set_network_identity(NetworkIdentity::new(
-            node_info.network_name.clone(),
-            node_info.network_secret.clone(),
+            target.network_name.clone(),
+            target.network_secret.clone(),
         ));
 
         cfg.set_hostname(Some("HealthCheckNode".to_string()));
@@ -411,13 +404,14 @@ impl HealthChecker {
         node_info: &shared_nodes::Model,
         max_time: Duration,
     ) -> anyhow::Result<()> {
-        let cfg = Self::get_node_cfg_with_model(node_info, None)?;
-        self.instance_mgr
-            .run_network_instance(cfg.clone(), ConfigFileControl::STATIC_CONFIG)
+        let cfg = Self::probe_config(&ProbeTarget::from(node_info))?;
+        let instance_id = self
+            .instance_mgr
+            .run_network_instance(cfg, ConfigFileControl::STATIC_CONFIG)
             .with_context(|| "failed to run network instance")?;
         let cleanup = InstanceCleanupGuard {
             manager: self.instance_mgr.clone(),
-            instance_id: Some(cfg.get_id()),
+            instance_id: Some(instance_id),
             runtime: tokio::runtime::Handle::current(),
         };
 
@@ -425,7 +419,7 @@ impl HealthChecker {
             let now = Instant::now();
             let mut err = None;
             while now.elapsed() < max_time {
-                match Self::test_node_healthy(cfg.get_id(), self.instance_mgr.clone()).await {
+                match Self::test_node_healthy(instance_id, self.instance_mgr.clone()).await {
                     Ok(_) => {
                         return Ok(());
                     }
@@ -446,7 +440,8 @@ impl HealthChecker {
         result
     }
 
-    async fn start_node(&self, node_id: i32, cfg: TomlConfigLoader) -> anyhow::Result<()> {
+    async fn start_node(&self, target: ProbeTarget, cfg: TomlConfigLoader) -> anyhow::Result<()> {
+        let node_id = target.id;
         // 初始化内存记录（如果不存在）
         if !self.node_records.contains_key(&node_id) {
             // 从数据库加载历史记录
@@ -473,7 +468,7 @@ impl HealthChecker {
         // 启动健康检查任务
         let inst_id = self
             .instance_mgr
-            .run_network_instance(cfg.clone(), ConfigFileControl::STATIC_CONFIG)
+            .run_network_instance(cfg, ConfigFileControl::STATIC_CONFIG)
             .with_context(|| "failed to run network instance")?;
         let task = AbortOnDropHandle::new(tokio::spawn(Self::node_health_check_task(
             node_id,
@@ -482,20 +477,27 @@ impl HealthChecker {
             self.db.clone(),
             Arc::clone(&self.node_records),
         )));
-        self.node_tasks.insert(node_id, task);
-        self.node_cfg.insert(node_id, cfg);
+        self.monitored_nodes.insert(
+            node_id,
+            MonitoredNode {
+                target,
+                instance_id: inst_id,
+                task,
+            },
+        );
         info!("Started health monitoring for node {}", node_id);
 
         Ok(())
     }
 
     pub async fn remove_node(&self, node_id: i32) -> anyhow::Result<()> {
-        self.node_tasks.remove(&node_id);
-        if let Some((_, cfg)) = self.node_cfg.remove(&node_id) {
-            self.instance_mgr
-                .delete_network_instances([cfg.get_id()])
-                .await?;
-        }
+        let Some((_, node)) = self.monitored_nodes.remove(&node_id) else {
+            return Ok(());
+        };
+        drop(node.task);
+        self.instance_mgr
+            .delete_network_instances([node.instance_id])
+            .await?;
         // 保留内存记录，不删除，以便后续查询历史数据
         info!(
             "Removed health check task for node {}, memory record retained",
