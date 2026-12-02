@@ -25,10 +25,10 @@ mod engine_api;
 #[cfg(feature = "proxy-packet")]
 mod packet_api;
 #[cfg(feature = "proxy-packet")]
-#[path = "wrapped_transport/packet_plane.rs"]
+#[path = "packet_plane.rs"]
 mod packet_plane;
 #[cfg(not(feature = "proxy-packet"))]
-#[path = "wrapped_transport/packet_plane_disabled.rs"]
+#[path = "packet_plane_disabled.rs"]
 mod packet_plane;
 
 #[cfg(feature = "proxy-packet")]

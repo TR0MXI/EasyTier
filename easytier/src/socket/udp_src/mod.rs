@@ -1,13 +1,13 @@
 #[cfg(unix)]
-#[path = "udp_src/unix.rs"]
+#[path = "unix.rs"]
 mod platform;
 
 #[cfg(windows)]
-#[path = "udp_src/windows.rs"]
+#[path = "windows.rs"]
 mod platform;
 
 #[cfg(not(any(unix, windows)))]
-#[path = "udp_src/fallback.rs"]
+#[path = "fallback.rs"]
 mod platform;
 
 pub(crate) use platform::*;

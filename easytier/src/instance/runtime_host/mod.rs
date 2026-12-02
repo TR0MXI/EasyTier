@@ -20,13 +20,13 @@ mod magic_dns;
 #[cfg(feature = "tun")]
 mod tun_common;
 #[cfg(not(feature = "tun"))]
-#[path = "runtime_host/tun_disabled.rs"]
+#[path = "tun_disabled.rs"]
 mod tun_runtime;
 #[cfg(all(feature = "tun", not(mobile)))]
-#[path = "runtime_host/tun_desktop.rs"]
+#[path = "tun_desktop.rs"]
 mod tun_runtime;
 #[cfg(all(feature = "tun", mobile))]
-#[path = "runtime_host/tun_mobile.rs"]
+#[path = "tun_mobile.rs"]
 mod tun_runtime;
 
 use super::runtime_executor::NativeInstanceExecutor;

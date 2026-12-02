@@ -1,10 +1,10 @@
 use crate::common::global_ctx::GlobalCtxEvent;
 
 #[cfg(target_os = "linux")]
-#[path = "public_ipv6_provider/linux.rs"]
+#[path = "linux.rs"]
 mod platform;
 #[cfg(not(target_os = "linux"))]
-#[path = "public_ipv6_provider/unsupported.rs"]
+#[path = "unsupported.rs"]
 mod platform;
 
 pub(crate) use platform::runtime_public_ipv6_provider_platform;
