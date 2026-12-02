@@ -91,8 +91,8 @@ pub struct FastLookupRule {
     pub protocol: Protocol,
     pub src_ip_ranges: Vec<cidr::IpCidr>,
     pub dst_ip_ranges: Vec<cidr::IpCidr>,
-    pub src_port_ranges: Vec<(u16, u16)>,
-    pub dst_port_ranges: Vec<(u16, u16)>,
+    src_port_ranges: Option<Vec<AclPortRange>>,
+    dst_port_ranges: Option<Vec<AclPortRange>>,
     pub source_groups: HashSet<String>,
     pub destination_groups: HashSet<String>,
     pub action: Action,
@@ -667,30 +667,15 @@ impl AclProcessor {
             }
         }
 
-        // Source port check
-        if let Some(src_port) = packet_info.src_port
-            && !rule.src_port_ranges.is_empty()
+        if let (Some(port), Some(ranges)) = (packet_info.src_port, &rule.src_port_ranges)
+            && !ranges.iter().any(|range| range.contains(port))
         {
-            let matches = rule
-                .src_port_ranges
-                .iter()
-                .any(|(start, end)| src_port >= *start && src_port <= *end);
-            if !matches {
-                return false;
-            }
+            return false;
         }
-
-        // Destination port check
-        if let Some(dst_port) = packet_info.dst_port
-            && !rule.dst_port_ranges.is_empty()
+        if let (Some(port), Some(ranges)) = (packet_info.dst_port, &rule.dst_port_ranges)
+            && !ranges.iter().any(|range| range.contains(port))
         {
-            let matches = rule
-                .dst_port_ranges
-                .iter()
-                .any(|(start, end)| dst_port >= *start && dst_port <= *end);
-            if !matches {
-                return false;
-            }
+            return false;
         }
 
         // Source group check
@@ -807,37 +792,13 @@ impl AclProcessor {
             .filter_map(|x| Self::convert_ip_inet_to_cidr(x.as_str()))
             .collect();
 
-        let src_port_ranges = rule
-            .source_ports
-            .iter()
-            .filter_map(|port_range| {
-                if let Some((start, end)) = parse_port_range(port_range) {
-                    Some((start, end))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let dst_port_ranges = rule
-            .ports
-            .iter()
-            .filter_map(|port_range| {
-                if let Some((start, end)) = parse_port_range(port_range) {
-                    Some((start, end))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
         FastLookupRule {
             priority: rule.priority,
             protocol: rule.protocol(),
             src_ip_ranges,
             dst_ip_ranges,
-            src_port_ranges,
-            dst_port_ranges,
+            src_port_ranges: compile_rule_ports(&rule.source_ports),
+            dst_port_ranges: compile_rule_ports(&rule.ports),
             source_groups: rule.source_groups.iter().cloned().collect(),
             destination_groups: rule.destination_groups.iter().cloned().collect(),
             action: rule.action(),
@@ -909,15 +870,19 @@ impl AclProcessor {
     }
 }
 
-fn parse_port_range(s: &str) -> Option<(u16, u16)> {
-    if let Some((start, end)) = s.split_once('-') {
-        let start = start.trim().parse().ok()?;
-        let end = end.trim().parse().ok()?;
-        Some((start, end))
-    } else {
-        let port = s.trim().parse().ok()?;
-        Some((port, port))
+fn compile_rule_ports(ports: &[String]) -> Option<Vec<AclPortRange>> {
+    let mut ranges = Vec::new();
+    let mut has_reversed_range = false;
+    for port in ports {
+        match AclPortRange::parse_rule_port(port) {
+            Ok(range) => ranges.push(range),
+            Err(AclPortRangeError::Reversed) => has_reversed_range = true,
+            Err(AclPortRangeError::InvalidPort(_)) => {}
+        }
     }
+    // Raw ACLs ignore malformed tokens. A reversed numeric range is an empty
+    // constraint, so a list containing only reversed ranges must match no port.
+    (has_reversed_range || !ranges.is_empty()).then_some(ranges)
 }
 
 // Statistics key enum for better performance
@@ -1022,6 +987,29 @@ mod tests {
             } else {
                 cache_hits as f64 / total_requests as f64
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_acl_ports_preserve_match_semantics() {
+        for (ports, expected) in [
+            (vec![], Action::Allow),
+            (vec!["invalid"], Action::Allow),
+            (vec!["90-80"], Action::Drop),
+            (vec!["90-80", " 0 - 80 "], Action::Allow),
+            (vec!["0-79"], Action::Drop),
+        ] {
+            let mut acl = create_test_acl_config();
+            let chain = &mut acl.acl_v1.as_mut().unwrap().chains[0];
+            chain.default_action = Action::Drop as i32;
+            chain.rules[0].ports = ports.into_iter().map(str::to_owned).collect();
+            let processor = AclProcessor::new(acl);
+            assert_eq!(
+                processor
+                    .process_packet(&create_test_packet_info(), ChainType::Inbound)
+                    .action,
+                expected
+            );
         }
     }
 

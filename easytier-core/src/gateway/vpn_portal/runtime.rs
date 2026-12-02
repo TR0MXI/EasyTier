@@ -6,7 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv4Addr},
+    net::Ipv4Addr,
     sync::{Arc, RwLock as StdRwLock},
 };
 
@@ -796,8 +796,8 @@ impl PortalModule {
             allowed.extend(route.proxy_cidrs);
         }
         for proxy in &snapshot.peer.runtime.core.routes.proxy_networks {
-            let mapped = proxy.mapped.as_ref().unwrap_or(&proxy.real);
-            allowed.insert(format!("{}/{}", mapped.address, mapped.prefix_len));
+            let mapped = proxy.mapped.unwrap_or(proxy.real);
+            allowed.insert(format!("{mapped:#}"));
         }
         allowed.into_iter().collect()
     }
@@ -865,11 +865,7 @@ fn validate_runtime_compatibility(
         .core
         .routes
         .ipv4
-        .as_ref()
-        .and_then(|prefix| match prefix.address {
-            IpAddr::V4(address) => Some(address),
-            IpAddr::V6(_) => None,
-        });
+        .map(|inet| inet.address());
     for client in &config.clients {
         let address = client.virtual_ip.address();
         let network = client.virtual_ip.network();
@@ -928,7 +924,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{
-            IpPrefix, NetworkIdentity,
+            NetworkIdentity,
             peers::{PeerGroupIdentity, PeerRuntimeSnapshot},
             runtime::CoreRuntimeConfig,
         },
@@ -937,6 +933,7 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
     use std::{
         future::pending,
+        net::IpAddr,
         sync::{
             Mutex as StdMutex, Weak,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1127,10 +1124,7 @@ mod tests {
         let mut peer = PeerRuntimeSnapshot::default();
         peer.runtime.network_identity =
             NetworkIdentity::new("portal-test".to_owned(), "shared-secret".to_owned());
-        peer.runtime.core.routes.ipv4 = Some(IpPrefix {
-            address: IpAddr::V4(Ipv4Addr::new(10, 82, 0, 1)),
-            prefix_len: 24,
-        });
+        peer.runtime.core.routes.ipv4 = Some("10.82.0.1/24".parse().unwrap());
         peer.acl_group_declarations = vec![PeerGroupIdentity {
             group_name: "ops".to_owned(),
             group_secret: "ops-secret".to_owned(),

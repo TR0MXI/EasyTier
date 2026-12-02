@@ -44,7 +44,7 @@ use tokio::task::JoinSet;
 
 use crate::db::{Db, UserIdInDb, entity::user_running_network_configs};
 
-pub(crate) use managed_config::ManagedConfigError;
+pub(crate) use managed_config::{ConfigRevision, ExpectedConfigRevision, ManagedConfigError};
 
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(3_500);
 const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -330,17 +330,18 @@ impl ClientManager {
         config_revision: Option<String>,
         expected_config_revision: Option<String>,
     ) -> anyhow::Result<()> {
-        let expected_config_revision = match expected_config_revision.as_deref().map(str::trim) {
-            None => managed_config::ExpectedConfigRevision::Any,
-            Some("") => managed_config::ExpectedConfigRevision::Exact(None),
-            Some(revision) => managed_config::ExpectedConfigRevision::Exact(Some(revision)),
-        };
+        let config_revision = config_revision
+            .as_deref()
+            .map(ConfigRevision::full_target)
+            .transpose()?;
+        let expected_config_revision =
+            ExpectedConfigRevision::from_full(expected_config_revision.as_deref());
         let status = managed_config::reconcile_web_source_configs(
             &self.storage,
             user_id,
             machine_id,
             desired_configs,
-            config_revision.as_deref(),
+            config_revision,
             expected_config_revision,
         )
         .await?;
@@ -350,14 +351,14 @@ impl ClientManager {
         ) && self.storage.record_full_managed_config_change(
             user_id,
             machine_id,
-            config_revision.as_deref(),
+            config_revision.map(ConfigRevision::as_str),
         ) && let Some(session) = self.get_session_by_machine_id(user_id, &machine_id)
         {
             session
                 .notify_managed_runtime_state_changed(
                     user_id,
                     machine_id,
-                    config_revision.as_deref(),
+                    config_revision.map(ConfigRevision::as_str),
                 )
                 .await;
         }
@@ -373,8 +374,8 @@ impl ClientManager {
         config_revision: String,
         expected_config_revision: String,
     ) -> anyhow::Result<()> {
-        let config_revision = config_revision.trim().to_string();
-        let expected_config_revision = expected_config_revision.trim().to_string();
+        let config_revision = ConfigRevision::patch(&config_revision)?;
+        let expected_config_revision = ConfigRevision::patch(&expected_config_revision)?;
         let mut dirty_instance_ids: HashSet<_> = upserts
             .iter()
             .map(|config| config.instance_id.clone())
@@ -385,8 +386,8 @@ impl ClientManager {
             machine_id,
             upserts,
             delete_instance_ids,
-            &config_revision,
-            &expected_config_revision,
+            config_revision,
+            expected_config_revision,
         )
         .await?;
         if let managed_config::ManagedConfigApplyStatus::Applied {
@@ -402,8 +403,8 @@ impl ClientManager {
                 user_id,
                 machine_id,
                 ManagedConfigPersistedChange {
-                    expected_revision: expected_config_revision,
-                    target_revision: config_revision.clone(),
+                    expected_revision: expected_config_revision.as_str().to_owned(),
+                    target_revision: config_revision.as_str().to_owned(),
                     dirty_instance_ids,
                 },
             );
@@ -412,7 +413,7 @@ impl ClientManager {
                     .notify_managed_runtime_state_changed(
                         user_id,
                         machine_id,
-                        Some(&config_revision),
+                        Some(config_revision.as_str()),
                     )
                     .await;
             }

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     config::{
-        EncryptionAlgorithm, IpPrefix, NodeConfig, ProxyNetworkConfig, RouteConfig,
+        EncryptionAlgorithm, NodeConfig, ProxyNetworkConfig, RouteConfig,
         gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig},
         peers::{AclRuleConfig, HostRoutingPolicy, PublicIpv6ProviderConfig},
         runtime::CoreRuntimeConfig,
@@ -232,31 +232,13 @@ impl CoreInstanceConfig {
                     network_name: network_name.clone(),
                 },
                 routes: RouteConfig {
-                    ipv4: config
-                        .get_ipv4()
-                        .filter(|_| !config.get_dhcp())
-                        .map(|value| IpPrefix {
-                            address: value.address().into(),
-                            prefix_len: value.network_length(),
-                        }),
-                    ipv6: config
-                        .get_ipv6()
-                        .filter(|_| !config.get_dhcpv6())
-                        .map(|value| IpPrefix {
-                            address: value.address().into(),
-                            prefix_len: value.network_length(),
-                        }),
+                    ipv4: config.get_ipv4().filter(|_| !config.get_dhcp()),
+                    ipv6: config.get_ipv6().filter(|_| !config.get_dhcpv6()),
                     proxy_networks: proxy_networks
                         .into_iter()
                         .map(|proxy| ProxyNetworkConfig {
-                            real: IpPrefix {
-                                address: proxy.cidr.first_address().into(),
-                                prefix_len: proxy.cidr.network_length(),
-                            },
-                            mapped: proxy.mapped_cidr.map(|mapped| IpPrefix {
-                                address: mapped.first_address().into(),
-                                prefix_len: mapped.network_length(),
-                            }),
+                            real: proxy.cidr.first().into(),
+                            mapped: proxy.mapped_cidr.map(|mapped| mapped.first().into()),
                         })
                         .collect(),
                     ..Default::default()

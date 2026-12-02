@@ -369,18 +369,7 @@ where
     }
 
     fn runtime_ipv4(runtime_config: &CoreRuntimeConfigStore) -> Option<cidr::Ipv4Inet> {
-        let prefix = runtime_config
-            .snapshot()
-            .peer
-            .runtime
-            .core
-            .routes
-            .ipv4
-            .clone()?;
-        let IpAddr::V4(address) = prefix.address else {
-            return None;
-        };
-        cidr::Ipv4Inet::new(address, prefix.prefix_len).ok()
+        runtime_config.snapshot().peer.runtime.core.routes.ipv4
     }
 
     pub(crate) fn is_local_virtual_ip(&self, ip: IpAddr) -> bool {

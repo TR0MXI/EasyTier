@@ -6,7 +6,7 @@ use std::{
 use easytier::{
     common::config::{NetworkConfig, NetworkConfigExt, NetworkingMethod},
     proto::{
-        acl::{Acl, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule},
+        acl::{Acl, AclPortRange, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule},
         api::manage::ManagedCredentialConfig,
         common::SecureModeConfig,
     },
@@ -14,7 +14,7 @@ use easytier::{
 use easytier_core::{
     config::runtime::CoreInstanceRuntimeConfig, connectivity::manual::validate_manual_url,
     gateway::vpn_portal::validate_clients, instance::CoreInstanceConfig,
-    peers::credential_manager::validate_managed_credential_set,
+    peers::credential_manager::validate_canonical_managed_credential_set,
 };
 use uuid::Uuid;
 
@@ -270,14 +270,10 @@ fn normalized_credentials(
     credentials.sort_by(|left, right| left.id.cmp(&right.id));
     let mut secrets = HashSet::new();
     for credential in &credentials {
-        if credential.id.trim().is_empty()
-            || credential.id.trim() != credential.id
-            || credential.secret.is_empty()
-            || credential.secret.trim() != credential.secret
-        {
+        if credential.secret.is_empty() || credential.secret.trim() != credential.secret {
             return Err(CompileError::InvalidMemberCredential {
                 member_id: Uuid::nil(),
-                reason: "credential id and secret must be non-empty canonical values".to_owned(),
+                reason: "credential secret must be a non-empty canonical value".to_owned(),
             });
         }
         if !secrets.insert(credential.secret.as_str()) {
@@ -308,7 +304,7 @@ fn normalized_credentials(
         .iter()
         .map(|credential| compile_managed_credential(credential))
         .collect();
-    validate_managed_credential_set(&runtime_credentials).map_err(|reason| {
+    validate_canonical_managed_credential_set(&runtime_credentials).map_err(|reason| {
         CompileError::InvalidMemberCredential {
             member_id: Uuid::nil(),
             reason,
@@ -602,14 +598,10 @@ fn validate_protocol_target(rule_id: &str, target: &AclProtocolTarget) -> Result
         });
     }
     for port in &target.ports {
-        let valid = match port.split_once('-') {
-            Some((start, end)) => matches!(
-                (start.parse::<u16>(), end.parse::<u16>()),
-                (Ok(start), Ok(end)) if start > 0 && start <= end
-            ),
-            None => port.parse::<u16>().is_ok_and(|port| port > 0),
-        };
-        if !valid {
+        if !port
+            .parse::<AclPortRange>()
+            .is_ok_and(|range| !range.contains(0))
+        {
             return Err(CompileError::InvalidAclRule {
                 rule_id: rule_id.to_owned(),
                 reason: format!("invalid port {port}"),
@@ -1208,6 +1200,29 @@ mod tests {
             compile(&bad_group),
             Err(CompileError::UnknownAclGroup(_))
         ));
+    }
+
+    #[test]
+    fn central_acl_ports_require_strict_nonzero_ranges() {
+        let mut target = AclProtocolTarget {
+            protocol: AclProtocol::Tcp,
+            ports: Vec::new(),
+            stateful: false,
+        };
+        for (port, valid) in [
+            ("1-65535", true),
+            ("0", false),
+            ("0-80", false),
+            ("80 - 90", false),
+            ("90-80", false),
+        ] {
+            target.ports = vec![port.into()];
+            assert_eq!(
+                validate_protocol_target("rule", &target).is_ok(),
+                valid,
+                "{port}"
+            );
+        }
     }
 
     #[test]

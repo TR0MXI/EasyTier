@@ -1293,7 +1293,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{IpPrefix, peers::PeerRuntimeSnapshot},
+        config::peers::PeerRuntimeSnapshot,
         connectivity::NoLocalListeners,
         host::{
             packet::host_packet_channel,
@@ -1402,7 +1402,7 @@ mod tests {
     async fn public_ipv6_udp_refuses_easytier_managed_local_source() {
         // TestHost reports [::1] as the local source for every IPv6 remote.
         let mut runtime = PeerRuntimeSnapshot::default().runtime;
-        runtime.core.routes.ipv6 = Some(IpPrefix::new("::1".parse().unwrap(), 128).unwrap());
+        runtime.core.routes.ipv6 = Some("::1/128".parse().unwrap());
         let (packet_tx, _packet_rx) = host_packet_channel();
         let peer_manager = Arc::new(
             PeerManagerCore::new_portable_for_test(

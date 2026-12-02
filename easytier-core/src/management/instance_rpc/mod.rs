@@ -17,7 +17,7 @@ use easytier_proto::{
 
 use crate::{
     config::{
-        IpPrefix, ProxyNetworkConfig,
+        ProxyNetworkConfig,
         toml::{ConfigLoader as _, TomlConfig},
     },
     connectivity::manual::{ManualConnectorSnapshot, ManualConnectorStatus},
@@ -398,15 +398,11 @@ fn foreign_network_info_to_api(info: ForeignNetworkEntryInfo) -> ForeignNetworkE
     }
 }
 
-fn format_prefix(prefix: &IpPrefix) -> String {
-    format!("{}/{}", prefix.address, prefix.prefix_len)
-}
-
 fn format_proxy_network(proxy: ProxyNetworkConfig) -> String {
-    let real = format_prefix(&proxy.real);
+    let real = proxy.real;
     match proxy.mapped {
-        Some(mapped) => format!("{}->{}", real, format_prefix(&mapped)),
-        None => real,
+        Some(mapped) => format!("{real:#}->{mapped:#}"),
+        None => format!("{real:#}"),
     }
 }
 

@@ -11,7 +11,7 @@ use easytier_core::peers::public_ipv6::PublicIpv6Host;
 use easytier_core::socket::{NetNamespace, SocketContext};
 use easytier_core::tunnel::effective_encryption_uses_xor;
 use easytier_core::{
-    config::{PeerId, peers::PeerRuntimeSnapshot, runtime::CoreInstanceRuntimeConfig},
+    config::{PeerId, runtime::CoreInstanceRuntimeConfig},
     instance::{CoreInstanceConfig, CoreInstanceHostConfig},
 };
 
@@ -184,10 +184,10 @@ impl GlobalCtx {
             .map(|runtime| runtime.peer.flags.clone())
             .unwrap_or_else(|| config_fs.get_flags());
         let ipv4 = runtime
-            .map(|runtime| Self::runtime_ipv4(&runtime.peer))
+            .map(|runtime| runtime.peer.runtime.core.routes.ipv4)
             .unwrap_or_else(|| config_fs.get_ipv4().filter(|_| !config_fs.get_dhcp()));
         let ipv6 = runtime
-            .map(|runtime| Self::runtime_ipv6(&runtime.peer))
+            .map(|runtime| runtime.peer.runtime.core.routes.ipv6)
             .unwrap_or_else(|| config_fs.get_ipv6().filter(|_| !config_fs.get_dhcpv6()));
         if flags.enable_encryption && effective_encryption_uses_xor(&flags.encryption_algorithm) {
             tracing::warn!("using insecure XOR because no AEAD encryption is configured");
@@ -211,22 +211,6 @@ impl GlobalCtx {
             flags: ArcSwap::new(Arc::new(flags)),
             runtime_endpoint_protocols,
         }
-    }
-
-    pub(crate) fn runtime_ipv4(peer: &PeerRuntimeSnapshot) -> Option<cidr::Ipv4Inet> {
-        let prefix = peer.runtime.core.routes.ipv4.as_ref()?;
-        let IpAddr::V4(address) = prefix.address else {
-            return None;
-        };
-        cidr::Ipv4Inet::new(address, prefix.prefix_len).ok()
-    }
-
-    pub(crate) fn runtime_ipv6(peer: &PeerRuntimeSnapshot) -> Option<cidr::Ipv6Inet> {
-        let prefix = peer.runtime.core.routes.ipv6.as_ref()?;
-        let IpAddr::V6(address) = prefix.address else {
-            return None;
-        };
-        cidr::Ipv6Inet::new(address, prefix.prefix_len).ok()
     }
 
     pub fn subscribe(&self) -> EventBusSubscriber {
@@ -460,11 +444,11 @@ pub mod tests {
                 assert_eq!(global_ctx.get_ipv6().is_some(), !dhcp_ipv6);
                 assert_eq!(
                     global_ctx.get_ipv4().map(|ip| ip.address().to_string()),
-                    routes.ipv4.as_ref().map(|ip| ip.address.to_string())
+                    routes.ipv4.as_ref().map(|ip| ip.address().to_string())
                 );
                 assert_eq!(
                     global_ctx.get_ipv6().map(|ip| ip.address().to_string()),
-                    routes.ipv6.as_ref().map(|ip| ip.address.to_string())
+                    routes.ipv6.as_ref().map(|ip| ip.address().to_string())
                 );
             }
         }

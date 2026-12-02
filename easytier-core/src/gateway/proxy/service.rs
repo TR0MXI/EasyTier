@@ -11,7 +11,6 @@ use cidr::Ipv4Inet;
 use tokio::sync::Mutex;
 
 use crate::{
-    config::IpPrefix,
     config::runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
     connectivity::{
         direct::DirectConnectorHost, hole_punch::tcp::TcpHolePunchHost, protocol::protocol_uses_udp,
@@ -45,13 +44,6 @@ fn udp_proxy_bind_options(context: SocketContext) -> UdpBindOptions {
     UdpBindOptions::proxy_nat().with_context(context.with_ip_version(IpVersion::V4))
 }
 
-fn ipv4_inet(prefix: &IpPrefix) -> Option<Ipv4Inet> {
-    let IpAddr::V4(address) = prefix.address else {
-        return None;
-    };
-    Ipv4Inet::new(address, prefix.prefix_len).ok()
-}
-
 fn smoltcp_proxy_inet() -> Ipv4Inet {
     Ipv4Inet::new(Ipv4Addr::new(192, 88, 99, 254), 24)
         .expect("smoltcp proxy address must be a valid IPv4 interface")
@@ -61,14 +53,7 @@ fn runtime_snapshot(
     config: &CoreInstanceRuntimeConfig,
     smoltcp_enabled: bool,
 ) -> ProxyRuntimeSnapshot {
-    let virtual_inet = config
-        .peer
-        .runtime
-        .core
-        .routes
-        .ipv4
-        .as_ref()
-        .and_then(ipv4_inet);
+    let virtual_inet = config.peer.runtime.core.routes.ipv4;
     ProxyRuntimeSnapshot {
         local_inet: smoltcp_enabled.then(smoltcp_proxy_inet).or(virtual_inet),
         virtual_ipv4: virtual_inet.map(|inet| inet.address()),
@@ -421,13 +406,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     use crate::{
         config::gateway::ProxyRuntimeConfig,
         config::peers::{PeerRuntimeConfig, PeerRuntimeSnapshot},
         config::runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfig},
-        config::{CoreConfig, IpPrefix, PeerPolicyConfig, ProxyNetworkConfig, RouteConfig},
+        config::{CoreConfig, PeerPolicyConfig, ProxyNetworkConfig, RouteConfig},
     };
 
     use super::*;
@@ -437,19 +422,10 @@ mod tests {
             PeerRuntimeConfig {
                 core: CoreConfig {
                     routes: RouteConfig {
-                        ipv4: Some(IpPrefix {
-                            address: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
-                            prefix_len: 24,
-                        }),
+                        ipv4: Some("10.1.2.3/24".parse().unwrap()),
                         proxy_networks: vec![ProxyNetworkConfig {
-                            real: IpPrefix {
-                                address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)),
-                                prefix_len: 24,
-                            },
-                            mapped: Some(IpPrefix {
-                                address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)),
-                                prefix_len: 24,
-                            }),
+                            real: "192.0.2.0/24".parse().unwrap(),
+                            mapped: Some("198.51.100.0/24".parse().unwrap()),
                         }],
                         ..Default::default()
                     },

@@ -35,7 +35,7 @@ use tokio::time::timeout;
 use easytier::{
     common::{constants::EASYTIER_VERSION, stun::runtime_stun_info_collector},
     proto::{
-        acl::{Acl, AclStats},
+        acl::{Acl, AclPortRange, AclStats},
         api::{
             config::{
                 AclPatch, ConfigPatchAction, ConfigRpc, ConfigRpcClientFactory, GetConfigRequest,
@@ -818,6 +818,17 @@ fn format_credential_peers(data: &CredentialPeersData) -> String {
 mod tests {
     use super::*;
     use easytier::proto::api::instance::PeerConnInfo;
+
+    #[test]
+    fn whitelist_port_list_normalizes_each_cli_argument() {
+        assert_eq!(
+            CommandHandler::parse_port_list(" 0, 0080-0080, 65535 ").unwrap(),
+            ["0", "80-80", "65535"]
+        );
+        for raw in ["80 - 90", "90-80", "80,"] {
+            assert!(CommandHandler::parse_port_list(raw).is_err(), "{raw}");
+        }
+    }
 
     #[cfg(feature = "websocket")]
     #[test]
@@ -3683,34 +3694,20 @@ impl<'a> CommandHandler<'a> {
     }
 
     fn parse_port_list(ports_str: &str) -> Result<Vec<String>, Error> {
-        let mut ports = Vec::new();
-        for port_spec in ports_str.split(',') {
-            let port_spec = port_spec.trim();
-            if port_spec.contains('-') {
-                // Handle port range
-                let parts: Vec<&str> = port_spec.split('-').collect();
-                if parts.len() != 2 {
-                    return Err(anyhow::anyhow!("Invalid port range: {}", port_spec));
-                }
-                let start: u16 = parts[0]
-                    .parse()
-                    .with_context(|| format!("Invalid start port: {}", parts[0]))?;
-                let end: u16 = parts[1]
-                    .parse()
-                    .with_context(|| format!("Invalid end port: {}", parts[1]))?;
-                if start > end {
-                    return Err(anyhow::anyhow!("Invalid port range: start > end"));
-                }
-                ports.push(format!("{}-{}", start, end));
-            } else {
-                // Handle single port
-                let port: u16 = port_spec
-                    .parse()
-                    .with_context(|| format!("Invalid port number: {}", port_spec))?;
-                ports.push(port.to_string());
-            }
-        }
-        Ok(ports)
+        ports_str
+            .split(',')
+            .map(|spec| {
+                let range = spec
+                    .trim()
+                    .parse::<AclPortRange>()
+                    .with_context(|| format!("Invalid whitelist port: {spec}"))?;
+                Ok(if spec.contains('-') {
+                    format!("{}-{}", range.start(), range.end())
+                } else {
+                    range.start().to_string()
+                })
+            })
+            .collect()
     }
 }
 

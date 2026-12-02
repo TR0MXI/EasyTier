@@ -4,12 +4,13 @@
 //! and derivation behavior that depends on peer-domain logic stays in
 //! `crate::peers`.
 
-use anyhow::Context as _;
 use cidr::Ipv6Cidr;
 use easytier_proto::common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo};
 use serde::{Deserialize, Serialize};
 
-use crate::proto::acl::{Acl, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule};
+use crate::proto::acl::{
+    Acl, AclPortRange, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule,
+};
 
 use super::{CoreConfig, NetworkIdentity};
 
@@ -38,38 +39,20 @@ impl From<&AclRuleConfig> for AclWhitelistSnapshot {
 
 impl AclRuleConfig {
     fn parse_port_list(port_list: &[String]) -> anyhow::Result<Vec<String>> {
-        let mut ports = Vec::new();
-
-        for port_spec in port_list {
-            if port_spec.contains('-') {
-                let parts: Vec<&str> = port_spec.split('-').collect();
-                if parts.len() != 2 {
-                    return Err(anyhow::anyhow!("Invalid port range format: {}", port_spec));
-                }
-
-                let start: u16 = parts[0]
-                    .parse()
-                    .with_context(|| format!("Invalid start port in range: {}", port_spec))?;
-                let end: u16 = parts[1]
-                    .parse()
-                    .with_context(|| format!("Invalid end port in range: {}", port_spec))?;
-
-                if start > end {
-                    return Err(anyhow::anyhow!(
-                        "Start port must be <= end port in range: {}",
-                        port_spec
-                    ));
-                }
-                ports.push(port_spec.clone());
-            } else {
-                let port: u16 = port_spec
-                    .parse()
-                    .with_context(|| format!("Invalid port number: {}", port_spec))?;
-                ports.push(port.to_string());
-            }
-        }
-
-        Ok(ports)
+        port_list
+            .iter()
+            .map(|spec| {
+                let range = spec
+                    .parse::<AclPortRange>()
+                    .map_err(|e| anyhow::anyhow!("{e}: {spec}"))?;
+                // Whitelist ranges are also reported back to management clients.
+                Ok(if spec.contains('-') {
+                    spec.clone()
+                } else {
+                    range.start().to_string()
+                })
+            })
+            .collect()
     }
 
     fn generate_acl_from_whitelists(&mut self) -> anyhow::Result<()> {
@@ -305,6 +288,16 @@ mod tests {
         assert_eq!(chain.rules.len(), 4);
         assert_eq!(chain.rules[0].ports, ["80", "8000-9000"]);
         assert_eq!(chain.rules[2].ports, ["53"]);
+    }
+
+    #[test]
+    fn whitelist_port_list_preserves_range_spelling() {
+        let ports = ["0", "0080", "0081-0082"].map(str::to_owned);
+        assert_eq!(
+            AclRuleConfig::parse_port_list(&ports).unwrap(),
+            ["0", "80", "0081-0082"]
+        );
+        assert!(AclRuleConfig::parse_port_list(&[" 80 ".into()]).is_err());
     }
 
     #[test]

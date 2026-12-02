@@ -15,10 +15,7 @@ use easytier_core::management::config_source_from_rpc;
 use easytier_core::management::remote_client::{PersistentConfig as _, Storage as _};
 
 use super::storage::Storage;
-use crate::db::{
-    ManagedConfigApplyResult, ManagedConfigExpectedRevision, ManagedConfigUpdate,
-    ManagedConfigUpsert,
-};
+use crate::db::{ManagedConfigApplyResult, ManagedConfigUpdate, ManagedConfigUpsert};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PersistedConfigSource {
@@ -26,9 +23,45 @@ pub(super) enum PersistedConfigSource {
     Web,
 }
 
-pub(super) enum ExpectedConfigRevision<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConfigRevision<'a>(&'a str);
+
+impl<'a> ConfigRevision<'a> {
+    fn trimmed(raw: &'a str) -> Option<Self> {
+        let value = raw.trim();
+        (!value.is_empty()).then_some(Self(value))
+    }
+
+    // Full updates persist the supplied revision verbatim.
+    pub(super) fn full_target(raw: &'a str) -> Result<Self, ManagedConfigError> {
+        Self::trimmed(raw)
+            .map(|_| Self(raw))
+            .ok_or_else(|| ManagedConfigError::Invalid("config_revision must not be empty".into()))
+    }
+
+    pub(super) fn patch(raw: &'a str) -> Result<Self, ManagedConfigError> {
+        Self::trimmed(raw)
+            .ok_or_else(|| ManagedConfigError::Invalid("Patch revisions must not be empty".into()))
+    }
+
+    pub(crate) fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpectedConfigRevision<'a> {
     Any,
-    Exact(Option<&'a str>),
+    Exact(Option<ConfigRevision<'a>>),
+}
+
+impl<'a> ExpectedConfigRevision<'a> {
+    pub(super) fn from_full(raw: Option<&'a str>) -> Self {
+        match raw {
+            None => Self::Any,
+            Some(value) => Self::Exact(ConfigRevision::trimmed(value)),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -265,21 +298,10 @@ pub(super) async fn reconcile_web_source_configs(
     user_id: i32,
     machine_id: uuid::Uuid,
     desired_configs: Vec<crate::webhook::ManagedNetworkConfig>,
-    config_revision: Option<&str>,
+    config_revision: Option<ConfigRevision<'_>>,
     expected_config_revision: ExpectedConfigRevision<'_>,
 ) -> anyhow::Result<ManagedConfigApplyStatus> {
-    if config_revision.is_some_and(|revision| revision.trim().is_empty()) {
-        return Err(
-            ManagedConfigError::Invalid("config_revision must not be empty".to_string()).into(),
-        );
-    }
     let normalized = normalize_desired_web_configs(desired_configs)?;
-    let expected_revision = match expected_config_revision {
-        ExpectedConfigRevision::Any => ManagedConfigExpectedRevision::Any,
-        ExpectedConfigRevision::Exact(revision) => {
-            ManagedConfigExpectedRevision::Exact(revision.map(str::to_string))
-        }
-    };
     let key = (user_id, machine_id);
     let reconcile_lock = managed_config_reconcile_lock(key);
     let result = async {
@@ -291,8 +313,8 @@ pub(super) async fn reconcile_web_source_configs(
                 (user_id, machine_id),
                 ManagedConfigUpdate::Full {
                     upserts: normalized.configs,
-                    target_revision: config_revision.map(str::to_string),
-                    expected_revision,
+                    target_revision: config_revision,
+                    expected_revision: expected_config_revision,
                 },
             )
             .await
@@ -310,16 +332,9 @@ pub(super) async fn patch_web_source_configs(
     machine_id: uuid::Uuid,
     upserts: Vec<crate::webhook::ManagedNetworkConfig>,
     delete_instance_ids: Vec<uuid::Uuid>,
-    config_revision: &str,
-    expected_config_revision: &str,
+    config_revision: ConfigRevision<'_>,
+    expected_config_revision: ConfigRevision<'_>,
 ) -> anyhow::Result<ManagedConfigApplyStatus> {
-    let config_revision = config_revision.trim();
-    let expected_config_revision = expected_config_revision.trim();
-    if config_revision.is_empty() || expected_config_revision.is_empty() {
-        return Err(
-            ManagedConfigError::Invalid("Patch revisions must not be empty".to_string()).into(),
-        );
-    }
     if config_revision == expected_config_revision {
         return Err(ManagedConfigError::Invalid(
             "Patch target revision must differ from expected revision".to_string(),
@@ -365,8 +380,8 @@ pub(super) async fn patch_web_source_configs(
                 ManagedConfigUpdate::Patch {
                     upserts: normalized.configs,
                     delete_instance_ids: delete_ids.into_iter().collect(),
-                    target_revision: config_revision.to_string(),
-                    expected_revision: expected_config_revision.to_string(),
+                    target_revision: config_revision,
+                    expected_revision: expected_config_revision,
                 },
             )
             .await
@@ -489,6 +504,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn revisions_preserve_full_and_patch_input_semantics() {
+        assert_eq!(ConfigRevision::full_target(" r ").unwrap().as_str(), " r ");
+        assert_eq!(ConfigRevision::patch(" r ").unwrap().as_str(), "r");
+        assert!(ConfigRevision::full_target("  ").is_err());
+        assert!(ConfigRevision::patch("  ").is_err());
+        assert_eq!(
+            ExpectedConfigRevision::from_full(None),
+            ExpectedConfigRevision::Any
+        );
+        assert_eq!(
+            ExpectedConfigRevision::from_full(Some("  ")),
+            ExpectedConfigRevision::Exact(None)
+        );
+        assert_eq!(
+            ExpectedConfigRevision::from_full(Some(" r ")),
+            ExpectedConfigRevision::Exact(Some(ConfigRevision::patch("r").unwrap()))
+        );
+    }
 
     fn managed_config(
         instance_id: uuid::Uuid,
@@ -708,7 +743,7 @@ mod tests {
                     "network_name": "web-tries-to-take-over"
                 }),
             }],
-            Some("rev-user-owned"),
+            Some(ConfigRevision::full_target("rev-user-owned").unwrap()),
             ExpectedConfigRevision::Any,
         )
         .await
@@ -744,7 +779,7 @@ mod tests {
             user_id,
             machine_id,
             Vec::new(),
-            Some("rev-1"),
+            Some(ConfigRevision::full_target(" rev-1 ").unwrap()),
             ExpectedConfigRevision::Any,
         )
         .await
@@ -757,7 +792,7 @@ mod tests {
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("rev-1")
+            Some(" rev-1 ")
         );
     }
 
@@ -789,8 +824,8 @@ mod tests {
                     "network_name": "stale-config"
                 }),
             }],
-            Some("rev-old"),
-            ExpectedConfigRevision::Exact(Some("rev-old")),
+            Some(ConfigRevision::full_target("rev-old").unwrap()),
+            ExpectedConfigRevision::from_full(Some("rev-old")),
         )
         .await
         .unwrap_err();
@@ -846,7 +881,7 @@ mod tests {
                 managed_config(update_id, "before"),
                 managed_config(delete_id, "delete"),
             ],
-            Some("rev-1"),
+            Some(ConfigRevision::full_target("rev-1").unwrap()),
             ExpectedConfigRevision::Any,
         )
         .await
@@ -861,8 +896,8 @@ mod tests {
                 managed_config(add_id, "added"),
             ],
             vec![delete_id, missing_delete_id],
-            "rev-2",
-            "rev-1",
+            ConfigRevision::patch("rev-2").unwrap(),
+            ConfigRevision::patch("rev-1").unwrap(),
         )
         .await
         .unwrap();
@@ -879,8 +914,8 @@ mod tests {
             machine_id,
             vec![managed_config(update_id, "ignored-on-idempotent-retry")],
             vec![delete_id],
-            "rev-2",
-            "rev-1",
+            ConfigRevision::patch("rev-2").unwrap(),
+            ConfigRevision::patch("rev-1").unwrap(),
         )
         .await
         .unwrap();
@@ -958,8 +993,8 @@ mod tests {
             machine_id,
             vec![managed_config(uuid::Uuid::new_v4(), "new")],
             Vec::new(),
-            "rev-next",
-            "rev-stale",
+            ConfigRevision::patch("rev-next").unwrap(),
+            ConfigRevision::patch("rev-stale").unwrap(),
         )
         .await
         .unwrap_err();
@@ -971,8 +1006,8 @@ mod tests {
             machine_id,
             Vec::new(),
             vec![user_owned_id],
-            "rev-next",
-            "rev-current",
+            ConfigRevision::patch("rev-next").unwrap(),
+            ConfigRevision::patch("rev-current").unwrap(),
         )
         .await
         .unwrap_err();
@@ -1030,7 +1065,7 @@ mod tests {
             user_id,
             machine_id,
             vec![managed_config(instance_id, "must-rollback")],
-            Some("reject-revision"),
+            Some(ConfigRevision::full_target("reject-revision").unwrap()),
             ExpectedConfigRevision::Any,
         )
         .await

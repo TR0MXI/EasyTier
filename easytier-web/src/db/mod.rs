@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt as _;
 use uuid::Uuid;
 
+use crate::client_manager::{ConfigRevision, ExpectedConfigRevision};
 use crate::migrator;
 use async_trait::async_trait;
 
@@ -32,24 +33,18 @@ pub(crate) struct ManagedConfigUpsert {
     pub network_config: NetworkConfig,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum ManagedConfigExpectedRevision {
-    Any,
-    Exact(Option<String>),
-}
-
 #[derive(Debug)]
-pub(crate) enum ManagedConfigUpdate {
+pub(crate) enum ManagedConfigUpdate<'a> {
     Full {
         upserts: Vec<ManagedConfigUpsert>,
-        target_revision: Option<String>,
-        expected_revision: ManagedConfigExpectedRevision,
+        target_revision: Option<ConfigRevision<'a>>,
+        expected_revision: ExpectedConfigRevision<'a>,
     },
     Patch {
         upserts: Vec<ManagedConfigUpsert>,
         delete_instance_ids: Vec<Uuid>,
-        target_revision: String,
-        expected_revision: String,
+        target_revision: ConfigRevision<'a>,
+        expected_revision: ConfigRevision<'a>,
     },
 }
 
@@ -398,7 +393,7 @@ impl Db {
     pub(crate) async fn apply_managed_config_update(
         &self,
         (user_id, device_id): (UserIdInDb, Uuid),
-        update: ManagedConfigUpdate,
+        update: ManagedConfigUpdate<'_>,
     ) -> Result<ManagedConfigApplyResult, DbErr> {
         let (upserts, target_revision, expected_revision) = match &update {
             ManagedConfigUpdate::Full {
@@ -407,8 +402,8 @@ impl Db {
                 expected_revision,
             } => (
                 upserts,
-                target_revision.as_deref(),
-                expected_revision.clone(),
+                target_revision.map(ConfigRevision::as_str),
+                *expected_revision,
             ),
             ManagedConfigUpdate::Patch {
                 upserts,
@@ -418,7 +413,7 @@ impl Db {
             } => (
                 upserts,
                 Some(target_revision.as_str()),
-                ManagedConfigExpectedRevision::Exact(Some(expected_revision.clone())),
+                ExpectedConfigRevision::Exact(Some(*expected_revision)),
             ),
         };
         let serialized_upserts = upserts
@@ -441,11 +436,11 @@ impl Db {
             transaction.commit().await.map_err(sqlx_db_error)?;
             return Ok(ManagedConfigApplyResult::AlreadyApplied);
         }
-        if let ManagedConfigExpectedRevision::Exact(expected) = &expected_revision
-            && current_revision.as_ref() != expected.as_ref()
+        if let ExpectedConfigRevision::Exact(expected) = expected_revision
+            && current_revision.as_deref() != expected.map(ConfigRevision::as_str)
         {
             let result = ManagedConfigApplyResult::RevisionConflict {
-                expected: expected.clone(),
+                expected: expected.map(|revision| revision.as_str().to_owned()),
                 current: current_revision,
             };
             transaction.commit().await.map_err(sqlx_db_error)?;

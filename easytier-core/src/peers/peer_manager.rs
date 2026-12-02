@@ -281,10 +281,10 @@ fn retain_runtime_owned_peer_state(
     next_peer.runtime.core.node.instance_id = current.peer.runtime.core.node.instance_id;
     next_peer.runtime.stun_info = current.peer.runtime.stun_info.clone();
     if current.services.dhcp_ipv4 && next.services.dhcp_ipv4 {
-        next_peer.runtime.core.routes.ipv4 = current.peer.runtime.core.routes.ipv4.clone();
+        next_peer.runtime.core.routes.ipv4 = current.peer.runtime.core.routes.ipv4;
     }
     if current.services.dhcp_ipv6 && next.services.dhcp_ipv6 {
-        next_peer.runtime.core.routes.ipv6 = current.peer.runtime.core.routes.ipv6.clone();
+        next_peer.runtime.core.routes.ipv6 = current.peer.runtime.core.routes.ipv6;
     }
 }
 
@@ -295,28 +295,12 @@ fn validate_portable_routes(routes: &crate::config::RouteConfig) -> anyhow::Resu
     if !routes.foreign_networks.is_empty() {
         anyhow::bail!("portable peer manager does not support foreign networks yet");
     }
-    if let Some(prefix) = &routes.ipv4
-        && (!matches!(prefix.address, IpAddr::V4(_)) || prefix.prefix_len > 32)
-    {
-        anyhow::bail!("routes.ipv4 must contain a valid IPv4 prefix");
-    }
-    if let Some(prefix) = &routes.ipv6
-        && (!matches!(prefix.address, IpAddr::V6(_)) || prefix.prefix_len > 128)
-    {
-        anyhow::bail!("routes.ipv6 must contain a valid IPv6 prefix");
-    }
     for proxy in &routes.proxy_networks {
-        for (field, prefix) in [
-            ("real", Some(&proxy.real)),
-            ("mapped", proxy.mapped.as_ref()),
-        ] {
+        for (field, prefix) in [("real", Some(proxy.real)), ("mapped", proxy.mapped)] {
             let Some(prefix) = prefix else {
                 continue;
             };
-            let IpAddr::V4(address) = prefix.address else {
-                anyhow::bail!("proxy network {field} prefix must be IPv4");
-            };
-            if cidr::Ipv4Cidr::new(address, prefix.prefix_len).is_err() {
+            if crate::config::checked_ipv4_cidr(prefix).is_none() {
                 anyhow::bail!("proxy network {field} must be a valid IPv4 network prefix");
             }
         }
@@ -3629,7 +3613,7 @@ mod tests {
     use super::*;
     use crate::{
         config::runtime::CoreRuntimeConfig,
-        config::{CoreConfig, IpPrefix, NetworkIdentity, NodeConfig, ProxyNetworkConfig},
+        config::{CoreConfig, NetworkIdentity, NodeConfig, ProxyNetworkConfig},
         host::packet::{HostPacketSender, host_packet_channel},
         peers::context::{PeerContext, PeerEvent},
         proto::common::{PeerFeatureFlag, StunInfo},
@@ -4096,10 +4080,13 @@ mod tests {
         let mut receivers = Vec::new();
         for address in [source, original, rewritten] {
             let mut runtime = portable_runtime_config("nic-filter-routing");
-            if address.is_ipv4() {
-                runtime.core.routes.ipv4 = Some(IpPrefix::new(address, 24).unwrap());
-            } else {
-                runtime.core.routes.ipv6 = Some(IpPrefix::new(address, 64).unwrap());
+            match address {
+                IpAddr::V4(ip) => {
+                    runtime.core.routes.ipv4 = Some(cidr::Ipv4Inet::new(ip, 24).unwrap())
+                }
+                IpAddr::V6(ip) => {
+                    runtime.core.routes.ipv6 = Some(cidr::Ipv6Inet::new(ip, 64).unwrap())
+                }
             }
             let (sender, receiver) = host_packet_channel();
             let peer = PeerManagerCore::new_portable_for_test(
@@ -4386,10 +4373,10 @@ mod tests {
         let mut runtime = portable_runtime_config("portable-net");
         runtime.core.node.instance_id = Some(*instance_id.as_bytes());
         runtime.core.node.hostname = Some("portable-node".to_owned());
-        runtime.core.routes.ipv4 = Some(IpPrefix::new("10.20.0.91".parse().unwrap(), 16).unwrap());
+        runtime.core.routes.ipv4 = Some("10.20.0.91/16".parse().unwrap());
         runtime.core.routes.proxy_networks = vec![ProxyNetworkConfig {
-            real: IpPrefix::new("10.40.0.0".parse().unwrap(), 16).unwrap(),
-            mapped: Some(IpPrefix::new("10.50.0.0".parse().unwrap(), 16).unwrap()),
+            real: "10.40.0.0/16".parse().unwrap(),
+            mapped: Some("10.50.0.0/16".parse().unwrap()),
         }];
         runtime.stun_info.public_ip = vec!["192.0.2.91".to_owned()];
         let core = build_portable_for_test(runtime).unwrap();
@@ -4504,8 +4491,8 @@ mod tests {
             (None, "224.0.0.1", true),
         ] {
             let mut runtime = portable_runtime_config("portable-net");
-            runtime.core.routes.ipv4 =
-                prefix.map(|len| IpPrefix::new("10.126.126.10".parse().unwrap(), len).unwrap());
+            runtime.core.routes.ipv4 = prefix
+                .map(|len| cidr::Ipv4Inet::new("10.126.126.10".parse().unwrap(), len).unwrap());
             let core = build_portable_for_test(runtime).unwrap();
             assert_eq!(
                 core.outbound_packet_router
@@ -4644,24 +4631,17 @@ mod tests {
         digest_only.network_identity.network_secret_digest = Some([1; 32]);
         assert!(build_portable_for_test(digest_only).is_err());
 
-        let mut wrong_family = portable_runtime_config("portable-net");
-        wrong_family.core.routes.ipv4 = Some(IpPrefix {
-            address: "2001:db8::1".parse().unwrap(),
-            prefix_len: 64,
-        });
-        assert!(build_portable_for_test(wrong_family).is_err());
-
         let mut proxy_host_bits = portable_runtime_config("portable-net");
         proxy_host_bits.core.routes.proxy_networks = vec![crate::config::ProxyNetworkConfig {
-            real: IpPrefix::new("10.50.0.7".parse().unwrap(), 16).unwrap(),
+            real: "10.50.0.7/16".parse().unwrap(),
             mapped: None,
         }];
         assert!(build_portable_for_test(proxy_host_bits).is_err());
 
         let mut wrong_proxy_family = portable_runtime_config("portable-net");
         wrong_proxy_family.core.routes.proxy_networks = vec![crate::config::ProxyNetworkConfig {
-            real: IpPrefix::new("10.50.0.0".parse().unwrap(), 16).unwrap(),
-            mapped: Some(IpPrefix::new("2001:db8::".parse().unwrap(), 64).unwrap()),
+            real: "10.50.0.0/16".parse().unwrap(),
+            mapped: Some("2001:db8::/64".parse().unwrap()),
         }];
         assert!(build_portable_for_test(wrong_proxy_family).is_err());
 
@@ -4670,7 +4650,7 @@ mod tests {
             .core
             .routes
             .advertised_routes
-            .push(IpPrefix::new("10.60.0.0".parse().unwrap(), 16).unwrap());
+            .push("10.60.0.0/16".parse().unwrap());
         assert!(build_portable_for_test(advertised).is_err());
 
         let mut foreign = portable_runtime_config("portable-net");

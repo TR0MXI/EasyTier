@@ -3,16 +3,13 @@
 //! `context::tests`). Kept out of `context.rs` so the context unit tests and
 //! their consumers share one definition.
 
-use std::net::IpAddr;
-
-use cidr::{Ipv4Inet, Ipv6Inet};
 use easytier_proto::common::{Flags, SecureModeConfig};
 use hmac::Hmac;
 use sha2::Sha256;
 
 use crate::{
     config::peers::PeerRuntimeConfig,
-    config::{CoreConfig, IpPrefix, NodeConfig, PeerPolicyConfig, RouteConfig, TrafficConfig},
+    config::{CoreConfig, NodeConfig, PeerPolicyConfig, RouteConfig, TrafficConfig},
     peers::context::{NetworkIdentity, PeerContext, secret_proof_from_secret},
 };
 
@@ -29,8 +26,8 @@ pub(crate) trait PeerContextTestExt: PeerContext {
                     network_name: network_identity.network_name.clone(),
                 },
                 routes: RouteConfig {
-                    ipv4: self.ipv4().map(ipv4_inet_to_config),
-                    ipv6: self.ipv6().map(ipv6_inet_to_config),
+                    ipv4: self.ipv4(),
+                    ipv6: self.ipv6(),
                     ..Default::default()
                 },
                 peer_policy: PeerPolicyConfig::default(),
@@ -43,16 +40,6 @@ pub(crate) trait PeerContextTestExt: PeerContext {
             host_routing: self.host_routing_policy(),
         }
     }
-}
-
-fn ipv4_inet_to_config(value: Ipv4Inet) -> IpPrefix {
-    IpPrefix::new(IpAddr::V4(value.address()), value.network_length())
-        .expect("Ipv4Inet should always have a valid IPv4 prefix length")
-}
-
-fn ipv6_inet_to_config(value: Ipv6Inet) -> IpPrefix {
-    IpPrefix::new(IpAddr::V6(value.address()), value.network_length())
-        .expect("Ipv6Inet should always have a valid IPv6 prefix length")
 }
 
 #[derive(Debug, Clone)]

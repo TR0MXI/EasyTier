@@ -2168,8 +2168,8 @@ mod tests {
                 network_config: serde_json::to_value(config_with_port_forwards(Vec::new()))
                     .unwrap(),
             }],
-            Some("rev-1"),
-            crate::client_manager::managed_config::ExpectedConfigRevision::Any,
+            Some(crate::client_manager::ConfigRevision::full_target("rev-1").unwrap()),
+            crate::client_manager::ExpectedConfigRevision::Any,
         )
         .await
         .unwrap();
@@ -2193,8 +2193,8 @@ mod tests {
             machine_id,
             Vec::new(),
             vec![persisted_id],
-            "rev-2",
-            "rev-1",
+            crate::client_manager::ConfigRevision::patch("rev-2").unwrap(),
+            crate::client_manager::ConfigRevision::patch("rev-1").unwrap(),
         )
         .await
         .unwrap();

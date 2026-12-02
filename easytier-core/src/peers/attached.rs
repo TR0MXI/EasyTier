@@ -17,7 +17,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{
     config::{
-        IpPrefix, PeerId,
+        PeerId,
         peers::PeerRuntimeSnapshot,
         runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfig, CoreRuntimeConfigStore},
     },
@@ -405,10 +405,7 @@ fn build_peer_snapshot(
     snapshot.runtime.core.node.peer_id = None;
     snapshot.runtime.core.node.instance_id = None;
     snapshot.runtime.core.node.hostname = Some(config.name.clone());
-    snapshot.runtime.core.routes.ipv4 = Some(IpPrefix {
-        address: IpAddr::V4(address),
-        prefix_len: config.virtual_ip.network_length(),
-    });
+    snapshot.runtime.core.routes.ipv4 = Some(config.virtual_ip);
     snapshot.runtime.core.routes.ipv6 = None;
     snapshot.runtime.core.routes.advertised_routes.clear();
     snapshot.runtime.core.routes.proxy_networks.clear();
@@ -557,10 +554,7 @@ mod tests {
                     ..Default::default()
                 },
                 routes: crate::config::RouteConfig {
-                    ipv4: Some(IpPrefix {
-                        address: IpAddr::V4(Ipv4Addr::new(10, 82, 0, 1)),
-                        prefix_len: 24,
-                    }),
+                    ipv4: Some("10.82.0.1/24".parse().unwrap()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -629,10 +623,7 @@ mod tests {
         address: Ipv4Addr,
     ) -> (Arc<PeerManagerCore>, HostPacketReceiver) {
         let mut snapshot = store.snapshot().peer.as_ref().clone();
-        snapshot.runtime.core.routes.ipv4 = Some(IpPrefix {
-            address: address.into(),
-            prefix_len: 24,
-        });
+        snapshot.runtime.core.routes.ipv4 = Some(attached_ipv4(address));
         if let Some(secure) = snapshot.runtime.secure_mode.as_mut() {
             let private = StaticSecret::from([address.octets()[3]; 32]);
             secure.local_private_key = Some(BASE64_STANDARD.encode(private.as_bytes()));
@@ -1052,10 +1043,7 @@ mod tests {
 
         assert_eq!(
             snapshot.runtime.core.routes.ipv4,
-            Some(IpPrefix {
-                address: IpAddr::V4(Ipv4Addr::new(10, 90, 0, 2)),
-                prefix_len: 16,
-            })
+            Some("10.90.0.2/16".parse().unwrap())
         );
     }
 

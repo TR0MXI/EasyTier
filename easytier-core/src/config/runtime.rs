@@ -256,10 +256,7 @@ mod tests {
         let store = CoreRuntimeConfigStore::new(services, Arc::new(peer));
 
         store.update_peer_with(|peer| {
-            peer.runtime.core.routes.ipv4 = Some(crate::config::IpPrefix {
-                address: "10.20.30.7".parse().unwrap(),
-                prefix_len: 24,
-            });
+            peer.runtime.core.routes.ipv4 = Some("10.20.30.7/24".parse().unwrap());
         });
 
         let snapshot = store.snapshot();
@@ -269,16 +266,8 @@ mod tests {
             Some("preserved")
         );
         assert_eq!(
-            snapshot
-                .peer
-                .runtime
-                .core
-                .routes
-                .ipv4
-                .as_ref()
-                .unwrap()
-                .address,
-            "10.20.30.7".parse::<std::net::IpAddr>().unwrap()
+            snapshot.peer.runtime.core.routes.ipv4,
+            Some("10.20.30.7/24".parse().unwrap())
         );
     }
 

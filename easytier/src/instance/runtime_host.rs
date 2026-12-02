@@ -127,15 +127,11 @@ impl NativeInstanceRuntimeHost {
         }
         if patch.ipv4.is_some() && !config.services.dhcp_ipv4 {
             self.global_ctx
-                .set_ipv4(crate::common::global_ctx::GlobalCtx::runtime_ipv4(
-                    &config.peer,
-                ));
+                .set_ipv4(config.peer.runtime.core.routes.ipv4);
         }
         if patch.ipv6.is_some() && !config.services.dhcp_ipv6 {
             self.global_ctx
-                .set_ipv6(crate::common::global_ctx::GlobalCtx::runtime_ipv6(
-                    &config.peer,
-                ));
+                .set_ipv6(config.peer.runtime.core.routes.ipv6);
         }
         if patch.disable_relay_data.is_some() || patch.prefer_peer_relay.is_some() {
             self.global_ctx.set_flags(config.peer.flags.clone());

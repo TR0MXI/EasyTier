@@ -53,6 +53,7 @@ use std::{
 
 use anyhow::Context as _;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+use cidr::{IpInet, Ipv4Cidr, Ipv4Inet, Ipv6Inet};
 use easytier_proto::{CollectionExt, common as common_pb, core_config as pb};
 use optionize::Optionizable;
 use serde::{Deserialize, Serialize};
@@ -262,29 +263,30 @@ pub struct NodeConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RouteConfig {
-    pub ipv4: Option<IpPrefix>,
-    pub ipv6: Option<IpPrefix>,
-    pub advertised_routes: Vec<IpPrefix>,
+    pub ipv4: Option<Ipv4Inet>,
+    pub ipv6: Option<Ipv6Inet>,
+    pub advertised_routes: Vec<IpInet>,
     pub proxy_networks: Vec<ProxyNetworkConfig>,
     pub foreign_networks: Vec<ForeignNetworkConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IpPrefix {
-    pub address: IpAddr,
-    pub prefix_len: u8,
+pub struct ProxyNetworkConfig {
+    pub real: IpInet,
+    pub mapped: Option<IpInet>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyNetworkConfig {
-    pub real: IpPrefix,
-    pub mapped: Option<IpPrefix>,
+pub(crate) fn checked_ipv4_cidr(prefix: IpInet) -> Option<Ipv4Cidr> {
+    let IpInet::V4(inet) = prefix else {
+        return None;
+    };
+    Ipv4Cidr::new(inet.address(), inet.network_length()).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeignNetworkConfig {
     pub name: String,
-    pub cidrs: Vec<IpPrefix>,
+    pub cidrs: Vec<IpInet>,
 }
 
 #[optionize::optionized]
@@ -331,29 +333,12 @@ pub struct TrafficConfig {
 pub enum ConfigError {
     #[error("missing required field: {0}")]
     MissingField(&'static str),
-    #[error("invalid IPv4 prefix length: {0}")]
-    InvalidIpv4Prefix(u8),
-    #[error("invalid IPv6 prefix length: {0}")]
-    InvalidIpv6Prefix(u8),
+    #[error("invalid IPv4 prefix: {0}/{1}")]
+    InvalidIpv4Prefix(IpAddr, u32),
+    #[error("invalid IPv6 prefix: {0}/{1}")]
+    InvalidIpv6Prefix(IpAddr, u32),
     #[error("invalid MTU: {0}")]
     InvalidMtu(u32),
-}
-
-impl IpPrefix {
-    pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self, ConfigError> {
-        match address {
-            IpAddr::V4(_) if prefix_len <= 32 => Ok(Self {
-                address,
-                prefix_len,
-            }),
-            IpAddr::V4(_) => Err(ConfigError::InvalidIpv4Prefix(prefix_len)),
-            IpAddr::V6(_) if prefix_len <= 128 => Ok(Self {
-                address,
-                prefix_len,
-            }),
-            IpAddr::V6(_) => Err(ConfigError::InvalidIpv6Prefix(prefix_len)),
-        }
-    }
 }
 
 impl TryFrom<pb::CoreConfig> for CoreConfig {
@@ -421,9 +406,13 @@ impl TryFrom<pb::RouteConfig> for RouteConfig {
 
     fn try_from(value: pb::RouteConfig) -> Result<Self, Self::Error> {
         Ok(Self {
-            ipv4: value.ipv4.map(TryInto::try_into).transpose()?,
-            ipv6: value.ipv6.map(TryInto::try_into).transpose()?,
-            advertised_routes: value.advertised_routes.try_convert()?,
+            ipv4: value.ipv4.map(decode_ipv4_prefix).transpose()?,
+            ipv6: value.ipv6.map(decode_ipv6_prefix).transpose()?,
+            advertised_routes: value
+                .advertised_routes
+                .into_iter()
+                .map(decode_ip_prefix)
+                .collect::<Result<_, _>>()?,
             proxy_networks: value.proxy_networks.try_convert()?,
             foreign_networks: value.foreign_networks.try_convert()?,
         })
@@ -433,44 +422,65 @@ impl TryFrom<pb::RouteConfig> for RouteConfig {
 impl From<RouteConfig> for pb::RouteConfig {
     fn from(value: RouteConfig) -> Self {
         Self {
-            ipv4: value.ipv4.map(Into::into),
-            ipv6: value.ipv6.map(Into::into),
-            advertised_routes: value.advertised_routes.convert(),
+            ipv4: value.ipv4.map(encode_ip_prefix),
+            ipv6: value.ipv6.map(encode_ip_prefix),
+            advertised_routes: value
+                .advertised_routes
+                .into_iter()
+                .map(encode_ip_prefix)
+                .collect(),
             proxy_networks: value.proxy_networks.convert(),
             foreign_networks: value.foreign_networks.convert(),
         }
     }
 }
 
-impl TryFrom<pb::IpPrefix> for IpPrefix {
-    type Error = ConfigError;
-
-    fn try_from(value: pb::IpPrefix) -> Result<Self, Self::Error> {
-        let address = pb_ip_addr_to_std(
-            value
-                .address
-                .ok_or(ConfigError::MissingField("IpPrefix.address"))?,
-        )?;
-        let prefix_len = u8::try_from(value.prefix_len)
-            .map_err(|_| invalid_prefix_for_address(address, value.prefix_len))?;
-        Self::new(address, prefix_len)
+fn prefix_address(prefix: &pb::IpPrefix) -> Result<IpAddr, ConfigError> {
+    let address = prefix
+        .address
+        .ok_or(ConfigError::MissingField("IpPrefix.address"))?;
+    match address.ip.ok_or(ConfigError::MissingField("IpAddr.ip"))? {
+        common_pb::ip_addr::Ip::Ipv4(addr) => Ok(IpAddr::V4(addr.into())),
+        common_pb::ip_addr::Ip::Ipv6(addr) => Ok(IpAddr::V6(addr.into())),
     }
 }
 
-impl<'m> TryFrom<&'m pb::IpPrefix> for IpPrefix {
-    type Error = ConfigError;
-
-    fn try_from(value: &'m pb::IpPrefix) -> Result<Self, Self::Error> {
-        (*value).try_into()
-    }
+fn checked_inet<T: cidr::Inet>(address: T::Address, prefix_len: u32) -> Option<T> {
+    T::new(address, u8::try_from(prefix_len).ok()?).ok()
 }
 
-impl From<IpPrefix> for pb::IpPrefix {
-    fn from(value: IpPrefix) -> Self {
-        Self {
-            address: Some(value.address.into()),
-            prefix_len: value.prefix_len.into(),
-        }
+fn decode_ipv4_prefix(prefix: pb::IpPrefix) -> Result<Ipv4Inet, ConfigError> {
+    let address = prefix_address(&prefix)?;
+    let invalid = ConfigError::InvalidIpv4Prefix(address, prefix.prefix_len);
+    let IpAddr::V4(ip) = address else {
+        return Err(invalid);
+    };
+    checked_inet(ip, prefix.prefix_len).ok_or(invalid)
+}
+
+fn decode_ipv6_prefix(prefix: pb::IpPrefix) -> Result<Ipv6Inet, ConfigError> {
+    let address = prefix_address(&prefix)?;
+    let invalid = ConfigError::InvalidIpv6Prefix(address, prefix.prefix_len);
+    let IpAddr::V6(ip) = address else {
+        return Err(invalid);
+    };
+    checked_inet(ip, prefix.prefix_len).ok_or(invalid)
+}
+
+fn decode_ip_prefix(prefix: pb::IpPrefix) -> Result<IpInet, ConfigError> {
+    let address = prefix_address(&prefix)?;
+    let length = prefix.prefix_len;
+    checked_inet(address, length).ok_or_else(|| match address {
+        IpAddr::V4(_) => ConfigError::InvalidIpv4Prefix(address, length),
+        IpAddr::V6(_) => ConfigError::InvalidIpv6Prefix(address, length),
+    })
+}
+
+fn encode_ip_prefix(inet: impl Into<IpInet>) -> pb::IpPrefix {
+    let inet = inet.into();
+    pb::IpPrefix {
+        address: Some(inet.address().into()),
+        prefix_len: inet.network_length().into(),
     }
 }
 
@@ -479,11 +489,12 @@ impl TryFrom<pb::ProxyNetworkConfig> for ProxyNetworkConfig {
 
     fn try_from(value: pb::ProxyNetworkConfig) -> Result<Self, Self::Error> {
         Ok(Self {
-            real: value
-                .real
-                .ok_or(ConfigError::MissingField("ProxyNetworkConfig.real"))?
-                .try_into()?,
-            mapped: value.mapped.map(TryInto::try_into).transpose()?,
+            real: decode_ip_prefix(
+                value
+                    .real
+                    .ok_or(ConfigError::MissingField("ProxyNetworkConfig.real"))?,
+            )?,
+            mapped: value.mapped.map(decode_ip_prefix).transpose()?,
         })
     }
 }
@@ -499,8 +510,8 @@ impl<'m> TryFrom<&'m pb::ProxyNetworkConfig> for ProxyNetworkConfig {
 impl From<ProxyNetworkConfig> for pb::ProxyNetworkConfig {
     fn from(value: ProxyNetworkConfig) -> Self {
         Self {
-            real: Some(value.real.into()),
-            mapped: value.mapped.map(Into::into),
+            real: Some(encode_ip_prefix(value.real)),
+            mapped: value.mapped.map(encode_ip_prefix),
         }
     }
 }
@@ -511,7 +522,11 @@ impl TryFrom<pb::ForeignNetworkConfig> for ForeignNetworkConfig {
     fn try_from(value: pb::ForeignNetworkConfig) -> Result<Self, Self::Error> {
         Ok(Self {
             name: value.name,
-            cidrs: value.cidrs.try_convert()?,
+            cidrs: value
+                .cidrs
+                .into_iter()
+                .map(decode_ip_prefix)
+                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -528,7 +543,7 @@ impl From<ForeignNetworkConfig> for pb::ForeignNetworkConfig {
     fn from(value: ForeignNetworkConfig) -> Self {
         Self {
             name: value.name,
-            cidrs: value.cidrs.convert(),
+            cidrs: value.cidrs.into_iter().map(encode_ip_prefix).collect(),
         }
     }
 }
@@ -569,21 +584,6 @@ impl From<TrafficConfig> for pb::TrafficConfig {
             instance_recv_bps_limit: value.instance_recv_bps_limit,
             foreign_relay_bps_limit: value.foreign_relay_bps_limit,
         }
-    }
-}
-
-fn pb_ip_addr_to_std(value: common_pb::IpAddr) -> Result<IpAddr, ConfigError> {
-    match value.ip.ok_or(ConfigError::MissingField("IpAddr.ip"))? {
-        common_pb::ip_addr::Ip::Ipv4(addr) => Ok(IpAddr::V4(addr.into())),
-        common_pb::ip_addr::Ip::Ipv6(addr) => Ok(IpAddr::V6(addr.into())),
-    }
-}
-
-fn invalid_prefix_for_address(address: IpAddr, prefix_len: u32) -> ConfigError {
-    let prefix_len = u8::try_from(prefix_len).unwrap_or(u8::MAX);
-    match address {
-        IpAddr::V4(_) => ConfigError::InvalidIpv4Prefix(prefix_len),
-        IpAddr::V6(_) => ConfigError::InvalidIpv6Prefix(prefix_len),
     }
 }
 
@@ -781,16 +781,20 @@ mod tests {
 
     #[test]
     fn validates_ip_prefix_lengths() {
-        assert!(IpPrefix::new("10.0.0.1".parse().unwrap(), 24).is_ok());
-        assert_eq!(
-            IpPrefix::new("10.0.0.1".parse().unwrap(), 33),
-            Err(ConfigError::InvalidIpv4Prefix(33))
-        );
-        assert!(IpPrefix::new("2001:db8::1".parse().unwrap(), 64).is_ok());
-        assert_eq!(
-            IpPrefix::new("2001:db8::1".parse().unwrap(), 129),
-            Err(ConfigError::InvalidIpv6Prefix(129))
-        );
+        let v4: IpAddr = "10.0.0.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        for (address, prefix_len, expected) in [
+            (v4, 24, Ok(())),
+            (v4, 33, Err(ConfigError::InvalidIpv4Prefix(v4, 33))),
+            (v6, 64, Ok(())),
+            (v6, 129, Err(ConfigError::InvalidIpv6Prefix(v6, 129))),
+        ] {
+            let prefix = pb::IpPrefix {
+                address: Some(address.into()),
+                prefix_len,
+            };
+            assert_eq!(decode_ip_prefix(prefix).map(|_| ()), expected);
+        }
     }
 
     #[test]
@@ -820,8 +824,31 @@ mod tests {
 
     #[test]
     fn converts_ip_prefix_round_trip() {
-        let prefix = IpPrefix::new("10.1.0.1".parse().unwrap(), 16).unwrap();
-        let pb: pb::IpPrefix = prefix.clone().into();
-        assert_eq!(IpPrefix::try_from(pb).unwrap(), prefix);
+        let routes = RouteConfig {
+            ipv4: Some("10.1.0.1/16".parse().unwrap()),
+            ipv6: Some("2001:db8::1/64".parse().unwrap()),
+            ..Default::default()
+        };
+        let pb = pb::RouteConfig::from(routes.clone());
+        assert_eq!(RouteConfig::try_from(pb.clone()).unwrap(), routes);
+        for (ipv4, ipv6, expected) in [
+            (
+                pb.ipv6,
+                None,
+                ConfigError::InvalidIpv4Prefix("2001:db8::1".parse().unwrap(), 64),
+            ),
+            (
+                None,
+                pb.ipv4,
+                ConfigError::InvalidIpv6Prefix("10.1.0.1".parse().unwrap(), 16),
+            ),
+        ] {
+            let invalid = pb::RouteConfig {
+                ipv4,
+                ipv6,
+                ..Default::default()
+            };
+            assert_eq!(RouteConfig::try_from(invalid), Err(expected));
+        }
     }
 }

@@ -5,9 +5,7 @@ use cidr::{Inet, Ipv4Inet, Ipv6Inet};
 use rand::{Rng, RngExt};
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::{
-    config::IpPrefix, config::runtime::CoreRuntimeConfigStore, peers::peer_manager::PeerManagerCore,
-};
+use crate::{config::runtime::CoreRuntimeConfigStore, peers::peer_manager::PeerManagerCore};
 
 #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
 use tokio::sync::Mutex;
@@ -430,16 +428,10 @@ impl DhcpService {
         } = self.host.apply_dhcp(next).await;
         self.runtime_config.update_peer_with(|peer| {
             if manage_ipv4 {
-                peer.runtime.core.routes.ipv4 = actual.ipv4.map(|address| IpPrefix {
-                    address: address.address().into(),
-                    prefix_len: address.network_length(),
-                });
+                peer.runtime.core.routes.ipv4 = actual.ipv4;
             }
             if manage_ipv6 {
-                peer.runtime.core.routes.ipv6 = actual.ipv6.map(|address| IpPrefix {
-                    address: address.address().into(),
-                    prefix_len: address.network_length(),
-                });
+                peer.runtime.core.routes.ipv6 = actual.ipv6;
             }
         });
         match result {
@@ -508,9 +500,9 @@ mod tests {
         permit_held: Arc<AtomicBool>,
         published_with_permit: AtomicBool,
         runtime_config: Mutex<Option<CoreRuntimeConfigStore>>,
-        published_runtime_ipv4: Mutex<Vec<Option<IpPrefix>>>,
+        published_runtime_ipv4: Mutex<Vec<Option<Ipv4Inet>>>,
         changes: Mutex<Vec<DhcpAddresses>>,
-        static_ipv6_patch: Mutex<Option<IpPrefix>>,
+        static_ipv6_patch: Mutex<Option<Ipv6Inet>>,
         published: Mutex<Vec<(DhcpAddresses, DhcpAddresses)>>,
     }
 
@@ -558,16 +550,10 @@ mod tests {
             self.published_with_permit
                 .store(self.permit_held.load(Ordering::Acquire), Ordering::Release);
             if let Some(runtime_config) = self.runtime_config.lock().unwrap().as_ref() {
-                self.published_runtime_ipv4.lock().unwrap().push(
-                    runtime_config
-                        .snapshot()
-                        .peer
-                        .runtime
-                        .core
-                        .routes
-                        .ipv4
-                        .clone(),
-                );
+                self.published_runtime_ipv4
+                    .lock()
+                    .unwrap()
+                    .push(runtime_config.snapshot().peer.runtime.core.routes.ipv4);
             }
             self.published.lock().unwrap().push((previous, actual));
         }
@@ -895,10 +881,7 @@ mod tests {
         );
         assert_eq!(
             runtime_config.snapshot().peer.runtime.core.routes.ipv4,
-            Some(IpPrefix {
-                address: address.address().into(),
-                prefix_len: address.network_length(),
-            })
+            Some(address)
         );
         assert_eq!(service.reconcile_once().await, has_routes);
         assert_eq!(service.current().ipv4, Some(address));
@@ -928,7 +911,7 @@ mod tests {
         assert_eq!(*host.changes.lock().unwrap(), [addresses]);
         assert_eq!(
             runtime_config.snapshot().peer.runtime.core.routes.ipv4,
-            Some(IpPrefix::new("198.18.0.1".parse().unwrap(), 24).unwrap())
+            Some("198.18.0.1/24".parse().unwrap())
         );
         assert_eq!(
             *host.published.lock().unwrap(),
@@ -952,7 +935,7 @@ mod tests {
 
         service.reconcile_once().await;
 
-        let expected = Some(IpPrefix::new("198.18.0.1".parse().unwrap(), 24).unwrap());
+        let expected = Some("198.18.0.1/24".parse().unwrap());
         assert!(host.published_with_permit.load(Ordering::Acquire));
         assert_eq!(
             host.published_runtime_ipv4.lock().unwrap().as_slice(),
@@ -1043,30 +1026,8 @@ mod tests {
         assert_eq!(changes.len(), 2); // First installation, then both leases.
         assert_eq!(changes[1], addresses);
         let config = runtime.snapshot();
-        assert_eq!(
-            config
-                .peer
-                .runtime
-                .core
-                .routes
-                .ipv4
-                .as_ref()
-                .unwrap()
-                .address,
-            addresses.ipv4.unwrap().address()
-        );
-        assert_eq!(
-            config
-                .peer
-                .runtime
-                .core
-                .routes
-                .ipv6
-                .as_ref()
-                .unwrap()
-                .address,
-            addresses.ipv6.unwrap().address()
-        );
+        assert_eq!(config.peer.runtime.core.routes.ipv4, addresses.ipv4);
+        assert_eq!(config.peer.runtime.core.routes.ipv6, addresses.ipv6);
     }
 
     #[tokio::test]
@@ -1086,8 +1047,8 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let ipv4 = IpPrefix::new("10.0.0.7".parse().unwrap(), 24).unwrap();
-            runtime.update_peer_with(|peer| peer.runtime.core.routes.ipv4 = Some(ipv4.clone()));
+            let ipv4 = "10.0.0.7/24".parse().unwrap();
+            runtime.update_peer_with(|peer| peer.runtime.core.routes.ipv4 = Some(ipv4));
             bootstrap(&service).await;
             let address = service.current().ipv6.unwrap();
             assert_eq!(address.network(), subnet.parse().unwrap());
@@ -1174,8 +1135,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let address = IpPrefix::new("fd12::7".parse().unwrap(), 64).unwrap();
-        *host.static_ipv6_patch.lock().unwrap() = Some(address.clone());
+        let address = "fd12::7/64".parse().unwrap();
+        *host.static_ipv6_patch.lock().unwrap() = Some(address);
         service.reconcile_once().await; // Also applies while the allocator waits.
         assert_eq!(host.changes.lock().unwrap().len(), 1);
         assert_eq!(

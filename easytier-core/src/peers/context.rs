@@ -25,8 +25,8 @@ use crate::{
     config::peers::{HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot},
     config::runtime::CoreRuntimeConfigStore,
     config::{
-        CoreConfig, IpPrefix, NodeConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig,
-        RouteConfig, TrafficConfig,
+        CoreConfig, NodeConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig, RouteConfig,
+        TrafficConfig, checked_ipv4_cidr,
     },
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
@@ -386,27 +386,6 @@ impl CorePeerContext {
 struct CoreLimiterState {
     manager: Option<TokenBucketManager>,
     stopped: bool,
-}
-
-fn config_ipv4(value: &IpPrefix) -> Option<Ipv4Inet> {
-    let IpAddr::V4(address) = value.address else {
-        return None;
-    };
-    Ipv4Inet::new(address, value.prefix_len).ok()
-}
-
-fn config_ipv4_cidr(value: &IpPrefix) -> Option<Ipv4Cidr> {
-    let IpAddr::V4(address) = value.address else {
-        return None;
-    };
-    Ipv4Cidr::new(address, value.prefix_len).ok()
-}
-
-fn config_ipv6(value: &IpPrefix) -> Option<Ipv6Inet> {
-    let IpAddr::V6(address) = value.address else {
-        return None;
-    };
-    Ipv6Inet::new(address, value.prefix_len).ok()
 }
 
 /// Source of a trusted public key propagated by the OSPF route layer.
@@ -796,26 +775,12 @@ impl PeerContext for CorePeerContext {
     }
 
     fn ipv4(&self) -> Option<Ipv4Inet> {
-        self.config.with_snapshot(|snapshot| {
-            snapshot
-                .peer
-                .runtime
-                .core
-                .routes
-                .ipv4
-                .as_ref()
-                .and_then(config_ipv4)
-        })
+        self.config
+            .with_snapshot(|snapshot| snapshot.peer.runtime.core.routes.ipv4)
     }
 
     fn ipv6(&self) -> Option<Ipv6Inet> {
-        self.snapshot()
-            .runtime
-            .core
-            .routes
-            .ipv6
-            .as_ref()
-            .and_then(config_ipv6)
+        self.snapshot().runtime.core.routes.ipv6
     }
 
     fn is_ip_local_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
@@ -830,7 +795,7 @@ impl PeerContext for CorePeerContext {
             .routes
             .proxy_networks
             .iter()
-            .filter_map(|proxy| config_ipv4_cidr(proxy.mapped.as_ref().unwrap_or(&proxy.real)))
+            .filter_map(|proxy| checked_ipv4_cidr(proxy.mapped.unwrap_or(proxy.real)))
             .collect()
     }
 
@@ -1137,7 +1102,7 @@ pub(crate) mod tests {
                 network_name: "host-network".to_owned(),
             },
             routes: RouteConfig {
-                ipv4: Some(IpPrefix::new("10.20.0.7".parse().unwrap(), 16).unwrap()),
+                ipv4: Some("10.20.0.7/16".parse().unwrap()),
                 ..Default::default()
             },
             network_identity: NetworkIdentity::new("host-network".to_owned(), "secret".to_owned()),
@@ -1524,11 +1489,11 @@ pub(crate) mod tests {
         assert_eq!(config.core.node.network_name, "net");
         assert_eq!(
             config.core.routes.ipv4,
-            Some(IpPrefix::new("10.1.0.1".parse().unwrap(), 24).unwrap())
+            Some("10.1.0.1/24".parse().unwrap())
         );
         assert_eq!(
             config.core.routes.ipv6,
-            Some(IpPrefix::new("2001:db8::1".parse().unwrap(), 64).unwrap())
+            Some("2001:db8::1/64".parse().unwrap())
         );
     }
 
@@ -1544,15 +1509,15 @@ pub(crate) mod tests {
                     network_name: "config-net".to_owned(),
                 },
                 routes: RouteConfig {
-                    ipv4: Some(IpPrefix::new("10.20.0.7".parse().unwrap(), 16).unwrap()),
-                    ipv6: Some(IpPrefix::new("2001:db8::7".parse().unwrap(), 64).unwrap()),
+                    ipv4: Some("10.20.0.7/16".parse().unwrap()),
+                    ipv6: Some("2001:db8::7/64".parse().unwrap()),
                     proxy_networks: vec![
                         crate::config::ProxyNetworkConfig {
-                            real: IpPrefix::new("10.40.0.0".parse().unwrap(), 16).unwrap(),
-                            mapped: Some(IpPrefix::new("10.50.0.0".parse().unwrap(), 16).unwrap()),
+                            real: "10.40.0.0/16".parse().unwrap(),
+                            mapped: Some("10.50.0.0/16".parse().unwrap()),
                         },
                         crate::config::ProxyNetworkConfig {
-                            real: IpPrefix::new("10.60.0.0".parse().unwrap(), 16).unwrap(),
+                            real: "10.60.0.0/16".parse().unwrap(),
                             mapped: None,
                         },
                     ],
@@ -1687,7 +1652,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn core_context_with_routes(ipv4: Option<IpPrefix>, ipv6: Option<IpPrefix>) -> CorePeerContext {
+    fn core_context_with_routes(ipv4: Option<Ipv4Inet>, ipv6: Option<Ipv6Inet>) -> CorePeerContext {
         core_owned_context(
             PeerRuntimeConfig {
                 core: CoreConfig {
@@ -1734,39 +1699,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn core_owned_peer_context_validates_route_family_and_prefix_edges() {
-        let mismatched = core_context_with_routes(
-            Some(IpPrefix {
-                address: "2001:db8::1".parse().unwrap(),
-                prefix_len: 64,
-            }),
-            Some(IpPrefix {
-                address: "10.20.0.1".parse().unwrap(),
-                prefix_len: 24,
-            }),
-        );
-        assert_eq!(mismatched.ipv4(), None);
-        assert_eq!(mismatched.ipv6(), None);
-        assert!(!mismatched.is_ip_in_same_network(&"2001:db8::2".parse().unwrap()));
-        assert!(!mismatched.is_ip_in_same_network(&"10.20.0.2".parse().unwrap()));
-
+    fn core_owned_peer_context_handles_prefix_edges() {
         let edges = core_context_with_routes(
-            Some(IpPrefix::new("10.20.0.7".parse().unwrap(), 0).unwrap()),
-            Some(IpPrefix::new("2001:db8::7".parse().unwrap(), 128).unwrap()),
+            Some("10.20.0.7/0".parse().unwrap()),
+            Some("2001:db8::7/128".parse().unwrap()),
         );
         assert!(edges.is_ip_in_same_network(&"203.0.113.1".parse().unwrap()));
         assert!(edges.is_ip_in_same_network(&"2001:db8::7".parse().unwrap()));
         assert!(!edges.is_ip_in_same_network(&"2001:db8::8".parse().unwrap()));
-
-        let invalid = core_context_with_routes(
-            Some(IpPrefix {
-                address: "10.20.0.7".parse().unwrap(),
-                prefix_len: 33,
-            }),
-            None,
-        );
-        assert_eq!(invalid.ipv4(), None);
-        assert!(!invalid.is_ip_in_same_network(&"10.20.0.7".parse().unwrap()));
     }
 
     #[test]

@@ -5,8 +5,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::{
+    config::NetworkIdentity,
     config::peers::PeerRuntimeSnapshot,
-    config::{IpPrefix, NetworkIdentity},
     host::{
         packet::{HostPacketReceiver, host_packet_channel},
         testkit::TestHost,
@@ -56,10 +56,7 @@ fn data_plane_endpoint(host: Arc<TestHost>, ip: cidr::Ipv4Inet) -> DataPlaneEndp
     let mut runtime = PeerRuntimeSnapshot::default().runtime;
     runtime.core.node.peer_id = None;
     runtime.core.node.network_name = NETWORK_NAME.to_owned();
-    runtime.core.routes.ipv4 = Some(
-        IpPrefix::new(IpAddr::V4(ip.address()), ip.network_length())
-            .expect("test IPv4 prefix should be valid"),
-    );
+    runtime.core.routes.ipv4 = Some(ip);
     runtime.network_identity = NetworkIdentity {
         network_name: NETWORK_NAME.to_owned(),
         network_secret: Some("shared-secret".to_owned()),
@@ -803,9 +800,9 @@ async fn tcp_connect_survives_ipv4_generation_replacement() {
     let _consumer = b.gateway.acquire_consumer_lease().unwrap();
 
     for ip in ["10.126.127.2", "10.126.126.2"] {
-        let ip: IpAddr = ip.parse().unwrap();
+        let ip: Ipv4Addr = ip.parse().unwrap();
         b.gateway.runtime_config.update_peer_with(|peer| {
-            peer.runtime.core.routes.ipv4 = Some(IpPrefix::new(ip, 24).unwrap());
+            peer.runtime.core.routes.ipv4 = Some(cidr::Ipv4Inet::new(ip, 24).unwrap());
         });
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -814,7 +811,7 @@ async fn tcp_connect_survives_ipv4_generation_replacement() {
                     .lock()
                     .await
                     .as_ref()
-                    .is_some_and(|plane| IpAddr::V4(plane.ipv4_addr.address()) == ip)
+                    .is_some_and(|plane| plane.ipv4_addr.address() == ip)
                 {
                     break;
                 }
@@ -857,8 +854,7 @@ async fn ipv4_change_closes_existing_generation_with_typed_error() {
         .unwrap();
 
     endpoint.gateway.runtime_config.update_peer_with(|peer| {
-        peer.runtime.core.routes.ipv4 =
-            Some(IpPrefix::new("10.126.129.1".parse().unwrap(), 24).unwrap());
+        peer.runtime.core.routes.ipv4 = Some("10.126.129.1/24".parse().unwrap());
     });
 
     let mut buf = [0u8; 1];
@@ -1005,7 +1001,7 @@ async fn data_plane_routes_udp_fragments_together() {
             let gateway = test_gateway();
             gateway.runtime_config.update_peer_with(|peer| {
                 peer.runtime.core.routes.ipv4 =
-                    Some(IpPrefix::new(UDP_LOCAL_IP.into(), 24).unwrap());
+                    Some(cidr::Ipv4Inet::new(UDP_LOCAL_IP, 24).unwrap());
             });
             if let Some(port) = port {
                 gateway.entries.insert(
@@ -1057,7 +1053,7 @@ async fn data_plane_routes_udp_fragments_together() {
 async fn data_plane_only_buffers_eligible_local_udp_fragments() {
     let gateway = test_gateway();
     gateway.runtime_config.update_peer_with(|peer| {
-        peer.runtime.core.routes.ipv4 = Some(IpPrefix::new(UDP_LOCAL_IP.into(), 24).unwrap());
+        peer.runtime.core.routes.ipv4 = Some(cidr::Ipv4Inet::new(UDP_LOCAL_IP, 24).unwrap());
     });
     gateway
         .entries

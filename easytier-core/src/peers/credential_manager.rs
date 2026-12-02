@@ -25,6 +25,50 @@ fn current_unix_timestamp() -> i64 {
         .as_secs() as i64
 }
 
+/// A nonblank credential identifier without surrounding whitespace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+struct CredentialId(String);
+
+impl CredentialId {
+    fn normalized(raw: &str) -> Result<&str, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Err("credential_id must not be empty")
+        } else {
+            Ok(trimmed)
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Self::normalized(raw).map(|id| Self(id.to_owned()))
+    }
+}
+
+impl TryFrom<String> for CredentialId {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        if Self::normalized(&raw)? == raw {
+            Ok(Self(raw))
+        } else {
+            Err("expected a canonical credential_id")
+        }
+    }
+}
+
+impl std::borrow::Borrow<str> for CredentialId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CredentialId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CredentialCreateOptions {
     pub groups: Vec<String>,
@@ -129,7 +173,7 @@ impl CredentialEntry {
         })
     }
 
-    fn to_credential_info(&self, credential_id: &str) -> CredentialInfo {
+    fn to_credential_info(&self, credential_id: &CredentialId) -> CredentialInfo {
         CredentialInfo {
             credential_id: credential_id.to_string(),
             groups: self.grant.groups.clone(),
@@ -142,8 +186,10 @@ impl CredentialEntry {
         }
     }
 
-    fn from_managed(entry: &ManagedCredentialConfig) -> Result<Self, String> {
-        let credential_id = entry.credential_id.trim();
+    fn from_managed(
+        entry: &ManagedCredentialConfig,
+        credential_id: &CredentialId,
+    ) -> Result<Self, String> {
         let private_bytes: [u8; 32] = BASE64_STANDARD
             .decode(entry.credential_secret.trim())
             .map_err(|_| format!("credential_secret for {credential_id} must be base64"))?
@@ -201,9 +247,9 @@ pub trait CredentialStorage: Send + Sync + 'static {
 
 #[derive(Default)]
 struct CredentialState {
-    base: HashMap<String, CredentialEntry>,
-    managed: HashMap<String, CredentialEntry>,
-    pending_managed: Option<HashMap<String, CredentialEntry>>,
+    base: HashMap<CredentialId, CredentialEntry>,
+    managed: HashMap<CredentialId, CredentialEntry>,
+    pending_managed: Option<HashMap<CredentialId, CredentialEntry>>,
     ephemeral: HashMap<uuid::Uuid, CredentialEntry>,
 }
 
@@ -236,10 +282,9 @@ impl Default for CredentialManager {
     }
 }
 
-/// Validate a complete managed credential replacement with the same
-/// normalization and key-identity rules used when it is installed.
+/// Validate central network credentials, whose IDs must already be canonical.
 #[cfg(any(feature = "management-rpc", feature = "browser-config"))]
-pub fn validate_managed_credential_set(
+pub fn validate_canonical_managed_credential_set(
     credentials: &[crate::proto::api::manage::ManagedCredentialConfig],
 ) -> Result<(), String> {
     let credentials: Vec<_> = credentials
@@ -254,7 +299,10 @@ pub fn validate_managed_credential_set(
             reusable: credential.reusable.unwrap_or(true),
         })
         .collect();
-    CredentialManager::build_managed_entries(&credentials).map(|_| ())
+    CredentialManager::build_managed_entries(&credentials, |id| {
+        CredentialId::try_from(id.to_owned())
+    })
+    .map(|_| ())
 }
 
 impl CredentialManager {
@@ -292,8 +340,8 @@ impl CredentialManager {
     }
 
     fn normalize_loaded_entries(
-        mut entries: HashMap<String, CredentialEntry>,
-    ) -> anyhow::Result<HashMap<String, CredentialEntry>> {
+        mut entries: HashMap<CredentialId, CredentialEntry>,
+    ) -> anyhow::Result<HashMap<CredentialId, CredentialEntry>> {
         for (credential_id, entry) in &mut entries {
             entry.grant.normalize().map_err(|error| {
                 anyhow::anyhow!("invalid stored credential {credential_id}: {error}")
@@ -321,8 +369,8 @@ impl CredentialManager {
         let mut updated = state.base.clone();
         updated.retain(|_, entry| entry.is_active_at(now));
         let id = if let Some(id) = credential_id
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
+            .as_deref()
+            .and_then(|id| CredentialId::parse(id).ok())
         {
             if Self::managed_contains_id(&state, &id) {
                 return Err(format!("credential_id {id} is managed by configuration"));
@@ -331,7 +379,7 @@ impl CredentialManager {
                 && !existing.secret.is_empty()
             {
                 return Ok(GeneratedCredential {
-                    credential_id: id,
+                    credential_id: id.0,
                     secret: existing.secret.clone(),
                     expiry_unix: existing.expiry_unix,
                     changed: false,
@@ -340,7 +388,7 @@ impl CredentialManager {
             id
         } else {
             loop {
-                let id = uuid::Uuid::new_v4().to_string();
+                let id = CredentialId(uuid::Uuid::new_v4().to_string());
                 if !updated.contains_key(&id) && !Self::managed_contains_id(&state, &id) {
                     break id;
                 }
@@ -366,7 +414,7 @@ impl CredentialManager {
             .map_err(|error| format!("failed to store credentials: {error}"))?;
         state.base = updated;
         Ok(GeneratedCredential {
-            credential_id: id,
+            credential_id: id.0,
             secret,
             expiry_unix,
             changed: true,
@@ -475,10 +523,7 @@ impl CredentialManager {
             expiry_unix,
             reusable,
         } = options;
-        let credential_id = credential_id.trim().to_string();
-        if credential_id.is_empty() {
-            return Err("credential_id must not be empty".to_string());
-        }
+        let credential_id = CredentialId::parse(&credential_id)?;
         if expiry_unix <= current_unix_timestamp() {
             return Err("expiry_unix must be in the future".to_string());
         }
@@ -616,7 +661,7 @@ impl CredentialManager {
     ) -> Result<(), String> {
         self.ensure_storage_available()
             .map_err(|error| error.to_string())?;
-        let replacement = Self::build_managed_entries(credentials)?;
+        let replacement = Self::build_managed_entries(credentials, CredentialId::parse)?;
         let mut state = self.state.lock().unwrap();
         Self::validate_managed_conflicts(&state, &replacement)?;
         state.managed = replacement;
@@ -632,7 +677,7 @@ impl CredentialManager {
         &self,
         credentials: &[ManagedCredentialConfig],
     ) -> Result<ManagedCredentialReplacement<'_>, String> {
-        let replacement = Self::build_managed_entries(credentials)?;
+        let replacement = Self::build_managed_entries(credentials, CredentialId::parse)?;
         let mut state = self.state.lock().unwrap();
         if state.pending_managed.is_some() {
             return Err("managed credential replacement is already pending".to_owned());
@@ -665,7 +710,7 @@ impl CredentialManager {
         true
     }
 
-    fn managed_contains_id(state: &CredentialState, credential_id: &str) -> bool {
+    fn managed_contains_id(state: &CredentialState, credential_id: &CredentialId) -> bool {
         state.managed.contains_key(credential_id)
             || state
                 .pending_managed
@@ -675,7 +720,7 @@ impl CredentialManager {
 
     fn managed_entries(
         state: &CredentialState,
-    ) -> impl Iterator<Item = (&String, &CredentialEntry)> {
+    ) -> impl Iterator<Item = (&CredentialId, &CredentialEntry)> {
         state.managed.iter().chain(
             state
                 .pending_managed
@@ -690,15 +735,13 @@ impl CredentialManager {
 
     fn build_managed_entries(
         credentials: &[ManagedCredentialConfig],
-    ) -> Result<HashMap<String, CredentialEntry>, String> {
+        parse_id: impl Fn(&str) -> Result<CredentialId, &'static str>,
+    ) -> Result<HashMap<CredentialId, CredentialEntry>, String> {
         let mut entries = HashMap::with_capacity(credentials.len());
         let mut public_keys = HashSet::with_capacity(credentials.len());
         for credential in credentials {
-            let credential_id = credential.credential_id.trim().to_owned();
-            if credential_id.is_empty() {
-                return Err("credential_id must not be empty".to_owned());
-            }
-            let entry = CredentialEntry::from_managed(credential)?;
+            let credential_id = parse_id(&credential.credential_id)?;
+            let entry = CredentialEntry::from_managed(credential, &credential_id)?;
             if !public_keys.insert(entry.pubkey.clone()) {
                 return Err("credential_secret is assigned to multiple credential IDs".to_owned());
             }
@@ -711,7 +754,7 @@ impl CredentialManager {
 
     fn validate_managed_conflicts(
         state: &CredentialState,
-        replacement: &HashMap<String, CredentialEntry>,
+        replacement: &HashMap<CredentialId, CredentialEntry>,
     ) -> Result<(), String> {
         if let Some(credential_id) = replacement.keys().find(|id| state.base.contains_key(*id)) {
             return Err(format!(
@@ -755,7 +798,7 @@ impl CredentialManager {
         Ok(())
     }
 
-    fn store_base(&self, base: &HashMap<String, CredentialEntry>) -> anyhow::Result<()> {
+    fn store_base(&self, base: &HashMap<CredentialId, CredentialEntry>) -> anyhow::Result<()> {
         self.ensure_storage_available()?;
         let Some(storage) = &self.storage else {
             return Ok(());
@@ -785,11 +828,61 @@ mod tests {
     }
 
     #[test]
+    fn credential_id_normalizes_input_and_requires_canonical_storage_keys() {
+        let mgr = CredentialManager::new();
+        let generated = mgr.generate_credential_with_id(
+            Vec::new(),
+            false,
+            Vec::new(),
+            Duration::from_secs(60),
+            Some("  ".into()),
+        );
+        assert!(uuid::Uuid::parse_str(&generated.credential_id).is_ok());
+        let mut options = CredentialUpsertOptions {
+            credential_id: "  ".into(),
+            credential_secret: generated.secret,
+            groups: Vec::new(),
+            allow_relay: false,
+            allowed_proxy_cidrs: Vec::new(),
+            expiry_unix: i64::MAX,
+            reusable: true,
+        };
+        let target = CredentialManager::new();
+        assert_eq!(
+            target.upsert_credential(options.clone()).unwrap_err(),
+            "credential_id must not be empty"
+        );
+        options.credential_id = "  imported  ".into();
+        assert!(target.upsert_credential(options).unwrap());
+        assert_eq!(target.list_credentials()[0].credential_id, "imported");
+
+        let entries = CredentialManager::build_managed_entries(
+            &[managed_credential(" managed ", 3, i64::MAX)],
+            CredentialId::parse,
+        )
+        .unwrap();
+        assert!(entries.contains_key("managed"));
+        assert!(
+            CredentialManager::build_managed_entries(
+                &[managed_credential(" ", 3, i64::MAX)],
+                CredentialId::parse
+            )
+            .is_err()
+        );
+        let mut stored = serde_json::to_value(entries).unwrap();
+        let value = stored.as_object_mut().unwrap().remove("managed").unwrap();
+        stored[" managed "] = value;
+        assert!(serde_json::from_value::<HashMap<CredentialId, CredentialEntry>>(stored).is_err());
+    }
+
+    #[test]
     fn managed_credential_trims_allowed_proxy_cidrs() {
         let mut credential = managed_credential("managed", 1, i64::MAX);
         credential.allowed_proxy_cidrs = vec![" 10.0.0.0/24 ".to_owned()];
 
-        let entry = CredentialEntry::from_managed(&credential).unwrap();
+        let entries =
+            CredentialManager::build_managed_entries(&[credential], CredentialId::parse).unwrap();
+        let entry = &entries["managed"];
 
         assert_eq!(entry.grant.allowed_proxy_cidrs, ["10.0.0.0/24"]);
     }

@@ -4,7 +4,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::*;
 use crate::{
-    config::{IpPrefix, peers::PeerRuntimeSnapshot, runtime::CoreRuntimeConfig},
+    config::{peers::PeerRuntimeSnapshot, runtime::CoreRuntimeConfig},
     host::{
         packet::{HostPacketReceiver, host_packet_channel},
         testkit::TestHost,
@@ -106,7 +106,7 @@ struct UdpReloadTest {
 impl UdpReloadTest {
     async fn new() -> Self {
         let mut runtime = PeerRuntimeSnapshot::default().runtime;
-        runtime.core.routes.ipv4 = Some(IpPrefix::new("10.144.0.2".parse().unwrap(), 24).unwrap());
+        runtime.core.routes.ipv4 = Some("10.144.0.2/24".parse().unwrap());
         let peer_config = PortablePeerManagerConfig::new(runtime);
         let runtime_config = CoreRuntimeConfigStore::new(
             CoreRuntimeConfig::default(),

@@ -153,6 +153,8 @@ fn raw_unix_listener_does_not_require_a_server_protocol() {
 #[test]
 fn core_instance_config_round_trips_as_normalized_json() {
     let mut core = crate::config::CoreConfig::default();
+    core.routes.ipv4 = Some("10.0.0.7/24".parse().unwrap());
+    core.routes.ipv6 = Some("2001:db8::7/64".parse().unwrap());
     core.peer_policy.encryption_required = false;
     core.peer_policy.p2p_enabled = false;
     let peer = crate::peers::peer_manager::PortablePeerManagerConfig::new(
@@ -180,6 +182,9 @@ fn core_instance_config_round_trips_as_normalized_json() {
     let mut config = config;
     config.connectivity.direct.testing = true;
     let encoded = serde_json::to_value(&config).unwrap();
+    let routes = &encoded["peer"]["snapshot"]["runtime"]["core"]["routes"];
+    assert_eq!(routes["ipv4"], "10.0.0.7/24");
+    assert_eq!(routes["ipv6"], "2001:db8::7/64");
     assert!(encoded["connectivity"]["direct"].get("testing").is_none());
     let decoded: CoreInstanceConfig = serde_json::from_value(encoded.clone()).unwrap();
 
@@ -248,9 +253,7 @@ mod portable_runtime {
     use crate::{
         config::peers::{HostRoutingPolicy, PeerRuntimeConfig},
         config::runtime::CoreInstanceRuntimeConfig,
-        config::{
-            CoreConfig, IpPrefix, NetworkIdentity, ProxyNetworkConfig, gateway::PortForwardConfig,
-        },
+        config::{CoreConfig, NetworkIdentity, ProxyNetworkConfig, gateway::PortForwardConfig},
         connectivity::manual::{ManualConnectorHost, ManualInterfaceAddrs},
         gateway::proxy::wrapped_transport::{
             WrappedTransportEngine, WrappedTransportEngineStart, WrappedTransportEngines,
@@ -341,10 +344,7 @@ mod portable_runtime {
         let mut config = test_config(network_name);
         config.peer.snapshot.runtime.network_identity.network_secret =
             Some("portal-network-secret".to_owned());
-        config.peer.snapshot.runtime.core.routes.ipv4 = Some(IpPrefix {
-            address: "10.82.0.1".parse().unwrap(),
-            prefix_len: 24,
-        });
+        config.peer.snapshot.runtime.core.routes.ipv4 = Some("10.82.0.1/24".parse().unwrap());
         config.vpn_portal = Some(crate::gateway::vpn_portal::PortalRuntimeConfig {
             clients: vec![crate::gateway::vpn_portal::PortalClientConfig {
                 name: "alice".to_owned(),
@@ -363,17 +363,9 @@ mod portable_runtime {
     }
 
     fn proxy_network(real: &str, mapped: Option<&str>) -> ProxyNetworkConfig {
-        fn prefix(value: &str) -> IpPrefix {
-            let (address, prefix_len) = value.split_once('/').unwrap();
-            IpPrefix {
-                address: address.parse().unwrap(),
-                prefix_len: prefix_len.parse().unwrap(),
-            }
-        }
-
         ProxyNetworkConfig {
-            real: prefix(real),
-            mapped: mapped.map(prefix),
+            real: real.parse().unwrap(),
+            mapped: mapped.map(|cidr| cidr.parse().unwrap()),
         }
     }
 
@@ -521,10 +513,7 @@ mod portable_runtime {
             .runtime
             .core
             .routes
-            .ipv4 = Some(IpPrefix {
-            address: "10.82.0.2".parse().unwrap(),
-            prefix_len: 24,
-        });
+            .ipv4 = Some("10.82.0.2/24".parse().unwrap());
 
         let error = instance
             .update_runtime_config(conflicting)
@@ -583,12 +572,9 @@ mod portable_runtime {
         let mut initial = test_config("dhcp-runtime-update");
         initial.connectivity.runtime.dhcp_ipv4 = true;
         let instance = build_instance(initial).unwrap();
-        let lease = IpPrefix {
-            address: "10.126.126.7".parse().unwrap(),
-            prefix_len: 24,
-        };
+        let lease = "10.126.126.7/24".parse().unwrap();
         instance.runtime_config.update_peer_with(|peer| {
-            peer.runtime.core.routes.ipv4 = Some(lease.clone());
+            peer.runtime.core.routes.ipv4 = Some(lease);
         });
 
         let mut replacement = test_config("dhcp-runtime-update");
@@ -634,12 +620,9 @@ mod portable_runtime {
         let mut initial = test_config("dhcp-runtime-update");
         initial.connectivity.runtime.dhcp_ipv6 = true;
         let instance = build_instance(initial).unwrap();
-        let lease = IpPrefix {
-            address: "fd12::7".parse().unwrap(),
-            prefix_len: 64,
-        };
+        let lease = "fd12::7/64".parse().unwrap();
         instance.runtime_config.update_peer_with(|peer| {
-            peer.runtime.core.routes.ipv6 = Some(lease.clone());
+            peer.runtime.core.routes.ipv6 = Some(lease);
         });
 
         let mut replacement = test_config("dhcp-runtime-update");
@@ -1400,11 +1383,8 @@ virtual_ip = "10.82.0.2/24"
                 .runtime
                 .core
                 .routes
-                .ipv4
-                .as_ref()
-                .unwrap()
-                .address,
-            "10.82.0.1".parse::<IpAddr>().unwrap()
+                .ipv4,
+            Some("10.82.0.1/24".parse().unwrap())
         );
         instance.peer_manager.clear_resources().await;
     }
@@ -2957,7 +2937,7 @@ virtual_ip = "10.82.0.2/24"
         let mut disabled_config = test_config("gateway-disabled-by-plan");
         disabled_config.connectivity.startup_plan.gateway = false;
         disabled_config.peer.snapshot.runtime.core.routes.ipv4 =
-            Some(IpPrefix::new("10.144.0.1".parse().unwrap(), 24).unwrap());
+            Some("10.144.0.1/24".parse().unwrap());
         let (disabled, _) = build(disabled_config.clone());
         let mut updated = runtime_snapshot(&disabled_config);
         updated.services.gateway.socks5_bind = Some("127.0.0.1:1080".parse().unwrap());
@@ -3478,11 +3458,11 @@ virtual_ip = "10.82.0.2/24"
         let proxy_networks = instance.node_snapshot().await.proxy_networks;
         assert_eq!(proxy_networks.len(), 1);
         assert_eq!(
-            proxy_networks[0].real.address,
+            proxy_networks[0].real.address(),
             "203.0.113.0".parse::<IpAddr>().unwrap()
         );
         assert_eq!(
-            proxy_networks[0].mapped.as_ref().unwrap().address,
+            proxy_networks[0].mapped.as_ref().unwrap().address(),
             "10.20.30.0".parse::<IpAddr>().unwrap()
         );
 
@@ -3574,10 +3554,7 @@ virtual_ip = "10.82.0.2/24"
         #[tokio::test]
         async fn first_dynamic_proxy_network_starts_forwarding_and_reuses_resources() {
             let mut config = test_config("dynamic-packet-proxy");
-            config.peer.snapshot.runtime.core.routes.ipv4 = Some(IpPrefix {
-                address: "10.0.0.1".parse().unwrap(),
-                prefix_len: 24,
-            });
+            config.peer.snapshot.runtime.core.routes.ipv4 = Some("10.0.0.1/24".parse().unwrap());
             let mut updated = runtime_snapshot(&config);
             let host = Arc::new(TestHost::default());
             let (packet_sink, mut packets) = tokio::sync::mpsc::channel(16);
@@ -3589,16 +3566,7 @@ virtual_ip = "10.82.0.2/24"
             let mut adapters = adapters_with_host(host.clone(), None, Arc::new(packet_sink));
             adapters.icmp_proxy_host = Some(icmp_host.clone());
             let instance = CoreInstance::new(config.clone(), adapters).unwrap();
-            config
-                .peer
-                .snapshot
-                .runtime
-                .core
-                .routes
-                .ipv4
-                .as_mut()
-                .unwrap()
-                .address = "10.0.0.2".parse().unwrap();
+            config.peer.snapshot.runtime.core.routes.ipv4 = Some("10.0.0.2/24".parse().unwrap());
             let source = build_instance(config).unwrap();
             instance.start().await.unwrap();
             source.start().await.unwrap();
