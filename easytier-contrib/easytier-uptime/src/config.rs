@@ -1,8 +1,14 @@
 use std::env;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result, ensure};
+use axum::http::{HeaderName, HeaderValue, Method};
 use easytier::common::config::{ConsoleLoggerConfig, FileLoggerConfig, LoggingConfig};
+use tower_http::cors::CorsLayer;
+use url::{Position, Url};
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -10,7 +16,7 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     pub health_check: HealthCheckConfig,
     pub logging: LoggingConfig,
-    pub cors: CorsConfig,
+    pub cors: Option<CorsLayer>,
     pub security: SecurityConfig,
 }
 
@@ -29,17 +35,9 @@ pub struct DatabaseConfig {
 
 #[derive(Debug, Clone)]
 pub struct HealthCheckConfig {
-    pub interval_seconds: u64,
+    pub interval: Duration,
     pub timeout_seconds: u64,
     pub max_retries: u32,
-}
-
-#[derive(Debug, Clone)]
-pub struct CorsConfig {
-    pub allowed_origins: Vec<String>,
-    pub allowed_methods: Vec<String>,
-    pub allowed_headers: Vec<String>,
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -50,8 +48,74 @@ pub struct SecurityConfig {
     pub admin_password: String,
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
+fn env_or(key: &str, default: &str) -> Result<String> {
+    match env::var(key) {
+        Ok(value) => Ok(value),
+        Err(env::VarError::NotPresent) => Ok(default.to_owned()),
+        Err(error) => Err(error).with_context(|| format!("invalid {key}")),
+    }
+}
+
+fn cors_list<T>(key: &str, default: &str, parse: impl Fn(&str) -> Result<T>) -> Result<Vec<T>> {
+    env_or(key, default)?
+        .split(',')
+        .map(str::trim)
+        .map(|item| {
+            ensure!(
+                !item.is_empty() && item != "*",
+                "{key} requires explicit, nonempty entries"
+            );
+            parse(item).with_context(|| format!("invalid entry in {key}"))
+        })
+        .collect()
+}
+
+fn parse_origin(value: &str) -> Result<HeaderValue> {
+    let (scheme, authority) = value
+        .split_once("://")
+        .context("expected scheme://host[:port]")?;
+    ensure!(
+        !authority.contains(['/', '?', '#', '@', '*', '\\'])
+            && !value.bytes().any(|b| b.is_ascii_control() || b == b' '),
+        "expected scheme://host[:port]"
+    );
+    let url = Url::parse(value)?;
+    ensure!(
+        url.scheme().eq_ignore_ascii_case(scheme) && url.has_host(),
+        "invalid origin"
+    );
+    Ok(url[..Position::BeforePath].parse()?)
+}
+
+fn cors_from_env() -> Result<Option<CorsLayer>> {
+    if !env_or("ENABLE_CORS", "true")?
+        .parse::<bool>()
+        .context("invalid ENABLE_CORS")?
+    {
+        return Ok(None);
+    }
+    let origins = cors_list(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://localhost:8080",
+        parse_origin,
+    )?;
+    let methods = cors_list("CORS_ALLOWED_METHODS", "GET,POST,PUT,DELETE,OPTIONS", |s| {
+        Ok(s.parse::<Method>()?)
+    })?;
+    let headers = cors_list("CORS_ALLOWED_HEADERS", "content-type,authorization", |s| {
+        Ok(s.parse::<HeaderName>()?)
+    })?;
+    Ok(Some(
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods(methods)
+            .allow_headers(headers)
+            .allow_credentials(true),
+    ))
+}
+
+impl AppConfig {
+    pub fn from_env() -> Result<Self> {
         let host = env::var("SERVER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
         let port = env::var("SERVER_PORT")
             .ok()
@@ -72,10 +136,16 @@ impl Default for AppConfig {
                 .unwrap_or(10),
         };
 
+        let seconds = env_or("HEALTH_CHECK_INTERVAL", "30")?
+            .parse::<NonZeroU64>()
+            .context("HEALTH_CHECK_INTERVAL must be a positive integer in seconds")?;
+        let interval = Duration::from_secs(seconds.get());
+        ensure!(
+            Instant::now().checked_add(interval).is_some(),
+            "HEALTH_CHECK_INTERVAL exceeds the timer range"
+        );
         let health_check_config = HealthCheckConfig {
-            interval_seconds: env::var("HEALTH_CHECK_INTERVAL")
-                .map(|s| s.parse().unwrap_or(30))
-                .unwrap_or(30),
+            interval,
             timeout_seconds: env::var("HEALTH_CHECK_TIMEOUT")
                 .map(|s| s.parse().unwrap_or(10))
                 .unwrap_or(10),
@@ -96,27 +166,6 @@ impl Default for AppConfig {
             }),
         };
 
-        let cors_config = CorsConfig {
-            allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
-                .unwrap_or_else(|_| "http://localhost:3000,http://localhost:8080".to_string())
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect(),
-            allowed_methods: env::var("CORS_ALLOWED_METHODS")
-                .unwrap_or_else(|_| "GET,POST,PUT,DELETE,OPTIONS".to_string())
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect(),
-            allowed_headers: env::var("CORS_ALLOWED_HEADERS")
-                .unwrap_or_else(|_| "content-type,authorization".to_string())
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect(),
-            enabled: env::var("ENABLE_CORS")
-                .map(|s| s.parse().unwrap_or(true))
-                .unwrap_or(true),
-        };
-
         let security_config = SecurityConfig {
             enable_compression: env::var("ENABLE_COMPRESSION")
                 .map(|s| s.parse().unwrap_or(true))
@@ -126,18 +175,16 @@ impl Default for AppConfig {
             admin_password: env::var("ADMIN_PASSWORD").unwrap_or_else(|_| "admin123".to_string()),
         };
 
-        Self {
+        Ok(Self {
             server: server_config,
             database: database_config,
             health_check: health_check_config,
             logging: logging_config,
-            cors: cors_config,
+            cors: cors_from_env()?,
             security: security_config,
-        }
+        })
     }
-}
 
-impl AppConfig {
     pub fn is_development(&self) -> bool {
         env::var("NODE_ENV").unwrap_or_else(|_| "development".to_string()) == "development"
     }

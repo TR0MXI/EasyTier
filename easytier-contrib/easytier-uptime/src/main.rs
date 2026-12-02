@@ -7,6 +7,7 @@ mod health_checker;
 mod health_checker_manager;
 mod migrator;
 
+use anyhow::Context;
 use api::routes::create_routes;
 use clap::Parser;
 use config::AppConfig;
@@ -14,7 +15,6 @@ use db::{Db, operations::NodeOperations};
 use easytier::common::log;
 use health_checker::HealthChecker;
 use health_checker_manager::HealthCheckerManager;
-use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,24 +36,25 @@ struct Args {
     admin_password: Option<String>,
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> anyhow::Result<()> {
-    // 加载配置
-    let config = AppConfig::default();
-
-    // 初始化日志
-    let _ = log::init(&config.logging, false);
-
-    // 解析命令行参数
-    let args = Args::parse();
-
-    // 如果提供了管理员密码，设置环境变量
-    if let Some(password) = args.admin_password {
-        unsafe {
-            env::set_var("ADMIN_PASSWORD", password);
-        }
+fn main() -> anyhow::Result<()> {
+    // Load process environment before Tokio starts its worker threads.
+    match dotenvy::from_path(".env") {
+        Ok(()) => {}
+        Err(error) if error.not_found() => {}
+        Err(dotenvy::Error::LineParse(_, _)) => anyhow::bail!("invalid syntax in .env"),
+        Err(error) => return Err(error).context("failed to load .env"),
     }
+    let args = Args::parse();
+    let mut config = AppConfig::from_env()?;
+    if let Some(password) = args.admin_password {
+        config.security.admin_password = password;
+    }
+    run(config)
+}
 
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn run(config: AppConfig) -> anyhow::Result<()> {
+    let _ = log::init(&config.logging, false);
     tracing::info!(
         "Admin password configured: {}",
         !config.security.admin_password.is_empty()
@@ -72,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&config_dir).await?;
 
     // 创建健康检查器和管理器
-    let health_checker = HealthChecker::new(db.clone());
+    let health_checker = HealthChecker::new(db.clone(), config.health_check.interval);
     let health_checker_manager = Arc::new(
         HealthCheckerManager::new(health_checker, db.clone())
             .with_monitor_interval(Duration::from_secs(1)),
@@ -89,13 +90,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Currently monitoring {} nodes", monitored_count);
 
     // 创建应用状态
-    let app_state = crate::api::handlers::AppState {
+    let app = create_routes(&config).with_state(crate::api::handlers::AppState {
         db: db.clone(),
         health_checker_manager,
-    };
-
-    // 创建 API 路由
-    let app = create_routes().with_state(app_state);
+        security: Arc::new(config.security),
+    });
 
     // 配置服务器地址
     let addr = config.server.addr;

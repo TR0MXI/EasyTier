@@ -71,19 +71,25 @@
 
 #### 后端配置 (.env)
 
+后端启动时读取当前工作目录下的 `.env`（如有）。进程环境变量优先于文件中的同名配置。
+
 | 变量名 | 默认值 | 说明 |
 |--------|--------|------|
 | `SERVER_HOST` | `127.0.0.1` | 服务器监听地址 |
 | `SERVER_PORT` | `8080` | 服务器端口 |
 | `DATABASE_PATH` | `uptime.db` | 数据库文件路径 |
 | `DATABASE_MAX_CONNECTIONS` | `10` | 数据库最大连接数 |
-| `HEALTH_CHECK_INTERVAL` | `30` | 健康检查间隔(秒) |
+| `HEALTH_CHECK_INTERVAL` | `30` | 每个节点的探测间隔，单位为秒，须为正整数。启动探测任务时立即执行一次 |
 | `HEALTH_CHECK_TIMEOUT` | `10` | 健康检查超时(秒) |
 | `HEALTH_CHECK_RETRIES` | `3` | 健康检查重试次数 |
 | `RUST_LOG` | `info` | 日志级别 |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000` | 允许的跨域来源 |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:8080` | 允许的跨域来源，格式为协议、主机及可选端口 |
+| `CORS_ALLOWED_METHODS` | `GET,POST,PUT,DELETE,OPTIONS` | 跨域预检允许的 HTTP 方法 |
+| `CORS_ALLOWED_HEADERS` | `content-type,authorization` | 跨域预检允许的请求头 |
 | `ENABLE_CORS` | `true` | 是否启用CORS |
 | `ENABLE_COMPRESSION` | `true` | 是否启用压缩 |
+
+启用 CORS 时，允许白名单内的来源携带凭据。三项白名单均使用逗号分隔的明确值，空条目、通配符 `*` 或格式错误会导致启动失败。
 
 #### 前端配置 (frontend/.env)
 

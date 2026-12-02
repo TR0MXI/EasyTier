@@ -3061,6 +3061,7 @@ dependencies = [
  "chrono",
  "clap",
  "dashmap",
+ "dotenvy",
  "easytier",
  "jsonwebtoken",
  "mimalloc",
@@ -3075,6 +3076,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "validator",
 ]

@@ -1,7 +1,6 @@
 use axum::Router;
 use axum::routing::{delete, get, post, put};
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
 
 use super::handlers::AppState;
 use super::handlers::{
@@ -13,9 +12,7 @@ use crate::api::{get_node_connect_url, test_connection};
 use crate::config::AppConfig;
 use crate::db::Db;
 
-pub fn create_routes() -> Router<AppState> {
-    let config = AppConfig::default();
-
+pub fn create_routes(config: &AppConfig) -> Router<AppState> {
     let compression_layer = if config.security.enable_compression {
         Some(
             CompressionLayer::new()
@@ -24,12 +21,6 @@ pub fn create_routes() -> Router<AppState> {
                 .gzip(true)
                 .zstd(true),
         )
-    } else {
-        None
-    };
-
-    let cors_layer = if config.cors.enabled {
-        Some(CorsLayer::very_permissive())
     } else {
         None
     };
@@ -57,8 +48,8 @@ pub fn create_routes() -> Router<AppState> {
         router = router.layer(layer);
     }
 
-    if let Some(layer) = cors_layer {
-        router = router.layer(layer);
+    if let Some(layer) = &config.cors {
+        router = router.layer(layer.clone());
     }
 
     router

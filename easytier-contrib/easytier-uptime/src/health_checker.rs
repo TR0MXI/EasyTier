@@ -269,16 +269,18 @@ struct MonitoredNode {
 
 pub struct HealthChecker {
     db: Db,
+    probe_interval: Duration,
     instance_mgr: Arc<NativeInstanceManager>,
     monitored_nodes: DashMap<i32, MonitoredNode>,
     node_records: Arc<DashMap<i32, HealthyMemRecord>>,
 }
 
 impl HealthChecker {
-    pub fn new(db: Db) -> Self {
+    pub fn new(db: Db, probe_interval: Duration) -> Self {
         let instance_mgr = Arc::new(native_instance_manager());
         Self {
             db,
+            probe_interval,
             instance_mgr,
             monitored_nodes: DashMap::new(),
             node_records: Arc::new(DashMap::new()),
@@ -476,6 +478,7 @@ impl HealthChecker {
             Arc::clone(&self.instance_mgr),
             self.db.clone(),
             Arc::clone(&self.node_records),
+            self.probe_interval,
         )));
         self.monitored_nodes.insert(
             node_id,
@@ -583,6 +586,7 @@ impl HealthChecker {
         instance_mgr: Arc<NativeInstanceManager>,
         db: Db,
         node_records: Arc<DashMap<i32, HealthyMemRecord>>,
+        probe_interval: Duration,
     ) {
         /// 记录健康状态到数据库和内存
         async fn record_health_status(
@@ -615,13 +619,9 @@ impl HealthChecker {
                 node_records.insert(node_id, new_record);
             }
         }
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        let mut counter: u64 = 0;
+        let mut tick = tokio::time::interval(probe_interval);
         loop {
-            if counter != 0 {
-                tick.tick().await;
-            }
-            counter += 1;
+            tick.tick().await;
 
             match Self::test_node_healthy(inst_id, instance_mgr.clone()).await {
                 Ok((version, response_time, conn_count)) => {
