@@ -2,9 +2,8 @@ use anyhow::Context as _;
 use easytier::{
     common::config::{
         ConfigLoader, EncryptionAlgorithm, NetworkConfigExt,
-        PortForwardConfig as RuntimePortForwardConfig,
+        PortForwardConfig as RuntimePortForwardConfig, TomlConfig,
         VpnPortalClientConfig as RuntimeVpnPortalClientConfig,
-        VpnPortalConfig as RuntimeVpnPortalConfig,
     },
     proto::{
         acl::Acl,
@@ -16,8 +15,8 @@ use easytier::{
             },
             instance::{InstanceIdentifier, ShowNodeInfoRequest, instance_identifier},
             manage::{
-                ConfigSource as RpcConfigSource, ManagedCredentialConfig, ManagedCredentialSet,
-                NetworkConfig, RunNetworkInstanceRequest,
+                ConfigSource as RpcConfigSource, ManagedCredentialSet, NetworkConfig,
+                RunNetworkInstanceRequest,
             },
         },
         common::{CompressionAlgoPb, FlagsPatch, Ipv4Inet as RpcIpv4Inet},
@@ -52,14 +51,10 @@ fn instance_identifier(inst_id: &str) -> anyhow::Result<InstanceIdentifier> {
     })
 }
 
-fn hot_patch_base(config: &NetworkConfig) -> anyhow::Result<NetworkConfig> {
-    let data_compress_algo = normalized_data_compress_algo(config.data_compress_algo);
-    let encryption_algorithm = normalized_encryption_algorithm(config.encryption_algorithm.clone());
-    let config = config.gen_config()?;
-    // Runtime comparison intentionally resolves defaults. Configuration exports
-    // otherwise preserve whether each flag was supplied by the user.
-    config.set_flags(config.get_flags());
-    let mut config = NetworkConfig::new_from_config(config)?;
+fn hot_patch_base(input: &NetworkConfig, runtime: &TomlConfig) -> anyhow::Result<NetworkConfig> {
+    // Compare effective flags. The original input retains field presence for patch decisions.
+    runtime.set_flags(runtime.get_flags());
+    let mut config = NetworkConfig::new_from_config(runtime)?;
     let is_credential_mode = config.network_secret.is_none()
         && config
             .secure_mode
@@ -75,7 +70,6 @@ fn hot_patch_base(config: &NetworkConfig) -> anyhow::Result<NetworkConfig> {
     // VPN portal clients are diffed separately; the listener identity
     // (address and private key) decides between patch and recreate.
     config.vpn_portal_config = None;
-    config.managed_credentials.clear();
     if config.dhcp.unwrap_or_default() {
         config.virtual_ipv4 = None;
         config.network_length = None;
@@ -86,27 +80,27 @@ fn hot_patch_base(config: &NetworkConfig) -> anyhow::Result<NetworkConfig> {
         }
         secure_mode.local_public_key = None;
     }
-    config.data_compress_algo = data_compress_algo;
-    config.encryption_algorithm = encryption_algorithm;
+    config.data_compress_algo = normalized_data_compress_algo(input.data_compress_algo);
+    config.encryption_algorithm =
+        normalized_encryption_algorithm(input.encryption_algorithm.clone());
     Ok(config)
 }
 
 #[allow(deprecated)]
-fn full_dns_patch(
-    config: &NetworkConfig,
-) -> anyhow::Result<easytier::proto::core_config::DnsConfigRaw> {
+fn full_dns_patch(config: &NetworkConfig) -> easytier::proto::core_config::DnsConfigRaw {
     use easytier_core::config::toml::DEFAULT_ET_DNS_ZONE;
 
-    let config = config.gen_config()?;
-    let mut dns = config.get_dns().unwrap_or_default();
-    let legacy_domain = config.get_flags_patch().tld_dns_zone;
-    dns.domain = Some(dns.domain.unwrap_or_else(|| {
-        legacy_domain
+    let mut dns = config.dns.clone().unwrap_or_default();
+    dns.domain.get_or_insert_with(|| {
+        config
+            .tld_dns_zone
+            .as_deref()
             .filter(|domain| !domain.is_empty())
-            .unwrap_or_else(|| DEFAULT_ET_DNS_ZONE.to_owned())
-    }));
-    dns.zone = Some(dns.zone.unwrap_or_default());
-    Ok(dns)
+            .unwrap_or(DEFAULT_ET_DNS_ZONE)
+            .to_owned()
+    });
+    dns.zone.get_or_insert_default();
+    dns
 }
 
 fn normalized_data_compress_algo(algo: Option<i32>) -> Option<i32> {
@@ -208,33 +202,25 @@ fn normalized_acl(acl: &Option<Acl>) -> Option<Acl> {
     (acl != Acl::default()).then_some(acl)
 }
 
-fn normalized_port_forwards(
-    config: &NetworkConfig,
-) -> anyhow::Result<Vec<RuntimePortForwardConfig>> {
-    Ok(config
-        .gen_config()?
+fn normalized_port_forwards(config: &TomlConfig) -> Vec<RuntimePortForwardConfig> {
+    config
         .get_port_forwards()
         .into_iter()
         .map(|cfg| {
             RuntimePortForwardConfig::from(easytier::proto::common::PortForwardConfigPb::from(cfg))
         })
-        .collect())
+        .collect()
 }
 
-fn normalized_proxy_networks(config: &NetworkConfig) -> anyhow::Result<Vec<RuntimeProxyNetwork>> {
-    Ok(config
-        .gen_config()?
+fn normalized_proxy_networks(config: &TomlConfig) -> Vec<RuntimeProxyNetwork> {
+    config
         .get_proxy_cidrs()
         .into_iter()
         .map(|proxy_network| RuntimeProxyNetwork {
             cidr: proxy_network.cidr.to_string(),
             mapped_cidr: proxy_network.mapped_cidr.map(|cidr| cidr.to_string()),
         })
-        .collect())
-}
-
-fn normalized_vpn_portal(config: &NetworkConfig) -> anyhow::Result<Option<RuntimeVpnPortalConfig>> {
-    Ok(config.gen_config()?.get_vpn_portal_config())
+        .collect()
 }
 
 fn diff_vpn_portal_clients(
@@ -280,12 +266,6 @@ fn client_name_only(name: &str) -> easytier::proto::api::manage::VpnPortalClient
     }
 }
 
-fn normalized_managed_credentials(
-    config: &NetworkConfig,
-) -> anyhow::Result<Vec<ManagedCredentialConfig>> {
-    Ok(NetworkConfig::new_from_config(config.gen_config()?)?.managed_credentials)
-}
-
 fn is_automatic_windows_dev_name(dev_name: &str) -> bool {
     let Some((interface_count, suffix)) = dev_name
         .strip_prefix("et_")
@@ -307,8 +287,10 @@ fn web_source_runtime_patch(
     support_manual_routes_patch: bool,
     support_dns_config_patch: bool,
 ) -> anyhow::Result<Option<InstanceConfigPatch>> {
-    let mut current_base = hot_patch_base(current)?;
-    let mut desired_base = hot_patch_base(desired)?;
+    let current_runtime = current.gen_config()?;
+    let desired_runtime = desired.gen_config()?;
+    let mut current_base = hot_patch_base(current, &current_runtime)?;
+    let mut desired_base = hot_patch_base(desired, &desired_runtime)?;
     if desired.dev_name.is_none()
         || (desired.dev_name.as_deref() == Some("")
             && current
@@ -321,6 +303,8 @@ fn web_source_runtime_patch(
     }
     let current_hostname = current_base.hostname.take().unwrap_or_default();
     let desired_hostname = desired_base.hostname.take().unwrap_or_default();
+    let current_managed_credentials = std::mem::take(&mut current_base.managed_credentials);
+    let desired_managed_credentials = std::mem::take(&mut desired_base.managed_credentials);
     let mut patch = InstanceConfigPatch::default();
     if support_manual_routes_patch {
         let current_mode = current_base.enable_manual_routes.take().unwrap_or_default();
@@ -346,8 +330,8 @@ fn web_source_runtime_patch(
     }
 
     if support_dns_config_patch {
-        let current_dns = full_dns_patch(current)?;
-        let desired_dns = full_dns_patch(desired)?;
+        let current_dns = full_dns_patch(current);
+        let desired_dns = full_dns_patch(desired);
         if current_dns != desired_dns {
             patch.dns = Some(desired_dns);
         }
@@ -365,14 +349,14 @@ fn web_source_runtime_patch(
         });
     }
 
-    let current_port_forwards = normalized_port_forwards(current)?;
-    let desired_port_forwards = normalized_port_forwards(desired)?;
+    let current_port_forwards = normalized_port_forwards(&current_runtime);
+    let desired_port_forwards = normalized_port_forwards(&desired_runtime);
     if current_port_forwards != desired_port_forwards {
         patch.port_forwards = diff_port_forwards(&current_port_forwards, &desired_port_forwards);
     }
 
-    let current_proxy_networks = normalized_proxy_networks(current)?;
-    let desired_proxy_networks = normalized_proxy_networks(desired)?;
+    let current_proxy_networks = normalized_proxy_networks(&current_runtime);
+    let desired_proxy_networks = normalized_proxy_networks(&desired_runtime);
     if current_proxy_networks != desired_proxy_networks {
         if current_proxy_networks.is_empty() {
             return Ok(None);
@@ -381,8 +365,8 @@ fn web_source_runtime_patch(
             diff_proxy_networks(&current_proxy_networks, &desired_proxy_networks)?;
     }
 
-    let current_flags = current.gen_config()?.get_flags();
-    let desired_flags = desired.gen_config()?.get_flags();
+    let current_flags = current_runtime.get_flags();
+    let desired_flags = desired_runtime.get_flags();
     let mut flags = FlagsPatch {
         disable_relay_data: Some(desired_flags.disable_relay_data),
         prefer_peer_relay: Some(desired_flags.prefer_peer_relay),
@@ -393,8 +377,8 @@ fn web_source_runtime_patch(
     patch.prefer_peer_relay = flags.prefer_peer_relay;
 
     match (
-        normalized_vpn_portal(current)?,
-        normalized_vpn_portal(desired)?,
+        current_runtime.get_vpn_portal_config(),
+        desired_runtime.get_vpn_portal_config(),
     ) {
         (Some(current_portal), Some(desired_portal)) => {
             if current_portal.enabled.unwrap_or(true) != desired_portal.enabled.unwrap_or(true)
@@ -416,8 +400,6 @@ fn web_source_runtime_patch(
         (Some(_), None) | (None, Some(_)) => return Ok(None),
         (None, None) => {}
     }
-    let current_managed_credentials = normalized_managed_credentials(current)?;
-    let desired_managed_credentials = normalized_managed_credentials(desired)?;
     if current_managed_credentials != desired_managed_credentials {
         patch.managed_credentials = Some(ManagedCredentialSet {
             entries: desired_managed_credentials,
@@ -688,7 +670,7 @@ mod tests {
     use easytier::proto::{
         api::{
             config::ConfigPatchAction,
-            manage::{NetworkingMethod, PortForwardConfig},
+            manage::{ManagedCredentialConfig, NetworkingMethod, PortForwardConfig},
         },
         common::{CompressionAlgoPb, SocketType},
     };
@@ -749,7 +731,7 @@ mod tests {
                 .unwrap(),
             InstanceConfigPatch::default()
         );
-        assert_eq!(full_dns_patch(&current).unwrap(), desired.dns.unwrap());
+        assert_eq!(full_dns_patch(&current), desired.dns.unwrap());
     }
 
     #[test]
