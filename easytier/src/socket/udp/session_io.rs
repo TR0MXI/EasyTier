@@ -139,9 +139,13 @@ fn segmentation_rejected(error: &io::Error) -> bool {
     }
 }
 
-// Darwin receives independent datagrams with recvmsg_x. Other backends keep their
-// existing single buffer, which can hold a full Linux GRO or Windows URO aggregate.
-const RECV_SLOTS: usize = if cfg!(target_vendor = "apple") { 4 } else { 1 };
+// Darwin's recvmsg_x and FreeBSD's recvmmsg fill one slot per datagram.
+// A single slot can hold a full Linux GRO or Windows URO aggregate.
+const RECV_SLOTS: usize = if cfg!(any(target_vendor = "apple", target_os = "freebsd")) {
+    4
+} else {
+    1
+};
 const RECV_CAPACITY: usize = MAX_UDP_DATAGRAM_SIZE + 1;
 
 struct ReceiveBuffer {
@@ -235,19 +239,26 @@ mod tests {
 
     #[cfg(target_vendor = "apple")]
     #[tokio::test]
-    async fn apple_handoff_keeps_prefetched_packets_and_their_addresses() {
+    async fn apple_rejects_segmented_sends() {
+        let socket = RuntimeUdpSocket::new(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        socket.prepare_session().unwrap();
+        assert_eq!(socket.max_gso_segments(), 1);
+        let err = socket
+            .send_session_datagram(b"AB", socket.local_addr().unwrap(), Some(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    #[tokio::test]
+    async fn handoff_keeps_prefetched_datagrams_and_their_addresses() {
         let raw = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = raw.local_addr().unwrap();
         let socket = RuntimeUdpSocket::new(raw);
         socket.prepare_session().unwrap();
         let a = RuntimeUdpSocket::new(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
         a.prepare_session().unwrap();
-        assert_eq!(a.max_gso_segments(), 1);
-        let err = a
-            .send_session_datagram(b"AB", addr, Some(1))
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         a.send_session_datagram(b"skip", addr, None).await.unwrap();
         b.send_to(b"B", addr).await.unwrap();
@@ -275,6 +286,12 @@ mod tests {
             assert_eq!(last.payload.as_ref(), b"last");
             assert_eq!(last.remote_addr, a.local_addr().unwrap());
             assert_eq!(last.meta.dst_ip, first.meta.dst_ip);
+
+            b.send_to(b"solo", addr).await.unwrap();
+            let solo = socket.recv_datagram(4).await.unwrap();
+            assert_eq!(solo.payload.as_ref(), b"solo");
+            assert_eq!(solo.remote_addr, b.local_addr().unwrap());
+            assert!(io.recv.lock().await.pending.is_empty());
         })
         .await
         .unwrap();

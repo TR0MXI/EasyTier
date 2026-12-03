@@ -38,7 +38,7 @@
 
 ### PR 3 回环验证
 
-发送队列保存编码后的完整数据报。每批最多 4 段、32 KiB，并受 socket 当前的 `max_gso_segments()` 限制。遇到更长的下一包就留在队首，较短的包可以结束当前批。GSO 被拒后，本会话用单包发送尚未提交的部分。Apple 会话每次发送一个数据报。接收端为每个已准备的 socket 保留 4 个 64 KiB 缓冲区，可一次读取最多 4 包，逐包保留来源和本地目的地址。[发送循环](../../easytier-core/src/socket/udp/session/send.rs) · [原生发送](../src/socket/udp/session_io.rs) · [部分提交与关闭测试](../../easytier-core/src/socket/udp/tests/batch.rs)
+发送队列保存编码后的完整数据报。每批最多 4 段、32 KiB，并受 socket 当前的 `max_gso_segments()` 限制。遇到更长的下一包就留在队首，较短的包可以结束当前批。GSO 被拒后，本会话用单包发送尚未提交的部分。Apple 会话每次发送一个数据报。Apple 和 FreeBSD 为每个已准备的 socket 保留 4 个 64 KiB 接收缓冲区。一次 quinn 接收调用最多预读 4 个就绪数据报，逐包保留来源和本地目的地址。FreeBSD 13.2 的 libc 在 `recvmmsg` 内逐包调用 `recvmsg`。[发送循环](../../easytier-core/src/socket/udp/session/send.rs) · [原生发送](../src/socket/udp/session_io.rs) · [部分提交与关闭测试](../../easytier-core/src/socket/udp/tests/batch.rs)
 
 测试使用 Linux 6.12 arm64 虚拟机的 IPv4 回环、release 构建和 `quinn-udp 0.5.16`。两端经 `UdpSessionLayer` 握手并使用原生 `SessionIo`，收发线程各固定在一个虚拟 CPU。对照组是 PR2 提交 `edfc2cd5` 和仅在基准适配器内限制为单段的 PR3。调参时还测了 4、8、16 段。每种负载每轮 2 秒，表中取交错运行的轮间中位数。空载探针测 6 轮，其余各项测 5 轮。
 
