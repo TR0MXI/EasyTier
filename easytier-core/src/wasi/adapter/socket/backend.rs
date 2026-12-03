@@ -4,11 +4,11 @@ use crate::host::socket::{
     HostOperationId, HostSocketHandle, HostSocketIo, HostTcpIo,
     factory::{HostSocketFactoryIo, HostTcpConnectResult, HostUdpBindResult},
     listener::{HostTcpBindResult, HostTcpListenerIo},
-    udp::{HostUdpDatagram, HostUdpIo},
+    udp::HostUdpIo,
 };
 use crate::socket::{
     tcp::{TcpConnectOptions, TcpListenOptions},
-    udp::{UdpBindOptions, UdpSocketSendMeta},
+    udp::{UdpBindOptions, UdpSocketDatagram, UdpSocketSendMeta},
 };
 
 use crate::wasi::{
@@ -104,7 +104,7 @@ impl HostUdpIo for WasiHostSocketBackend {
         self.udp.submit_recv(handle, operation, capacity)
     }
 
-    fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<HostUdpDatagram>> {
+    fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<UdpSocketDatagram>> {
         self.udp.take_recv(operation)
     }
 

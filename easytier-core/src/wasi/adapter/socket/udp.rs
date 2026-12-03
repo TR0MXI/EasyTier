@@ -1,10 +1,12 @@
 use std::{collections::HashMap, io, sync::Mutex, task::Poll};
 
-use crate::socket::udp::{UdpSocketRecvMeta, UdpSocketSendMeta};
+use bytes::BytesMut;
+
+use crate::socket::udp::{UdpSocketDatagram, UdpSocketRecvMeta, UdpSocketSendMeta};
 
 use crate::{
     host::{
-        socket::udp::{HostUdpDatagram, HostUdpIo},
+        socket::udp::HostUdpIo,
         socket::{HostOperationId, HostSocketHandle, HostSocketIo},
     },
     wasi::{
@@ -20,7 +22,7 @@ use crate::{
 };
 
 struct WasiUdpRecvBuffer {
-    data: Vec<u8>,
+    data: BytesMut,
     metadata: [u8; UDP_METADATA_LEN],
 }
 
@@ -71,14 +73,14 @@ impl HostUdpIo for WasiHostUdpIo {
             .insert(
                 operation,
                 WasiUdpRecvBuffer {
-                    data: vec![0; capacity],
+                    data: BytesMut::zeroed(capacity),
                     metadata: [0; UDP_METADATA_LEN],
                 },
             );
         Ok(())
     }
 
-    fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<HostUdpDatagram>> {
+    fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<UdpSocketDatagram>> {
         let mut buffers = self
             .recv_buffers
             .lock()
@@ -114,9 +116,9 @@ impl HostUdpIo for WasiHostUdpIo {
                     Ok(metadata) => metadata,
                     Err(error) => return Poll::Ready(Err(error)),
                 };
-                Poll::Ready(Ok(HostUdpDatagram {
-                    data: buffer.data,
-                    peer_addr,
+                Poll::Ready(Ok(UdpSocketDatagram {
+                    payload: buffer.data,
+                    remote_addr: peer_addr,
                     meta: UdpSocketRecvMeta { dst_ip },
                 }))
             }

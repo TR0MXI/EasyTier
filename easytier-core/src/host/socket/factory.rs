@@ -159,7 +159,7 @@ mod tests {
 
     use crate::socket::{
         tcp::{TcpBindOptions, TcpSocketPurpose, VirtualTcpSocket},
-        udp::{UdpSocketPurpose, UdpSocketSendMeta, VirtualUdpSocket},
+        udp::{UdpSocketDatagram, UdpSocketPurpose, UdpSocketSendMeta, VirtualUdpSocket},
     };
 
     use super::*;
@@ -345,10 +345,7 @@ mod tests {
             Err(io::ErrorKind::Unsupported.into())
         }
 
-        fn take_recv(
-            &self,
-            _operation: HostOperationId,
-        ) -> Poll<io::Result<crate::host::socket::udp::HostUdpDatagram>> {
+        fn take_recv(&self, _operation: HostOperationId) -> Poll<io::Result<UdpSocketDatagram>> {
             Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
         }
 

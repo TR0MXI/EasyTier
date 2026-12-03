@@ -4,18 +4,13 @@ use async_trait::async_trait;
 
 use crate::socket::{
     SocketContext,
-    udp::{UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket},
+    udp::{
+        MAX_UDP_DATAGRAM_SIZE, UdpSocketDatagram, UdpSocketRecvMeta, UdpSocketSendMeta,
+        VirtualUdpSocket,
+    },
 };
 
 use super::{HostOperationId, HostSocketHandle, HostSocketIo, HostSocketRuntime};
-
-/// One host-owned UDP receive completion.
-#[derive(Debug)]
-pub struct HostUdpDatagram {
-    pub data: Vec<u8>,
-    pub peer_addr: SocketAddr,
-    pub meta: UdpSocketRecvMeta,
-}
 
 /// Mechanical host UDP I/O below core's datagram scheduling seam.
 ///
@@ -32,7 +27,7 @@ pub trait HostUdpIo: HostSocketIo {
         capacity: usize,
     ) -> io::Result<()>;
 
-    fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<HostUdpDatagram>>;
+    fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<UdpSocketDatagram>>;
 
     fn try_send(
         &self,
@@ -111,22 +106,25 @@ impl HostUdpSocket {
         }
     }
 
-    async fn receive(&self, buffer: &mut [u8]) -> io::Result<HostUdpDatagram> {
-        let datagram = self
-            .runtime
+    async fn receive(&self, capacity: usize) -> io::Result<UdpSocketDatagram> {
+        self.runtime
             .run_operation(
                 self.io.clone(),
-                |io, operation| io.submit_recv(self.handle, operation, buffer.len()),
+                |io, operation| io.submit_recv(self.handle, operation, capacity),
                 |io, operation| io.take_recv(operation),
                 |io, operation| io.cancel_operation(operation),
             )
-            .await?;
+            .await
+    }
 
-        let copy_len = datagram.data.len().min(buffer.len());
-        buffer[..copy_len].copy_from_slice(&datagram.data[..copy_len]);
-        let mut datagram = datagram;
-        datagram.data.truncate(copy_len);
-        Ok(datagram)
+    async fn receive_into(
+        &self,
+        buffer: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, UdpSocketRecvMeta)> {
+        let datagram = self.receive(buffer.len()).await?;
+        let len = datagram.payload.len().min(buffer.len());
+        buffer[..len].copy_from_slice(&datagram.payload[..len]);
+        Ok((len, datagram.remote_addr, datagram.meta))
     }
 }
 
@@ -160,8 +158,8 @@ impl VirtualUdpSocket for HostUdpSocket {
     }
 
     async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let datagram = self.receive(buffer).await?;
-        Ok((datagram.data.len(), datagram.peer_addr))
+        let (len, addr, _) = self.receive_into(buffer).await?;
+        Ok((len, addr))
     }
 
     async fn send_to_with_meta(
@@ -177,8 +175,18 @@ impl VirtualUdpSocket for HostUdpSocket {
         &self,
         buffer: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, UdpSocketRecvMeta)> {
-        let datagram = self.receive(buffer).await?;
-        Ok((datagram.data.len(), datagram.peer_addr, datagram.meta))
+        self.receive_into(buffer).await
+    }
+
+    async fn recv_datagram(&self, max_len: usize) -> io::Result<UdpSocketDatagram> {
+        // The host may truncate to the submitted capacity.
+        let capacity = max_len.saturating_add(1).min(MAX_UDP_DATAGRAM_SIZE);
+        loop {
+            let datagram = self.receive(capacity).await?;
+            if datagram.payload.len() <= max_len {
+                return Ok(datagram);
+            }
+        }
     }
 }
 
@@ -190,6 +198,7 @@ impl Drop for HostUdpSocket {
 
 #[cfg(test)]
 mod tests {
+    use bytes::BytesMut;
     use std::{
         collections::{HashMap, HashSet, VecDeque},
         net::{IpAddr, Ipv4Addr},
@@ -202,14 +211,14 @@ mod tests {
     use super::*;
 
     enum TestOperation {
-        Receive,
+        Receive(usize),
         SendReady(Option<io::Result<()>>),
     }
 
     #[derive(Default)]
     struct TestHostUdpIo {
         operations: Mutex<HashMap<HostOperationId, TestOperation>>,
-        received: Mutex<VecDeque<HostUdpDatagram>>,
+        received: Mutex<VecDeque<UdpSocketDatagram>>,
         sent: Mutex<Vec<(Vec<u8>, SocketAddr, UdpSocketSendMeta)>>,
         writable: AtomicBool,
         cancelled: Mutex<Vec<HostOperationId>>,
@@ -223,7 +232,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find_map(|(id, operation)| match (receive, operation) {
-                    (true, TestOperation::Receive) | (false, TestOperation::SendReady(_)) => {
+                    (true, TestOperation::Receive(_)) | (false, TestOperation::SendReady(_)) => {
                         Some(*id)
                     }
                     _ => None,
@@ -231,9 +240,9 @@ mod tests {
                 .expect("operation was not submitted")
         }
 
-        fn complete_recv(&self, operation: HostOperationId, datagram: HostUdpDatagram) {
+        fn complete_recv(&self, operation: HostOperationId, datagram: UdpSocketDatagram) {
             let operations = self.operations.lock().unwrap();
-            let TestOperation::Receive = operations.get(&operation).unwrap() else {
+            let TestOperation::Receive(_) = operations.get(&operation).unwrap() else {
                 panic!("operation is not a receive");
             };
             self.received.lock().unwrap().push_back(datagram);
@@ -267,26 +276,27 @@ mod tests {
             &self,
             _handle: HostSocketHandle,
             operation: HostOperationId,
-            _capacity: usize,
+            capacity: usize,
         ) -> io::Result<()> {
             self.operations
                 .lock()
                 .unwrap()
-                .insert(operation, TestOperation::Receive);
+                .insert(operation, TestOperation::Receive(capacity));
             Ok(())
         }
 
-        fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<HostUdpDatagram>> {
+        fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<UdpSocketDatagram>> {
             let mut operations = self.operations.lock().unwrap();
-            let Some(TestOperation::Receive) = operations.get_mut(&operation) else {
+            let Some(TestOperation::Receive(capacity)) = operations.get(&operation) else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "receive operation is missing",
                 )));
             };
-            let Some(datagram) = self.received.lock().unwrap().pop_front() else {
+            let Some(mut datagram) = self.received.lock().unwrap().pop_front() else {
                 return Poll::Pending;
             };
+            datagram.payload.truncate(*capacity);
             operations.remove(&operation);
             Poll::Ready(Ok(datagram))
         }
@@ -408,9 +418,9 @@ mod tests {
         let operation = io.operation(true);
         io.complete_recv(
             operation,
-            HostUdpDatagram {
-                data: b"data".to_vec(),
-                peer_addr,
+            UdpSocketDatagram {
+                payload: BytesMut::from("data"),
+                remote_addr: peer_addr,
                 meta: UdpSocketRecvMeta {
                     dst_ip: Some(destination_ip),
                 },
@@ -427,21 +437,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recv_datagram_discards_oversize_and_transfers_the_host_buffer() {
+        let io = Arc::new(TestHostUdpIo::default());
+        let (_, socket) = test_socket(io.clone());
+        let peer_addr = "[::1]:22026".parse().unwrap();
+        let meta = UdpSocketRecvMeta {
+            dst_ip: Some("::1".parse().unwrap()),
+        };
+        for expected in [b"kept".as_slice(), b""] {
+            let payload = BytesMut::from(expected);
+            let ptr = payload.as_ptr();
+            io.received.lock().unwrap().extend([
+                UdpSocketDatagram {
+                    payload: BytesMut::from("too long"),
+                    remote_addr: "192.0.2.1:99".parse().unwrap(),
+                    meta: UdpSocketRecvMeta::default(),
+                },
+                UdpSocketDatagram {
+                    payload,
+                    remote_addr: peer_addr,
+                    meta,
+                },
+            ]);
+            let received = socket.recv_datagram(expected.len()).await.unwrap();
+            assert_eq!(&received.payload[..], expected);
+            assert_eq!(received.payload.as_ptr(), ptr);
+            assert_eq!((received.remote_addr, received.meta), (peer_addr, meta));
+        }
+    }
+
+    #[tokio::test]
     async fn cancelling_completed_receive_preserves_datagram_for_next_poll() {
         let io = Arc::new(TestHostUdpIo::default());
         let (runtime, socket) = test_socket(io.clone());
         let peer_addr = "192.0.2.2:22026".parse().unwrap();
         let operation = {
-            let mut buffer = [0_u8; 1];
-            let mut receive = Box::pin(socket.recv_from(&mut buffer));
+            let mut receive = Box::pin(socket.recv_datagram(1));
             assert!(futures::poll!(&mut receive).is_pending());
             let operation = io.operation(true);
             assert_eq!(runtime.inner.wakers.len(), 1);
             io.complete_recv(
                 operation,
-                HostUdpDatagram {
-                    data: b"kept".to_vec(),
-                    peer_addr,
+                UdpSocketDatagram {
+                    payload: BytesMut::from("kept"),
+                    remote_addr: peer_addr,
                     meta: UdpSocketRecvMeta::default(),
                 },
             );
@@ -485,7 +524,7 @@ mod tests {
         runtime: &HostSocketRuntime,
         io: &Arc<TestHostUdpIo>,
         socket: Arc<HostUdpSocket>,
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> (usize, [u8; N]) {
         let peer_addr = "192.0.2.2:22026".parse().unwrap();
         let task = tokio::spawn(async move {
@@ -497,9 +536,9 @@ mod tests {
         let operation = io.operation(true);
         io.complete_recv(
             operation,
-            HostUdpDatagram {
-                data: payload,
-                peer_addr,
+            UdpSocketDatagram {
+                payload: BytesMut::from(payload),
+                remote_addr: peer_addr,
                 meta: UdpSocketRecvMeta::default(),
             },
         );
@@ -513,15 +552,14 @@ mod tests {
         let (runtime, socket) = test_socket(io.clone());
         let socket = Arc::new(socket);
 
-        let (length, buffer) =
-            receive_payload(&runtime, &io, socket.clone(), b"long".to_vec()).await;
+        let (length, buffer) = receive_payload(&runtime, &io, socket.clone(), b"long").await;
         assert_eq!((length, buffer), (2, *b"lo"));
 
         let (length, buffer) =
-            receive_payload::<0>(&runtime, &io, socket.clone(), b"consumed".to_vec()).await;
+            receive_payload::<0>(&runtime, &io, socket.clone(), b"consumed").await;
         assert_eq!((length, buffer), (0, []));
 
-        let (length, buffer) = receive_payload(&runtime, &io, socket, Vec::new()).await;
+        let (length, buffer) = receive_payload(&runtime, &io, socket, b"").await;
         assert_eq!((length, buffer), (0, [0]));
     }
 }

@@ -327,14 +327,14 @@ mod tests {
             HostOperationId, HostSocketHandle, HostSocketIo, HostTcpIo,
             factory::{HostSocketFactoryIo, HostTcpConnectResult, HostUdpBindResult},
             listener::{HostTcpBindResult, HostTcpListenerIo},
-            udp::{HostUdpDatagram, HostUdpIo},
+            udp::HostUdpIo,
         },
         proto::{
             common::StunInfo,
             peer_rpc::{DirectConnectorRpc as _, GetIpListRequest},
             rpc_types::controller::BaseController,
         },
-        socket::udp::UdpSocketSendMeta,
+        socket::udp::{UdpSocketDatagram, UdpSocketSendMeta},
     };
 
     use super::*;
@@ -432,7 +432,7 @@ mod tests {
             unsupported()
         }
 
-        fn take_recv(&self, _operation: HostOperationId) -> Poll<io::Result<HostUdpDatagram>> {
+        fn take_recv(&self, _operation: HostOperationId) -> Poll<io::Result<UdpSocketDatagram>> {
             Poll::Ready(unsupported())
         }
 
