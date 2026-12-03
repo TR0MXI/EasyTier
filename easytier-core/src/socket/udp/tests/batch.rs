@@ -260,6 +260,10 @@ impl VirtualUdpSocket for BurstSocket {
         unreachable!()
     }
 
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait would rewrite the trait's unboxed future signature"
+    )]
     fn send_session_burst(
         &self,
         _: SocketAddr,

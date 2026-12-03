@@ -133,6 +133,10 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
     }
 
     #[cfg(target_os = "freebsd")]
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait would rewrite the trait's unboxed future signature"
+    )]
     fn send_session_burst(
         &self,
         addr: SocketAddr,
@@ -563,25 +567,29 @@ mod tests {
         raw.bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
             .unwrap();
         let socket = RuntimeUdpSocket::new(Arc::new(UdpSocket::from_std(raw.into()).unwrap()));
-        socket.prepare_session().unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let destination =
             SocketAddr::from((Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()));
-        peer.send_to(b"dual", destination).await.unwrap();
-        let received =
-            tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_datagram(4))
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(received.payload.as_ref(), b"dual");
-        assert_eq!(
-            received.remote_addr.ip().to_canonical(),
-            peer.local_addr().unwrap().ip()
-        );
-        assert_eq!(
-            received.meta.dst_ip.map(|ip| ip.to_canonical()),
-            Some(Ipv4Addr::LOCALHOST.into())
-        );
+        let check_destination = async || {
+            peer.send_to(b"dual", destination).await.unwrap();
+            let received =
+                tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_datagram(4))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(received.payload.as_ref(), b"dual");
+            assert_eq!(
+                received.remote_addr.ip().to_canonical(),
+                peer.local_addr().unwrap().ip()
+            );
+            assert_eq!(
+                received.meta.dst_ip.map(|ip| ip.to_canonical()),
+                Some(destination.ip())
+            );
+        };
+        check_destination().await;
+        socket.prepare_session().unwrap();
+        check_destination().await;
     }
 
     #[cfg(all(unix, not(target_env = "ohos")))]

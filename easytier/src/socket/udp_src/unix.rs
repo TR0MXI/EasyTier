@@ -6,6 +6,21 @@ use std::{
 use bytes::BytesMut;
 use tokio::net::UdpSocket;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn enable_recv_pktinfo(socket: &UdpSocket) -> io::Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt};
+
+    // IPV6_PKTINFO also reports IPv4-mapped destinations on dual-stack sockets.
+    // Requesting both families would crowd out later cmsgs in quinn's receive buffer.
+    if socket.local_addr()?.is_ipv4() {
+        setsockopt(socket, sockopt::Ipv4PacketInfo, &true)?;
+    } else {
+        setsockopt(socket, sockopt::Ipv6RecvPacketInfo, &true)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn enable_recv_pktinfo(socket: &UdpSocket) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
@@ -14,14 +29,6 @@ pub(crate) fn enable_recv_pktinfo(socket: &UdpSocket) -> io::Result<()> {
     let fd = socket.as_raw_fd();
     let enabled: libc::c_int = 1;
     unsafe {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let _ = libc::setsockopt(
-            fd,
-            libc::IPPROTO_IP,
-            libc::IP_PKTINFO,
-            &enabled as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&enabled) as libc::socklen_t,
-        );
         #[cfg(any(
             target_os = "freebsd",
             target_os = "openbsd",
