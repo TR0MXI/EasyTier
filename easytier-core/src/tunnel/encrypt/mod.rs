@@ -13,9 +13,9 @@ pub mod aes_gcm;
     allow(dead_code)
 )]
 pub mod chacha20;
-#[cfg(feature = "openssl-crypto")]
+#[cfg(all(feature = "openssl-crypto", any(not(feature = "ring-crypto"), test)))]
 mod openssl;
-#[cfg(all(feature = "ring-crypto", any(not(feature = "openssl-crypto"), test)))]
+#[cfg(feature = "ring-crypto")]
 mod ring;
 #[cfg(all(target_os = "wasi", feature = "wasi-crypto-offload"))]
 mod wasi_host;
@@ -160,31 +160,31 @@ fn is_aead_algorithm(algorithm: EncryptionAlgorithm) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AeadBackend {
-    #[cfg(feature = "openssl-crypto")]
-    OpenSsl,
-    #[cfg(all(not(feature = "openssl-crypto"), feature = "ring-crypto"))]
+    #[cfg(feature = "ring-crypto")]
     Ring,
+    #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
+    OpenSsl,
     #[cfg(all(
-        not(feature = "openssl-crypto"),
         not(feature = "ring-crypto"),
+        not(feature = "openssl-crypto"),
         any(feature = "aes-gcm", feature = "chacha20")
     ))]
     RustCrypto,
 }
 
-#[cfg(feature = "openssl-crypto")]
-fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
-    is_aead_algorithm(algorithm).then_some(AeadBackend::OpenSsl)
-}
-
-#[cfg(all(not(feature = "openssl-crypto"), feature = "ring-crypto"))]
+#[cfg(feature = "ring-crypto")]
 fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
     is_aead_algorithm(algorithm).then_some(AeadBackend::Ring)
 }
 
+#[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
+fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
+    is_aead_algorithm(algorithm).then_some(AeadBackend::OpenSsl)
+}
+
 #[cfg(all(
-    not(feature = "openssl-crypto"),
     not(feature = "ring-crypto"),
+    not(feature = "openssl-crypto"),
     any(feature = "aes-gcm", feature = "chacha20")
 ))]
 fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
@@ -193,8 +193,8 @@ fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend>
 }
 
 #[cfg(not(any(
-    feature = "openssl-crypto",
     feature = "ring-crypto",
+    feature = "openssl-crypto",
     feature = "aes-gcm",
     feature = "chacha20"
 )))]
@@ -205,13 +205,13 @@ fn preferred_aead_backend(_algorithm: EncryptionAlgorithm) -> Option<AeadBackend
 #[allow(unreachable_patterns)]
 fn create_aes_128(key: [u8; 16]) -> Arc<dyn Encryptor> {
     let fallback = match preferred_aead_backend(EncryptionAlgorithm::AesGcm) {
-        #[cfg(feature = "openssl-crypto")]
-        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_aes128_gcm(key)),
-        #[cfg(all(not(feature = "openssl-crypto"), feature = "ring-crypto"))]
+        #[cfg(feature = "ring-crypto")]
         Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_aes128_gcm(key)),
+        #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
+        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_aes128_gcm(key)),
         #[cfg(all(
-            not(feature = "openssl-crypto"),
             not(feature = "ring-crypto"),
+            not(feature = "openssl-crypto"),
             feature = "aes-gcm"
         ))]
         Some(AeadBackend::RustCrypto) => Arc::new(aes_gcm::AesGcmCipher::new_128(key)),
@@ -223,13 +223,13 @@ fn create_aes_128(key: [u8; 16]) -> Arc<dyn Encryptor> {
 #[allow(unreachable_patterns)]
 fn create_aes_256(key: [u8; 32]) -> Arc<dyn Encryptor> {
     let fallback = match preferred_aead_backend(EncryptionAlgorithm::Aes256Gcm) {
-        #[cfg(feature = "openssl-crypto")]
-        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_aes256_gcm(key)),
-        #[cfg(all(not(feature = "openssl-crypto"), feature = "ring-crypto"))]
+        #[cfg(feature = "ring-crypto")]
         Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_aes256_gcm(key)),
+        #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
+        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_aes256_gcm(key)),
         #[cfg(all(
-            not(feature = "openssl-crypto"),
             not(feature = "ring-crypto"),
+            not(feature = "openssl-crypto"),
             feature = "aes-gcm"
         ))]
         Some(AeadBackend::RustCrypto) => Arc::new(aes_gcm::AesGcmCipher::new_256(key)),
@@ -241,13 +241,13 @@ fn create_aes_256(key: [u8; 32]) -> Arc<dyn Encryptor> {
 #[allow(unreachable_patterns)]
 fn create_chacha20(key: [u8; 32]) -> Arc<dyn Encryptor> {
     let fallback = match preferred_aead_backend(EncryptionAlgorithm::ChaCha20) {
-        #[cfg(feature = "openssl-crypto")]
-        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_chacha20(key)),
-        #[cfg(all(not(feature = "openssl-crypto"), feature = "ring-crypto"))]
+        #[cfg(feature = "ring-crypto")]
         Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_chacha20(key)),
+        #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
+        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_chacha20(key)),
         #[cfg(all(
-            not(feature = "openssl-crypto"),
             not(feature = "ring-crypto"),
+            not(feature = "openssl-crypto"),
             feature = "chacha20"
         ))]
         Some(AeadBackend::RustCrypto) => Arc::new(chacha20::ChaCha20Cipher::new(key)),
@@ -412,28 +412,32 @@ mod tests {
     }
 
     #[test]
-    fn accelerated_backends_take_precedence_over_rustcrypto() {
-        #[cfg(feature = "openssl-crypto")]
-        assert_eq!(
-            preferred_aead_backend(EncryptionAlgorithm::AesGcm),
-            Some(AeadBackend::OpenSsl)
-        );
+    fn preferred_backend_matches_compiled_features() {
+        for algorithm in [
+            EncryptionAlgorithm::AesGcm,
+            EncryptionAlgorithm::Aes256Gcm,
+            EncryptionAlgorithm::ChaCha20,
+        ] {
+            #[cfg(feature = "ring-crypto")]
+            let expected = Some(AeadBackend::Ring);
+            #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
+            let expected = Some(AeadBackend::OpenSsl);
+            #[cfg(all(
+                not(feature = "ring-crypto"),
+                not(feature = "openssl-crypto"),
+                any(feature = "aes-gcm", feature = "chacha20")
+            ))]
+            let expected = algorithm_is_available(algorithm).then_some(AeadBackend::RustCrypto);
+            #[cfg(not(any(
+                feature = "ring-crypto",
+                feature = "openssl-crypto",
+                feature = "aes-gcm",
+                feature = "chacha20"
+            )))]
+            let expected = None;
 
-        #[cfg(all(not(feature = "openssl-crypto"), feature = "ring-crypto"))]
-        assert_eq!(
-            preferred_aead_backend(EncryptionAlgorithm::AesGcm),
-            Some(AeadBackend::Ring)
-        );
-
-        #[cfg(all(
-            not(feature = "openssl-crypto"),
-            not(feature = "ring-crypto"),
-            feature = "aes-gcm"
-        ))]
-        assert_eq!(
-            preferred_aead_backend(EncryptionAlgorithm::AesGcm),
-            Some(AeadBackend::RustCrypto)
-        );
+            assert_eq!(preferred_aead_backend(algorithm), expected);
+        }
     }
 
     #[cfg(all(feature = "ring-crypto", feature = "aes-gcm"))]
