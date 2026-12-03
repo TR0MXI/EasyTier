@@ -21,9 +21,8 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Output};
 
-use std::ffi::{CStr, CString, OsString, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::io;
-use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
@@ -44,10 +43,10 @@ fn get_exe_path<P: AsRef<Path>>(exe_name: P) -> Option<PathBuf> {
         return Some(exe_name.into());
     }
 
-    if let Ok(abs_path) = exe_name.canonicalize() {
-        if abs_path.is_file() {
-            return Some(abs_path);
-        }
+    if let Ok(abs_path) = exe_name.canonicalize()
+        && abs_path.is_file()
+    {
+        return Some(abs_path);
     }
 
     env::var_os(ENV_PATH).and_then(|paths| {
@@ -182,13 +181,10 @@ fn gui_runas(prog: &CStr, args: &[CString]) -> io::Result<ExitStatus> {
 }
 
 fn runas_root_gui(cmd: &Command) -> io::Result<ExitStatus> {
-    let exe: OsString = match get_exe_path(&cmd.cmd.get_program()) {
-        Some(exe) => exe.into(),
-        None => unsafe {
-            return Ok(mem::transmute(!0));
-        },
+    let Some(exe) = get_exe_path(cmd.cmd.get_program()) else {
+        return Ok(ExitStatus::from_raw(-1));
     };
-    let prog = make_cstring!(exe);
+    let prog = make_cstring!(exe.as_os_str());
     let mut args = vec![];
     for arg in cmd.cmd.get_args() {
         args.push(make_cstring!(arg))

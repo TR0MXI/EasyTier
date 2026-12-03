@@ -321,10 +321,10 @@ fn send_to_with_src_ipv4(
     #[repr(align(8))]
     struct ControlBuffer([u8; 128]);
 
-    if let Ok(SocketAddr::V4(local_addr)) = socket.local_addr() {
-        if !local_addr.ip().is_unspecified() {
-            return socket2::SockRef::from(socket).send_to(buf, &SocketAddr::V4(dst_addr).into());
-        }
+    if let Ok(SocketAddr::V4(local_addr)) = socket.local_addr()
+        && !local_addr.ip().is_unspecified()
+    {
+        return socket2::SockRef::from(socket).send_to(buf, &SocketAddr::V4(dst_addr).into());
     }
 
     let src_addr = libc::in_addr {
