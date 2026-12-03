@@ -147,11 +147,16 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         addr: SocketAddr,
         meta: UdpSocketSendMeta,
     ) -> io::Result<usize> {
+        let send = || udp_src::send_to(&self.socket, data, addr, meta);
         self.socket
             .async_io(Interest::WRITABLE, || {
+                if self.session_io()?.is_some() {
+                    return send();
+                }
                 let _guard = self.configure.lock();
+                // Preparation may have failed while this send waited for the lock.
                 self.session_io()?;
-                udp_src::send_to(&self.socket, data, addr, meta)
+                send()
             })
             .await
     }
@@ -457,6 +462,50 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn prepared_native_send_skips_configuration_lock() {
+        let peer = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let dst = peer.local_addr().unwrap();
+        let socket = Arc::new(RuntimeUdpSocket::new(Arc::new(
+            UdpSocket::bind("[::1]:0").await.unwrap(),
+        )));
+        socket.prepare_session().unwrap();
+
+        let (locked, acquired) = tokio::sync::oneshot::channel();
+        let holder = socket.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _guard = holder.configure.lock();
+            locked.send(()).unwrap();
+            let mut buf = [0; 8];
+            let (len, from) = peer
+                .recv_from(&mut buf)
+                .expect("prepared native send must complete while the configuration lock is held");
+            assert_eq!(
+                (&buf[..len], from),
+                (b"identity".as_slice(), holder.local_addr().unwrap())
+            );
+        });
+        acquired.await.unwrap();
+        assert_eq!(socket.send_to(b"identity", dst).await.unwrap(), 8);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_session_preparation_rejects_native_send() {
+        let peer = UdpSocket::bind("[::1]:0").await.unwrap();
+        let socket = RuntimeUdpSocket::new(Arc::new(UdpSocket::bind("[::1]:0").await.unwrap()));
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "failed to configure UDP");
+        assert!(socket.session.set(Err(Arc::new(error))).is_ok());
+
+        let err = socket
+            .send_to(b"probe", peer.local_addr().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]
