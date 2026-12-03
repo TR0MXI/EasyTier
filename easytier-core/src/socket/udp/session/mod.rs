@@ -434,14 +434,6 @@ pub(crate) enum UdpSessionCodec {
 }
 
 impl UdpSessionCodec {
-    pub(crate) fn validate_payload(&self, payload: &[u8]) -> io::Result<()> {
-        self.validate_datagram_size(payload.len())?;
-        if matches!(self, Self::EasyTierData { .. }) {
-            udp_session_payload_len(payload.len())?;
-        }
-        Ok(())
-    }
-
     fn validate_datagram_size(&self, payload_len: usize) -> io::Result<()> {
         let header_len = match self {
             Self::EasyTierData { .. } => crate::packet::UDP_TUNNEL_HEADER_SIZE,
@@ -466,7 +458,6 @@ impl UdpSessionCodec {
     }
 
     fn encode(&self, payload: &[u8]) -> io::Result<Bytes> {
-        self.validate_payload(payload)?;
         match self {
             Self::EasyTierData { conn_id } => Ok(new_data_packet(*conn_id, payload)?.into_bytes()),
             Self::Identity => Ok(Bytes::copy_from_slice(payload)),
@@ -716,11 +707,12 @@ impl UdpSessionSocket for UdpSession {
     }
 
     async fn send(&self, data: &[u8]) -> std::io::Result<usize> {
-        let bytes = self.codec.encode(data)?;
+        self.codec.validate_datagram_size(data.len())?;
         let mut closed = self.closed.clone();
         if *closed.borrow() {
             return Err(udp_session_closed_error());
         }
+        let bytes = self.codec.encode(data)?;
         let (completion, mut sent) = oneshot::channel();
         let outbound = UdpSessionOutbound {
             bytes,

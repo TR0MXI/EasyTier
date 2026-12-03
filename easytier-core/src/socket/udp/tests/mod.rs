@@ -1431,28 +1431,33 @@ async fn easy_tier_mux_udp_session_rejects_oversized_payload_before_enqueue() {
     assert!(socket.sent().is_empty());
 }
 
-#[test]
-fn udp_session_codecs_enforce_datagram_boundary() {
-    let identity = UdpSessionCodec::Identity;
-    assert!(
-        identity
-            .validate_payload(&vec![0; MAX_UDP_SESSION_DATAGRAM_SIZE])
-            .is_ok()
-    );
-    let err = identity
-        .validate_payload(&vec![0; MAX_UDP_SESSION_DATAGRAM_SIZE + 1])
-        .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+#[tokio::test]
+async fn udp_session_send_checks_datagram_size_before_closure() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let layer = UdpSessionLayer::new(Arc::new(AutoSackVirtualUdpSocket::new(local_addr))).unwrap();
+    let identity = layer
+        .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
+        .unwrap();
+    let mux = layer.connect(peer_addr).await.unwrap();
+    let sessions = [
+        (identity, MAX_UDP_SESSION_DATAGRAM_SIZE),
+        (mux, MAX_UDP_SESSION_DATAGRAM_SIZE - UDP_TUNNEL_HEADER_SIZE),
+    ];
+    let payload = vec![0; MAX_UDP_SESSION_DATAGRAM_SIZE + 1];
+    for (session, limit) in &sessions {
+        assert_eq!(session.send(&payload[..*limit]).await.unwrap(), *limit);
+        let err = session.send(&payload[..=*limit]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 
-    let easy_tier = UdpSessionCodec::EasyTierData {
-        conn_id: 0x1122_3344,
-    };
-    let max_payload = MAX_UDP_SESSION_DATAGRAM_SIZE - UDP_TUNNEL_HEADER_SIZE;
-    assert!(easy_tier.validate_payload(&vec![0; max_payload]).is_ok());
-    let err = easy_tier
-        .validate_payload(&vec![0; max_payload + 1])
-        .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    drop(layer);
+    for (session, limit) in sessions {
+        let err = session.send(&payload[..limit]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let err = session.send(&payload[..=limit]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }
 
 #[tokio::test]
