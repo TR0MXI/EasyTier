@@ -1,5 +1,6 @@
 mod send;
 
+pub use send::UdpSessionSendBurst;
 use send::forward_udp_session_to_socket;
 use std::{
     io,

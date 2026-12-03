@@ -6,12 +6,57 @@ use super::{SendCompletion, UdpSessionClose, UdpSessionCodec, UdpSessionOutbound
 use crate::socket::{ring::RingSocketReceiver, udp::VirtualUdpSocket};
 
 // Limit one peer's work and bound the retained scratch space per busy session.
-const MAX_SEGMENTS: usize = 4;
+const MAX_BATCH_PACKETS: usize = 4;
 const MAX_BATCH_BYTES: usize = 32 * 1024;
 
 fn complete(completion: Option<SendCompletion>, result: io::Result<()>) {
     if let Some((notify, payload_len)) = completion {
         let _ = notify.send(result.map(|()| payload_len));
+    }
+}
+
+/// Ready datagrams from one session, each submitted with its own packet boundary.
+pub struct UdpSessionSendBurst<'a> {
+    current: &'a mut UdpSessionOutbound,
+    outgoing: &'a mut RingSocketReceiver<UdpSessionOutbound>,
+    close: &'a UdpSessionClose,
+    packets_left: usize,
+}
+
+impl UdpSessionSendBurst<'_> {
+    pub(crate) async fn send_one<S: VirtualUdpSocket>(
+        &mut self,
+        socket: &S,
+        addr: SocketAddr,
+    ) -> io::Result<()> {
+        let bytes = &self.current.bytes;
+        let sent = socket.send_session_datagram(bytes, addr, None).await?;
+        check_datagram_sent(sent, bytes.len())
+    }
+
+    /// Use inside a writable readiness callback. On WouldBlock, the same datagram
+    /// remains current when the callback is retried. Confirm each success before
+    /// attempting the next send. The writer completes the current packet on return.
+    pub fn try_send_with(
+        &mut self,
+        mut send: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while self.packets_left > 0 {
+            if *self.close.close.borrow() {
+                return Err(super::udp_session_closed_error());
+            }
+            send(&self.current.bytes)?;
+            self.packets_left -= 1;
+            if self.packets_left > 0
+                && let Some(next) = self.outgoing.try_recv()
+            {
+                complete(self.current.completion.take(), Ok(()));
+                *self.current = next;
+            } else {
+                self.packets_left = 0;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -95,16 +140,16 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
         matches!(codec, UdpSessionCodec::EasyTierData { .. }) && socket.max_gso_segments() > 1;
     let mut batch = SendBatch::default();
     while let Some(item) = outgoing.next().await {
-        let Ok(first) = item else {
+        let Ok(mut packet) = item else {
             close.close();
             break;
         };
         if *close.close.borrow() {
             break;
         }
-        let stride = first.bytes.len();
+        let stride = packet.bytes.len();
         let limit = if allow_gso {
-            socket.max_gso_segments().min(MAX_SEGMENTS)
+            socket.max_gso_segments().min(MAX_BATCH_PACKETS)
         } else {
             1
         };
@@ -117,7 +162,7 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
         if limit > 1
             && let Some(second) = take_next(&mut outgoing, MAX_BATCH_BYTES - stride)
         {
-            batch.push(first);
+            batch.push(packet);
             batch.push(second);
             while batch.completions.len() < limit && batch.bytes.len() % stride == 0 {
                 let Some(next) = take_next(&mut outgoing, MAX_BATCH_BYTES - batch.bytes.len())
@@ -135,24 +180,38 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
                 break;
             }
         } else {
-            let sent = match codec {
+            let result = match codec {
                 UdpSessionCodec::EasyTierData { .. } => {
-                    socket
-                        .send_session_datagram(&first.bytes, peer_addr, None)
-                        .await
+                    let mut burst = UdpSessionSendBurst {
+                        current: &mut packet,
+                        outgoing: &mut outgoing,
+                        close: &close,
+                        packets_left: MAX_BATCH_PACKETS,
+                    };
+                    socket.send_session_burst(peer_addr, &mut burst).await
                 }
-                UdpSessionCodec::Identity => socket.send_to(&first.bytes, peer_addr).await,
+                UdpSessionCodec::Identity => socket
+                    .send_to(&packet.bytes, peer_addr)
+                    .await
+                    .and_then(|n| check_datagram_sent(n, stride)),
             };
-            match sent {
-                Ok(n) if n == stride => complete(first.completion, Ok(())),
-                result => {
-                    let err = result.err().unwrap_or_else(invalid_send_count);
+            match result {
+                Ok(()) => complete(packet.completion, Ok(())),
+                Err(err) => {
                     tracing::debug!(?err, ?peer_addr, "udp session send error");
-                    complete(first.completion, Err(err));
+                    complete(packet.completion, Err(err));
                     close.close();
                     break;
                 }
             }
         }
+    }
+}
+
+fn check_datagram_sent(sent: usize, len: usize) -> io::Result<()> {
+    if sent == len {
+        Ok(())
+    } else {
+        Err(invalid_send_count())
     }
 }

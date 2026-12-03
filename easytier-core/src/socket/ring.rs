@@ -128,9 +128,13 @@ pub struct RingSocketReceiver<T> {
 }
 
 impl<T> RingSocketReceiver<T> {
+    pub(crate) fn try_recv(&mut self) -> Option<T> {
+        self.recv.try_pop()
+    }
+
     pub(crate) fn try_recv_if(&mut self, accept: impl FnOnce(&T) -> bool) -> Option<T> {
         if self.recv.try_peek().is_some_and(accept) {
-            self.recv.try_pop()
+            self.try_recv()
         } else {
             None
         }

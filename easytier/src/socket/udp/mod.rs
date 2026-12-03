@@ -86,6 +86,11 @@ impl RuntimeUdpSocket {
             .transpose()
     }
 
+    fn prepared_session(&self) -> io::Result<&SessionIo> {
+        self.session_io()?
+            .ok_or_else(|| io::Error::other("UDP session socket is unprepared"))
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn socket(&self) -> Arc<UdpSocket> {
         self.socket.clone()
@@ -122,10 +127,25 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         addr: SocketAddr,
         segment_size: Option<usize>,
     ) -> io::Result<usize> {
-        let session = self
-            .session_io()?
-            .ok_or_else(|| io::Error::other("UDP session socket is unprepared"))?;
-        session.send(&self.socket, data, addr, segment_size).await
+        self.prepared_session()?
+            .send(&self.socket, data, addr, segment_size)
+            .await
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn send_session_burst(
+        &self,
+        addr: SocketAddr,
+        burst: &mut easytier_core::socket::udp::UdpSessionSendBurst<'_>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async move {
+            let session = self.prepared_session()?;
+            self.socket
+                .async_io(Interest::WRITABLE, || {
+                    burst.try_send_with(|data| session.try_send(&self.socket, addr, data, None))
+                })
+                .await
+        }
     }
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
@@ -290,6 +310,33 @@ mod tests {
     use crate::host_runtime::native_host_runtime;
 
     use super::*;
+
+    #[cfg(target_os = "freebsd")]
+    #[tokio::test]
+    async fn freebsd_session_burst_delivers_mixed_lengths_in_order() {
+        use easytier_core::socket::udp::{UdpSessionLayer, UdpSessionSocket};
+
+        let bind = || async {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            UdpSessionLayer::new(Arc::new(RuntimeUdpSocket::new(Arc::new(socket)))).unwrap()
+        };
+        let client = bind().await;
+        let server = bind().await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let sender = client.connect(server.local_addr().unwrap()).await.unwrap();
+            let receiver = server.accept().await.unwrap();
+            let packets = [b"a".as_slice(), b"", b"longer", b"b", b"tail"];
+            let sent = futures::future::join_all(packets.map(|p| sender.send(p))).await;
+            let mut buf = [0; 16];
+            for (packet, result) in packets.into_iter().zip(sent) {
+                assert_eq!(result.unwrap(), packet.len());
+                let n = receiver.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], packet);
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

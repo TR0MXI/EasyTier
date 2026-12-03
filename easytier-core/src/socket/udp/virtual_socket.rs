@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::socket::{IpVersion, SocketContext};
 
+use super::UdpSessionSendBurst;
 use super::packet::{new_v4_hole_punch_packet, new_v6_hole_punch_packet};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,19 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
             return Err(io::ErrorKind::Unsupported.into());
         }
         self.send_to(data, addr).await
+    }
+
+    /// Submit ready session data. Backends with a shared writable callback can
+    /// drain a bounded burst there. The portable path submits the first datagram.
+    fn send_session_burst(
+        &self,
+        addr: SocketAddr,
+        burst: &mut UdpSessionSendBurst<'_>,
+    ) -> impl Future<Output = io::Result<()>> + Send
+    where
+        Self: Sized,
+    {
+        burst.send_one(self, addr)
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;

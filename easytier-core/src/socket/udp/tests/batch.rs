@@ -235,3 +235,121 @@ async fn cancelling_one_waiter_does_not_cancel_or_replay_its_batch() {
     next.reply.send(Ok(next.len)).unwrap();
     assert_eq!(single.await.unwrap(), 1);
 }
+
+struct BurstSocket {
+    attempts: mpsc::UnboundedSender<Vec<u8>>,
+    block_once: AtomicBool,
+    writable: Semaphore,
+}
+
+#[async_trait]
+impl VirtualUdpSocket for BurstSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(([127, 0, 0, 1], 10000).into())
+    }
+
+    fn prepare_session(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn send_to(&self, _: &[u8], _: SocketAddr) -> io::Result<usize> {
+        unreachable!()
+    }
+
+    async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        unreachable!()
+    }
+
+    fn send_session_burst(
+        &self,
+        _: SocketAddr,
+        burst: &mut UdpSessionSendBurst<'_>,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async move {
+            loop {
+                let mut attempted = Vec::new();
+                let result = burst.try_send_with(|bytes| {
+                    let id = bytes[UDP_TUNNEL_HEADER_SIZE];
+                    attempted.push(id);
+                    match id {
+                        b'B' if self.block_once.swap(false, Ordering::Relaxed) => {
+                            Err(io::ErrorKind::WouldBlock.into())
+                        }
+                        b'X' => Err(io::ErrorKind::PermissionDenied.into()),
+                        _ => Ok(()),
+                    }
+                });
+                self.attempts.send(attempted).unwrap();
+                if matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                    self.writable.acquire().await.unwrap().forget();
+                } else {
+                    return result;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn writable_burst_preserves_completions_across_backpressure_failure_and_close() {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for shutdown_while_blocked in [false, true] {
+            let (attempts, mut callbacks) = mpsc::unbounded_channel();
+            let socket = Arc::new(BurstSocket {
+                attempts,
+                block_once: AtomicBool::new(true),
+                writable: Semaphore::new(0),
+            });
+            let (session, shutdown) = create_test_easy_tier_mux_session(
+                socket.clone(),
+                UdpSessionKey::new(([127, 0, 0, 1], 20000).into(), 42),
+                Arc::new(DashMap::new()),
+            );
+            let mut first = Box::pin(session.send(b"A"));
+            assert!(futures::poll!(&mut first).is_pending());
+            let mut rest = futures::future::join_all(
+                [b"BB".as_slice(), b"CCCC", b"D", b"EEE", b"X", b"F"]
+                    .into_iter()
+                    .map(|p| session.send(p)),
+            );
+            assert!(futures::poll!(&mut rest).is_pending());
+
+            assert_eq!(callbacks.recv().await.unwrap(), b"AB");
+            assert_eq!(
+                futures::poll!(first).map(|r| r.unwrap()),
+                std::task::Poll::Ready(1)
+            );
+            if shutdown_while_blocked {
+                shutdown.send(true).unwrap();
+                assert!(
+                    rest.await
+                        .into_iter()
+                        .all(|r| r.unwrap_err().kind() == io::ErrorKind::UnexpectedEof)
+                );
+            } else {
+                socket.writable.add_permits(1);
+                assert_eq!(callbacks.recv().await.unwrap(), b"BCD");
+                assert_eq!(callbacks.recv().await.unwrap(), b"EX");
+                let results = rest
+                    .await
+                    .into_iter()
+                    .map(|r| r.map_err(|e| e.kind()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    results,
+                    [
+                        Ok(2),
+                        Ok(4),
+                        Ok(1),
+                        Ok(3),
+                        Err(io::ErrorKind::PermissionDenied),
+                        Err(io::ErrorKind::UnexpectedEof)
+                    ]
+                );
+            }
+            assert!(callbacks.try_recv().is_err());
+        }
+    })
+    .await
+    .unwrap();
+}

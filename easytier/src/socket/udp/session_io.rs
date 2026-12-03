@@ -56,16 +56,9 @@ impl SessionIo {
             // quinn-udp 0.5.16 uses the payload length as the chunk size on Apple.
             return socket.send_to(contents, destination).await;
         }
-        let transmit = Transmit {
-            destination,
-            contents,
-            src_ip: None,
-            ecn: None,
-            segment_size,
-        };
         socket
             .async_io(Interest::WRITABLE, || {
-                self.state.try_send(socket.into(), &transmit)
+                self.try_send(socket, destination, contents, segment_size)
             })
             .await
             .map_err(|err| {
@@ -76,6 +69,25 @@ impl SessionIo {
                 }
             })?;
         Ok(contents.len())
+    }
+
+    pub(super) fn try_send(
+        &self,
+        socket: &UdpSocket,
+        destination: SocketAddr,
+        contents: &[u8],
+        segment_size: Option<usize>,
+    ) -> io::Result<()> {
+        self.state.try_send(
+            socket.into(),
+            &Transmit {
+                destination,
+                contents,
+                src_ip: None,
+                ecn: None,
+                segment_size,
+            },
+        )
     }
 
     pub(super) async fn recv<T>(
