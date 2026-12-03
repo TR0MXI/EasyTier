@@ -548,15 +548,16 @@ impl UdpSessionClose {
     fn close(&self) {
         match &self.target {
             #[cfg(test)]
-            UdpSessionCloseTarget::SignalOnly => {}
+            UdpSessionCloseTarget::SignalOnly => {
+                let _ = self.close.send(true);
+            }
             UdpSessionCloseTarget::EasyTier { key, sessions } => {
-                close_udp_session(sessions, *key);
+                close_udp_session(sessions, key, &self.close);
             }
             UdpSessionCloseTarget::Classified { key, sessions } => {
-                close_classified_udp_session(sessions, *key);
+                close_udp_session(sessions, key, &self.close);
             }
         }
-        let _ = self.close.send(true);
     }
 }
 
@@ -810,19 +811,14 @@ pub(super) fn udp_session_registry_entry(rings: &UdpSessionRingParts) -> UdpSess
     }
 }
 
-pub(super) fn close_udp_session(sessions: &UdpSessionRegistry, key: UdpSessionKey) {
-    if let Some((_, entry)) = sessions.remove(&key) {
-        let _ = entry.close.send(true);
-    }
-}
-
-pub(super) fn close_classified_udp_session(
-    classified_sessions: &ClassifiedUdpSessionRegistry,
-    key: ClassifiedUdpSessionKey,
+pub(super) fn close_udp_session<K: Eq + std::hash::Hash>(
+    sessions: &DashMap<K, UdpSessionRegistryEntry>,
+    key: &K,
+    close: &watch::Sender<bool>,
 ) {
-    if let Some((_, entry)) = classified_sessions.remove(&key) {
-        let _ = entry.close.send(true);
-    }
+    // A previous owner can finish cleanup after a new session has claimed this key.
+    sessions.remove_if(key, |_, entry| entry.close.same_channel(close));
+    let _ = close.send(true);
 }
 
 pub(super) fn close_all_udp_sessions(sessions: &UdpSessionRegistry) {

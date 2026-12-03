@@ -29,7 +29,7 @@ use super::{
         UdpSessionClose, UdpSessionCodec, UdpSessionConnectError, UdpSessionConnectRequest,
         UdpSessionConnector, UdpSessionDatagram, UdpSessionEnqueuePolicy, UdpSessionKey,
         UdpSessionKind, UdpSessionLayerControl, UdpSessionProtocol, UdpSessionRegistry,
-        close_all_classified_udp_sessions, close_all_udp_sessions, close_classified_udp_session,
+        UdpSessionRegistryEntry, close_all_classified_udp_sessions, close_all_udp_sessions,
         close_udp_session, create_udp_session_rings, dispatch_payload_to_session,
         udp_session_registry_entry,
     },
@@ -195,7 +195,7 @@ where
         let local_addr = self.socket.local_addr()?;
         let magic = rand::random();
         let (control_tx, mut control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
-        let (sack_tx, mut sack_rx) = watch::channel(None);
+        let (sack_tx, sack_rx) = watch::channel(None);
         let rings = create_udp_session_rings();
         let session_key = Arc::new(StdMutex::new(None));
         let conn_id = loop {
@@ -222,21 +222,17 @@ where
                 break conn_id;
             }
         };
-        let mut cleanup_guard = PendingUdpSessionGuard::new(
-            self.sessions.clone(),
-            self.pending_connects.clone(),
+        let cleanup_guard = PendingUdpSessionGuard {
+            sessions: &self.sessions,
+            pending_connects: &self.pending_connects,
+            close: &rings.close_tx,
             session_key,
             conn_id,
-        );
+            active: true,
+        };
 
         let result = self
-            .connect_with_registered_attempt(
-                remote_addr,
-                conn_id,
-                magic,
-                &mut control_rx,
-                &mut sack_rx,
-            )
+            .connect_with_registered_attempt(remote_addr, conn_id, magic, &mut control_rx, sack_rx)
             .await;
 
         match result {
@@ -247,7 +243,6 @@ where
                         "udp session was not registered: {key:?}"
                     )));
                 }
-                cleanup_guard.set_session_key(key);
                 cleanup_guard.disarm_keep_session();
 
                 let close =
@@ -341,7 +336,9 @@ where
         conn_id: u32,
         magic: u64,
         control_rx: &mut mpsc::Receiver<UdpConnectControl>,
-        sack_rx: &mut watch::Receiver<Option<SocketAddr>>,
+        // On cancellation the receiver must drop before the pending guard, so an
+        // in-flight SACK either registers before cleanup or rolls itself back.
+        mut sack_rx: watch::Receiver<Option<SocketAddr>>,
     ) -> Result<SocketAddr, UdpSessionConnectError> {
         let syn_packet = new_syn_packet(conn_id, magic).into_bytes();
         self.socket
@@ -408,50 +405,35 @@ impl<S, R> Drop for UdpSessionLayer<S, R> {
     }
 }
 
-struct PendingUdpSessionGuard {
-    sessions: Arc<UdpSessionRegistry>,
-    pending_connects: Arc<PendingUdpSessionConnects>,
+struct PendingUdpSessionGuard<'a> {
+    sessions: &'a UdpSessionRegistry,
+    pending_connects: &'a PendingUdpSessionConnects,
+    close: &'a watch::Sender<bool>,
     session_key: Arc<StdMutex<Option<UdpSessionKey>>>,
     conn_id: u32,
     active: bool,
 }
 
-impl PendingUdpSessionGuard {
-    fn new(
-        sessions: Arc<UdpSessionRegistry>,
-        pending_connects: Arc<PendingUdpSessionConnects>,
-        session_key: Arc<StdMutex<Option<UdpSessionKey>>>,
-        conn_id: u32,
-    ) -> Self {
-        Self {
-            sessions,
-            pending_connects,
-            session_key,
-            conn_id,
-            active: true,
-        }
-    }
-
+impl PendingUdpSessionGuard<'_> {
     fn session_key(&self) -> Option<UdpSessionKey> {
         *self.session_key.lock().unwrap()
     }
 
-    fn set_session_key(&mut self, session_key: UdpSessionKey) {
-        *self.session_key.lock().unwrap() = Some(session_key);
-    }
-
     fn disarm_keep_session(mut self) {
-        self.pending_connects.remove(&self.conn_id);
+        // The matching SACK already removed this attempt from pending_connects.
         self.active = false;
     }
 }
 
-impl Drop for PendingUdpSessionGuard {
+impl Drop for PendingUdpSessionGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.pending_connects.remove(&self.conn_id);
+            self.pending_connects
+                .remove_if(&self.conn_id, |_, pending| {
+                    pending.entry.close.same_channel(self.close)
+                });
             if let Some(session_key) = self.session_key() {
-                close_udp_session(&self.sessions, session_key);
+                close_udp_session(self.sessions, &session_key, self.close);
             }
         }
     }
@@ -511,11 +493,12 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
         let remote_addr = datagram.remote_addr;
         let recv_meta = datagram.meta;
         let quic_key = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
-        if classified_sessions.contains_key(&quic_key) {
-            dispatch_existing_classified_udp_datagram(
+        if let Some(entry) = classified_sessions.get(&quic_key) {
+            dispatch_to_registered_session(
                 &classified_sessions,
-                quic_key,
+                entry,
                 UdpSessionDatagram::new(payload, recv_meta),
+                UdpSessionEnqueuePolicy::Reliable,
             );
             continue;
         }
@@ -588,21 +571,18 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
     }
 }
 
-fn dispatch_existing_classified_udp_datagram(
-    classified_sessions: &Arc<ClassifiedUdpSessionRegistry>,
-    key: ClassifiedUdpSessionKey,
+fn dispatch_to_registered_session<K: Copy + Eq + std::hash::Hash + std::fmt::Debug>(
+    sessions: &DashMap<K, UdpSessionRegistryEntry>,
+    entry: dashmap::mapref::one::Ref<'_, K, UdpSessionRegistryEntry>,
     datagram: UdpSessionDatagram,
+    policy: UdpSessionEnqueuePolicy,
 ) {
-    let Some(entry) = classified_sessions.get(&key) else {
-        return;
-    };
-
-    let dispatched =
-        dispatch_payload_to_session(&entry.incoming, datagram, UdpSessionEnqueuePolicy::Reliable);
-    drop(entry);
-    if !dispatched {
-        close_classified_udp_session(classified_sessions, key);
-        tracing::debug!(?key, "classified udp session data queue closed");
+    if !dispatch_payload_to_session(&entry.incoming, datagram, policy) {
+        let key = *entry.key();
+        let close = entry.close.clone();
+        drop(entry);
+        close_udp_session(sessions, &key, &close);
+        tracing::debug!(?key, "udp session data queue closed");
     }
 }
 
@@ -693,12 +673,7 @@ pub(super) fn dispatch_data_packet(
         UdpSessionEnqueuePolicy::Reliable
     };
     let payload = UdpSessionDatagram::from_easytier_packet(packet, recv_meta);
-    let dispatched = dispatch_payload_to_session(&entry.incoming, payload, policy);
-    drop(entry);
-    if !dispatched {
-        close_udp_session(sessions, key);
-        tracing::debug!(?key, "udp session data queue closed");
-    }
+    dispatch_to_registered_session(sessions, entry, payload, policy);
     Ok(())
 }
 
@@ -742,16 +717,12 @@ fn dispatch_classified_udp_datagram<S>(
 {
     let key = ClassifiedUdpSessionKey::new(protocol, remote_addr);
     if let Some(entry) = classified_sessions.get(&key) {
-        let dispatched = dispatch_payload_to_session(
-            &entry.incoming,
+        dispatch_to_registered_session(
+            classified_sessions,
+            entry,
             datagram,
             UdpSessionEnqueuePolicy::Reliable,
         );
-        drop(entry);
-        if !dispatched {
-            close_classified_udp_session(classified_sessions, key);
-            tracing::debug!(?key, "classified udp session data queue closed");
-        }
         return;
     }
 
@@ -791,16 +762,12 @@ fn dispatch_classified_udp_datagram<S>(
             entry.insert(udp_session_registry_entry(&rings));
         }
         dashmap::mapref::entry::Entry::Occupied(entry) => {
-            let entry = entry.get().clone();
-            let dispatched = dispatch_payload_to_session(
-                &entry.incoming,
+            dispatch_to_registered_session(
+                classified_sessions,
+                entry.into_ref().downgrade(),
                 datagram,
                 UdpSessionEnqueuePolicy::Reliable,
             );
-            if !dispatched {
-                close_classified_udp_session(classified_sessions, key);
-                tracing::debug!(?key, "classified udp session data queue closed");
-            }
             return;
         }
     }
@@ -809,7 +776,7 @@ fn dispatch_classified_udp_datagram<S>(
         datagram,
         UdpSessionEnqueuePolicy::Reliable,
     ) {
-        close_classified_udp_session(classified_sessions, key);
+        close_udp_session(classified_sessions, &key, &rings.close_tx);
         tracing::debug!(?key, "classified udp session data queue closed");
         return;
     }
@@ -854,15 +821,14 @@ where
     let magic = u64::from_le_bytes(payload[..8].try_into().unwrap());
     let key = UdpSessionKey::new(remote_addr, conn_id);
     let sack_packet = new_sack_packet(conn_id, magic).into_bytes();
-    if sessions.contains_key(&key) {
-        let sessions = sessions.clone();
+    if let Some(close) = sessions.get(&key).map(|entry| entry.close.clone()) {
         tokio::spawn(async move {
             if let Err(err) = socket
                 .send_session_datagram(&sack_packet, remote_addr, None)
                 .await
             {
                 tracing::debug!(?err, ?key, "udp resend sack packet error");
-                close_udp_session(&sessions, key);
+                close_udp_session(&sessions, &key, &close);
             }
         });
         return true;
@@ -884,7 +850,7 @@ where
     };
     let rings = create_udp_session_rings();
     sessions.insert(key, udp_session_registry_entry(&rings));
-    let close = UdpSessionClose::easy_tier(key, rings.close_tx.clone(), sessions.clone());
+    let close = UdpSessionClose::easy_tier(key, rings.close_tx.clone(), sessions);
     let session = UdpSession::new(
         socket.clone(),
         local_addr,
@@ -900,7 +866,6 @@ where
             .send_session_datagram(&sack_packet, remote_addr, None)
             .await
         {
-            close_udp_session(&sessions, key);
             tracing::debug!(?err, ?key, "udp send sack packet error");
             return;
         }
@@ -955,7 +920,7 @@ pub(super) fn dispatch_sack_packet(
         return true;
     }
     if pending.sack.send(Some(recv_addr)).is_err() {
-        close_udp_session(sessions, new_key);
+        close_udp_session(sessions, &new_key, &pending.entry.close);
     }
     true
 }

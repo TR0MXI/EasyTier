@@ -982,6 +982,30 @@ async fn wireguard_udp_session_send_failure_closes_recv() {
 }
 
 #[tokio::test]
+async fn dropping_failed_classified_session_preserves_replacement() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let layer = UdpSessionLayer::new(Arc::new(FailingSendVirtualUdpSocket { local_addr })).unwrap();
+    let open = || {
+        layer
+            .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
+            .unwrap()
+    };
+    let old = open();
+    assert_eq!(
+        old.send(b"old").await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    let replacement = open();
+    drop(old);
+    assert_eq!(layer.active_classified_session_count(), 1);
+    assert_eq!(
+        replacement.send(b"new").await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+}
+
+#[tokio::test]
 async fn udp_layer_routes_wireguard_packets_to_registered_wireguard_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
@@ -1558,6 +1582,49 @@ async fn cancelled_udp_session_connect_cleans_registered_state() {
 }
 
 #[tokio::test]
+async fn cancelled_connect_preserves_replacement_after_sack() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let layer = UdpSessionLayer::new(Arc::new(AutoSackVirtualUdpSocket::new(local_addr))).unwrap();
+    let mut connect = Box::pin(layer.connect(peer_addr));
+    assert!(futures::poll!(&mut connect).is_pending());
+    let (conn_id, attempt) = layer
+        .pending_connects
+        .iter()
+        .map(|entry| (*entry.key(), entry.value().clone()))
+        .next()
+        .unwrap();
+    let key = UdpSessionKey::new(peer_addr, conn_id);
+    dispatch_sack_packet(
+        &layer.sessions,
+        &layer.pending_connects,
+        peer_addr,
+        conn_id,
+        &new_sack_packet(conn_id, attempt.magic),
+    );
+    assert!(layer.pending_connects.is_empty());
+
+    // Reuse both keys before the original connect future resumes.
+    let replacement = create_udp_session_rings();
+    layer
+        .sessions
+        .insert(key, udp_session_registry_entry(&replacement));
+    let pending = create_udp_session_rings();
+    layer.pending_connects.insert(
+        conn_id,
+        PendingUdpSessionConnect {
+            entry: udp_session_registry_entry(&pending),
+            session_key: Arc::new(StdMutex::new(None)),
+            ..attempt
+        },
+    );
+    drop(connect);
+    assert!(layer.pending_connects.contains_key(&conn_id));
+    assert!(layer.sessions.contains_key(&key));
+    assert!(!*replacement.close_rx.borrow());
+}
+
+#[tokio::test]
 async fn dropping_udp_session_layer_closes_session_recv() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
@@ -1741,6 +1808,49 @@ async fn duplicate_syn_sack_send_failure_closes_existing_session() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     assert!(!sessions.contains_key(&key));
+}
+
+#[tokio::test]
+async fn delayed_sack_send_failure_preserves_replacement() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let key = UdpSessionKey::new(peer_addr, 42);
+    let socket = Arc::new(FailingSendVirtualUdpSocket { local_addr });
+    let sessions = Arc::new(DashMap::new());
+    let (old, shutdown) = create_test_easy_tier_mux_session(socket.clone(), key, sessions.clone());
+    let mut closed = sessions.get(&key).unwrap().close.subscribe();
+    let (accepted, _rx) = mpsc::channel(1);
+    handle_new_easy_tier_mux_connect(
+        socket.clone(),
+        sessions.clone(),
+        accepted,
+        peer_addr,
+        key.conn_id,
+        &new_syn_packet(key.conn_id, 1),
+        shutdown.subscribe(),
+    );
+    // The spawned SACK resend runs after we yield this current-thread runtime.
+    let (replacement, _shutdown) = create_test_easy_tier_mux_session(socket, key, sessions.clone());
+    let mut buf = [0; 16];
+    tokio::time::timeout(Duration::from_secs(1), closed.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(*closed.borrow());
+    drop(old);
+    dispatch_data_packet(
+        &sessions,
+        peer_addr,
+        key.conn_id,
+        new_data_packet(key.conn_id, b"new").unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let len = tokio::time::timeout(Duration::from_secs(1), replacement.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..len], b"new");
 }
 
 #[tokio::test]
