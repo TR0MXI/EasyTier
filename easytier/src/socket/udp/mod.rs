@@ -109,11 +109,23 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         self.session_io().map(|_| ())
     }
 
-    async fn send_session_datagram(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+    fn max_gso_segments(&self) -> usize {
+        self.session
+            .get()
+            .and_then(|io| io.as_ref().ok())
+            .map_or(1, SessionIo::max_gso_segments)
+    }
+
+    async fn send_session_datagram(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        segment_size: Option<usize>,
+    ) -> io::Result<usize> {
         let session = self
             .session_io()?
             .ok_or_else(|| io::Error::other("UDP session socket is unprepared"))?;
-        session.send(&self.socket, data, addr).await
+        session.send(&self.socket, data, addr, segment_size).await
     }
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
@@ -412,7 +424,7 @@ mod tests {
             runtime.prepare_session().unwrap();
             assert_eq!(FragmentationPolicy::capture(&socket).unwrap(), policy);
             runtime
-                .send_session_datagram(b"session", remote)
+                .send_session_datagram(b"session", remote, None)
                 .await
                 .unwrap();
             let mut buf = [0; 32];
@@ -440,7 +452,7 @@ mod tests {
 
             assert!(
                 runtime
-                    .send_session_datagram(&vec![0; 65536], remote)
+                    .send_session_datagram(&vec![0; 65536], remote, None)
                     .await
                     .is_err()
             );
@@ -499,7 +511,7 @@ mod tests {
         };
         let (probe, data) = tokio::join!(
             socket.send_to_with_meta(b"P", dst, meta),
-            socket.send_session_datagram(b"D", dst)
+            socket.send_session_datagram(b"D", dst, None)
         );
         assert_eq!((probe.unwrap(), data.unwrap()), (1, 1));
         let mut received = Vec::new();

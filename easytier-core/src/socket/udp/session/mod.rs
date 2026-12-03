@@ -1,3 +1,6 @@
+mod send;
+
+use send::forward_udp_session_to_socket;
 use std::{
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -5,7 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -13,6 +16,8 @@ use tokio::{
     sync::{Mutex as TokioMutex, mpsc, oneshot, watch},
     task::JoinHandle,
 };
+
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     foundation::time::{Duration, Instant},
@@ -402,15 +407,24 @@ pub struct UdpSession {
     incoming: TokioMutex<RingSocketReceiver<UdpSessionDatagram>>,
     outgoing: TokioMutex<RingSocketSender<UdpSessionOutbound>>,
     closed: watch::Receiver<bool>,
+    writer_stopped: CancellationToken,
     pub(super) _cleanup: UdpSessionCleanup,
 }
 
-pub(crate) enum UdpSessionOutbound {
-    Datagram {
-        payload: BytesMut,
-        completion: oneshot::Sender<io::Result<usize>>,
-    },
-    TunnelPacket(ZCPacket),
+type SendCompletion = (oneshot::Sender<io::Result<usize>>, usize);
+
+pub(crate) struct UdpSessionOutbound {
+    bytes: Bytes,
+    completion: Option<SendCompletion>,
+}
+
+impl UdpSessionOutbound {
+    pub(crate) fn tunnel_packet(codec: UdpSessionCodec, packet: ZCPacket) -> io::Result<Self> {
+        Ok(Self {
+            bytes: codec.encode_tunnel_packet(packet)?,
+            completion: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,7 +437,7 @@ impl UdpSessionCodec {
     pub(crate) fn validate_payload(&self, payload: &[u8]) -> io::Result<()> {
         self.validate_datagram_size(payload.len())?;
         if matches!(self, Self::EasyTierData { .. }) {
-            udp_session_payload_len(payload)?;
+            udp_session_payload_len(payload.len())?;
         }
         Ok(())
     }
@@ -451,30 +465,39 @@ impl UdpSessionCodec {
         Ok(())
     }
 
-    fn encode(&self, payload: &[u8]) -> io::Result<BytesMut> {
+    fn encode(&self, payload: &[u8]) -> io::Result<Bytes> {
         self.validate_payload(payload)?;
         match self {
-            Self::EasyTierData { conn_id } => {
-                Ok(new_data_packet(*conn_id, payload)?.into_bytes().into())
-            }
-            Self::Identity => Ok(BytesMut::from(payload)),
+            Self::EasyTierData { conn_id } => Ok(new_data_packet(*conn_id, payload)?.into_bytes()),
+            Self::Identity => Ok(Bytes::copy_from_slice(payload)),
         }
     }
 
-    fn encode_tunnel_packet(&self, packet: ZCPacket) -> io::Result<bytes::Bytes> {
-        let mut packet = packet.convert_type(ZCPacketType::UDP);
-        self.validate_datagram_size(packet.udp_payload().len())?;
+    fn encode_tunnel_packet(&self, packet: ZCPacket) -> io::Result<Bytes> {
+        let source = packet.packet_type();
+        let header_len = source.get_packet_offsets().peer_manager_header_offset;
+        let packet_len = packet.buf_len();
+        let payload_len = packet_len.checked_sub(header_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{source:?} packet has {packet_len} bytes, needs {header_len} before the tunnel payload"),
+            )
+        })?;
+        self.validate_datagram_size(payload_len)?;
         match self {
             Self::EasyTierData { conn_id } => {
-                let payload_len = udp_session_payload_len(packet.udp_payload())?;
-                let header = packet.mut_udp_tunnel_header().unwrap();
+                let payload_len = udp_session_payload_len(payload_len)?;
+                let mut packet = packet.convert_type(ZCPacketType::UDP);
+                let header = packet
+                    .mut_udp_tunnel_header()
+                    .expect("conversion from a validated packet should provide a full UDP header");
                 header.conn_id.set(*conn_id);
                 header.msg_type = UdpPacketType::Data as u8;
                 header.padding = 0;
                 header.len.set(payload_len);
                 Ok(packet.into_bytes())
             }
-            Self::Identity => Ok(packet.udp_payload_bytes().freeze()),
+            Self::Identity => Ok(packet.tunnel_payload_bytes().freeze()),
         }
     }
 }
@@ -590,13 +613,19 @@ impl UdpSession {
         if *shutdown.borrow() {
             let _ = rings.close_tx.send(true);
         }
-        let send_task = tokio::spawn(forward_udp_session_to_socket(
+        let writer_stopped = CancellationToken::new();
+        let writer_guard = writer_stopped.clone().drop_guard();
+        let forward = forward_udp_session_to_socket(
             socket,
             peer_addr,
             codec,
             rings.session_send_rx,
             close.clone(),
-        ));
+        );
+        let send_task = tokio::spawn(async move {
+            let _guard = writer_guard;
+            forward.await;
+        });
         let layer_guard = Arc::new(StdMutex::new(None));
         let shutdown_task = tokio::spawn(close_udp_session_on_shutdown(
             shutdown,
@@ -613,6 +642,7 @@ impl UdpSession {
             incoming: TokioMutex::new(rings.session_recv_rx),
             outgoing: TokioMutex::new(rings.session_send_tx),
             closed: rings.close_rx,
+            writer_stopped,
             _cleanup: UdpSessionCleanup {
                 session_close: Some(close),
                 shutdown: None,
@@ -644,6 +674,7 @@ impl UdpSession {
             outgoing,
             closed,
             _cleanup,
+            ..
         } = self;
         UdpSessionTunnelParts {
             local_addr,
@@ -684,15 +715,15 @@ impl UdpSessionSocket for UdpSession {
     }
 
     async fn send(&self, data: &[u8]) -> std::io::Result<usize> {
-        self.codec.validate_payload(data)?;
+        let bytes = self.codec.encode(data)?;
         let mut closed = self.closed.clone();
         if *closed.borrow() {
             return Err(udp_session_closed_error());
         }
-        let (completion, sent) = oneshot::channel();
-        let outbound = UdpSessionOutbound::Datagram {
-            payload: BytesMut::from(data),
-            completion,
+        let (completion, mut sent) = oneshot::channel();
+        let outbound = UdpSessionOutbound {
+            bytes,
+            completion: Some((completion, data.len())),
         };
         tokio::select! {
             biased;
@@ -705,8 +736,13 @@ impl UdpSessionSocket for UdpSession {
 
         tokio::select! {
             biased;
-            ret = sent => ret.map_err(|_| udp_session_closed_error())?,
-            _ = closed.changed() => Err(udp_session_closed_error()),
+            ret = &mut sent => ret.map_err(|_| udp_session_closed_error())?,
+            _ = closed.changed() => {
+                // A syscall racing with close can still submit a whole prefix. Let its
+                // writer publish those completions before reporting a closed session.
+                self.writer_stopped.cancelled().await;
+                sent.try_recv().map_err(|_| udp_session_closed_error())?
+            },
         }
     }
 
@@ -832,85 +868,6 @@ pub(super) enum UdpSessionEnqueuePolicy {
     Reliable,
 }
 
-async fn forward_udp_session_to_socket<S>(
-    socket: Arc<S>,
-    peer_addr: SocketAddr,
-    codec: UdpSessionCodec,
-    mut outgoing: RingSocketReceiver<UdpSessionOutbound>,
-    close: UdpSessionClose,
-) where
-    S: VirtualUdpSocket,
-{
-    loop {
-        let Some(outbound) = outgoing.next().await else {
-            break;
-        };
-        let outbound = match outbound {
-            Ok(outbound) => outbound,
-            Err(err) => {
-                tracing::debug!(?err, ?peer_addr, "udp session outgoing ring closed");
-                close.close();
-                break;
-            }
-        };
-        let (datagram, completion) = match outbound {
-            UdpSessionOutbound::Datagram {
-                payload,
-                completion,
-            } => {
-                let payload_len = payload.len();
-                let datagram = match codec.encode(&payload) {
-                    Ok(datagram) => datagram.freeze(),
-                    Err(err) => {
-                        tracing::debug!(
-                            ?err,
-                            ?peer_addr,
-                            ?codec,
-                            "udp session datagram encode error"
-                        );
-                        let _ = completion.send(Err(err));
-                        close.close();
-                        break;
-                    }
-                };
-                (datagram, Some((completion, payload_len)))
-            }
-            UdpSessionOutbound::TunnelPacket(packet) => {
-                let datagram = match codec.encode_tunnel_packet(packet) {
-                    Ok(datagram) => datagram,
-                    Err(err) => {
-                        tracing::debug!(?err, ?peer_addr, ?codec, "udp tunnel packet encode error");
-                        close.close();
-                        break;
-                    }
-                };
-                (datagram, None)
-            }
-        };
-        let sent = match codec {
-            UdpSessionCodec::EasyTierData { .. } => {
-                socket.send_session_datagram(&datagram, peer_addr).await
-            }
-            UdpSessionCodec::Identity => socket.send_to(&datagram, peer_addr).await,
-        };
-        match sent {
-            Ok(_) => {
-                if let Some((completion, payload_len)) = completion {
-                    let _ = completion.send(Ok(payload_len));
-                }
-            }
-            Err(err) => {
-                tracing::debug!(?err, ?peer_addr, "udp session send error");
-                if let Some((completion, _)) = completion {
-                    let _ = completion.send(Err(err));
-                }
-                close.close();
-                break;
-            }
-        }
-    }
-}
-
 async fn close_udp_session_on_shutdown(
     mut shutdown: watch::Receiver<bool>,
     close: UdpSessionClose,
@@ -963,6 +920,39 @@ pub(super) fn dispatch_payload_to_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_encoding_checks_source_header_before_conversion() {
+        use ZCPacketType::{DummyTunnel, NIC, TCP, UDP, WG};
+
+        for codec in [
+            UdpSessionCodec::Identity,
+            UdpSessionCodec::EasyTierData { conn_id: 7 },
+        ] {
+            for source in [UDP, TCP, WG, NIC, DummyTunnel] {
+                let header_len = source.get_packet_offsets().peer_manager_header_offset;
+                if header_len > 0 {
+                    let packet = ZCPacket::new_from_buf(BytesMut::zeroed(header_len - 1), source);
+                    let err = codec.encode_tunnel_packet(packet).unwrap_err();
+                    assert_eq!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData,
+                        "{codec:?} {source:?}"
+                    );
+                }
+                for payload in [b"".as_slice(), b"data"] {
+                    let mut buf = BytesMut::zeroed(header_len);
+                    buf.extend_from_slice(payload);
+                    let packet = ZCPacket::new_from_buf(buf, source);
+                    assert_eq!(
+                        codec.encode_tunnel_packet(packet).unwrap(),
+                        codec.encode(payload).unwrap(),
+                        "{codec:?} {source:?}",
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn closed_session_cleanup_preserves_replacement_with_same_key() {

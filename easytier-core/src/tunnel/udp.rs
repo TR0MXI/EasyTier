@@ -116,11 +116,8 @@ impl Sink<SinkItem> for UdpTunnelSink {
             return Err(TunnelError::Shutdown);
         }
 
-        let packet = item.convert_type(ZCPacketType::UDP);
-        this.codec
-            .validate_payload(packet.udp_payload())
-            .map_err(TunnelError::IOError)?;
-        let outbound = UdpSessionOutbound::TunnelPacket(packet);
+        let outbound =
+            UdpSessionOutbound::tunnel_packet(this.codec, item).map_err(TunnelError::IOError)?;
         this.session_send_tx
             .force_send(outbound)
             .map_err(ring_send_error_to_tunnel)
@@ -370,6 +367,9 @@ mod tests {
         .upgrade(session)
         .unwrap();
         let (mut stream, mut sink) = tunnel.split();
+
+        let err = sink.send(ZCPacket::new_nic_packet()).await.unwrap_err();
+        assert!(matches!(err, TunnelError::IOError(e) if e.kind() == io::ErrorKind::InvalidData));
 
         let outbound_packet = ZCPacket::new_with_payload(b"outbound");
         let expected_session_payload = outbound_packet

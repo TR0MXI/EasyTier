@@ -345,7 +345,7 @@ where
     ) -> Result<SocketAddr, UdpSessionConnectError> {
         let syn_packet = new_syn_packet(conn_id, magic).into_bytes();
         self.socket
-            .send_session_datagram(&syn_packet, remote_addr)
+            .send_session_datagram(&syn_packet, remote_addr, None)
             .await?;
 
         let timeout = crate::foundation::time::sleep(UDP_SESSION_CONNECT_TIMEOUT);
@@ -372,7 +372,7 @@ where
                 }
                 _ = &mut timeout => return Err(UdpSessionConnectError::Timeout),
                 _ = &mut resend_sleep => {
-                    self.socket.send_session_datagram(&syn_packet, remote_addr).await?;
+                    self.socket.send_session_datagram(&syn_packet, remote_addr, None).await?;
                     resend_sleep
                         .as_mut()
                         .reset(crate::foundation::time::Instant::now() + UDP_SESSION_RESEND_INTERVAL);
@@ -380,7 +380,7 @@ where
                 control = control_rx.recv() => {
                     match control {
                         Some(UdpConnectControl::HolePunch { recv_addr }) => {
-                            self.socket.send_session_datagram(&syn_packet, recv_addr).await?;
+                            self.socket.send_session_datagram(&syn_packet, recv_addr, None).await?;
                         }
                         Some(UdpConnectControl::InvalidPacket(reason)) => {
                             tracing::debug!(?reason, "udp wait sack error");
@@ -858,7 +858,7 @@ where
         let sessions = sessions.clone();
         tokio::spawn(async move {
             if let Err(err) = socket
-                .send_session_datagram(&sack_packet, remote_addr)
+                .send_session_datagram(&sack_packet, remote_addr, None)
                 .await
             {
                 tracing::debug!(?err, ?key, "udp resend sack packet error");
@@ -897,7 +897,7 @@ where
     );
     tokio::spawn(async move {
         if let Err(err) = socket
-            .send_session_datagram(&sack_packet, remote_addr)
+            .send_session_datagram(&sack_packet, remote_addr, None)
             .await
         {
             close_udp_session(&sessions, key);

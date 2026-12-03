@@ -25,6 +25,8 @@ use crate::{
 
 use super::{layer::*, packet::*, session::*, virtual_socket::*, *};
 
+mod batch;
+
 #[test]
 fn bind_options_constructors_describe_socket_purpose() {
     let listener_addr = SocketAddr::from(([0, 0, 0, 0], 12345));
@@ -424,7 +426,13 @@ impl VirtualUdpSocket for MockVirtualUdpSocket {
         Ok(data.len())
     }
 
-    async fn send_session_datagram(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+    async fn send_session_datagram(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        segment_size: Option<usize>,
+    ) -> io::Result<usize> {
+        assert!(segment_size.is_none());
         self.session_sends.fetch_add(1, Ordering::Relaxed);
         self.send_to(data, addr).await
     }
@@ -786,7 +794,13 @@ impl VirtualUdpSocket for AutoSackVirtualUdpSocket {
         Ok(data.len())
     }
 
-    async fn send_session_datagram(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+    async fn send_session_datagram(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        segment_size: Option<usize>,
+    ) -> io::Result<usize> {
+        assert!(segment_size.is_none());
         // Only the session entry point receives SYNs. Raw probes and Identity
         // traffic use send_to and cannot establish a connection in this mock.
         self.sent.lock().unwrap().push((data.to_vec(), addr));

@@ -1,0 +1,158 @@
+use std::{collections::VecDeque, io, net::SocketAddr, sync::Arc};
+
+use futures::StreamExt;
+
+use super::{SendCompletion, UdpSessionClose, UdpSessionCodec, UdpSessionOutbound};
+use crate::socket::{ring::RingSocketReceiver, udp::VirtualUdpSocket};
+
+// Limit one peer's work and bound the retained scratch space per busy session.
+const MAX_SEGMENTS: usize = 4;
+const MAX_BATCH_BYTES: usize = 32 * 1024;
+
+fn complete(completion: Option<SendCompletion>, result: io::Result<()>) {
+    if let Some((notify, payload_len)) = completion {
+        let _ = notify.send(result.map(|()| payload_len));
+    }
+}
+
+#[derive(Default)]
+struct SendBatch {
+    bytes: Vec<u8>,
+    completions: VecDeque<Option<SendCompletion>>,
+}
+
+impl SendBatch {
+    fn push(&mut self, packet: UdpSessionOutbound) {
+        self.bytes.extend_from_slice(&packet.bytes);
+        self.completions.push_back(packet.completion);
+    }
+
+    async fn send<S: VirtualUdpSocket>(
+        &mut self,
+        socket: &S,
+        addr: SocketAddr,
+        stride: usize,
+        allow_gso: &mut bool,
+        close: &UdpSessionClose,
+    ) -> io::Result<()> {
+        let mut remaining = self.bytes.as_slice();
+        while !remaining.is_empty() {
+            if *close.close.borrow() {
+                return Err(super::udp_session_closed_error());
+            }
+            let segmented = *allow_gso && self.completions.len() > 1;
+            let bytes = if segmented {
+                remaining
+            } else {
+                &remaining[..stride.min(remaining.len())]
+            };
+            let result = socket
+                .send_session_datagram(bytes, addr, segmented.then_some(stride))
+                .await;
+            let accepted = match result {
+                Ok(n) if n == bytes.len() || (n > 0 && n < bytes.len() && n % stride == 0) => n,
+                Err(err) if segmented && err.kind() == io::ErrorKind::Unsupported => {
+                    *allow_gso = false;
+                    continue;
+                }
+                result => {
+                    let err = result.err().unwrap_or_else(invalid_send_count);
+                    // A failed GSO submission covers the entire remaining batch. A failed
+                    // single covers only its own completion. Unattempted sends close normally.
+                    let count = if segmented { self.completions.len() } else { 1 };
+                    let err = Arc::new(err);
+                    for completion in self.completions.drain(..count) {
+                        complete(completion, Err(io::Error::new(err.kind(), err.clone())));
+                    }
+                    return Err(io::Error::new(err.kind(), err));
+                }
+            };
+            for completion in self.completions.drain(..accepted.div_ceil(stride)) {
+                complete(completion, Ok(()));
+            }
+            remaining = &remaining[accepted..];
+        }
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
+fn invalid_send_count() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "UDP send did not report a prefix of whole datagrams",
+    )
+}
+
+pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
+    socket: Arc<S>,
+    peer_addr: SocketAddr,
+    codec: UdpSessionCodec,
+    mut outgoing: RingSocketReceiver<UdpSessionOutbound>,
+    close: UdpSessionClose,
+) {
+    let mut allow_gso =
+        matches!(codec, UdpSessionCodec::EasyTierData { .. }) && socket.max_gso_segments() > 1;
+    let mut batch = SendBatch::default();
+    while let Some(item) = outgoing.next().await {
+        let Ok(first) = item else {
+            close.close();
+            break;
+        };
+        if *close.close.borrow() {
+            break;
+        }
+        let stride = first.bytes.len();
+        let limit = if allow_gso {
+            socket.max_gso_segments().min(MAX_SEGMENTS)
+        } else {
+            1
+        };
+        let take_next = |outgoing: &mut RingSocketReceiver<UdpSessionOutbound>, budget: usize| {
+            outgoing.try_recv_if(|next| {
+                !next.bytes.is_empty() && next.bytes.len() <= stride.min(budget)
+            })
+        };
+
+        if limit > 1
+            && let Some(second) = take_next(&mut outgoing, MAX_BATCH_BYTES - stride)
+        {
+            batch.push(first);
+            batch.push(second);
+            while batch.completions.len() < limit && batch.bytes.len() % stride == 0 {
+                let Some(next) = take_next(&mut outgoing, MAX_BATCH_BYTES - batch.bytes.len())
+                else {
+                    break;
+                };
+                batch.push(next);
+            }
+            if let Err(err) = batch
+                .send(&*socket, peer_addr, stride, &mut allow_gso, &close)
+                .await
+            {
+                tracing::debug!(?err, ?peer_addr, "udp session batch send error");
+                close.close();
+                break;
+            }
+        } else {
+            let sent = match codec {
+                UdpSessionCodec::EasyTierData { .. } => {
+                    socket
+                        .send_session_datagram(&first.bytes, peer_addr, None)
+                        .await
+                }
+                UdpSessionCodec::Identity => socket.send_to(&first.bytes, peer_addr).await,
+            };
+            match sent {
+                Ok(n) if n == stride => complete(first.completion, Ok(())),
+                result => {
+                    let err = result.err().unwrap_or_else(invalid_send_count);
+                    tracing::debug!(?err, ?peer_addr, "udp session send error");
+                    complete(first.completion, Err(err));
+                    close.close();
+                    break;
+                }
+            }
+        }
+    }
+}

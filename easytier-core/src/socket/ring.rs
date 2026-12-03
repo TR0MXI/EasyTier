@@ -127,6 +127,16 @@ pub struct RingSocketReceiver<T> {
     recv: AsyncHeapCons<T>,
 }
 
+impl<T> RingSocketReceiver<T> {
+    pub(crate) fn try_recv_if(&mut self, accept: impl FnOnce(&T) -> bool) -> Option<T> {
+        if self.recv.try_peek().is_some_and(accept) {
+            self.recv.try_pop()
+        } else {
+            None
+        }
+    }
+}
+
 impl<T> Stream for RingSocketReceiver<T> {
     type Item = RingSocketStreamItem<T>;
 

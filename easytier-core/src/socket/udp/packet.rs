@@ -38,7 +38,9 @@ where
     buf[UDP_TUNNEL_HEADER_SIZE..].copy_from_slice(udp_body);
 
     let mut ret = ZCPacket::new_from_buf(buf, ZCPacketType::UDP);
-    let header = ret.mut_udp_tunnel_header().unwrap();
+    let header = ret
+        .mut_udp_tunnel_header()
+        .expect("new_udp_packet reserved UDP_TUNNEL_HEADER_SIZE bytes for the header");
     f(header);
     ret
 }
@@ -66,7 +68,7 @@ pub fn new_sack_packet(conn_id: u32, magic: u64) -> ZCPacket {
 }
 
 pub(super) fn new_data_packet(conn_id: u32, payload: &[u8]) -> io::Result<ZCPacket> {
-    let len = udp_session_payload_len(payload)?;
+    let len = udp_session_payload_len(payload.len())?;
 
     Ok(new_udp_packet(
         |header| {
@@ -78,11 +80,11 @@ pub(super) fn new_data_packet(conn_id: u32, payload: &[u8]) -> io::Result<ZCPack
     ))
 }
 
-pub(super) fn udp_session_payload_len(payload: &[u8]) -> io::Result<u16> {
-    u16::try_from(payload.len()).map_err(|_| {
+pub(super) fn udp_session_payload_len(payload_len: usize) -> io::Result<u16> {
+    u16::try_from(payload_len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("udp session payload too large: {}", payload.len()),
+            format!("udp session payload too large: {payload_len}"),
         )
     })
 }

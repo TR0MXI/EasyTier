@@ -56,7 +56,21 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
     /// already prepared socket must retain any unread datagrams.
     fn prepare_session(&self) -> io::Result<()>;
 
-    async fn send_session_datagram(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+    fn max_gso_segments(&self) -> usize {
+        1
+    }
+
+    /// Returns the number of bytes submitted, always a prefix of whole datagrams.
+    /// An error submits none. Unsupported segmentation allows retrying as single datagrams.
+    async fn send_session_datagram(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        segment_size: Option<usize>,
+    ) -> io::Result<usize> {
+        if segment_size.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         self.send_to(data, addr).await
     }
 
