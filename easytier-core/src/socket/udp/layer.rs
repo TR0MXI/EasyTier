@@ -259,6 +259,22 @@ where
         }
     }
 
+    /// Connect a dedicated layer and keep it alive with the session on success.
+    /// On failure the receive task has stopped before the candidate socket is reused.
+    pub(crate) async fn connect_owned(
+        mut self,
+        remote_addr: SocketAddr,
+    ) -> Result<(UdpSession, Self), UdpSessionConnectError> {
+        match self.connect(remote_addr).await {
+            Ok(session) => Ok((session, self)),
+            Err(error) => {
+                self.recv_task.abort();
+                let _ = (&mut self.recv_task).await;
+                Err(error)
+            }
+        }
+    }
+
     pub async fn accept(&self) -> io::Result<UdpSession> {
         let mut mux_accepted_rx = self.mux_accepted_rx.lock().await;
         mux_accepted_rx

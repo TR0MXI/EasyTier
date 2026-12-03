@@ -335,15 +335,7 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         socket: Arc<Self::Socket>,
     ) -> anyhow::Result<UdpResolvedPublicAddr>;
 
-    async fn create_listener(
-        &self,
-        prefer_port_mapping: bool,
-    ) -> anyhow::Result<UdpPunchListener<Self::Socket>>;
-
-    async fn create_port_bound_listener(
-        &self,
-        port: u16,
-    ) -> anyhow::Result<UdpPunchListener<Self::Socket>>;
+    async fn create_listener(&self) -> anyhow::Result<UdpPunchListener<Self::Socket>>;
 
     async fn connect_with_socket(
         &self,

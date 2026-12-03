@@ -384,8 +384,8 @@ where
 
         let tid = rand::rng().random();
         let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
-        udp_array.add_intreast_tid(tid);
-        defer! { udp_array.remove_intreast_tid(tid); }
+        udp_array.add_interest_tid(tid);
+        defer! { udp_array.remove_interest_tid(tid); }
 
         let port_index = *last_port_idx as u32;
         let base_port_for_easy_sym = self.get_base_port_for_easy_sym(my_nat_info).await;
@@ -498,7 +498,7 @@ where
             .ok_or(anyhow::anyhow!("peer_is_incremental is required"))?;
 
         let tid = rand::random();
-        udp_array.add_intreast_tid(tid);
+        udp_array.add_interest_tid(tid);
 
         let remote_ret = self
             .signaling
@@ -734,14 +734,6 @@ mod tests {
 
         async fn create_listener(
             &self,
-            _prefer_port_mapping: bool,
-        ) -> anyhow::Result<super::super::UdpPunchListener<Self::Socket>> {
-            unimplemented!("not used by cone client tests")
-        }
-
-        async fn create_port_bound_listener(
-            &self,
-            _port: u16,
         ) -> anyhow::Result<super::super::UdpPunchListener<Self::Socket>> {
             unimplemented!("not used by cone client tests")
         }
@@ -751,8 +743,9 @@ mod tests {
             socket: Arc<Self::Socket>,
             remote: SocketAddr,
         ) -> anyhow::Result<UdpPunchSocket> {
-            let layer = Arc::new(crate::socket::udp::UdpSessionLayer::new(socket));
-            let session = layer.connect(remote).await?;
+            let (session, layer) = crate::socket::udp::UdpSessionLayer::new(socket)
+                .connect_owned(remote)
+                .await?;
             Ok(UdpPunchSocket::new(session, remote, layer))
         }
     }
@@ -1132,6 +1125,61 @@ mod tests {
         ] {
             assert_eq!(apply_peer_easy_sym_port_offset(base, incremental), expected);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_candidate_can_reenter_array_without_an_old_reader() {
+        use crate::socket::udp::{UdpSessionConnectError, UdpSessionSocket};
+
+        let runtime = Arc::new(MockRuntime::new());
+        let socket = runtime
+            .bind_udp(UdpBindOptions::hole_punch_candidate())
+            .await
+            .unwrap();
+        let remote = SocketAddr::from(([203, 0, 113, 1], 30000));
+        socket.drop_syn_packets.store(usize::MAX, Ordering::Relaxed);
+        let error = runtime
+            .connect_with_socket(socket.clone(), remote)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(UdpSessionConnectError::Timeout)
+        ));
+        // Check before yielding: an aborted but unjoined reader still owns an Arc.
+        assert_eq!(Arc::strong_count(&socket), 1);
+
+        let array = UdpSocketArray::new_with_context(1, runtime.clone(), runtime.socket_context());
+        let tid = 7;
+        array.add_interest_tid(tid);
+        array.add_new_socket(socket.clone()).await.unwrap();
+        socket.incoming.lock().unwrap().push_back((
+            new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN)
+                .into_bytes()
+                .to_vec(),
+            remote,
+        ));
+        socket.incoming_notify.notify_one();
+        let hit = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let Some(hit) = array.try_fetch_punched_socket(tid) {
+                    break hit;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&hit.socket, &socket));
+        socket.drop_syn_packets.store(0, Ordering::Relaxed);
+        let (connected, _) = runtime
+            .connect_with_socket(hit.socket, hit.remote_addr)
+            .await
+            .unwrap()
+            .into_connected();
+        assert_eq!(connected.session().local_addr().unwrap(), socket.local_addr);
+        assert_eq!(connected.session().peer_addr().unwrap(), remote);
+        assert_eq!(runtime.bind_count.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

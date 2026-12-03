@@ -28,8 +28,8 @@ use super::{
     SelectPunchListenerResponse, SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse,
     SendPunchPacketCone, SendPunchPacketEasySym, SendPunchPacketHardSym,
     SendPunchPacketHardSymResponse, UdpHolePunchInbound, UdpHolePunchRuntime,
-    UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener, UdpSocketArray,
-    UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
+    UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpPunchListener, UdpResolvedPublicAddr,
+    UdpSocketArray, UdpSymPunchLock, can_reuse_port_mapping_listener, can_reuse_public_listener,
     select_reusable_port_mapping_listener_idx, select_reusable_public_listener_idx,
     should_create_public_listener, should_retry_public_listener_selection,
 };
@@ -546,7 +546,7 @@ where
                     max_listeners = MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
                     "creating udp hole punching listener"
                 );
-                match self.runtime.create_listener(prefer_port_mapping).await {
+                match self.runtime.create_listener().await {
                     Ok(listener) => self.add_listener(listener).await,
                     Err(err) => {
                         tracing::warn!(?err, "failed to create udp hole punching listener");
@@ -925,8 +925,8 @@ where
             self.common.runtime.clone(),
             self.common.runtime.socket_context(),
         );
+        udp_array.add_interest_tid(transaction_id);
         udp_array.start().await?;
-        udp_array.add_intreast_tid(transaction_id);
 
         let punch_packet =
             new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
@@ -934,7 +934,6 @@ where
 
         let task = tokio::spawn(async move {
             let mut listeners = Vec::new();
-            let mut punched = Vec::new();
             let start_time = Instant::now();
             let wait_time_ms = request.wait_time_ms.min(8000);
             while start_time.elapsed() < Duration::from_millis(wait_time_ms as u64) {
@@ -954,45 +953,48 @@ where
 
                 crate::foundation::time::sleep(Duration::from_millis(100)).await;
 
-                if let Some(s) = udp_array.try_fetch_punched_socket(transaction_id) {
-                    tracing::info!(?s, ?transaction_id, "got punched socket in both easy sym");
-                    let Some(port) = s.socket.local_addr().ok().map(|addr| addr.port()) else {
-                        tracing::warn!("failed to get local addr from punched socket");
-                        continue;
-                    };
-                    let remote_addr = s.remote_addr;
-                    drop(s);
-
-                    let listener = match common.runtime.create_port_bound_listener(port).await {
-                        Ok(listener) => listener,
-                        Err(e) => {
-                            tracing::warn!(?e, "failed to create listener");
+                if let Some(hit) = udp_array.try_fetch_punched_socket(transaction_id) {
+                    tracing::info!(?hit, ?transaction_id, "got punched socket in both easy sym");
+                    let remote_addr = hit.remote_addr;
+                    let local_addr = match hit.socket.local_addr() {
+                        Ok(addr) => addr,
+                        Err(error) => {
+                            tracing::warn!(?error, "failed to get punched socket address");
                             continue;
                         }
                     };
-                    let socket = listener.socket.clone();
+                    let listener = UdpPunchListener::from_socket(
+                        hit.socket,
+                        common.runtime.clone(),
+                        UdpResolvedPublicAddr {
+                            mapped_addr: SocketAddr::from((
+                                Ipv4Addr::UNSPECIFIED,
+                                local_addr.port(),
+                            )),
+                            port_mapping_lease: None,
+                        },
+                    );
                     let record = common.track_pending_listener(listener).await;
-                    punched.push((socket, remote_addr));
-                    listeners.push(record);
+                    listeners.push((record, remote_addr));
                 }
 
-                for listener in &listeners {
+                for (listener, _) in &listeners {
                     if listener.conn_count() > 0 {
                         tracing::info!(?listener.mapped_addr, "got punched listener");
                         break;
                     }
                 }
 
-                if !punched.is_empty() {
+                if !listeners.is_empty() {
                     tracing::debug!(
-                        punched_count = punched.len(),
+                        punched_count = listeners.len(),
                         "got punched socket and keep sending punch packet"
                     );
                 }
 
-                for p in &punched {
-                    let (socket, remote_addr) = p;
-                    let send_remote_ret = socket.send_to(&punch_packet, *remote_addr).await;
+                for (listener, remote_addr) in &listeners {
+                    let send_remote_ret =
+                        listener.socket.send_to(&punch_packet, *remote_addr).await;
                     tracing::debug!(
                         ?send_remote_ret,
                         ?remote_addr,
@@ -1001,7 +1003,7 @@ where
                 }
             }
 
-            for listener in listeners {
+            for (listener, _) in listeners {
                 if listener.conn_count() > 0 {
                     common.promote_pending_listener(listener).await;
                 } else {
@@ -1034,10 +1036,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        connectivity::hole_punch::udp::{UdpPunchAcceptor, UdpPunchSocket, UdpResolvedPublicAddr},
+        connectivity::hole_punch::udp::{UdpPunchAcceptor, UdpPunchSocket},
         proto::common::StunInfo,
         socket::udp::{UdpBindOptions, UdpSession, UdpSessionKind},
     };
+
+    #[cfg(not(target_family = "wasm"))]
+    mod loopback;
 
     struct MockSocket {
         local_addr: SocketAddr,
@@ -1136,22 +1141,12 @@ mod tests {
             })
         }
 
-        async fn create_listener(
-            &self,
-            _prefer_port_mapping: bool,
-        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+        async fn create_listener(&self) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
             self.listeners
                 .lock()
                 .unwrap()
                 .pop_front()
                 .ok_or_else(|| anyhow::anyhow!("no listener"))
-        }
-
-        async fn create_port_bound_listener(
-            &self,
-            _port: u16,
-        ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
-            self.create_listener(false).await
         }
 
         async fn connect_with_socket(

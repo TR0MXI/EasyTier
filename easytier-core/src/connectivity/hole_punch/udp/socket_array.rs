@@ -106,7 +106,7 @@ where
                     if let Some(mut punched) = tid_to_socket.get_mut(&tid) {
                         tracing::info!(?addr, ?tid, "got hole punching packet with interest tid");
                         // Stop receiving and remove the candidate before handing it off.
-                        // The consumer may immediately reuse the socket or rebind its port.
+                        // The session reader owns all subsequent datagrams, including queued SYNs.
                         drop(socket_map_guard);
                         tracing::debug!(?local_addr, "udp socket recv loop end");
                         punched.push(PunchedUdpSocket {
@@ -171,16 +171,8 @@ where
         self.tid_to_socket.entry(tid).or_default();
     }
 
-    pub fn add_intreast_tid(&self, tid: u32) {
-        self.add_interest_tid(tid);
-    }
-
     pub fn remove_interest_tid(&self, tid: u32) {
         self.tid_to_socket.remove(&tid);
-    }
-
-    pub fn remove_intreast_tid(&self, tid: u32) {
-        self.remove_interest_tid(tid);
     }
 }
 

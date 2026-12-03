@@ -1,7 +1,7 @@
 //! Core-owned UDP hole-punch socket/session runtime.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
 };
 
@@ -263,6 +263,36 @@ where
     }
 }
 
+impl<S: VirtualUdpSocket> UdpPunchListener<S> {
+    pub(super) fn from_socket<F>(
+        socket: Arc<S>,
+        factory: Arc<F>,
+        resolved: UdpResolvedPublicAddr,
+    ) -> Self
+    where
+        F: VirtualUdpSocketFactory<Socket = S>,
+    {
+        let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(
+            socket.clone(),
+            factory,
+        ));
+        let hole_punch_observers = layer.hole_punch_observers();
+        let conn_counter = Arc::new(CoreUdpPunchConnCounter {
+            layer: Arc::downgrade(&layer),
+        });
+        let acceptor = Box::new(CoreUdpPunchAcceptor { layer });
+
+        UdpPunchListener {
+            socket,
+            hole_punch_observers,
+            mapped_addr: resolved.mapped_addr,
+            conn_counter,
+            acceptor,
+            port_mapping_lease: resolved.port_mapping_lease,
+        }
+    }
+}
+
 pub struct CoreUdpHolePunchRuntime<H, P>
 where
     H: DirectConnectorHost,
@@ -298,53 +328,6 @@ where
             events,
             socket_context,
         }
-    }
-
-    fn session_layer(&self, socket: Arc<HostUdpSocket<H>>) -> Arc<CoreUdpSessionLayer<H>> {
-        Arc::new(UdpSessionLayer::new_with_stun_responder(
-            socket,
-            self.host.clone(),
-        ))
-    }
-
-    async fn create_listener_with_mapping(
-        &self,
-        resolve_public_addr: bool,
-        port: Option<u16>,
-    ) -> anyhow::Result<UdpPunchListener<HostUdpSocket<H>>> {
-        let bind = match port {
-            Some(port) => UdpBindOptions::hole_punch_candidate().with_local_addr(Some(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)),
-            )),
-            None => UdpBindOptions::hole_punch_control(),
-        }
-        .with_context(self.socket_context.clone().with_ip_version(IpVersion::V4));
-        let socket = self.host.bind_udp(bind).await?;
-        let local_port = socket.local_addr()?.port();
-        let resolved = if resolve_public_addr {
-            self.resolve_public_addr(socket.clone()).await?
-        } else {
-            UdpResolvedPublicAddr {
-                mapped_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_port)),
-                port_mapping_lease: None,
-            }
-        };
-
-        let layer = self.session_layer(socket.clone());
-        let hole_punch_observers = layer.hole_punch_observers();
-        let conn_counter = Arc::new(CoreUdpPunchConnCounter {
-            layer: Arc::downgrade(&layer),
-        });
-        let acceptor = Box::new(CoreUdpPunchAcceptor { layer });
-
-        Ok(UdpPunchListener {
-            socket,
-            hole_punch_observers,
-            mapped_addr: resolved.mapped_addr,
-            conn_counter,
-            acceptor,
-            port_mapping_lease: resolved.port_mapping_lease,
-        })
     }
 
     async fn resolve_public_addr(
@@ -423,18 +406,16 @@ where
         self.resolve_public_addr(socket).await
     }
 
-    async fn create_listener(
-        &self,
-        _prefer_port_mapping: bool,
-    ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
-        self.create_listener_with_mapping(true, None).await
-    }
-
-    async fn create_port_bound_listener(
-        &self,
-        port: u16,
-    ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
-        self.create_listener_with_mapping(false, Some(port)).await
+    async fn create_listener(&self) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+        let bind = UdpBindOptions::hole_punch_control()
+            .with_context(self.socket_context.clone().with_ip_version(IpVersion::V4));
+        let socket = self.host.bind_udp(bind).await?;
+        let resolved = self.resolve_public_addr(socket.clone()).await?;
+        Ok(UdpPunchListener::from_socket(
+            socket,
+            self.host.clone(),
+            resolved,
+        ))
     }
 
     async fn connect_with_socket(
@@ -444,8 +425,8 @@ where
     ) -> anyhow::Result<UdpPunchSocket> {
         self.validate_socket_route(socket.socket_context(), remote)
             .await?;
-        let layer = self.session_layer(socket);
-        let session = layer.connect(remote).await?;
+        let layer = UdpSessionLayer::new_with_stun_responder(socket, self.host.clone());
+        let (session, layer) = layer.connect_owned(remote).await?;
         if session.peer_addr()? != remote {
             tracing::debug!(
                 recv_addr = ?session.peer_addr()?,
