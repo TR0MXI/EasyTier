@@ -111,6 +111,10 @@ impl VirtualUdpSocket for TestUdpSocket {
         Ok(self.0)
     }
 
+    fn prepare_session(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
         Ok(data.len())
     }

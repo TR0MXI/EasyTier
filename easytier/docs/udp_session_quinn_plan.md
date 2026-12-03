@@ -22,7 +22,7 @@
 
 ## PR 2　接入原生会话 I/O
 
-- 在 `VirtualUdpSocket` 增加会话发送入口，使用现有逐包发送作为可移植默认实现。将 EasyTier SYN（含重发）、SACK（含重复 SYN 的应答）、`UdpSessionCodec::EasyTierData` 的发送导入该入口。普通 `send_to`、`send_to_with_meta` 继续服务打洞等调用方。共享发送循环中的 `Identity` 编码按原调用语义工作。原生 crate 直接依赖锁定版本的 quinn-udp，关闭 EasyTier 的 `quic` 特性时同样可用。Go/WASI 宿主使用默认实现即可。[宿主接口](../../easytier-core/src/socket/udp/virtual_socket.rs#L44) · [握手](../../easytier-core/src/socket/udp/layer.rs#L330) · [会话发送](../../easytier-core/src/socket/udp/session.rs#L835)
+- 在 `VirtualUdpSocket` 增加会话发送入口，使用现有逐包发送作为可移植默认实现。将 EasyTier SYN（含重发）、SACK（含重复 SYN 的应答）、`UdpSessionCodec::EasyTierData` 的发送导入该入口。普通 `send_to`、`send_to_with_meta` 继续服务打洞等调用方。共享发送循环中的 `Identity` 编码按原调用语义工作。原生 crate 直接依赖锁定版本的 quinn-udp，关闭 EasyTier 的 `quic` 特性时同样可用。各宿主须显式实现 `prepare_session`。Go/WASI 的宿主句柄绑定后即可用于会话，发送沿用默认的逐包实现。[宿主接口](../../easytier-core/src/socket/udp/virtual_socket.rs#L44) · [握手](../../easytier-core/src/socket/udp/layer.rs#L330) · [会话发送](../../easytier-core/src/socket/udp/session.rs#L835)
 - 在创建会话接收任务前，于原 Tokio socket 上一次性初始化 `UdpSocketState`，使初始化错误能返回给创建方。监听端在发布监听器前完成，候选在读者交接时完成。维持设备绑定、NetNS、mark、VPN protect、端口独占和 Windows UDP reset 设置。纯探测、端口转发等 socket 按现有方式创建。[原生工厂](../src/socket/udp.rs#L164) · [接收任务创建](../../easytier-core/src/socket/udp/layer.rs#L90)
 - 把接收适配和首次启用放在同一个变更中。`UdpSocketState::new` 会修改 socket 选项，Linux/Android 上还可能立即打开 UDP GRO。先保存既有 DF/PMTU 策略，在初始化后恢复并验证，涵盖失败或部分设置的情况。设置期间协调同 socket 的并发探测。若恢复失败，退出本次端点交接并清理该端点，避免交回具有未知配置的候选。
 - 在已初始化的 socket 上统一接收。用 Tokio 可读就绪驱动 quinn 的 `recv`，按 `RecvMeta.len/stride` 恢复每个数据报，正确处理零长度、短尾段和超限，然后逐包交给分类器。按平台最大聚合尺寸设置有界缓冲，每个会话报文单独检查当前 8 KiB 上限。通用读接口保留原容量语义。Windows 单个超限数据报应丢弃并继续读。候选重新入池后，从同一个接收适配器继续读；已预读的数据按顺序留在 socket 所有的队列中。[接收契约](../../easytier-core/src/socket/udp/virtual_socket.rs#L26) · [会话分类](../../easytier-core/src/socket/udp/layer.rs#L488)
@@ -44,7 +44,7 @@
 | 共享端口和生命周期 | 同一端口已有流量时并发新打洞、新握手、STUN、WireGuard、QUIC。覆盖探测与握手交错、超时、重试、取消、会话关闭和监听退出。一次交接只存在一个读者，完成与关闭通知均可到达，预读数据和映射租约有明确归属。 |
 | 平台与报文边界 | Linux/Android 覆盖 GSO/GRO 开关、NetNS、mark、VPN protect、小 MTU。Windows 覆盖 IPv4-only、双栈、超限后继续接收和 connection reset。macOS/iOS 验证公开接口及 DF。检查空包、恰好 8 KiB、超限后紧跟合法包、合计超过 8 KiB 的合法聚合，以及双栈接收的本地目的 IP。Go/WASI 回归默认实现。 |
 | 性能 | 同提交原生基线、quinn 单包、quinn 批处理三组对照。在物理网络用完整 EasyTier 隧道跑单 peer、多 peer；覆盖 64/256/1200 B、混合包长、限速与饱和。报告交付吞吐、CPU/交付包、丢包、实际批大小、空载及带载 p50/p99 RTT。交错重复并报告轮间波动；按平台同时看收益与尾延迟。 |
-| 启用与回退 | PR 1 可独立合入。PR 2/3 用构建级开关做 A/B，同一构建只选择一个 EasyTier 会话后端。先在有真实互通和性能结果的平台启用；异常时回退该平台的集成版本，原生打洞继续可用。稳定后移除过渡开关和原生宿主的旧会话发送实现。便携宿主的默认实现继续承担其原有职责。 |
+| 启用与回退 | PR 1 可独立合入。PR 2/3 分别以接入前的提交构建 A/B 基线，原生宿主只维护一个 EasyTier 会话后端。先在有真实互通和性能结果的平台启用；异常时回退该平台的集成版本，原生打洞继续可用。便携宿主的默认实现继续承担其原有职责。 |
 
 首轮 macOS IPv4 回环微基准以 `45434204` 的原生收发为基线。默认 quinn 适配在混合满载下从 290.07 提升到 340.82 kpps，每交付包 CPU 从 5.92 降至 5.12 µs；另一项带载测试的 64 B 探针 p99 从 83.04 增至 97.83 µs。正式 A/B 需要重建同提交基线，并同时报告这三项。
 

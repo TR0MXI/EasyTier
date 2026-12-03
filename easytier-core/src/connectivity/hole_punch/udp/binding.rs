@@ -21,8 +21,8 @@ use crate::{
         IpVersion, ListenerConnectionCounter, SocketContext,
         tcp::VirtualTcpSocketFactory,
         udp::{
-            UdpBindOptions, UdpSessionLayer, UdpSessionSocket, UdpSessionStunResponder,
-            VirtualUdpSocket, VirtualUdpSocketFactory,
+            UdpBindOptions, UdpSessionLayer, UdpSessionSetupError, UdpSessionSocket,
+            UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
         },
     },
 };
@@ -268,28 +268,28 @@ impl<S: VirtualUdpSocket> UdpPunchListener<S> {
         socket: Arc<S>,
         factory: Arc<F>,
         resolved: UdpResolvedPublicAddr,
-    ) -> Self
+    ) -> Result<Self, UdpSessionSetupError>
     where
         F: VirtualUdpSocketFactory<Socket = S>,
     {
         let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(
             socket.clone(),
             factory,
-        ));
+        )?);
         let hole_punch_observers = layer.hole_punch_observers();
         let conn_counter = Arc::new(CoreUdpPunchConnCounter {
             layer: Arc::downgrade(&layer),
         });
         let acceptor = Box::new(CoreUdpPunchAcceptor { layer });
 
-        UdpPunchListener {
+        Ok(UdpPunchListener {
             socket,
             hole_punch_observers,
             mapped_addr: resolved.mapped_addr,
             conn_counter,
             acceptor,
             port_mapping_lease: resolved.port_mapping_lease,
-        }
+        })
     }
 }
 
@@ -415,7 +415,7 @@ where
             socket,
             self.host.clone(),
             resolved,
-        ))
+        )?)
     }
 
     async fn connect_with_socket(
@@ -425,7 +425,7 @@ where
     ) -> anyhow::Result<UdpPunchSocket> {
         self.validate_socket_route(socket.socket_context(), remote)
             .await?;
-        let layer = UdpSessionLayer::new_with_stun_responder(socket, self.host.clone());
+        let layer = UdpSessionLayer::new_with_stun_responder(socket, self.host.clone())?;
         let (session, layer) = layer.connect_owned(remote).await?;
         if session.peer_addr()? != remote {
             tracing::debug!(
@@ -462,6 +462,10 @@ mod tests {
     impl VirtualUdpSocket for MockSocket {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok(self.local_addr)
+        }
+
+        fn prepare_session(&self) -> io::Result<()> {
+            Ok(())
         }
 
         async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {

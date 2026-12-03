@@ -243,6 +243,10 @@ mod tests {
             Ok("[::]:42000".parse().unwrap())
         }
 
+        fn prepare_session(&self) -> io::Result<()> {
+            Ok(())
+        }
+
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
             self.sends.lock().unwrap().push((data.to_vec(), addr));
             Ok(data.len())

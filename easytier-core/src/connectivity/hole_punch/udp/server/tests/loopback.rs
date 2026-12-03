@@ -15,6 +15,10 @@ impl VirtualUdpSocket for UdpSocket {
         UdpSocket::local_addr(self)
     }
 
+    fn prepare_session(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
         UdpSocket::send_to(self, buf, addr).await
     }

@@ -146,6 +146,11 @@ impl VirtualUdpSocket for HostUdpSocket {
         Ok(self.local_addr)
     }
 
+    fn prepare_session(&self) -> io::Result<()> {
+        // The bound host handle already provides datagram I/O for sessions.
+        Ok(())
+    }
+
     fn socket_context(&self) -> SocketContext {
         self.context.clone()
     }

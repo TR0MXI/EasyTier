@@ -963,7 +963,7 @@ where
                             continue;
                         }
                     };
-                    let listener = UdpPunchListener::from_socket(
+                    let listener = match UdpPunchListener::from_socket(
                         hit.socket,
                         common.runtime.clone(),
                         UdpResolvedPublicAddr {
@@ -973,7 +973,13 @@ where
                             )),
                             port_mapping_lease: None,
                         },
-                    );
+                    ) {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            tracing::warn!(?local_addr, %error, "discarding punched UDP socket");
+                            continue;
+                        }
+                    };
                     let record = common.track_pending_listener(listener).await;
                     listeners.push((record, remote_addr));
                 }
@@ -1056,6 +1062,10 @@ mod tests {
     impl VirtualUdpSocket for MockSocket {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok(self.local_addr)
+        }
+
+        fn prepare_session(&self) -> io::Result<()> {
+            Ok(())
         }
 
         async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
@@ -1216,7 +1226,7 @@ mod tests {
             incoming: StdMutex::new(VecDeque::new()),
             incoming_notify: tokio::sync::Notify::new(),
         });
-        let layer = Arc::new(crate::socket::udp::UdpSessionLayer::new(socket.clone()));
+        let layer = Arc::new(crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap());
         UdpPunchListener {
             socket,
             hole_punch_observers: layer.hole_punch_observers(),
@@ -1520,7 +1530,7 @@ mod tests {
             incoming: StdMutex::new(VecDeque::new()),
             incoming_notify: tokio::sync::Notify::new(),
         });
-        let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone());
+        let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
         let request = SendPunchPacketCone {
             listener_mapped_addr: SocketAddr::from(([203, 0, 113, 1], 10002)),
             dest_addr: SocketAddr::from(([198, 51, 100, 1], 33105)),
@@ -1570,7 +1580,7 @@ mod tests {
             packet_interval_ms: 0,
         };
 
-        let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone());
+        let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
         let observer = layer
             .hole_punch_observers()
             .observe(request.transaction_id)
@@ -1602,7 +1612,7 @@ mod tests {
             packet_interval_ms: 0,
         };
 
-        let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone());
+        let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
         let observer = layer
             .hole_punch_observers()
             .observe(request.transaction_id)
@@ -1633,7 +1643,7 @@ mod tests {
             packet_interval_ms: 0,
         };
 
-        let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone());
+        let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
         let observer = layer
             .hole_punch_observers()
             .observe(request.transaction_id)

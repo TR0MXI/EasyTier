@@ -4,7 +4,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc, Mutex, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -383,6 +383,7 @@ struct MockVirtualUdpSocket {
     recv_capacities: Mutex<Vec<usize>>,
     sent: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
     send_attempts: Mutex<Vec<(Vec<u8>, SocketAddr, UdpSocketSendMeta)>>,
+    session_sends: AtomicUsize,
     reject_preferred_source: AtomicBool,
 }
 
@@ -394,6 +395,7 @@ impl MockVirtualUdpSocket {
             recv_capacities: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
             send_attempts: Mutex::new(Vec::new()),
+            session_sends: AtomicUsize::new(0),
             reject_preferred_source: AtomicBool::new(false),
         }
     }
@@ -413,9 +415,18 @@ impl VirtualUdpSocket for MockVirtualUdpSocket {
         Ok(self.local_addr)
     }
 
+    fn prepare_session(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
         self.sent.lock().unwrap().push((data.to_vec(), addr));
         Ok(data.len())
+    }
+
+    async fn send_session_datagram(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        self.session_sends.fetch_add(1, Ordering::Relaxed);
+        self.send_to(data, addr).await
     }
 
     async fn send_to_with_meta(
@@ -462,11 +473,19 @@ async fn portable_udp_receive_keeps_general_and_session_capacities_separate() {
     );
 
     assert_eq!(
-        socket.recv_session_datagram().await.unwrap().payload,
+        socket
+            .recv_datagram(MAX_UDP_SESSION_DATAGRAM_SIZE)
+            .await
+            .unwrap()
+            .payload,
         b"session".as_slice()
     );
     assert_eq!(
-        socket.recv_datagram().await.unwrap().payload,
+        socket
+            .recv_datagram(MAX_UDP_DATAGRAM_SIZE)
+            .await
+            .unwrap()
+            .payload,
         b"general".as_slice()
     );
     assert_eq!(
@@ -486,6 +505,28 @@ fn easytier_stun_request(change_ip: bool, change_port: bool) -> Vec<u8> {
     MessageEncoder::new().encode_into_bytes(request).unwrap()
 }
 
+#[test]
+fn udp_session_setup_failure_precedes_reader_start() {
+    struct UnavailableSocket;
+    #[async_trait]
+    impl VirtualUdpSocket for UnavailableSocket {
+        fn prepare_session(&self) -> io::Result<()> {
+            Err(io::Error::other("unavailable"))
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            unreachable!()
+        }
+        async fn send_to(&self, _: &[u8], _: SocketAddr) -> io::Result<usize> {
+            unreachable!()
+        }
+        async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            unreachable!()
+        }
+    }
+    // No Tokio runtime: spawning the session reader before checking setup would panic.
+    assert!(UdpSessionLayer::new(Arc::new(UnavailableSocket)).is_err());
+}
+
 struct FailingSendVirtualUdpSocket {
     local_addr: SocketAddr,
 }
@@ -494,6 +535,10 @@ struct FailingSendVirtualUdpSocket {
 impl VirtualUdpSocket for FailingSendVirtualUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
+    }
+
+    fn prepare_session(&self) -> io::Result<()> {
+        Ok(())
     }
 
     async fn send_to(&self, _data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
@@ -557,8 +602,8 @@ async fn hole_punch_observer_matches_socket_transaction_and_packet_shape() {
     let other_addr = SocketAddr::from(([198, 51, 100, 1], 33105));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
     let other_socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
-    let other_layer = UdpSessionLayer::new(other_socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
+    let other_layer = UdpSessionLayer::new(other_socket.clone()).unwrap();
     let mut observer = layer.hole_punch_observers().observe(7).unwrap();
     let other_observer = other_layer.hole_punch_observers().observe(7).unwrap();
     let mut concurrent_observer = layer.hole_punch_observers().observe(8).unwrap();
@@ -615,7 +660,7 @@ async fn prepared_hole_punch_keeps_source_until_rpc_claims_it() {
         [127, 0, 0, 1],
         12000,
     ))));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let registry = layer.hole_punch_observers();
     registry.prepare(0, Duration::from_secs(30)).unwrap();
     let peer_addr = SocketAddr::from(([198, 51, 100, 1], 33140));
@@ -653,7 +698,7 @@ async fn prepared_hole_punch_expires_without_removing_active_rpc() {
         [127, 0, 0, 1],
         12000,
     ))));
-    let layer = UdpSessionLayer::new(socket);
+    let layer = UdpSessionLayer::new(socket).unwrap();
     let registry = layer.hole_punch_observers();
     registry.prepare(7, Duration::from_secs(1)).unwrap();
     registry.prepare(8, Duration::from_secs(1)).unwrap();
@@ -682,7 +727,7 @@ async fn dropping_hole_punch_observer_preserves_udp_handshake_receive() {
         [127, 0, 0, 1],
         12000,
     ))));
-    let layer = UdpSessionLayer::new(socket);
+    let layer = UdpSessionLayer::new(socket).unwrap();
     let observer = layer.hole_punch_observers().observe(7).unwrap();
     drop(observer);
     let peer_addr = SocketAddr::from(([198, 51, 100, 1], 33140));
@@ -696,7 +741,7 @@ async fn hole_punch_observer_registry_does_not_keep_listener_alive() {
         [127, 0, 0, 1],
         12000,
     ))));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let registry = layer.hole_punch_observers();
     let mut observer = registry.observe(7).unwrap();
     registry.prepare(8, Duration::from_secs(30)).unwrap();
@@ -732,7 +777,18 @@ impl VirtualUdpSocket for AutoSackVirtualUdpSocket {
         Ok(self.local_addr)
     }
 
+    fn prepare_session(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        self.sent.lock().unwrap().push((data.to_vec(), addr));
+        Ok(data.len())
+    }
+
+    async fn send_session_datagram(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        // Only the session entry point receives SYNs. Raw probes and Identity
+        // traffic use send_to and cannot establish a connection in this mock.
         self.sent.lock().unwrap().push((data.to_vec(), addr));
         if let Ok(packet) = parse_udp_session_datagram(BytesMut::from(data), false) {
             let header = packet.udp_tunnel_header().unwrap();
@@ -916,7 +972,7 @@ async fn udp_layer_routes_wireguard_packets_to_registered_wireguard_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let session = layer
         .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
         .unwrap();
@@ -948,7 +1004,7 @@ async fn udp_layer_routes_unclaimed_easy_tier_shaped_wireguard_packet_to_wiregua
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let session = layer
         .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
         .unwrap();
@@ -976,7 +1032,7 @@ async fn udp_layer_routes_claimed_easy_tier_data_to_mux_before_wireguard_session
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let wireguard_session = layer
         .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
         .unwrap();
@@ -1016,7 +1072,7 @@ async fn udp_layer_drops_unknown_datagram_instead_of_creating_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()).unwrap());
     let mut accept_task = tokio::spawn({
         let layer = layer.clone();
         async move {
@@ -1061,7 +1117,7 @@ async fn udp_layer_drops_malformed_quic_like_datagrams_instead_of_creating_sessi
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()).unwrap());
     let mut accept_task = tokio::spawn({
         let layer = layer.clone();
         async move {
@@ -1111,7 +1167,7 @@ async fn udp_layer_accepts_unclaimed_easy_tier_shaped_wireguard_packet_when_enab
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = Arc::new(UdpSessionLayer::new(socket.clone()));
+    let layer = Arc::new(UdpSessionLayer::new(socket.clone()).unwrap());
     let accept_task = tokio::spawn({
         let layer = layer.clone();
         async move {
@@ -1162,7 +1218,7 @@ async fn udp_layer_pre_enabled_classified_accept_queues_first_packet() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let packet = wireguard_packet_with_easy_tier_data_header(b"pre-enabled-wireguard");
 
     layer
@@ -1196,7 +1252,7 @@ async fn udp_layer_routes_quic_like_easytier_packet_to_existing_quic_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let session = layer
         .open_classified_session(UdpSessionProtocol::Quic, peer_addr)
         .unwrap();
@@ -1234,7 +1290,7 @@ async fn udp_layer_drops_oversized_datagram_without_stopping_portable_socket() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let session = layer
         .open_classified_session(UdpSessionProtocol::Quic, peer_addr)
         .unwrap();
@@ -1258,7 +1314,7 @@ async fn udp_layer_keeps_easy_tier_syn_out_of_wireguard_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let session = layer
         .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
         .unwrap();
@@ -1304,6 +1360,7 @@ async fn easy_tier_mux_udp_session_wraps_sent_payloads() {
     assert_eq!(session.send(b"payload").await.unwrap(), 7);
 
     let sent = wait_for_sent(|| socket.sent(), 1).await;
+    assert_eq!(socket.session_sends.load(Ordering::Relaxed), 1);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].1, peer_addr);
 
@@ -1451,7 +1508,7 @@ async fn udp_session_layer_connects_with_shared_recv_loop() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
 
     let session = tokio::time::timeout(Duration::from_secs(1), layer.connect(peer_addr))
         .await
@@ -1477,7 +1534,7 @@ async fn cancelled_udp_session_connect_cleans_registered_state() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(MockVirtualUdpSocket::new(local_addr, Vec::new()));
-    let layer = UdpSessionLayer::new(socket);
+    let layer = UdpSessionLayer::new(socket).unwrap();
 
     let result = tokio::time::timeout(Duration::from_millis(50), layer.connect(peer_addr)).await;
 
@@ -1491,7 +1548,7 @@ async fn dropping_udp_session_layer_closes_session_recv() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    let layer = UdpSessionLayer::new(socket.clone());
+    let layer = UdpSessionLayer::new(socket.clone()).unwrap();
     let session = layer.connect(peer_addr).await.unwrap();
     drop(layer);
 
@@ -1628,6 +1685,7 @@ async fn udp_session_layer_accepts_syn_and_sends_sack() {
     assert!(sessions.contains_key(&UdpSessionKey::new(peer_addr, conn_id)));
 
     let sent = wait_for_sent(|| socket.sent(), 1).await;
+    assert_eq!(socket.session_sends.load(Ordering::Relaxed), 1);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].1, peer_addr);
     let packet = parse_udp_session_datagram(BytesMut::from(sent[0].0.as_slice()), false)
@@ -1745,7 +1803,8 @@ async fn udp_session_layer_routes_stun_and_hole_punch_control_packets() {
         .reject_preferred_source
         .store(true, Ordering::Relaxed);
     let stun_responder = Arc::new(MockVirtualUdpSocketFactory::new(13000));
-    let layer = UdpSessionLayer::new_with_stun_responder(socket.clone(), stun_responder.clone());
+    let layer =
+        UdpSessionLayer::new_with_stun_responder(socket.clone(), stun_responder.clone()).unwrap();
 
     let mut events = Vec::new();
     for _ in 0..4 {
@@ -2248,7 +2307,7 @@ async fn classified_accept_observes_receive_failure_before_and_during_wait() {
                 "127.0.0.1:12000".parse().unwrap(),
                 Vec::new(),
             ));
-            let layer = UdpSessionLayer::new(socket);
+            let layer = UdpSessionLayer::new(socket).unwrap();
             if failed_before_accept {
                 // The mux sender closes when the receive task has exited.
                 assert!(

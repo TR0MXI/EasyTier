@@ -50,6 +50,16 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize>;
 
+    /// Called after the previous reader hands off the socket and before the
+    /// session reader starts. Probes may still write to the same endpoint.
+    /// An error retires the socket. A subsequent successful handoff of an
+    /// already prepared socket must retain any unread datagrams.
+    fn prepare_session(&self) -> io::Result<()>;
+
+    async fn send_session_datagram(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        self.send_to(data, addr).await
+    }
+
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
 
     async fn send_to_with_meta(
@@ -70,42 +80,23 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
         Ok((len, addr, UdpSocketRecvMeta::default()))
     }
 
-    /// Receives one datagram into an owned buffer.
-    ///
-    /// Portable hosts can use this default implementation. Native hosts should
-    /// override it when their socket API can write directly into owned storage,
-    /// avoiding a second allocation and copy at the Host boundary.
-    async fn recv_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
-        recv_portable_datagram(self, MAX_UDP_DATAGRAM_SIZE).await
+    /// Receive an independently owned datagram, discarding packets over the limit.
+    async fn recv_datagram(&self, max_len: usize) -> io::Result<UdpSocketDatagram> {
+        // Leave space for a sentinel on hosts that silently truncate datagrams.
+        let capacity = max_len.saturating_add(1).min(MAX_UDP_DATAGRAM_SIZE);
+        let mut payload = BytesMut::zeroed(capacity);
+        loop {
+            let (len, remote_addr, meta) = self.recv_from_with_meta(&mut payload).await?;
+            if len <= max_len {
+                payload.truncate(len);
+                return Ok(UdpSocketDatagram {
+                    payload,
+                    remote_addr,
+                    meta,
+                });
+            }
+        }
     }
-
-    /// Receives one datagram for the UDP session/multiplexer data plane.
-    ///
-    /// Portable hosts receive one byte past the session limit so a truncated
-    /// oversized datagram remains distinguishable from a valid maximum-sized
-    /// datagram. Native hosts may override this when they can detect truncation
-    /// without the extra byte.
-    async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
-        recv_portable_datagram(self, MAX_UDP_SESSION_DATAGRAM_SIZE + 1).await
-    }
-}
-
-async fn recv_portable_datagram<S>(
-    socket: &S,
-    capacity: usize,
-) -> std::io::Result<UdpSocketDatagram>
-where
-    S: VirtualUdpSocket + ?Sized,
-{
-    let mut payload = BytesMut::new();
-    payload.resize(capacity, 0);
-    let (len, remote_addr, meta) = socket.recv_from_with_meta(&mut payload).await?;
-    payload.truncate(len);
-    Ok(UdpSocketDatagram {
-        payload,
-        remote_addr,
-        meta,
-    })
 }
 
 #[async_trait]
@@ -115,6 +106,19 @@ where
 {
     async fn respond_stun(
         &self,
+        socket: Arc<S>,
+        datagram: &[u8],
+        remote_addr: SocketAddr,
+    ) -> io::Result<()>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopUdpSessionStunResponder;
+
+#[async_trait]
+impl<S: VirtualUdpSocket> UdpSessionStunResponder<S> for NoopUdpSessionStunResponder {
+    async fn respond_stun(
+        &self,
         _socket: Arc<S>,
         _datagram: &[u8],
         _remote_addr: SocketAddr,
@@ -122,12 +126,6 @@ where
         Ok(())
     }
 }
-
-#[derive(Debug, Default)]
-pub struct NoopUdpSessionStunResponder;
-
-#[async_trait]
-impl<S> UdpSessionStunResponder<S> for NoopUdpSessionStunResponder where S: VirtualUdpSocket {}
 
 pub async fn send_v4_hole_punch_control_packet<F>(
     factory: &F,

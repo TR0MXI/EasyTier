@@ -24,7 +24,10 @@ use easytier_core::{
     },
     socket::{
         ListenerConnectionCounter, NetNamespace, SocketContext, SocketListener,
-        udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
+        udp::{
+            MAX_UDP_SESSION_DATAGRAM_SIZE, UdpBindOptions, VirtualUdpSocket,
+            VirtualUdpSocketFactory,
+        },
     },
 };
 use hkdf::Hkdf;
@@ -109,7 +112,7 @@ impl SocketListener for WireGuardPortalListener {
                         // Do not hold a read lock while waiting for traffic, or
                         // retain this generation while trying to rebind its port.
                         let current = socket.socket.read().await.as_ref().unwrap().clone();
-                        current.recv_session_datagram().await
+                        current.recv_datagram(MAX_UDP_SESSION_DATAGRAM_SIZE).await
                     };
                     let datagram = match datagram {
                         Ok(datagram) => datagram,

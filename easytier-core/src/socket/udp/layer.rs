@@ -42,6 +42,10 @@ use super::{
 
 pub(super) const UDP_SESSION_HOLE_PUNCH_PACKET_BODY_LEN: u16 = 32;
 
+#[derive(Debug, thiserror::Error)]
+#[error("failed to prepare UDP session socket: {0}")]
+pub struct UdpSessionSetupError(#[source] io::Error);
+
 #[derive(Debug)]
 pub struct UdpSessionLayer<S, R = NoopUdpSessionStunResponder> {
     socket: Arc<S>,
@@ -77,7 +81,7 @@ impl<S> UdpSessionLayer<S>
 where
     S: VirtualUdpSocket,
 {
-    pub fn new(socket: Arc<S>) -> Self {
+    pub fn new(socket: Arc<S>) -> Result<Self, UdpSessionSetupError> {
         Self::new_with_stun_responder(socket, Arc::new(NoopUdpSessionStunResponder))
     }
 }
@@ -87,7 +91,11 @@ where
     S: VirtualUdpSocket,
     R: UdpSessionStunResponder<S>,
 {
-    pub fn new_with_stun_responder(socket: Arc<S>, stun_responder: Arc<R>) -> Self {
+    pub fn new_with_stun_responder(
+        socket: Arc<S>,
+        stun_responder: Arc<R>,
+    ) -> Result<Self, UdpSessionSetupError> {
+        socket.prepare_session().map_err(UdpSessionSetupError)?;
         let sessions = Arc::new(DashMap::new());
         let classified_sessions = Arc::new(DashMap::new());
         let classified_accepts = create_classified_udp_session_accepts();
@@ -109,7 +117,7 @@ where
             session_shutdown_tx.clone(),
         ));
 
-        Self {
+        Ok(Self {
             socket,
             _stun_responder: stun_responder,
             sessions,
@@ -124,7 +132,7 @@ where
             _control_rx: TokioMutex::new(control_rx),
             session_shutdown_tx,
             recv_task,
-        }
+        })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -336,7 +344,9 @@ where
         sack_rx: &mut watch::Receiver<Option<SocketAddr>>,
     ) -> Result<SocketAddr, UdpSessionConnectError> {
         let syn_packet = new_syn_packet(conn_id, magic).into_bytes();
-        self.socket.send_to(&syn_packet, remote_addr).await?;
+        self.socket
+            .send_session_datagram(&syn_packet, remote_addr)
+            .await?;
 
         let timeout = crate::foundation::time::sleep(UDP_SESSION_CONNECT_TIMEOUT);
         let resend_sleep = crate::foundation::time::sleep(UDP_SESSION_RESEND_INTERVAL);
@@ -362,7 +372,7 @@ where
                 }
                 _ = &mut timeout => return Err(UdpSessionConnectError::Timeout),
                 _ = &mut resend_sleep => {
-                    self.socket.send_to(&syn_packet, remote_addr).await?;
+                    self.socket.send_session_datagram(&syn_packet, remote_addr).await?;
                     resend_sleep
                         .as_mut()
                         .reset(crate::foundation::time::Instant::now() + UDP_SESSION_RESEND_INTERVAL);
@@ -370,7 +380,7 @@ where
                 control = control_rx.recv() => {
                     match control {
                         Some(UdpConnectControl::HolePunch { recv_addr }) => {
-                            self.socket.send_to(&syn_packet, recv_addr).await?;
+                            self.socket.send_session_datagram(&syn_packet, recv_addr).await?;
                         }
                         Some(UdpConnectControl::InvalidPacket(reason)) => {
                             tracing::debug!(?reason, "udp wait sack error");
@@ -485,7 +495,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
 {
     let control_permits = Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY));
     loop {
-        let datagram = match socket.recv_session_datagram().await {
+        let datagram = match socket.recv_datagram(MAX_UDP_SESSION_DATAGRAM_SIZE).await {
             Ok(datagram) => datagram,
             Err(err) => {
                 tracing::debug!(?err, "udp session recv loop stopped");
@@ -500,15 +510,6 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
         let payload = datagram.payload;
         let remote_addr = datagram.remote_addr;
         let recv_meta = datagram.meta;
-        if payload.len() > MAX_UDP_SESSION_DATAGRAM_SIZE {
-            tracing::debug!(
-                datagram_len = payload.len(),
-                max_datagram_len = MAX_UDP_SESSION_DATAGRAM_SIZE,
-                ?remote_addr,
-                "dropping oversized udp session datagram"
-            );
-            continue;
-        }
         let quic_key = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
         if classified_sessions.contains_key(&quic_key) {
             dispatch_existing_classified_udp_datagram(
@@ -856,7 +857,10 @@ where
     if sessions.contains_key(&key) {
         let sessions = sessions.clone();
         tokio::spawn(async move {
-            if let Err(err) = socket.send_to(&sack_packet, remote_addr).await {
+            if let Err(err) = socket
+                .send_session_datagram(&sack_packet, remote_addr)
+                .await
+            {
                 tracing::debug!(?err, ?key, "udp resend sack packet error");
                 close_udp_session(&sessions, key);
             }
@@ -892,7 +896,10 @@ where
         session_shutdown,
     );
     tokio::spawn(async move {
-        if let Err(err) = socket.send_to(&sack_packet, remote_addr).await {
+        if let Err(err) = socket
+            .send_session_datagram(&sack_packet, remote_addr)
+            .await
+        {
             close_udp_session(&sessions, key);
             tracing::debug!(?err, ?key, "udp send sack packet error");
             return;
@@ -1197,7 +1204,7 @@ where
         let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(
             socket,
             self.factory.clone(),
-        ));
+        )?);
         let mut session = layer.open_classified_session(request.protocol, request.remote_addr)?;
         session.keep_layer_alive(layer);
         Ok(session)

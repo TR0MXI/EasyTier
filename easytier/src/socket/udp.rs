@@ -1,9 +1,14 @@
+mod fragmentation;
+mod session_io;
+
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::Arc,
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{Arc, OnceLock},
 };
 
 use async_trait::async_trait;
+use bytes::BytesMut;
 #[cfg(any(feature = "wireguard", test))]
 use easytier_core::socket::{
     NetNamespace,
@@ -12,12 +17,13 @@ use easytier_core::socket::{
 use easytier_core::socket::{
     SocketContext,
     udp::{
-        MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSION_DATAGRAM_SIZE, UdpBindOptions, UdpSocketDatagram,
-        UdpSocketPurpose, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
-        VirtualUdpSocketFactory,
+        UdpBindOptions, UdpSocketDatagram, UdpSocketPurpose, UdpSocketRecvMeta, UdpSocketSendMeta,
+        VirtualUdpSocket, VirtualUdpSocketFactory,
     },
 };
-use tokio::net::UdpSocket;
+use parking_lot::Mutex;
+use session_io::SessionIo;
+use tokio::{io::Interest, net::UdpSocket};
 
 #[cfg(any(feature = "wireguard", test))]
 use crate::host_runtime::{NativeHostRuntime, native_host_runtime};
@@ -46,6 +52,9 @@ pub(crate) fn new_runtime_udp_session_listener(
 pub struct RuntimeUdpSocket {
     socket: Arc<UdpSocket>,
     context: SocketContext,
+    session: OnceLock<Result<SessionIo, Arc<io::Error>>>,
+    // Serializes option changes with a native probe's nonblocking send syscall.
+    configure: Mutex<()>,
 }
 
 impl RuntimeUdpSocket {
@@ -58,7 +67,23 @@ impl RuntimeUdpSocket {
         if let Err(err) = udp_src::enable_recv_pktinfo(&socket) {
             tracing::debug!(?err, "enable udp pktinfo failed");
         }
-        Self { socket, context }
+        Self {
+            socket,
+            context,
+            session: OnceLock::new(),
+            configure: Mutex::new(()),
+        }
+    }
+
+    fn session_io(&self) -> io::Result<Option<&SessionIo>> {
+        self.session
+            .get()
+            .map(|result| {
+                result
+                    .as_ref()
+                    .map_err(|e| io::Error::new(e.kind(), e.clone()))
+            })
+            .transpose()
     }
 
     #[cfg(target_os = "windows")]
@@ -77,12 +102,31 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         self.context.clone()
     }
 
-    async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
-        self.socket.send_to(data, addr).await
+    fn prepare_session(&self) -> io::Result<()> {
+        let _guard = self.configure.lock();
+        self.session
+            .get_or_init(|| SessionIo::new(&self.socket).map_err(Arc::new));
+        self.session_io().map(|_| ())
     }
 
-    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        self.socket.recv_from(buf).await
+    async fn send_session_datagram(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        let session = self
+            .session_io()?
+            .ok_or_else(|| io::Error::other("UDP session socket is unprepared"))?;
+        session.send(&self.socket, data, addr).await
+    }
+
+    async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        self.send_to_with_meta(data, addr, UdpSocketSendMeta::default())
+            .await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if self.session_io()?.is_none() {
+            return self.socket.recv_from(buf).await;
+        }
+        let (len, addr, _) = self.recv_from_with_meta(buf).await?;
+        Ok((len, addr))
     }
 
     async fn send_to_with_meta(
@@ -90,41 +134,61 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         data: &[u8],
         addr: SocketAddr,
         meta: UdpSocketSendMeta,
-    ) -> std::io::Result<usize> {
-        if let (Some(IpAddr::V6(src)), Some(ifindex), SocketAddr::V6(dst)) =
-            (meta.src_ip, meta.src_ifindex, addr)
-        {
-            return udp_src::send_to_with_src_ipv6(&self.socket, src, ifindex, dst, data);
-        }
-        if let Some(src_ip) = meta.src_ip {
-            return udp_src::send_to_with_src_ip(&self.socket, src_ip, addr, data).await;
-        }
-        self.socket.try_send_to(data, addr)
+    ) -> io::Result<usize> {
+        self.socket
+            .async_io(Interest::WRITABLE, || {
+                let _guard = self.configure.lock();
+                self.session_io()?;
+                udp_src::send_to(&self.socket, data, addr, meta)
+            })
+            .await
     }
 
     async fn recv_from_with_meta(
         &self,
         buf: &mut [u8],
-    ) -> std::io::Result<(usize, SocketAddr, UdpSocketRecvMeta)> {
+    ) -> io::Result<(usize, SocketAddr, UdpSocketRecvMeta)> {
+        if let Some(session) = self.session_io()? {
+            return session
+                .recv(&self.socket, usize::MAX, |bytes, addr, meta| {
+                    let len = bytes.len().min(buf.len());
+                    buf[..len].copy_from_slice(&bytes[..len]);
+                    (len, addr, meta)
+                })
+                .await;
+        }
         let (len, addr, dst_ip) = udp_src::recv_from_with_dst_ip(&self.socket, buf).await?;
         Ok((len, addr, UdpSocketRecvMeta { dst_ip }))
     }
 
-    #[cfg(unix)]
-    async fn recv_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
+    async fn recv_datagram(&self, max_len: usize) -> io::Result<UdpSocketDatagram> {
+        if let Some(session) = self.session_io()? {
+            return session
+                .recv(&self.socket, max_len, |bytes, remote_addr, meta| {
+                    UdpSocketDatagram {
+                        payload: BytesMut::from(bytes),
+                        remote_addr,
+                        meta,
+                    }
+                })
+                .await;
+        }
+        let max_len = max_len.min(easytier_core::socket::udp::MAX_UDP_DATAGRAM_SIZE);
+        #[cfg(unix)]
         let (payload, remote_addr, dst_ip) =
-            udp_src::recv_datagram_with_dst_ip(&self.socket, MAX_UDP_DATAGRAM_SIZE).await?;
-        Ok(UdpSocketDatagram {
-            payload,
-            remote_addr,
-            meta: UdpSocketRecvMeta { dst_ip },
-        })
-    }
-
-    #[cfg(unix)]
-    async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
-        let (payload, remote_addr, dst_ip) =
-            udp_src::recv_datagram_with_dst_ip(&self.socket, MAX_UDP_SESSION_DATAGRAM_SIZE).await?;
+            udp_src::recv_datagram_with_dst_ip(&self.socket, max_len).await?;
+        #[cfg(not(unix))]
+        let (payload, remote_addr, dst_ip) = {
+            let mut buf = BytesMut::zeroed(max_len + 1);
+            loop {
+                let (len, addr, dst_ip) =
+                    udp_src::recv_from_with_dst_ip(&self.socket, &mut buf).await?;
+                if len <= max_len {
+                    buf.truncate(len);
+                    break (buf, addr, dst_ip);
+                }
+            }
+        };
         Ok(UdpSocketDatagram {
             payload,
             remote_addr,
@@ -196,6 +260,7 @@ impl VirtualUdpSocketFactory for RuntimeUdpSocketFactory {
 
 #[cfg(test)]
 mod tests {
+    use easytier_core::socket::udp::{MAX_UDP_DATAGRAM_SIZE, MAX_UDP_SESSION_DATAGRAM_SIZE};
     use easytier_core::{
         socket::SocketListener,
         socket::udp::{
@@ -203,6 +268,7 @@ mod tests {
             send_v6_hole_punch_control_packet,
         },
     };
+    use std::net::IpAddr;
 
     use crate::host_runtime::native_host_runtime;
 
@@ -315,7 +381,10 @@ mod tests {
             .await
             .unwrap();
 
-        let datagram = runtime_socket.recv_datagram().await.unwrap();
+        let datagram = runtime_socket
+            .recv_datagram(MAX_UDP_DATAGRAM_SIZE)
+            .await
+            .unwrap();
 
         assert_eq!(datagram.payload, b"owned-pktinfo".as_slice());
         assert_eq!(
@@ -324,32 +393,130 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn runtime_udp_socket_drops_truncated_datagrams() {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let runtime_socket = RuntimeUdpSocket::new(socket.clone());
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = socket.local_addr().unwrap();
+    async fn session_keeps_endpoint_fragmentation_policy_and_datagram_boundaries() {
+        use super::fragmentation::FragmentationPolicy;
 
-        client
-            .send_to(&vec![0xAA; MAX_UDP_SESSION_DATAGRAM_SIZE + 1], server_addr)
-            .await
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = Arc::new(UdpSocket::bind(addr).await.unwrap());
+            let peer = UdpSocket::bind(addr).await.unwrap();
+            let local = socket.local_addr().unwrap();
+            let remote = peer.local_addr().unwrap();
+            let runtime = RuntimeUdpSocket::new(socket.clone());
+            let policy = FragmentationPolicy::capture(&socket).unwrap();
+
+            // The raw probe and subsequent session datagrams must use the same port.
+            runtime.send_to(b"probe", remote).await.unwrap();
+            assert!(runtime.session.get().is_none());
+            runtime.prepare_session().unwrap();
+            runtime.prepare_session().unwrap();
+            assert_eq!(FragmentationPolicy::capture(&socket).unwrap(), policy);
+            runtime
+                .send_session_datagram(b"session", remote)
+                .await
+                .unwrap();
+            let mut buf = [0; 32];
+            for expected in [b"probe".as_slice(), b"session"] {
+                let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+                assert_eq!((&buf[..n], from), (expected, local));
+            }
+
+            let limit = MAX_UDP_SESSION_DATAGRAM_SIZE;
+            for len in [0, limit, limit + 1, 3] {
+                peer.send_to(&vec![42; len], local).await.unwrap();
+            }
+            for len in [0, limit, 3] {
+                let packet = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    runtime.recv_datagram(limit),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(packet.payload.as_ref(), vec![42; len]);
+                assert_eq!(packet.remote_addr, remote);
+                assert_eq!(packet.meta.dst_ip, Some(local.ip()));
+            }
+
+            assert!(
+                runtime
+                    .send_session_datagram(&vec![0; 65536], remote)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_stack_session_reports_ipv4_destination() {
+        let raw = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+        raw.set_only_v6(false).unwrap();
+        raw.set_nonblocking(true).unwrap();
+        raw.bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
             .unwrap();
-        client
-            .send_to(b"after-oversized", server_addr)
-            .await
+        let socket = RuntimeUdpSocket::new(Arc::new(UdpSocket::from_std(raw.into()).unwrap()));
+        socket.prepare_session().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination =
+            SocketAddr::from((Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()));
+        peer.send_to(b"dual", destination).await.unwrap();
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_datagram(4))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(received.payload.as_ref(), b"dual");
+        assert_eq!(
+            received.remote_addr.ip().to_canonical(),
+            peer.local_addr().unwrap().ip()
+        );
+        assert_eq!(
+            received.meta.dst_ip.map(|ip| ip.to_canonical()),
+            Some(Ipv4Addr::LOCALHOST.into())
+        );
+    }
+
+    #[cfg(all(unix, not(target_env = "ohos")))]
+    #[tokio::test]
+    async fn active_session_shares_port_with_interface_selected_ipv6_probe() {
+        use std::net::Ipv6Addr;
+        let peer = UdpSocket::bind("[::1]:0").await.unwrap();
+        let dst = peer.local_addr().unwrap();
+        let socket = RuntimeUdpSocket::new(Arc::new(UdpSocket::bind("[::]:0").await.unwrap()));
+        socket.prepare_session().unwrap();
+        // Resolve the live loopback interface rather than assuming its index.
+        let ifindex = nix::ifaddrs::getifaddrs()
+            .unwrap()
+            .find_map(|ifa| {
+                let address = ifa.address?.as_sockaddr_in6()?.ip();
+                (address == Ipv6Addr::LOCALHOST)
+                    .then(|| nix::net::if_::if_nametoindex(ifa.interface_name.as_str()).unwrap())
+            })
             .unwrap();
-
-        let datagram = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            runtime_socket.recv_session_datagram(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(datagram.payload, b"after-oversized".as_slice());
+        let meta = UdpSocketSendMeta {
+            src_ip: Some(Ipv6Addr::LOCALHOST.into()),
+            src_ifindex: Some(ifindex),
+        };
+        let (probe, data) = tokio::join!(
+            socket.send_to_with_meta(b"P", dst, meta),
+            socket.send_session_datagram(b"D", dst)
+        );
+        assert_eq!((probe.unwrap(), data.unwrap()), (1, 1));
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let mut buf = [0; 1];
+            let (len, from) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(len, 1);
+            assert_eq!(from.port(), socket.local_addr().unwrap().port());
+            assert_eq!(from.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+            received.push(buf[0]);
+        }
+        received.sort_unstable();
+        assert_eq!(&received, b"DP");
     }
 
     #[tokio::test]
@@ -398,7 +565,7 @@ mod tests {
         );
         listener.listen().await.unwrap();
 
-        let receiver = UdpSocket::bind("[::]:0").await.unwrap();
+        let receiver = UdpSocket::bind("[::1]:0").await.unwrap();
         let runtime = native_host_runtime();
         send_v6_hole_punch_control_packet(
             runtime.as_ref(),

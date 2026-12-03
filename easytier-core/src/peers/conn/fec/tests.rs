@@ -40,6 +40,10 @@ impl VirtualUdpSocket for LoopbackSocket {
         self.0.local_addr()
     }
 
+    fn prepare_session(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
         self.0.send_to(data, addr).await
     }

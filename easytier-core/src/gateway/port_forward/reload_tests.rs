@@ -27,6 +27,10 @@ impl VirtualUdpSocket for ReloadUdpSocket {
         Ok(self.address)
     }
 
+    fn prepare_session(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn send_to(&self, data: &[u8], address: SocketAddr) -> io::Result<usize> {
         self.sent.send((data.to_vec(), address)).unwrap();
         Ok(data.len())

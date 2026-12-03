@@ -16,7 +16,7 @@ use crate::{
     config::PeerId,
     connectivity::stun::StunInfoProvider,
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
-    socket::udp::{UdpBindOptions, VirtualUdpSocket},
+    socket::udp::{UdpBindOptions, UdpSessionSetupError, VirtualUdpSocket},
 };
 
 use super::{
@@ -144,6 +144,7 @@ where
                             tracing::info!(?socket, "hole punched");
                             return Ok(Some(socket));
                         }
+                        Err(e) if e.is::<UdpSessionSetupError>() => return Err(e.into()),
                         Err(e) => {
                             tracing::error!(?e, "failed to connect with socket");
                             break;
@@ -328,7 +329,9 @@ where
                 }
                 Err(e) => {
                     tracing::error!(?e, "failed to connect with socket");
-                    udp_array.add_new_socket(socket.socket).await?;
+                    if !e.is::<UdpSessionSetupError>() {
+                        udp_array.add_new_socket(socket.socket).await?;
+                    }
                     continue;
                 }
             }
@@ -538,7 +541,7 @@ where
             "start send hole punch packet for both easy sym"
         );
 
-        while now.elapsed().as_millis() < (REMOTE_WAIT_TIME_MS + 1000).into() {
+        'candidates: while now.elapsed().as_millis() < (REMOTE_WAIT_TIME_MS + 1000).into() {
             udp_array
                 .send_with_all(&punch_packet, remote_mapped_addr)
                 .await?;
@@ -574,6 +577,10 @@ where
                         result = &mut connect => {
                             match result {
                                 Ok(socket) => return Ok(Some(socket)),
+                                Err(e) if e.is::<UdpSessionSetupError>() => {
+                                    tracing::warn!(%e, "discarding punched UDP socket");
+                                    continue 'candidates;
+                                }
                                 Err(e) => tracing::error!(?e, "failed to connect with socket"),
                             }
                             break;
@@ -632,6 +639,10 @@ mod tests {
     impl VirtualUdpSocket for MockSocket {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok(self.local_addr)
+        }
+
+        fn prepare_session(&self) -> io::Result<()> {
+            Ok(())
         }
 
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
@@ -743,7 +754,7 @@ mod tests {
             socket: Arc<Self::Socket>,
             remote: SocketAddr,
         ) -> anyhow::Result<UdpPunchSocket> {
-            let (session, layer) = crate::socket::udp::UdpSessionLayer::new(socket)
+            let (session, layer) = crate::socket::udp::UdpSessionLayer::new(socket)?
                 .connect_owned(remote)
                 .await?;
             Ok(UdpPunchSocket::new(session, remote, layer))

@@ -15,7 +15,7 @@ pub(super) async fn connect_with_socket<H>(
 where
     H: DirectConnectorHost,
 {
-    let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(socket, host));
+    let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(socket, host)?);
     let session = layer.connect(remote_addr).await?;
     Ok(ConnectedUdpSession::new(session, layer))
 }

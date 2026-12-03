@@ -887,7 +887,13 @@ async fn forward_udp_session_to_socket<S>(
                 (datagram, None)
             }
         };
-        match socket.send_to(&datagram, peer_addr).await {
+        let sent = match codec {
+            UdpSessionCodec::EasyTierData { .. } => {
+                socket.send_session_datagram(&datagram, peer_addr).await
+            }
+            UdpSessionCodec::Identity => socket.send_to(&datagram, peer_addr).await,
+        };
+        match sent {
             Ok(_) => {
                 if let Some((completion, payload_len)) = completion {
                     let _ = completion.send(Ok(payload_len));

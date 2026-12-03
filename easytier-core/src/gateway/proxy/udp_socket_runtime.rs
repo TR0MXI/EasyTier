@@ -438,6 +438,10 @@ mod tests {
             Ok("127.0.0.1:40000".parse().unwrap())
         }
 
+        fn prepare_session(&self) -> io::Result<()> {
+            Ok(())
+        }
+
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
             self.sent.lock().unwrap().push((data.to_vec(), addr));
             Ok(data.len())

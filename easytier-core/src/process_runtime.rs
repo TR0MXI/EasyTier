@@ -222,6 +222,10 @@ mod tests {
             Ok("127.0.0.1:1".parse().unwrap())
         }
 
+        fn prepare_session(&self) -> io::Result<()> {
+            unreachable!("Ring connector must not use UDP")
+        }
+
         async fn send_to(&self, _data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
             unreachable!("Ring connector must not use UDP")
         }
