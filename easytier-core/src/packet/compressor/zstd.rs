@@ -1,10 +1,8 @@
 #[cfg(feature = "zstd")]
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 #[cfg(feature = "zstd")]
 use anyhow::Context as _;
-#[cfg(feature = "zstd")]
-use dashmap::DashMap;
 #[cfg(feature = "zstd")]
 use zstd::bulk;
 
@@ -17,17 +15,16 @@ pub(super) const AVAILABLE: bool = false;
 
 #[cfg(feature = "zstd")]
 thread_local! {
-    static CTX_MAP: RefCell<DashMap<CompressorAlgo, bulk::Compressor<'static>>> =
-        RefCell::new(DashMap::new());
-    static DCTX_MAP: RefCell<DashMap<CompressorAlgo, bulk::Decompressor<'static>>> =
-        RefCell::new(DashMap::new());
+    static CTX_MAP: RefCell<HashMap<CompressorAlgo, bulk::Compressor<'static>>> =
+        RefCell::new(HashMap::new());
+    static DCTX_MAP: RefCell<HashMap<CompressorAlgo, bulk::Decompressor<'static>>> =
+        RefCell::new(HashMap::new());
 }
 
 #[cfg(feature = "zstd")]
 pub(super) fn compress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
-    CTX_MAP.with(|map_cell| {
-        let map = map_cell.borrow();
-        let mut ctx_entry = map.entry(compress_algo).or_default();
+    CTX_MAP.with_borrow_mut(|map| {
+        let ctx_entry = map.entry(compress_algo).or_default();
         ctx_entry.compress(data).with_context(|| {
             format!(
                 "Failed to compress data with algorithm: {:?}",
@@ -48,9 +45,8 @@ pub(super) fn decompress(
     compress_algo: CompressorAlgo,
     expected_len: Option<usize>,
 ) -> anyhow::Result<Vec<u8>> {
-    DCTX_MAP.with(|map_cell| {
-        let map = map_cell.borrow();
-        let mut ctx_entry = map.entry(compress_algo).or_default();
+    DCTX_MAP.with_borrow_mut(|map| {
+        let ctx_entry = map.entry(compress_algo).or_default();
         let limit = super::decompressed_size_limit(data.len());
         if let Some(len) = expected_len {
             anyhow::ensure!(

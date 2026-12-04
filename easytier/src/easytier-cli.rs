@@ -18,7 +18,6 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use cidr::Ipv4Inet;
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, builder::BoolishValueParser};
-use dashmap::DashMap;
 use easytier::ShellType;
 use easytier_core::connectivity::stun::StunInfoProvider as _;
 use humansize::format_size;
@@ -1876,8 +1875,8 @@ impl<'a> CommandHandler<'a> {
             )
             .await?;
         let route_infos = self.list_peer_route_pair().await?;
-        let node_id_to_node_info = DashMap::new();
         let node_info = self.fetch_node_info().await?;
+        let mut node_id_to_node_info = HashMap::new();
         node_id_to_node_info.insert(
             node_info.peer_id,
             PeerCenterNodeInfo {
