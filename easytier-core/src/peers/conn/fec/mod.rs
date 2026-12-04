@@ -105,6 +105,21 @@ struct State {
     metrics: Option<PeerConnFecMetrics>,
 }
 
+impl State {
+    fn rx_deadline(&self) -> Option<Instant> {
+        let rx = self.rx.as_ref()?;
+        rx.decoder
+            .deadline()
+            .into_iter()
+            .chain(
+                rx.early
+                    .front()
+                    .map(|(at, _)| *at + codec::RECOVERY_LIFETIME),
+            )
+            .min()
+    }
+}
+
 pub(crate) struct PeerConnFecMetrics {
     tx_sources: CounterHandle,
     tx_source_bytes: CounterHandle,
@@ -235,6 +250,9 @@ impl PeerConnFec {
 
     fn close(&self) {
         let mut state = self.state.lock();
+        if state.phase == Phase::Closed {
+            return;
+        }
         state.phase = Phase::Closed;
         state.stats.active = false;
         state.rx = None;
@@ -244,17 +262,7 @@ impl PeerConnFec {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        let state = self.state.lock();
-        let rx = state.rx.as_ref()?;
-        rx.decoder
-            .deadline()
-            .into_iter()
-            .chain(
-                rx.early
-                    .front()
-                    .map(|(at, _)| *at + codec::RECOVERY_LIFETIME),
-            )
-            .min()
+        self.state.lock().rx_deadline()
     }
 
     fn expire(&self, now: Instant) {
@@ -277,6 +285,7 @@ impl PeerConnFec {
             state.stats.invalid_packets += 1;
             return None;
         }
+        let previous = state.rx_deadline();
         let result = match state.phase {
             Phase::Active => Self::decode(&mut state, packet, now),
             Phase::Waiting => {
@@ -292,10 +301,15 @@ impl PeerConnFec {
                 }
                 None
             }
-            Phase::Disabled | Phase::Closed => None,
+            Phase::Disabled | Phase::Closed => return None,
         };
+        let wake_writer = state
+            .rx_deadline()
+            .is_some_and(|next| previous.is_none_or(|old| next < old));
         drop(state);
-        self.writer_wake.notify_one();
+        if wake_writer {
+            self.writer_wake.notify_one();
+        }
         result
     }
 
@@ -363,6 +377,7 @@ impl PeerConnFec {
             if at + codec::RECOVERY_LIFETIME <= now {
                 continue;
             }
+            // The writer's deadline already covered this queued frame at its arrival time.
             if let Some(packet) = Self::decode(&mut state, packet, at) {
                 return Some(packet);
             }

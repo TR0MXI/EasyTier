@@ -11,7 +11,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::{Sink, SinkExt, StreamExt, task::AtomicWaker};
+use futures::{FutureExt, Sink, SinkExt, StreamExt, task::AtomicWaker};
 
 use crate::{
     config::{
@@ -470,6 +470,39 @@ async fn udp_receive_cache_expires_while_downstream_stops_polling() {
     assert!(!fec.stats().active);
 }
 
+#[test]
+fn writer_is_notified_when_receive_maintenance_must_run_sooner() {
+    let fec = PeerConnFec::new(&Flags::default(), None);
+    let notified = || fec.writer_wake.notified().now_or_never().is_some();
+    let start = Instant::now();
+    let later = start + Duration::from_millis(10);
+    let frame = |id| wire::wrap_source(id, &source(1, 32));
+
+    fec.receive(frame(0), later);
+    assert!(notified()); // First pre-handshake frame arms the timer.
+    fec.receive(frame(1), later);
+    assert!(!notified());
+    fec.set_remote_features(&[FEATURE.to_owned(), ENABLED_FEATURE.to_owned()]);
+    assert!(notified());
+    assert!(fec.take_received(later).is_some());
+    assert!(fec.take_received(later).is_some());
+    assert!(!notified()); // Replay carries over the queued frames' deadline.
+
+    fec.receive(frame(2), later);
+    assert!(!notified());
+    fec.receive(frame(3), start);
+    assert_eq!(fec.deadline(), Some(start + codec::RECOVERY_LIFETIME));
+    assert!(notified());
+    fec.expire(later + codec::RECOVERY_LIFETIME);
+    assert!(fec.deadline().is_none());
+    fec.receive(frame(4), later + codec::RECOVERY_LIFETIME);
+    assert!(notified()); // Idle connection acquires a deadline again.
+    fec.close();
+    assert!(notified());
+    fec.close();
+    assert!(!notified());
+}
+
 #[derive(Default)]
 struct WriteGate {
     started: AtomicUsize,
@@ -540,12 +573,12 @@ async fn blocked_flush_maintains_receive_cache_without_repeating_start_send() {
         gate: gate.clone(),
         fail: false,
     }));
+    io.get_sink().send(source(1, 32)).await.unwrap();
+    wait_until(|| gate.started.load(Ordering::SeqCst) == 1).await;
     assert!(
         fec.receive(wire::wrap_source(0, &source(9, 32)), Instant::now())
             .is_some()
     );
-    io.get_sink().send(source(1, 32)).await.unwrap();
-    wait_until(|| gate.started.load(Ordering::SeqCst) == 1).await;
     wait_until(|| {
         fec.state
             .lock()
