@@ -386,7 +386,7 @@ mod tests {
 
     #[tokio::test]
     async fn saturated_forwarding_keeps_local_dns_icmp_and_other_packets_available() {
-        let (sender, mut receiver) = crate::peers::create_packet_recv_chan();
+        let (sender, mut receiver) = crate::peers::packet_recv_chan_with_capacity(128);
         let state = MagicDnsResolverState::new(sender, 42);
         let resolver = Arc::new(SlowResolver::default());
         let filter = magic_dns_packet_filter(
@@ -471,7 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_reply_queue_does_not_wait_or_create_delivery_tasks() {
-        let (sender, mut receiver) = crate::peers::create_packet_recv_chan();
+        let (sender, mut receiver) = crate::peers::packet_recv_chan_with_capacity(128);
         let state = MagicDnsResolverState::new(sender.clone(), 42);
         while sender.try_send(ZCPacket::new_with_payload(b"queued")) {}
         let resolver = Arc::new(SlowResolver::default());
@@ -529,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_local_queries_leave_the_nic_available_and_are_cancelled_on_close() {
-        let (sender, mut receiver) = crate::peers::create_packet_recv_chan();
+        let (sender, mut receiver) = crate::peers::packet_recv_chan_with_capacity(128);
         let state = MagicDnsResolverState::new(sender, 42);
         let resolver = Arc::new(SlowResolver::default());
         let filter = magic_dns_packet_filter(

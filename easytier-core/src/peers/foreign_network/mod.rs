@@ -389,7 +389,7 @@ impl ForeignNetworkEntry {
         let stats_mgr = peer_context.stats_manager();
         let network_name = network.network_name.clone();
 
-        let (packet_sender, packet_recv) = super::create_packet_recv_chan();
+        let (packet_sender, packet_recv) = super::packet_recv_chan_with_capacity(128);
 
         let peer_map = Arc::new(PeerMap::new(
             packet_sender,
@@ -1538,8 +1538,8 @@ impl ForeignNetworkPacketRouter {
                         );
                         continue;
                     }
-                    if let Some(payload_len) = data_packet_payload_len(&zc_packet)
-                        && let Some(bps_limiter) = bps_limiter.as_ref()
+                    if let Some(bps_limiter) = &bps_limiter
+                        && let Some(payload_len) = data_packet_payload_len(&zc_packet)
                         && !bps_limiter.try_consume(payload_len)
                     {
                         continue;
@@ -1664,8 +1664,8 @@ mod tests {
                 ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity,
                 PeerContext,
             },
-            create_packet_recv_chan,
             error::Error,
+            packet_recv_chan_with_capacity,
         },
         proto::common::StunInfo,
     };
@@ -1683,7 +1683,7 @@ mod tests {
                 credential_storage: None,
             },
         ));
-        let (packet_sender, _packet_receiver) = create_packet_recv_chan();
+        let (packet_sender, _packet_receiver) = packet_recv_chan_with_capacity(128);
         Arc::new(ForeignNetworkEntry::new(
             NetworkIdentity::new(network_name.to_owned(), "secret".to_owned()),
             1,

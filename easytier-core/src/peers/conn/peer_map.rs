@@ -33,6 +33,7 @@ use super::{
 };
 use crate::peers::{
     PacketRecvChan,
+    recv_queue::PeerDataWorkers,
     route::{ArcRoute, NextHopPolicy},
 };
 
@@ -41,6 +42,9 @@ pub struct PeerMap {
     my_peer_id: PeerId,
     peer_map: DashMap<PeerId, Arc<Peer>>,
     packet_send: PacketRecvChan,
+    data_workers: Option<Arc<PeerDataWorkers>>,
+    // Held only while publishing/removing peers, after the connection handshake.
+    membership: Mutex<()>,
     routes: RwLock<Vec<ArcRoute>>,
     alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
 }
@@ -61,15 +65,16 @@ impl PeerMap {
             my_peer_id,
             peer_map: DashMap::with_shard_amount(small_map_shard_amount()),
             packet_send,
+            data_workers: None,
+            membership: Mutex::new(()),
             routes: RwLock::new(Vec::new()),
             alive_client_urls: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    async fn add_new_peer(&self, peer: Peer) {
-        let peer_id = peer.peer_node_id;
-        self.peer_map.insert(peer_id, Arc::new(peer));
-        self.context.issue_event(PeerEvent::PeerAdded(peer_id));
+    pub(in crate::peers) fn with_data_workers(mut self, queues: Arc<PeerDataWorkers>) -> Self {
+        self.data_workers = Some(queues);
+        self
     }
 
     pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
@@ -78,14 +83,21 @@ impl PeerMap {
         }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
-        let no_entry = self.peer_map.get(&peer_id).is_none();
-        if no_entry {
-            let new_peer = Peer::new(peer_id, self.packet_send.clone(), self.context.clone());
-            new_peer.add_peer_conn(peer_conn).await?;
-            self.add_new_peer(new_peer).await;
+        let _membership = self.membership.lock();
+        if let Some(peer) = self.get_peer_by_id(peer_id) {
+            peer.add_peer_conn(peer_conn)?;
         } else {
-            let peer = self.peer_map.get(&peer_id).unwrap().clone();
-            peer.add_peer_conn(peer_conn).await?;
+            let peer = Peer::new(
+                peer_id,
+                self.packet_send.clone(),
+                self.data_workers
+                    .as_ref()
+                    .map(|workers| workers.open_queue()),
+                self.context.clone(),
+            );
+            peer.add_peer_conn(peer_conn)?;
+            self.peer_map.insert(peer_id, Arc::new(peer));
+            self.context.issue_event(PeerEvent::PeerAdded(peer_id));
         }
         Ok(())
     }
@@ -107,7 +119,7 @@ impl PeerMap {
             .insert(conn_id);
 
         tokio::spawn(async move {
-            if let Some(mut waiter) = close_notifier.get_waiter().await {
+            if let Some(mut waiter) = close_notifier.get_waiter() {
                 let _ = waiter.recv().await;
             }
             let Some(alive_conns) = alive_conns_weak.upgrade() else {
@@ -356,17 +368,33 @@ impl PeerMap {
     }
 
     pub async fn close_peer(&self, peer_id: PeerId) -> Result<(), TunnelError> {
-        let remove_ret = self.peer_map.remove(&peer_id);
-        shrink_dashmap(&self.peer_map, None);
+        self.remove_peer(peer_id, false);
+        Ok(())
+    }
 
+    fn remove_peer(&self, peer_id: PeerId, only_if_empty: bool) {
+        let membership = self.membership.lock();
+        if only_if_empty
+            && self
+                .get_peer_by_id(peer_id)
+                .is_none_or(|peer| peer.has_live_conns())
+        {
+            return;
+        }
+        let remove_ret = self.peer_map.remove(&peer_id);
+        if let Some((_, peer)) = &remove_ret {
+            peer.close_receive_queue();
+        }
         self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+        drop(membership);
+        // Shrink the map and release the removed peer outside the membership lock.
+        shrink_dashmap(&self.peer_map, None);
         tracing::info!(
             ?peer_id,
             has_old_value = ?remove_ret.is_some(),
             peer_ref_counter = ?remove_ret.map(|v| Arc::strong_count(&v.1)),
             "peer is closed"
         );
-        Ok(())
     }
 
     pub async fn add_route(&self, route: ArcRoute) {
@@ -389,17 +417,16 @@ impl PeerMap {
     }
 
     pub async fn clean_peer_without_conn(&self) {
-        let mut to_remove = vec![];
-
         for peer_id in self.list_peers() {
-            let conns = self.list_peer_conns(peer_id).await;
-            if conns.is_none() || conns.as_ref().unwrap().is_empty() {
-                to_remove.push(peer_id);
+            if self
+                .list_peer_conns(peer_id)
+                .await
+                .is_some_and(|conns| !conns.is_empty())
+            {
+                continue;
             }
-        }
-
-        for peer_id in to_remove {
-            self.close_peer(peer_id).await.unwrap();
+            // A new connection may have arrived since the asynchronous liveness scan.
+            self.remove_peer(peer_id, true);
         }
     }
 
@@ -503,8 +530,8 @@ mod tests {
         packet::{FlowKey, PacketType},
         peers::{
             conn::peer_session::PeerSessionStore,
-            create_packet_recv_chan,
             foreign_network::client::ForeignNetworkClient,
+            packet_recv_chan_with_capacity,
             peer_manager::send_msg_internal,
             recv_packet_envelope_from_chan,
             relay_peer_map::new_relay_peer_map,
@@ -557,7 +584,7 @@ mod tests {
     #[tokio::test]
     async fn empty_peer_uses_relay_before_periodic_cleanup() {
         let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
-        let (sender, _receiver) = create_packet_recv_chan();
+        let (sender, _receiver) = packet_recv_chan_with_capacity(128);
         let peers = Arc::new(PeerMap::new(sender.clone(), context.clone(), 1));
         let foreign = Arc::new(ForeignNetworkClient::new(context.clone(), sender, 1));
         let sessions = Arc::new(PeerSessionStore::new());
@@ -570,7 +597,7 @@ mod tests {
         );
         peers.add_route(Arc::new(TestRelayRoute)).await;
 
-        let (sender, mut receiver) = create_packet_recv_chan();
+        let (sender, mut receiver) = packet_recv_chan_with_capacity(128);
         let mut remote_conns = Vec::new();
         let mut direct_conn_ids = Vec::new();
         for peer_id in [2, 3] {

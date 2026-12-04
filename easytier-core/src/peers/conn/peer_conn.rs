@@ -1,6 +1,7 @@
 use arc_swap::ArcSwapOption;
 use crossbeam_utils::atomic::AtomicCell;
 use futures::{StreamExt, TryFutureExt};
+use parking_lot::Mutex as SyncMutex;
 use std::{
     any::Any,
     fmt::Debug,
@@ -11,7 +12,7 @@ use std::{
     },
 };
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -37,6 +38,7 @@ use super::{
 use crate::peers::{
     PacketRecvChan, PeerConnectionOrigin, PeerPacketIngress,
     context::{ArcPeerContext, NetworkIdentity, NetworkSecretDigest},
+    recv_queue::DirectPeerData,
     send_peer_packet_to_chan,
     traffic_metrics::data_packet_payload_len,
 };
@@ -243,7 +245,7 @@ impl TunnelFilter for PeerSessionTunnelFilter {
 
 pub struct PeerConnCloseNotify {
     conn_id: PeerConnId,
-    sender: Arc<std::sync::Mutex<Option<broadcast::Sender<()>>>>,
+    sender: SyncMutex<Option<broadcast::Sender<()>>>,
 }
 
 impl PeerConnCloseNotify {
@@ -251,20 +253,20 @@ impl PeerConnCloseNotify {
         let (sender, _) = broadcast::channel(1);
         Self {
             conn_id,
-            sender: Arc::new(std::sync::Mutex::new(Some(sender))),
+            sender: SyncMutex::new(Some(sender)),
         }
     }
 
     fn notify_close(&self) {
-        self.sender.lock().unwrap().take();
+        let sender = self.sender.lock().take();
+        drop(sender);
     }
 
-    pub async fn get_waiter(&self) -> Option<broadcast::Receiver<()>> {
-        if let Some(sender) = self.sender.lock().unwrap().as_mut() {
-            let receiver = sender.subscribe();
-            return Some(receiver);
-        }
-        None
+    pub fn get_waiter(&self) -> Option<broadcast::Receiver<()>> {
+        self.sender
+            .lock()
+            .as_ref()
+            .map(broadcast::Sender::subscribe)
     }
 
     pub fn get_conn_id(&self) -> PeerConnId {
@@ -272,7 +274,7 @@ impl PeerConnCloseNotify {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.sender.lock().unwrap().is_none()
+        self.sender.lock().is_none()
     }
 }
 
@@ -288,8 +290,8 @@ pub struct PeerConn {
     session_filter: PeerSessionTunnelFilter,
     noise_handshake_result: Option<NoiseHandshakeResult>,
 
-    #[allow(dead_code)]
-    tunnel: Arc<Mutex<Box<dyn Any + Send + 'static>>>,
+    // Keep the Send tunnel owner alive until the connection drops.
+    _tunnel: SyncMutex<Box<dyn Any + Send + 'static>>,
     sink: MpscTunnelSender,
     recv: Mutex<Option<Pin<Box<dyn ZCPacketStream>>>>,
     tunnel_info: Option<TunnelInfo>,
@@ -401,7 +403,7 @@ impl PeerConn {
             session_filter,
             noise_handshake_result: None,
 
-            tunnel: Arc::new(Mutex::new(tunnel_owner)),
+            _tunnel: SyncMutex::new(tunnel_owner),
             sink,
             recv: Mutex::new(Some(recv)),
             tunnel_info,
@@ -1355,10 +1357,17 @@ impl PeerConn {
         self.context.record_control_rx(network_name, bytes);
     }
 
-    pub async fn start_recv_loop(&mut self, packet_recv_chan: PacketRecvChan) {
-        let mut stream = self.recv.lock().await.take().unwrap();
+    pub async fn start_recv_loop(&mut self, general: PacketRecvChan) {
+        self.start_recv_loop_with_data_queue(general, None);
+    }
+
+    pub(super) fn start_recv_loop_with_data_queue(
+        &mut self,
+        general: PacketRecvChan,
+        data_sender: Option<mpsc::Sender<ZCPacket>>,
+    ) {
+        let mut stream = self.recv.get_mut().take().unwrap();
         let sink = self.sink.clone();
-        let sender = packet_recv_chan.clone();
         let close_event_notifier = self.close_event_notifier.clone();
         let ctrl_sender = self.ctrl_resp_sender.clone();
         let conn_info_for_instrument = self.get_conn_info();
@@ -1368,6 +1377,14 @@ impl PeerConn {
             conn_id: self.conn_id,
             origin: self.origin,
         };
+        let direct_data = data_sender.and_then(|sender| {
+            DirectPeerData::bind(
+                sender,
+                self.my_peer_id,
+                ingress,
+                self.is_secure_mode_enabled(),
+            )
+        });
         let control_network_name = conn_info_for_instrument.network_name.clone();
 
         let is_foreign_network =
@@ -1389,13 +1406,13 @@ impl PeerConn {
 
                     let mut zc_packet = ret.unwrap();
                     let buf_len = zc_packet.buf_len() as u64;
-                    if let Some(payload_len) = data_packet_payload_len(&zc_packet)
-                        && let Some(limiter) = recv_limiter.as_ref()
+                    if let Some(limiter) = &recv_limiter
+                        && let Some(payload_len) = data_packet_payload_len(&zc_packet)
                         && !limiter.try_consume(payload_len)
                     {
                         continue;
                     }
-                    let Some(peer_mgr_hdr) = zc_packet.mut_peer_manager_header() else {
+                    let Some(peer_mgr_hdr) = zc_packet.peer_manager_header() else {
                         tracing::error!(
                             "unexpected packet: {:?}, cannot decode peer manager hdr",
                             zc_packet
@@ -1405,7 +1422,8 @@ impl PeerConn {
 
                     if peer_mgr_hdr.packet_type == PacketType::Ping as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
-                        peer_mgr_hdr.packet_type = PacketType::Pong as u8;
+                        zc_packet.mut_peer_manager_header().unwrap().packet_type =
+                            PacketType::Pong as u8;
                         if let Err(e) = sink.send(zc_packet).await {
                             tracing::error!(?e, "peer conn send req error");
                         } else {
@@ -1416,11 +1434,16 @@ impl PeerConn {
                         if let Err(e) = ctrl_sender.send(zc_packet) {
                             tracing::error!(?e, "peer conn send ctrl resp error");
                         }
-                    } else if send_peer_packet_to_chan(&sender, zc_packet, ingress)
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    } else {
+                        let sent = match &direct_data {
+                            Some(data) if data.accepts(peer_mgr_hdr, zc_packet.batch_len()) => {
+                                data.sender.send(zc_packet).await
+                            }
+                            _ => send_peer_packet_to_chan(&general, zc_packet, ingress).await,
+                        };
+                        if sent.is_err() {
+                            break;
+                        }
                     }
                 }
 

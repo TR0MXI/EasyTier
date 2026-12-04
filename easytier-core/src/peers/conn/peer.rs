@@ -22,6 +22,7 @@ use super::{
 use crate::peers::{
     PacketRecvChan,
     context::{ArcPeerContext, PeerEvent},
+    recv_queue::PeerReceiveQueue,
     util::shrink_dashmap,
 };
 use crate::{
@@ -57,6 +58,7 @@ pub struct Peer {
     context: ArcPeerContext,
 
     packet_recv_chan: PacketRecvChan,
+    data_queue: Option<PeerReceiveQueue>,
 
     close_event_sender: mpsc::Sender<PeerConnId>,
     #[allow(dead_code)]
@@ -75,9 +77,10 @@ pub struct Peer {
 }
 
 impl Peer {
-    pub(crate) fn new(
+    pub(super) fn new(
         peer_node_id: PeerId,
         packet_recv_chan: PacketRecvChan,
+        data_queue: Option<PeerReceiveQueue>,
         context: ArcPeerContext,
     ) -> Self {
         let conns: ConnMap = Arc::new(RapidDashMap::with_hasher_and_shard_amount(
@@ -177,6 +180,7 @@ impl Peer {
             peer_node_id,
             conns,
             packet_recv_chan,
+            data_queue,
             context,
 
             close_event_sender,
@@ -193,7 +197,7 @@ impl Peer {
         }
     }
 
-    pub async fn add_peer_conn(&self, mut conn: PeerConn) -> Result<(), Error> {
+    pub fn add_peer_conn(&self, mut conn: PeerConn) -> Result<(), Error> {
         let conn_identity_type = conn.get_peer_identity_type();
         let peer_identity_type = self.peer_identity_type.load();
         if let Some(peer_identity_type) = peer_identity_type {
@@ -226,14 +230,19 @@ impl Peer {
             }
         }
 
-        conn.start_recv_loop(self.packet_recv_chan.clone()).await;
+        let data_sender = self
+            .data_queue
+            .as_ref()
+            .filter(|_| self.peer_node_id == conn.get_peer_id())
+            .map(|queue| queue.sender.clone());
+        conn.start_recv_loop_with_data_queue(self.packet_recv_chan.clone(), data_sender);
         conn.start_pingpong();
         self.conns.insert(conn.get_conn_id(), Arc::new(conn));
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
             let conn_id = close_notifier.get_conn_id();
-            if let Some(mut waiter) = close_notifier.get_waiter().await {
+            if let Some(mut waiter) = close_notifier.get_waiter() {
                 let _ = waiter.recv().await;
             }
             if let Err(e) = close_event_sender.send(conn_id).await {
@@ -325,6 +334,12 @@ impl Peer {
         conn.send_msg(msg).await?;
 
         Ok(None)
+    }
+
+    pub(super) fn close_receive_queue(&self) {
+        if let Some(queue) = &self.data_queue {
+            queue.close();
+        }
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
@@ -425,8 +440,9 @@ mod tests {
     use crate::{
         packet::PacketType,
         peers::{
-            PeerConnectionOrigin, conn::peer_session::PeerSessionStore, create_packet_recv_chan,
-            recv_packet_envelope_from_chan, test_support::NoopPeerContext,
+            PeerConnectionOrigin, conn::peer_session::PeerSessionStore,
+            packet_recv_chan_with_capacity, recv_packet_envelope_from_chan,
+            test_support::NoopPeerContext,
         },
         tunnel::ring::create_ring_tunnel_pair,
     };
@@ -460,20 +476,85 @@ mod tests {
             client.record_latency_for_test(rtt);
         }
         let id = client.get_conn_id();
-        peer.add_peer_conn(client).await.unwrap();
+        peer.add_peer_conn(client).unwrap();
         (id, server)
     }
 
     fn new_peer() -> Peer {
-        let (sender, _receiver) = create_packet_recv_chan();
-        Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+        let (sender, _receiver) = packet_recv_chan_with_capacity(128);
+        Peer::new(2, sender, None, Arc::new(NoopPeerContext::default()))
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_first_connections_feed_one_peer_fifo() {
+        use crate::peers::{conn::peer_map::PeerMap, recv_queue::PeerDataWorkers};
+        use tokio::task::JoinSet;
+
+        let (general, mut fallback) = packet_recv_chan_with_capacity(128);
+        let workers = Arc::new(PeerDataWorkers::new());
+        let context = Arc::new(NoopPeerContext::default());
+        let map =
+            Arc::new(PeerMap::new(general, context.clone(), 1).with_data_workers(workers.clone()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut connections = JoinSet::new();
+        for _ in 0..2 {
+            let context = context.clone();
+            let map = map.clone();
+            let barrier = barrier.clone();
+            connections.spawn(async move {
+                let (left, right) = create_ring_tunnel_pair();
+                let sessions = Arc::new(PeerSessionStore::new());
+                let mut local = PeerConn::new(1, context.clone(), left, sessions.clone());
+                let mut remote = PeerConn::new(2, context, right, sessions);
+                let (a, b) = tokio::join!(
+                    local.do_handshake_as_client(),
+                    remote.do_handshake_as_server_ext(|_, _| Ok(()))
+                );
+                a.unwrap();
+                b.unwrap();
+                barrier.wait().await;
+                map.add_new_peer_conn(local).await.unwrap();
+                remote
+            });
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let first = connections.join_next().await.unwrap().unwrap();
+            let second = connections.join_next().await.unwrap().unwrap();
+            assert_eq!(map.list_peer_conns(2).await.unwrap().len(), 2);
+            let peer = map.get_peer_by_id(2).unwrap();
+            let sender = &peer.data_queue.as_ref().unwrap().sender;
+            assert_eq!(workers.worker_count(), 1);
+            assert_eq!(sender.capacity(), sender.max_capacity());
+            let data = |seq| {
+                let mut packet = ZCPacket::new_with_payload(&[seq]);
+                packet.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+                packet
+            };
+            first.send_msg(data(1)).await.unwrap();
+            while sender.capacity() != sender.max_capacity() - 1 {
+                tokio::task::yield_now().await;
+            }
+            second.send_msg(data(2)).await.unwrap();
+            while sender.capacity() != sender.max_capacity() - 2 {
+                tokio::task::yield_now().await;
+            }
+            assert!(fallback.0.try_recv().is_err());
+            map.close_peer(2).await.unwrap();
+            sender.closed().await;
+            workers.wait_for_workers().await;
+            assert_eq!(workers.worker_count(), 0);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn cached_live_connection_does_not_scan_connection_map() {
         let peer = Arc::new(new_peer());
         assert!(!peer.has_live_conns());
-        let (sender, _receiver) = create_packet_recv_chan();
+        let (sender, _receiver) = packet_recv_chan_with_capacity(128);
         let (conn_id, _server) = add_connection(&peer, sender, Some(1_000)).await;
         assert!(peer.has_live_conns());
         peer.select_conn().unwrap();
@@ -515,7 +596,7 @@ mod tests {
 
     async fn packet_skips_failed_connection_before_cache_cleanup(flow_key: Option<FlowKey>) {
         let peer = new_peer();
-        let (sender, mut receiver) = create_packet_recv_chan();
+        let (sender, mut receiver) = packet_recv_chan_with_capacity(128);
         let (old, old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
         let (_, new_server) = add_connection(&peer, sender, Some(1_000)).await;
         let old_conn = peer.conns.get(&old).unwrap().value().clone();
@@ -610,7 +691,7 @@ mod tests {
     #[tokio::test]
     async fn active_flow_survives_new_connection_and_periodic_reselection() {
         let peer = new_peer();
-        let (sender, mut receiver) = create_packet_recv_chan();
+        let (sender, mut receiver) = packet_recv_chan_with_capacity(128);
         let (old, old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
         let key = flow(1234);
         assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
@@ -651,7 +732,7 @@ mod tests {
     #[tokio::test]
     async fn idle_flow_can_rebind_and_closed_connection_cannot_trap_active_flow() {
         let peer = new_peer();
-        let (sender, _receiver) = create_packet_recv_chan();
+        let (sender, _receiver) = packet_recv_chan_with_capacity(128);
         let (old, _old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
         let key = flow(1234);
         assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
@@ -687,7 +768,7 @@ mod tests {
     #[tokio::test]
     async fn bucket_collisions_and_capacity_never_evict_an_active_binding() {
         let peer = new_peer();
-        let (sender, _receiver) = create_packet_recv_chan();
+        let (sender, _receiver) = packet_recv_chan_with_capacity(128);
         let (old, _old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
         for port in 1..=u16::MAX {
             assert_eq!(

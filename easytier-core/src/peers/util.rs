@@ -7,7 +7,8 @@ pub(crate) fn shrink_dashmap<K: Eq + Hash, V, S: BuildHasher + Clone>(
     threshold: Option<usize>,
 ) {
     let threshold = threshold.unwrap_or(16);
-    if map.capacity() - map.len() > threshold {
+    // Concurrent inserts can grow the map between these two observations.
+    if map.capacity().saturating_sub(map.len()) > threshold {
         map.shrink_to_fit();
     }
 }

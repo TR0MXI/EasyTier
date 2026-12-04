@@ -10,6 +10,7 @@ pub mod peer_center;
 pub mod peer_manager;
 pub(crate) mod peer_rpc;
 pub mod public_ipv6;
+mod recv_queue;
 pub(crate) mod relay_peer_map;
 pub(crate) mod route;
 pub(crate) mod traffic_metrics;
@@ -22,6 +23,7 @@ pub(crate) mod test_support;
 mod tests;
 
 use crate::packet::ZCPacket;
+use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
 
 use self::conn::peer_conn::PeerConnId;
@@ -94,7 +96,7 @@ impl PeerPacketEnvelope {
 }
 
 #[derive(Clone)]
-pub struct PacketRecvChan(tokio::sync::mpsc::Sender<PeerPacketEnvelope>);
+pub struct PacketRecvChan(mpsc::Sender<PeerPacketEnvelope>);
 
 impl PacketRecvChan {
     #[cfg(feature = "proxy-packet")]
@@ -120,8 +122,8 @@ impl PacketRecvChanReceiver {
     }
 }
 
-pub fn create_packet_recv_chan() -> (PacketRecvChan, PacketRecvChanReceiver) {
-    let (sender, receiver) = tokio::sync::mpsc::channel(128);
+pub fn packet_recv_chan_with_capacity(capacity: usize) -> (PacketRecvChan, PacketRecvChanReceiver) {
+    let (sender, receiver) = mpsc::channel(capacity);
     (PacketRecvChan(sender), PacketRecvChanReceiver(receiver))
 }
 
@@ -181,6 +183,8 @@ impl From<Option<ZCPacket>> for PeerPacketFilterResult {
     }
 }
 
+/// A multithreaded manager may call a filter concurrently for different peers.
+/// Direct local data from the same peer is processed in queue order.
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub trait PeerPacketFilter {

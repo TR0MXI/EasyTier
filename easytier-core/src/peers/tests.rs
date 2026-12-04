@@ -16,9 +16,8 @@ use crate::{
             peer_session::{PeerSession, PeerSessionStore},
         },
         context::{NetworkIdentity, PeerContext},
-        create_packet_recv_chan,
         error::Error,
-        recv_packet_envelope_from_chan,
+        packet_recv_chan_with_capacity, recv_packet_envelope_from_chan,
         test_support::NoopPeerContext,
     },
     tunnel::ring::create_ring_tunnel_pair,
@@ -142,8 +141,8 @@ async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
     );
     client_ret.unwrap();
     server_ret.unwrap();
-    let (client_tx, _client_rx) = create_packet_recv_chan();
-    let (server_tx, mut server_rx) = create_packet_recv_chan();
+    let (client_tx, _client_rx) = packet_recv_chan_with_capacity(128);
+    let (server_tx, mut server_rx) = packet_recv_chan_with_capacity(128);
     client.start_recv_loop(client_tx).await;
     server.start_recv_loop(server_tx).await;
     client.start_pingpong();
@@ -285,8 +284,8 @@ async fn peer_recv_limit_drops_excess_data_without_blocking_ping() {
     client_ret.unwrap();
     server_ret.unwrap();
 
-    let (client_tx, _client_rx) = create_packet_recv_chan();
-    let (server_tx, mut server_rx) = create_packet_recv_chan();
+    let (client_tx, _client_rx) = packet_recv_chan_with_capacity(128);
+    let (server_tx, mut server_rx) = packet_recv_chan_with_capacity(128);
     client.start_recv_loop(client_tx).await;
     server.start_recv_loop(server_tx).await;
 
@@ -385,7 +384,7 @@ async fn peer_conn_handshake_matches_plaintext_secret_identity() {
 
 #[tokio::test]
 async fn local_packet_channel_injection_has_no_attached_privilege() {
-    let (sender, mut receiver) = create_packet_recv_chan();
+    let (sender, mut receiver) = packet_recv_chan_with_capacity(128);
     let mut packet = ZCPacket::new_with_payload(b"local");
     packet.fill_peer_manager_hdr(77, 3, PacketType::Data as u8);
 
@@ -419,8 +418,8 @@ async fn peer_map_forwards_packet_over_memory_tunnel() {
     client_ret.unwrap();
     server_ret.unwrap();
 
-    let (client_tx, _client_rx) = create_packet_recv_chan();
-    let (server_tx, mut server_rx) = create_packet_recv_chan();
+    let (client_tx, _client_rx) = packet_recv_chan_with_capacity(128);
+    let (server_tx, mut server_rx) = packet_recv_chan_with_capacity(128);
     let client_map = PeerMap::new(client_tx, client_ctx, 1);
     let server_map = PeerMap::new(server_tx, server_ctx, 2);
 
@@ -467,8 +466,8 @@ async fn peer_channel_uses_admission_origin_instead_of_packet_header() {
     server_ret.unwrap();
     let server_conn_id = server_conn.get_conn_id();
 
-    let (client_tx, _client_rx) = create_packet_recv_chan();
-    let (server_tx, mut server_rx) = create_packet_recv_chan();
+    let (client_tx, _client_rx) = packet_recv_chan_with_capacity(128);
+    let (server_tx, mut server_rx) = packet_recv_chan_with_capacity(128);
     let client_map = PeerMap::new(client_tx, client_ctx, 1);
     let server_map = PeerMap::new(server_tx, server_ctx, 2);
     client_map.add_new_peer_conn(client_conn).await.unwrap();
@@ -541,8 +540,8 @@ async fn peer_map_reselects_cached_connection_after_close() {
     client_b_ret.unwrap();
     server_b_ret.unwrap();
 
-    let (client_tx, _client_rx) = create_packet_recv_chan();
-    let (server_tx, mut server_rx) = create_packet_recv_chan();
+    let (client_tx, _client_rx) = packet_recv_chan_with_capacity(128);
+    let (server_tx, mut server_rx) = packet_recv_chan_with_capacity(128);
     let client_map = PeerMap::new(client_tx, client_ctx, 1);
     let server_map = PeerMap::new(server_tx, server_ctx, 2);
 
