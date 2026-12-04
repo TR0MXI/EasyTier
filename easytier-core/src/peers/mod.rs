@@ -2,6 +2,7 @@ pub(crate) mod acl;
 pub(crate) mod admission;
 pub(crate) mod attached;
 pub(crate) mod conn;
+pub(crate) mod connectivity;
 /// 节点运行时上下文。
 pub mod context;
 /// 受管凭证的签发、存储和撤销。

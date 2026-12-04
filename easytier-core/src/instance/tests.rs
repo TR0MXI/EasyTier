@@ -4013,6 +4013,57 @@ virtual_ip = "10.82.0.2/24"
     }
 
     #[tokio::test]
+    async fn manual_connector_reports_live_ring_urls_in_local_and_foreign_networks() {
+        use crate::connectivity::manual::ManualConnectorStatus;
+
+        let process = CoreProcessRuntime::new();
+        let instance = |config| {
+            let (sink, _) = tokio::sync::mpsc::channel(16);
+            CoreInstance::new(
+                config,
+                adapters_with_process_runtime(None, Arc::new(sink), process.clone()),
+            )
+            .unwrap()
+        };
+        let mut server_config = test_config("manual-server");
+        server_config.peer.snapshot.flags.relay_network_whitelist = "manual-other".to_owned();
+        server_config.connectivity.startup_plan.connectivity = CoreConnectivityMode::InboundOnly;
+        server_config.connectivity.listeners = Some(ListenerRuntimeConfig::new(
+            Vec::new(),
+            false,
+            SocketContext::default(),
+        ));
+        let server = instance(server_config);
+        server.start().await.unwrap();
+        let remote = server
+            .running_listeners()
+            .into_iter()
+            .find(|url| url.scheme() == "ring")
+            .unwrap();
+
+        for network in ["manual-server", "manual-other"] {
+            let mut config = test_config(network);
+            config.connectivity.startup_plan.connectivity = CoreConnectivityMode::OutboundOnly;
+            let client = instance(config);
+            client.add_connector(remote.clone()).unwrap();
+            assert_eq!(
+                client.list_connectors()[0].status,
+                ManualConnectorStatus::Disconnected
+            );
+            client.start().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while client.list_connectors()[0].status != ManualConnectorStatus::Connected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("manual URL never became connected on {network}"));
+            client.stop().await;
+        }
+        server.stop().await;
+    }
+
+    #[tokio::test]
     async fn invalid_initial_peer_fails_during_construction() {
         let mut config = test_config("invalid-initial-peer");
         config.connectivity.initial_peers =

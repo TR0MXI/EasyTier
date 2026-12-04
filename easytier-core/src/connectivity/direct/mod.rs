@@ -28,7 +28,7 @@ use crate::{
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
     peers::{
-        PeerConnectionOrigin, conn::peer_conn::PeerConnId,
+        PeerConnectionOrigin, conn::peer_conn::PeerConnId, connectivity::ManagedIpv6Lookup,
         foreign_network::ForeignNetworkRpcRegistrar, peer_manager::PeerManagerCore,
         peer_rpc::PeerRpcManager,
     },
@@ -255,6 +255,17 @@ where
         self.run_as_client();
     }
 
+    fn rpc_handler(&self) -> DirectConnectorRpcHandler<H, PeerManagerCore> {
+        DirectConnectorRpcHandler {
+            host: self.data.host.clone(),
+            managed_ipv6: Arc::downgrade(&self.data.peer_manager),
+            running_listeners: self.data.running_listeners.clone(),
+            socket_context: self.data.options.udp_bind.context.clone(),
+            foreign_network: false,
+            stun: Some(self.data.stun.clone()),
+        }
+    }
+
     pub fn run_as_server(&self) {
         self.data
             .peer_manager
@@ -262,15 +273,7 @@ where
             .rpc_server()
             .registry()
             .register(
-                GeneratedDirectConnectorRpcServer::new(
-                    DirectConnectorRpcHandler::new_with_running_listeners_and_stun(
-                        self.data.host.clone(),
-                        Some(Arc::downgrade(&self.data.peer_manager)),
-                        self.data.running_listeners.clone(),
-                        self.data.options.udp_bind.context.clone(),
-                        Some(self.data.stun.clone()),
-                    ),
-                ),
+                GeneratedDirectConnectorRpcServer::new(self.rpc_handler()),
                 self.data.peer_manager.network_name(),
             );
     }
@@ -287,15 +290,7 @@ where
             .rpc_server()
             .registry()
             .unregister(
-                GeneratedDirectConnectorRpcServer::new(
-                    DirectConnectorRpcHandler::new_with_running_listeners_and_stun(
-                        self.data.host.clone(),
-                        Some(Arc::downgrade(&self.data.peer_manager)),
-                        self.data.running_listeners.clone(),
-                        self.data.options.udp_bind.context.clone(),
-                        Some(self.data.stun.clone()),
-                    ),
-                ),
+                GeneratedDirectConnectorRpcServer::new(self.rpc_handler()),
                 self.data.peer_manager.network_name(),
             );
     }
@@ -817,35 +812,14 @@ where
         dst_peer_id: PeerId,
         url: &Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
-        let default_port = mapped_listener_port(url)
-            .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
-        let remote_addr = resolve_remote_addr(
+        let (socket, remote_addr) = udp::bind_public_ipv6(
             self.peer_manager.as_ref(),
             self.host.as_ref(),
             self.dns.as_ref(),
             url,
-            default_port,
-            self.options
-                .udp_bind
-                .context
-                .clone()
-                .with_ip_version(IpVersion::V6),
+            self.options.udp_bind.context.clone(),
         )
         .await?;
-        let socket = self
-            .host
-            .bind_udp(
-                UdpBindOptions::direct_connect()
-                    .with_context(
-                        self.options
-                            .udp_bind
-                            .context
-                            .clone()
-                            .with_ip_version(IpVersion::V6),
-                    )
-                    .with_local_addr(Some("[::]:0".parse().unwrap())),
-            )
-            .await?;
         let connector_ips = self.collect_ipv6_hole_punch_candidates().await?;
         if !connector_ips.is_empty() {
             let port = socket.local_addr()?.port();
@@ -964,26 +938,26 @@ where
     }
 }
 
-pub(crate) struct DirectConnectorRpcHandler<H>
+pub(crate) struct DirectConnectorRpcHandler<H, P>
 where
     H: DirectConnectorHost,
 {
     host: Arc<H>,
-    peer_manager: Option<Weak<PeerManagerCore>>,
+    managed_ipv6: Weak<P>,
     running_listeners: Arc<dyn LocalListenerUrls>,
     socket_context: SocketContext,
     foreign_network: bool,
     stun: Option<Arc<dyn StunInfoProvider>>,
 }
 
-impl<H> Clone for DirectConnectorRpcHandler<H>
+impl<H, P> Clone for DirectConnectorRpcHandler<H, P>
 where
     H: DirectConnectorHost,
 {
     fn clone(&self) -> Self {
         Self {
             host: self.host.clone(),
-            peer_manager: self.peer_manager.clone(),
+            managed_ipv6: self.managed_ipv6.clone(),
             running_listeners: self.running_listeners.clone(),
             socket_context: self.socket_context.clone(),
             foreign_network: self.foreign_network,
@@ -992,7 +966,7 @@ where
     }
 }
 
-impl<H> DirectConnectorRpcHandler<H>
+impl<H> DirectConnectorRpcHandler<H, PeerManagerCore>
 where
     H: DirectConnectorHost,
 {
@@ -1004,27 +978,10 @@ where
     ) -> Self {
         Self {
             host,
-            peer_manager: None,
+            managed_ipv6: Weak::new(),
             running_listeners,
             socket_context,
             foreign_network: true,
-            stun,
-        }
-    }
-
-    fn new_with_running_listeners_and_stun(
-        host: Arc<H>,
-        peer_manager: Option<Weak<PeerManagerCore>>,
-        running_listeners: Arc<dyn LocalListenerUrls>,
-        socket_context: SocketContext,
-        stun: Option<Arc<dyn StunInfoProvider>>,
-    ) -> Self {
-        Self {
-            host,
-            peer_manager,
-            running_listeners,
-            socket_context,
-            foreign_network: false,
             stun,
         }
     }
@@ -1032,7 +989,7 @@ where
 
 async fn collect_address_observations<H>(
     host: &H,
-    peer_manager: Option<&PeerManagerCore>,
+    managed_ipv6: Option<&impl ManagedIpv6Lookup>,
     socket_context: &SocketContext,
     foreign_network: bool,
     stun_info: Option<&crate::proto::common::StunInfo>,
@@ -1054,10 +1011,10 @@ where
             }
         }
     }
-    if let Some(peer_manager) = peer_manager.filter(|_| !foreign_network) {
+    if let Some(managed_ipv6) = managed_ipv6.filter(|_| !foreign_network) {
         let mut interface_ipv6s = Vec::with_capacity(response.interface_ipv6s.len());
         for ip in response.interface_ipv6s {
-            if !peer_manager
+            if !managed_ipv6
                 .is_easytier_managed_ipv6(&Ipv6Addr::from(ip))
                 .await
             {
@@ -1066,7 +1023,7 @@ where
         }
         response.interface_ipv6s = interface_ipv6s;
         if let Some(ip) = response.public_ipv6.map(Ipv6Addr::from)
-            && peer_manager.is_easytier_managed_ipv6(&ip).await
+            && managed_ipv6.is_easytier_managed_ipv6(&ip).await
         {
             response.public_ipv6 = None;
         }
@@ -1125,9 +1082,10 @@ where
 }
 
 #[async_trait]
-impl<H> DirectConnectorRpc for DirectConnectorRpcHandler<H>
+impl<H, P> DirectConnectorRpc for DirectConnectorRpcHandler<H, P>
 where
     H: DirectConnectorHost,
+    P: ManagedIpv6Lookup + 'static,
 {
     type Controller = BaseController;
 
@@ -1136,10 +1094,10 @@ where
         _: BaseController,
         _: GetIpListRequest,
     ) -> rpc_types::error::Result<GetIpListResponse> {
-        let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
+        let managed_ipv6 = self.managed_ipv6.upgrade();
         let mut response = collect_address_observations(
             self.host.as_ref(),
-            peer_manager.as_deref(),
+            managed_ipv6.as_deref(),
             &self.socket_context,
             self.foreign_network,
             self.stun
@@ -1165,15 +1123,15 @@ where
     ) -> rpc_types::error::Result<Void> {
         let (listener_port, connector_addrs, preferred_src_ipv6) =
             connector_addrs_from_request(request)?;
-        let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
+        let managed_ipv6 = self.managed_ipv6.upgrade();
         let preferred_source = match preferred_src_ipv6.map(Ipv6Addr::from) {
             Some(ip) => {
                 if self.foreign_network {
                     self.host
                         .preferred_foreign_ipv6_source(ip, self.socket_context.clone())
                         .await
-                } else if let Some(peer_manager) = peer_manager.as_deref()
-                    && peer_manager.is_easytier_managed_ipv6(&ip).await
+                } else if let Some(managed_ipv6) = managed_ipv6.as_deref()
+                    && managed_ipv6.is_easytier_managed_ipv6(&ip).await
                 {
                     None
                 } else {
@@ -1306,61 +1264,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::peers::PeerRuntimeSnapshot,
         connectivity::NoLocalListeners,
-        host::{
-            packet::host_packet_channel,
-            testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
-        },
-        peers::peer_manager::PortablePeerManagerConfig,
-        proto::common::StunInfo,
+        host::testkit::{TestDns, TestHost},
     };
 
-    struct UnusedStunAndProtocol;
-
-    #[async_trait]
-    impl StunInfoProvider for UnusedStunAndProtocol {
-        fn get_stun_info(&self) -> StunInfo {
-            StunInfo::default()
-        }
-
-        async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
-            anyhow::bail!("unused")
-        }
-
-        async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
-            anyhow::bail!("unused")
-        }
-
-        fn update_stun_info(&self) {}
-    }
-
-    #[async_trait]
-    impl StunSocketMapper<TestUdpSocket> for UnusedStunAndProtocol {
-        async fn get_udp_port_mapping_with_socket(
-            &self,
-            _socket: Arc<TestUdpSocket>,
-        ) -> anyhow::Result<SocketAddr> {
-            anyhow::bail!("unused")
-        }
-    }
-
-    #[async_trait]
-    impl ClientProtocolUpgrader<TestTcpSocket> for UnusedStunAndProtocol {
-        fn supports_scheme(&self, _scheme: &str) -> bool {
-            true
-        }
-
-        async fn upgrade_client(
-            &self,
-            _connected: ConnectedTransport<TestTcpSocket>,
-            _requested_url: Url,
-        ) -> anyhow::Result<Box<dyn Tunnel>> {
-            anyhow::bail!("unused")
-        }
-    }
-
-    impl<H> DirectConnectorRpcHandler<H>
+    impl<H> DirectConnectorRpcHandler<H, PeerManagerCore>
     where
         H: DirectConnectorHost,
     {
@@ -1372,7 +1280,7 @@ mod tests {
             let running_listeners = Arc::new(NoLocalListeners);
             Self {
                 host,
-                peer_manager: None,
+                managed_ipv6: Weak::new(),
                 running_listeners,
                 socket_context,
                 foreign_network: false,
@@ -1413,36 +1321,26 @@ mod tests {
 
     #[tokio::test]
     async fn public_ipv6_udp_refuses_easytier_managed_local_source() {
-        // 测试宿主为所有远端 IPv6 地址报告同一本地源地址 [::1]。
-        let mut runtime = PeerRuntimeSnapshot::default().runtime;
-        runtime.core.routes.ipv6 = Some("::1/128".parse().unwrap());
-        let (packet_tx, _packet_rx) = host_packet_channel();
-        let peer_manager = Arc::new(
-            PeerManagerCore::new_portable_for_test(
-                PortablePeerManagerConfig::for_test(runtime),
-                packet_tx,
-            )
-            .unwrap(),
-        );
-        let host = Arc::new(TestHost::default());
-        let unused = Arc::new(UnusedStunAndProtocol);
-        let data = DirectConnectorData {
-            peer_manager,
-            host: host.clone(),
-            protected_tcp_ports: Arc::default(),
-            stun: unused.clone(),
-            running_listeners: Arc::new(NoLocalListeners),
-            dns: Arc::new(TestDns),
-            protocol: unused,
-            options: DirectConnectorOptions::default(),
-            listener_blacklist: ExpiringSet::default(),
-            peer_blacklist: ExpiringSet::default(),
-        };
+        struct LocalVirtualIpv6;
 
-        let error = data
-            .connect_public_ipv6(2, &"udp://[2001:db8::2]:11010".parse().unwrap())
-            .await
-            .unwrap_err();
+        impl ManagedIpv6Lookup for LocalVirtualIpv6 {
+            async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool {
+                *ip == Ipv6Addr::LOCALHOST
+            }
+        }
+
+        // 测试宿主为所有远端 IPv6 地址报告同一本地源地址 [::1]。
+        let host = TestHost::default();
+        let error = udp::bind_public_ipv6(
+            &LocalVirtualIpv6,
+            &host,
+            &TestDns,
+            &"udp://[2001:db8::2]:11010".parse().unwrap(),
+            SocketContext::default(),
+        )
+        .await
+        .err()
+        .expect("managed source must be rejected before binding");
 
         assert!(
             error

@@ -9,7 +9,7 @@ use quanta::Instant;
 use crate::{
     config::{P2pPolicyFlags, PeerId},
     foundation::task::ExternalTaskSignal,
-    peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
+    peers::{PeerConnectionOrigin, connectivity::ManagedIpv6Lookup, peer_manager::PeerManagerCore},
     proto::{
         common::NatType,
         peer_rpc::{
@@ -72,7 +72,7 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
     }
 
     async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool {
-        PeerManagerCore::is_easytier_managed_ipv6(self, ip).await
+        ManagedIpv6Lookup::is_easytier_managed_ipv6(self, ip).await
     }
 }
 

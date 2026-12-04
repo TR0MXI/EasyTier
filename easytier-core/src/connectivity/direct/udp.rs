@@ -1,11 +1,43 @@
 use std::{net::SocketAddr, sync::Arc};
 
+use url::Url;
+
 use crate::{
-    connectivity::transport::ConnectedUdpSession,
-    socket::udp::{UdpSessionLayer, VirtualUdpSocketFactory},
+    connectivity::{
+        manual::{ManualConnectorHost, resolve_remote_addr},
+        transport::ConnectedUdpSession,
+    },
+    host::dns::DnsResolver,
+    peers::connectivity::ManagedIpv6Lookup,
+    socket::{
+        IpVersion, SocketContext,
+        udp::{UdpBindOptions, UdpSessionLayer, VirtualUdpSocketFactory},
+    },
 };
 
-use super::DirectConnectorHost;
+use super::{DirectConnectorHost, mapped_listener_port};
+
+pub(super) async fn bind_public_ipv6<H: ManualConnectorHost>(
+    managed_ipv6: &impl ManagedIpv6Lookup,
+    host: &H,
+    dns: &dyn DnsResolver,
+    url: &Url,
+    context: SocketContext,
+) -> anyhow::Result<(Arc<<H as VirtualUdpSocketFactory>::Socket>, SocketAddr)> {
+    let default_port =
+        mapped_listener_port(url).ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
+    let context = context.with_ip_version(IpVersion::V6);
+    let remote_addr =
+        resolve_remote_addr(managed_ipv6, host, dns, url, default_port, context.clone()).await?;
+    let socket = host
+        .bind_udp(
+            UdpBindOptions::direct_connect()
+                .with_context(context)
+                .with_local_addr(Some("[::]:0".parse().unwrap())),
+        )
+        .await?;
+    Ok((socket, remote_addr))
+}
 
 pub(super) async fn connect_with_socket<H>(
     host: Arc<H>,

@@ -28,7 +28,7 @@ use crate::{
     events::{CoreEvent, CoreEventSink},
     foundation::time,
     host::dns::{DnsQuery, DnsResolver},
-    peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
+    peers::connectivity::{ManagedIpv6Lookup, ManualConnectorPeer},
     proto::common::TunnelInfo,
     socket::{
         IpVersion, SocketContext,
@@ -392,12 +392,12 @@ struct ManualConnectorState {
     state_lock: Mutex<BTreeMap<Url, RetryBackoff>>,
 }
 
-struct ManualConnectorData<H>
+struct ManualConnectorData<H, P>
 where
     H: ManualConnectorHost,
 {
     state: Arc<ManualConnectorState>,
-    peer_manager: Weak<PeerManagerCore>,
+    peer: Weak<P>,
     host: Arc<H>,
     dns: Arc<dyn DnsResolver>,
     endpoint_resolver: Arc<dyn ManualEndpointResolver>,
@@ -407,11 +407,11 @@ where
     options: ManualConnectorOptions,
 }
 
-pub(crate) struct ManualConnectorManager<H>
+pub(crate) struct ManualConnectorManager<H, P>
 where
     H: ManualConnectorHost,
 {
-    data: Arc<ManualConnectorData<H>>,
+    data: Arc<ManualConnectorData<H, P>>,
     task: Mutex<Option<ManualConnectorTask>>,
 }
 
@@ -464,13 +464,14 @@ impl Drop for ReconnectReservation {
     }
 }
 
-impl<H> ManualConnectorManager<H>
+impl<H, P> ManualConnectorManager<H, P>
 where
     H: ManualConnectorHost,
+    P: ManualConnectorPeer + 'static,
 {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        peer_manager: Arc<PeerManagerCore>,
+        peer: Weak<P>,
         host: Arc<H>,
         dns: Arc<dyn DnsResolver>,
         endpoint_resolver: Arc<dyn ManualEndpointResolver>,
@@ -481,7 +482,7 @@ where
     ) -> Self {
         let data = Arc::new(ManualConnectorData {
             state: Arc::new(ManualConnectorState::default()),
-            peer_manager: Arc::downgrade(&peer_manager),
+            peer,
             host,
             dns,
             endpoint_resolver,
@@ -559,7 +560,7 @@ where
 
     pub fn list_connectors(&self) -> Vec<ManualConnectorSnapshot> {
         let _state_guard = self.data.state.state_lock.lock().unwrap();
-        let peer_manager = self.data.peer_manager.upgrade();
+        let peer = self.data.peer.upgrade();
         let mut snapshots = self
             .data
             .state
@@ -567,9 +568,9 @@ where
             .iter()
             .map(|entry| {
                 let url = entry.key().clone();
-                let connected = peer_manager
+                let connected = peer
                     .as_ref()
-                    .is_some_and(|peer_manager| client_url_is_alive(peer_manager, &url));
+                    .is_some_and(|peer| peer.is_client_url_alive(&url));
                 ManualConnectorSnapshot {
                     url,
                     status: if connected {
@@ -589,7 +590,7 @@ where
         snapshots
     }
 
-    async fn run(data: Arc<ManualConnectorData<H>>, cancel: CancellationToken) {
+    async fn run(data: Arc<ManualConnectorData<H, P>>, cancel: CancellationToken) {
         let mut interval = crate::foundation::time::interval(data.options.reconnect_interval);
         let mut reconnect_tasks = JoinSet::new();
 
@@ -597,10 +598,10 @@ where
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    let Some(peer_manager) = data.peer_manager.upgrade() else {
+                    let Some(peer) = data.peer.upgrade() else {
                         break;
                     };
-                    for url in take_dead_connectors_for_reconnect(&data.state, |url| client_url_is_alive(&peer_manager, url)) {
+                    for url in take_dead_connectors_for_reconnect(&data.state, |url| peer.is_client_url_alive(url)) {
                         let task_data = data.clone();
                         let reservation =
                             ReconnectReservation::new(data.state.clone(), url.clone());
@@ -677,13 +678,6 @@ fn take_dead_connectors_for_reconnect(
         debug_assert!(inserted);
     }
     dead_connectors
-}
-
-fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
-    peer_manager.get_peer_map().is_client_url_alive(url)
-        || peer_manager
-            .get_foreign_network_client()
-            .is_client_url_alive(url)
 }
 
 async fn resolve_manual_endpoint(
@@ -786,9 +780,10 @@ async fn resolve_reconnect_ip_versions(
     Ok(ip_versions)
 }
 
-async fn reconnect<H>(data: Arc<ManualConnectorData<H>>, url: Url) -> anyhow::Result<()>
+async fn reconnect<H, P>(data: Arc<ManualConnectorData<H, P>>, url: Url) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
+    P: ManualConnectorPeer,
 {
     validate_manual_url(&url)?;
     let connect_timeout = data.options.connect_timeout(&url, data.protocol.as_ref());
@@ -843,8 +838,8 @@ where
     Err(last_error)
 }
 
-async fn reconnect_with_ip_version<H>(
-    data: Arc<ManualConnectorData<H>>,
+async fn reconnect_with_ip_version<H, P>(
+    data: Arc<ManualConnectorData<H, P>>,
     requested_url: Url,
     ip_version: IpVersion,
     started_at: Instant,
@@ -852,6 +847,7 @@ async fn reconnect_with_ip_version<H>(
 ) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
+    P: ManualConnectorPeer,
 {
     let endpoint = with_timeout_budget(
         "discover",
@@ -880,11 +876,11 @@ where
         None | Some(ManualTransport::ByteStream) => None,
         Some(transport) => Some(
             with_timeout_budget("resolve", started_at, connect_timeout, async {
-                let peer_manager = data.peer_manager.upgrade().ok_or_else(|| {
+                let peer = data.peer.upgrade().ok_or_else(|| {
                     anyhow::anyhow!("peer manager is gone, cannot resolve connector")
                 })?;
                 let remote_addr = resolve_remote_addr(
-                    peer_manager.as_ref(),
+                    peer.as_ref(),
                     data.host.as_ref(),
                     data.dns.as_ref(),
                     &endpoint.url,
@@ -897,7 +893,7 @@ where
                     && transport.supports_interface_bind()
                 {
                     collect_bind_addrs(
-                        peer_manager.as_ref(),
+                        peer.as_ref(),
                         data.host.as_ref(),
                         transport.is_udp(),
                         remote_addr,
@@ -961,18 +957,17 @@ where
     })?;
     let tunnel =
         apply_resolved_endpoint_info(tunnel, requested_url.clone(), endpoint.tunnel_prefixes);
-    let peer_manager = data
-        .peer_manager
+    let peer = data
+        .peer
         .upgrade()
         .ok_or_else(|| anyhow::anyhow!("peer manager is gone, cannot reconnect"))?;
-    let (peer_id, conn_id) =
-        with_timeout_budget("handshake", started_at, connect_timeout, async move {
-            peer_manager
-                .add_client_tunnel_with_peer_id_hint(tunnel, PeerConnectionOrigin::Manual, None)
-                .await
-                .map_err(anyhow::Error::from)
-        })
-        .await?;
+    let (peer_id, conn_id) = with_timeout_budget(
+        "handshake",
+        started_at,
+        connect_timeout,
+        peer.admit_manual_tunnel(tunnel),
+    )
+    .await?;
     tracing::info!(peer_id, %conn_id, %requested_url, "manual reconnect succeeded");
     Ok(())
 }
@@ -1006,7 +1001,7 @@ where
 }
 
 pub(crate) async fn resolve_remote_addr<H>(
-    peer_manager: &PeerManagerCore,
+    managed_ipv6: &impl ManagedIpv6Lookup,
     host: &H,
     dns: &dyn DnsResolver,
     url: &Url,
@@ -1025,7 +1020,7 @@ where
             usable.push(addr);
             continue;
         };
-        if peer_manager.is_easytier_managed_ipv6(v6_addr.ip()).await {
+        if managed_ipv6.is_easytier_managed_ipv6(v6_addr.ip()).await {
             rejected_reason = Some(format!(
                 "{url} resolves to EasyTier-managed IPv6 {}",
                 v6_addr.ip()
@@ -1034,7 +1029,7 @@ where
         }
         match host.local_addr_for_remote(addr, context.clone()).await {
             Ok(SocketAddr::V6(local_addr))
-                if peer_manager.is_easytier_managed_ipv6(local_addr.ip()).await =>
+                if managed_ipv6.is_easytier_managed_ipv6(local_addr.ip()).await =>
             {
                 rejected_reason = Some(format!(
                     "{url} would use EasyTier-managed IPv6 {} as local source for {v6_addr}",
@@ -1059,7 +1054,7 @@ where
 }
 
 pub(crate) async fn collect_bind_addrs<H>(
-    peer_manager: &PeerManagerCore,
+    managed_ipv6: &impl ManagedIpv6Lookup,
     host: &H,
     is_udp: bool,
     remote_addr: SocketAddr,
@@ -1084,7 +1079,7 @@ where
     ipv6s.extend(addrs.public_ipv6);
     let mut ret = Vec::new();
     for addr in ipv6s {
-        if !peer_manager.is_easytier_managed_ipv6(&addr).await {
+        if !managed_ipv6.is_easytier_managed_ipv6(&addr).await {
             ret.push(SocketAddr::new(IpAddr::V6(addr), 0));
         }
     }
@@ -1142,8 +1137,8 @@ pub(crate) fn convert_idn_to_ascii(mut url: Url) -> anyhow::Result<Url> {
     Ok(url)
 }
 
-fn emit_connect_error<H>(
-    data: &ManualConnectorData<H>,
+fn emit_connect_error<H, P>(
+    data: &ManualConnectorData<H, P>,
     url: &Url,
     ip_version: IpVersion,
     error: &anyhow::Error,
@@ -1197,6 +1192,67 @@ mod tests {
         assert!(state.connectors.contains(url));
         assert!(!state.reconnecting.contains(url));
         assert!(!state.removed.contains(url));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_loop_exits_when_its_peer_is_dropped() {
+        use crate::{
+            config::PeerId,
+            connectivity::protocol::CoreClientProtocolUpgrader,
+            host::testkit::{TestDns, TestHost},
+            peers::conn::peer_conn::PeerConnId,
+        };
+
+        struct ConnectedPeer;
+        impl ManagedIpv6Lookup for ConnectedPeer {
+            async fn is_easytier_managed_ipv6(&self, _: &Ipv6Addr) -> bool {
+                unreachable!("connected URL should not be dialed")
+            }
+        }
+        impl ManualConnectorPeer for ConnectedPeer {
+            fn is_client_url_alive(&self, _: &Url) -> bool {
+                true
+            }
+
+            async fn admit_manual_tunnel(
+                &self,
+                _: Box<dyn Tunnel>,
+            ) -> anyhow::Result<(PeerId, PeerConnId)> {
+                unreachable!("connected URL should not be dialed")
+            }
+        }
+
+        let peer = Arc::new(ConnectedPeer);
+        let manager = ManualConnectorManager::new(
+            Arc::downgrade(&peer),
+            Arc::new(TestHost::default()),
+            Arc::new(TestDns),
+            Arc::new(ChainedEndpointResolver),
+            Arc::new(CoreClientProtocolUpgrader::new(Default::default())),
+            Arc::default(),
+            Default::default(),
+            Arc::new(()),
+        );
+        manager
+            .add_connector("tcp://127.0.0.1:11010".parse().unwrap())
+            .unwrap();
+        manager.start();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            manager.list_connectors()[0].status,
+            ManualConnectorStatus::Connected
+        );
+        let task = manager.task.lock().unwrap().take().unwrap();
+        assert!(!task.handle.is_finished());
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2), task.handle)
+            .await
+            .expect("reconnect loop must exit on the next tick")
+            .unwrap();
+        assert_eq!(
+            manager.list_connectors()[0].status,
+            ManualConnectorStatus::Disconnected
+        );
     }
 
     #[tokio::test(start_paused = true)]

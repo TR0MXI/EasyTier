@@ -440,7 +440,7 @@ where
     pub(super) cancel: CancellationToken,
     pub(super) peer_manager: Arc<PeerManagerCore>,
     packet_plane: Arc<CorePacketPlane>,
-    pub(super) manual: Option<ManualConnectorManager<H>>,
+    pub(super) manual: Option<ManualConnectorManager<H, PeerManagerCore>>,
     pub(super) direct: Option<DirectConnectorManager<H>>,
     #[cfg(feature = "tcp-hole-punch")]
     tcp_hole_punch: Option<TcpHolePunchConnector<H, PeerManagerCore>>,
@@ -721,7 +721,7 @@ where
                 endpoint_discovery,
             ));
             let manual = ManualConnectorManager::new(
-                peer_manager.clone(),
+                Arc::downgrade(&peer_manager),
                 host.clone(),
                 dns.clone(),
                 endpoint_resolver,

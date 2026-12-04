@@ -61,6 +61,7 @@ use super::{
         peer_map::{PeerMap, direct_peer_info},
         peer_session::PeerSessionStore,
     },
+    connectivity::{ManagedIpv6Lookup, ManualConnectorPeer},
     context::{
         ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContext,
         PeerStunInfoSource,
@@ -618,6 +619,32 @@ fn check_resolved_remote_addr_not_from_virtual_network(
         ip
     )
     .into())
+}
+
+impl ManagedIpv6Lookup for PeerManagerCore {
+    async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool {
+        if self.context.is_ip_local_ipv6(ip) {
+            return true;
+        }
+        self.route
+            .list_public_ipv6_routes()
+            .await
+            .iter()
+            .any(|route| route.address() == *ip)
+    }
+}
+
+impl ManualConnectorPeer for PeerManagerCore {
+    fn is_client_url_alive(&self, url: &Url) -> bool {
+        self.peers.is_client_url_alive(url) || self.foreign_network_client.is_client_url_alive(url)
+    }
+
+    async fn admit_manual_tunnel(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+    ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        Ok(self.add_client_tunnel(tunnel).await?)
+    }
 }
 
 impl Drop for PeerManagerCore {
@@ -1368,18 +1395,6 @@ impl PeerManagerCore {
     /// 取得外部网络的出站客户端。
     pub fn get_foreign_network_client(&self) -> Arc<ForeignNetworkClient> {
         self.foreign_network_client.clone()
-    }
-
-    /// 判断 IPv6 地址是否由 EasyTier 管理。
-    pub async fn is_easytier_managed_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
-        if self.context.is_ip_local_ipv6(ip) {
-            return true;
-        }
-        self.route
-            .list_public_ipv6_routes()
-            .await
-            .iter()
-            .any(|route| route.address() == *ip)
     }
 
     /// 获取节点流量统计记录器。
