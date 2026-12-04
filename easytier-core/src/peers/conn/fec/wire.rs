@@ -1,4 +1,4 @@
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 
 use crate::packet::{
     FEC_KIND_MASK as KIND_MASK, FEC_REPAIR_KIND as REPAIR, FEC_SOURCE_KIND as SOURCE,
@@ -59,30 +59,29 @@ pub(super) fn eligible_peer(peer: &[u8]) -> bool {
         .contains(&peer[KIND_OFFSET])
 }
 
-fn wrap(data: &[u8]) -> ZCPacket {
-    let mut bytes = BytesMut::with_capacity(UDP_TUNNEL_HEADER_SIZE + data.len());
+fn frame_buffer(frame_len: usize) -> BytesMut {
+    let mut bytes = BytesMut::with_capacity(UDP_TUNNEL_HEADER_SIZE + frame_len);
     bytes.resize(UDP_TUNNEL_HEADER_SIZE, 0);
-    bytes.extend_from_slice(data);
-    ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
+    bytes
 }
 
 pub(super) fn wrap_source(id: u64, source: &ZCPacket) -> ZCPacket {
     let peer = source.tunnel_payload();
-    let mut data = Vec::with_capacity(SOURCE_HEADER_SIZE + peer.len());
-    data.extend_from_slice(&id.to_le_bytes());
-    data.push(SOURCE);
-    data.extend_from_slice(peer);
-    wrap(&data)
+    let mut bytes = frame_buffer(SOURCE_HEADER_SIZE + peer.len());
+    bytes.put_u64_le(id);
+    bytes.put_u8(SOURCE);
+    bytes.extend_from_slice(peer);
+    ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
 }
 
 pub(super) fn wrap_repair(first: u64, count: usize, repair: u32, symbol: &[u8]) -> ZCPacket {
-    let mut data = Vec::with_capacity(REPAIR_HEADER_SIZE + symbol.len());
-    data.extend_from_slice(&first.to_le_bytes());
-    data.push(REPAIR | count as u8);
-    data.push(0);
-    data.extend_from_slice(&repair.to_le_bytes());
-    data.extend_from_slice(symbol);
-    wrap(&data)
+    let mut bytes = frame_buffer(REPAIR_HEADER_SIZE + symbol.len());
+    bytes.put_u64_le(first);
+    bytes.put_u8(REPAIR | count as u8);
+    bytes.put_u8(0);
+    bytes.put_u32_le(repair);
+    bytes.extend_from_slice(symbol);
+    ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
 }
 
 pub(super) fn parse_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(u64, &[u8])> {
@@ -285,12 +284,16 @@ mod tests {
         for kind in [0, SOURCE | 1, REPAIR, KIND_MASK] {
             let mut data = frame.tunnel_payload().to_vec();
             data[KIND_OFFSET] = kind;
-            assert!(parse_source(&wrap(&data), 1400).is_none());
+            let packet =
+                ZCPacket::new_from_buf(BytesMut::from(data.as_slice()), ZCPacketType::DummyTunnel);
+            assert!(parse_source(&packet, 1400).is_none());
         }
         for (offset, value) in [(KIND_OFFSET, SOURCE), (KIND_OFFSET, KIND_MASK), (9, 1)] {
             let mut data = repair.tunnel_payload().to_vec();
             data[offset] = value;
-            assert!(parse_repair(&wrap(&data), 1400).is_none());
+            let packet =
+                ZCPacket::new_from_buf(BytesMut::from(data.as_slice()), ZCPacketType::DummyTunnel);
+            assert!(parse_repair(&packet, 1400).is_none());
         }
         let mut control = source;
         for kind in [
