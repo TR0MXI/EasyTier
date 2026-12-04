@@ -269,6 +269,24 @@ fn elimination_and_recovered_symbols_keep_earliest_evidence_deadline() {
 }
 
 #[test]
+fn replayed_repair_brings_forward_expiry_of_existing_slots() {
+    let first = Instant::now();
+    let later = first + Duration::from_millis(100);
+    let peers = [peer(0, 80), peer(1, 120)];
+    let mut decoder = Decoder::new(MAX_SYMBOL_LEN);
+    decoder.repair(0, 2, 1, &repair(1, &peers), later);
+    assert_eq!(decoder.deadline(), Some(later + RECOVERY_LIFETIME));
+
+    decoder.repair(0, 1, 2, &repair(2, &peers[..1]), first);
+    assert_eq!(decoder.active_symbols(), 2);
+    assert_eq!(decoder.deadline(), Some(first + RECOVERY_LIFETIME));
+    decoder.expire(first + RECOVERY_LIFETIME);
+    assert!(decoder.take_recovered().is_none());
+    assert_eq!(decoder.active_symbols(), 0);
+    assert_eq!(decoder.deadline(), None);
+}
+
+#[test]
 fn expiry_drops_whole_rows_and_preserves_unrelated_fresh_sources() {
     let now = Instant::now();
     let peers = [peer(0, 100), peer(1, 120)];

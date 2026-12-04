@@ -102,6 +102,8 @@ pub(super) struct Decoder {
     slots: Box<[Slot]>,
     rows: Vec<Row>,
     highest: Option<u64>,
+    // Eviction can leave an early deadline. Expiry refreshes it from surviving evidence.
+    next_expiry: Option<Instant>,
     pending_recovered: bool,
 }
 
@@ -112,6 +114,7 @@ impl Decoder {
             slots: (0..RECEIVE_WINDOW).map(|_| Slot::default()).collect(),
             rows: Vec::with_capacity(EQUATION_LIMIT),
             highest: None,
+            next_expiry: None,
             pending_recovered: false,
         }
     }
@@ -182,6 +185,7 @@ impl Decoder {
             self.discard_slot(index);
             self.slots[index].id = Some(id);
             self.slots[index].first = Some(now);
+            self.note_deadline(now + RECOVERY_LIFETIME);
         }
         (!self.slots[index].expired).then_some(index)
     }
@@ -301,6 +305,9 @@ impl Decoder {
                 Ok(())
             };
         };
+        // A replayed repair can predate every slot it references. Elimination
+        // and recovery can propagate this deadline to other rows and slots.
+        self.note_deadline(row.first + RECOVERY_LIFETIME);
         row.normalize(pivot);
         for existing in &mut self.rows {
             let factor = existing.coefficients[pivot];
@@ -398,26 +405,36 @@ impl Decoder {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.slots
-            .iter()
-            .filter(|slot| !slot.expired)
-            .filter_map(|slot| slot.first.map(|first| first + RECOVERY_LIFETIME))
-            .chain(self.rows.iter().map(|row| row.first + RECOVERY_LIFETIME))
-            .min()
+        self.next_expiry
+    }
+
+    fn note_deadline(&mut self, at: Instant) {
+        self.next_expiry = Some(self.next_expiry.unwrap_or(at).min(at));
     }
 
     pub fn expire(&mut self, now: Instant) {
+        if self.next_expiry.is_none_or(|at| now < at) {
+            return;
+        }
+        self.next_expiry = None;
         self.rows.retain(|row| row.first + RECOVERY_LIFETIME > now);
         for index in 0..RECEIVE_WINDOW {
-            if !self.slots[index].expired
-                && self.slots[index]
-                    .first
-                    .is_some_and(|first| first + RECOVERY_LIFETIME <= now)
-            {
-                self.rows.retain(|row| row.coefficients[index] == 0);
-                self.slots[index].symbol = None;
-                self.slots[index].expired = true;
+            let slot = &mut self.slots[index];
+            let Some(first) = slot.first else { continue };
+            if slot.expired {
+                continue;
             }
+            let at = first + RECOVERY_LIFETIME;
+            if at <= now {
+                self.rows.retain(|row| row.coefficients[index] == 0);
+                slot.symbol = None;
+                slot.expired = true;
+            } else {
+                self.note_deadline(at);
+            }
+        }
+        if let Some(oldest) = self.rows.iter().map(|row| row.first).min() {
+            self.note_deadline(oldest + RECOVERY_LIFETIME);
         }
     }
 }
