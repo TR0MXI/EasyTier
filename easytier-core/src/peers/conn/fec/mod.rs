@@ -330,7 +330,7 @@ impl PeerConnFec {
             }
             rx.decoder.source(id, peer, now);
             if rx.delivered.insert(id) {
-                wire::restore_peer(peer)
+                Some(wire::into_source_peer(packet))
             } else {
                 state.stats.duplicates += 1;
                 None

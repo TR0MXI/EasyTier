@@ -1,4 +1,4 @@
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 
 use crate::packet::{
     FEC_KIND_MASK as KIND_MASK, FEC_REPAIR_KIND as REPAIR, FEC_SOURCE_KIND as SOURCE,
@@ -95,6 +95,15 @@ pub(super) fn parse_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(
         .then_some((id, peer))
 }
 
+/// Deliver a validated source in its receive buffer, reusing the end of the
+/// FEC prefix as the zeroed UDP header reservation before the peer bytes.
+pub(super) fn into_source_peer(frame: ZCPacket) -> ZCPacket {
+    let mut bytes = frame.tunnel_payload_bytes();
+    bytes.advance(SOURCE_HEADER_SIZE - UDP_TUNNEL_HEADER_SIZE);
+    bytes[..UDP_TUNNEL_HEADER_SIZE].fill(0);
+    ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
+}
+
 pub(super) fn parse_repair(
     packet: &ZCPacket,
     max_symbol_len: usize,
@@ -172,6 +181,20 @@ mod tests {
                 parse_repair(&repair, 1400),
                 Some((17, 1, 9, symbol.as_slice()))
             );
+
+            for layout in [ZCPacketType::UDP, ZCPacketType::DummyTunnel] {
+                let frame = frame.clone().convert_type(layout);
+                let (_, peer) = parse_source(&frame, 1400).unwrap();
+                let peer_start = peer.as_ptr();
+                let delivered = into_source_peer(frame);
+                assert_eq!(delivered.packet_type(), ZCPacketType::UDP);
+                assert_eq!(delivered.tunnel_payload().as_ptr(), peer_start);
+                assert_eq!(delivered.tunnel_payload(), source.tunnel_payload());
+                assert_eq!(
+                    &delivered.into_bytes()[..UDP_TUNNEL_HEADER_SIZE],
+                    &[0; UDP_TUNNEL_HEADER_SIZE]
+                );
+            }
         }
     }
 
