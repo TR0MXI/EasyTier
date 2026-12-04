@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     str::FromStr,
+    sync::Arc,
 };
 
 use percent_encoding::percent_decode_str;
@@ -20,7 +21,10 @@ use crate::{
     },
 };
 
-use super::{ExternalListenerFactory, transport::TransportListenerConfig};
+use super::{
+    ExternalListenerFactory, ExternalListenerRequest, HostListenerRegistration, ListenerFactory,
+    transport::TransportListenerConfig,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListenerKind {
@@ -124,6 +128,65 @@ pub(crate) struct PreparedListenerPlan {
     pub transports: Vec<TransportListenerConfig>,
     pub external: Vec<(PlannedListener, SocketContext)>,
     pub failures: Vec<ListenerPlanFailure>,
+}
+
+pub(crate) struct TransportListenerPlan<Accepted> {
+    pub(super) transports: Vec<TransportListenerConfig>,
+    pub(super) external_factories: Vec<ListenerFactory<Accepted>>,
+    pub(super) failures: Vec<ListenerPlanFailure>,
+}
+
+impl PreparedListenerPlan {
+    pub(crate) fn with_external_listeners<Accepted: Send + 'static>(
+        self,
+        external_factory: Option<Arc<dyn ExternalListenerFactory<Accepted>>>,
+        registrations: Vec<HostListenerRegistration>,
+    ) -> anyhow::Result<Option<TransportListenerPlan<Accepted>>> {
+        let Self {
+            transports,
+            external,
+            failures,
+        } = self;
+        let mut external_factories = Vec::with_capacity(external.len() + registrations.len());
+        if !external.is_empty() || !registrations.is_empty() {
+            let factory = external_factory.ok_or_else(|| {
+                anyhow::anyhow!("listener plan requires an external listener factory")
+            })?;
+            let mut add = |request: ExternalListenerRequest, must_succeed| {
+                let factory = factory.clone();
+                external_factories.push(ListenerFactory::new(
+                    move || factory.create(request.clone()),
+                    must_succeed,
+                ));
+            };
+            for (listener, socket_context) in external {
+                add(
+                    ExternalListenerRequest {
+                        url: listener.url,
+                        socket_context,
+                    },
+                    listener.must_succeed,
+                );
+            }
+            for request in registrations {
+                if !factory.supports_scheme(request.url.scheme()) {
+                    anyhow::bail!(
+                        "external listener factory does not support Host listener scheme {}",
+                        request.url.scheme()
+                    );
+                }
+                add(request, true);
+            }
+        }
+        if transports.is_empty() && external_factories.is_empty() && failures.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(TransportListenerPlan {
+            transports,
+            external_factories,
+            failures,
+        }))
+    }
 }
 
 pub(crate) fn prepare_listener_plan<Accepted, TcpSocket: 'static>(

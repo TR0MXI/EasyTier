@@ -1,6 +1,6 @@
 use crate::instance::{CoreInstance, CoreInstanceHost};
 
-#[cfg(not(feature = "management"))]
+#[cfg(not(feature = "management-server"))]
 pub(super) fn format_last_update(
     last_update: &easytier_proto::common::RuntimeTimestamp,
 ) -> anyhow::Result<String> {
@@ -10,14 +10,14 @@ pub(super) fn format_last_update(
     Ok(format!("\"{date_time:?}\""))
 }
 
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub(super) fn format_last_update(
     last_update: &easytier_proto::common::RuntimeTimestamp,
 ) -> anyhow::Result<String> {
     serde_json::to_string(last_update).map_err(anyhow::Error::from)
 }
 
-#[cfg(not(feature = "management"))]
+#[cfg(not(feature = "management-server"))]
 pub(super) fn node_config<H>(_instance: &CoreInstance<H>) -> anyhow::Result<String>
 where
     H: CoreInstanceHost,
@@ -25,7 +25,7 @@ where
     Ok(String::new())
 }
 
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub(super) fn node_config<H>(instance: &CoreInstance<H>) -> anyhow::Result<String>
 where
     H: CoreInstanceHost,

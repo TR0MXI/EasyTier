@@ -19,8 +19,6 @@ ignored = [
   "getrandom-02",
   "getrandom-03",
   "getrandom-04",
-  # Enable browser time for rustls certificate validation.
-  "rustls-pki-types",
 ]
 
 [features]
@@ -31,16 +29,7 @@ chacha20 = ["dep:chacha20poly1305"]
 config-write = []
 dhcp-ipv4 = []
 dhcp-ipv6 = []
-endpoint-discovery = [
-  "dep:http-body-util",
-  "dep:hyper",
-  "dep:hyper-util",
-  "dep:ring",
-  "dep:rustls",
-  "dep:rustls-pki-types",
-  "dep:tokio-rustls",
-  "dep:webpki-roots",
-]
+endpoint-discovery = ["dep:easytier-discovery"]
 extended-services = [
   "dhcp-ipv4",
   "dhcp-ipv6",
@@ -50,7 +39,8 @@ extended-services = [
   "wrapped-transport",
 ]
 lzo = ["dep:lzokay-native"]
-management = ["easytier-proto/json-rpc", "extended-services", "rich-config-errors", "web-client"]
+management = ["management-server", "extended-services"]
+management-server = ["easytier-proto/json-rpc", "rich-config-errors", "web-client"]
 management-rpc = ["easytier-proto/api"]
 openssl-crypto = ["dep:openssl"]
 proxy-cidr-monitor = []
@@ -65,20 +55,13 @@ proxy-packet = [
   "smoltcp/std",
   "wrapped-transport",
 ]
-proxy-smoltcp-stack = [
-  "proxy-packet",
-  "smoltcp/async",
-  "smoltcp/medium-ip",
-  "smoltcp/proto-ipv6",
-  "smoltcp/socket-tcp",
-  "smoltcp/socket-udp",
-]
+proxy-smoltcp-stack = ["proxy-packet", "dep:easytier-smoltcp"]
 public-ipv6-provider = []
 rich-config-errors = ["dep:ariadne"]
 ring-crypto = ["dep:ring"]
 smoltcp = ["proxy-packet"]
 # Opt in to platform trust for HTTPS discovery; excluded from default features.
-system-certificates = ["dep:rustls-platform-verifier", "endpoint-discovery"]
+system-certificates = ["endpoint-discovery", "easytier-discovery/system-certificates"]
 tcp-hole-punch = []
 test-utils = []
 tracing-log = ["tracing/log"]
@@ -116,14 +99,13 @@ cidr = { workspace = true, features = ["serde"] }
 crossbeam-utils.workspace = true
 dashmap.workspace = true
 easytier-proto = { workspace = true, features = ["core"] }
+easytier-discovery = { workspace = true, optional = true }
+easytier-smoltcp = { workspace = true, optional = true }
 easytier-utils.workspace = true
 futures = { workspace = true, features = ["async-await", "std"] }
 guarden.workspace = true
 hickory-proto = { workspace = true, features = ["text-parsing"] }
 hmac.workspace = true
-http-body-util = { workspace = true, optional = true }
-hyper = { workspace = true, features = ["client", "http1"], optional = true }
-hyper-util = { workspace = true, features = ["tokio"], optional = true }
 idna = "1.1.0"
 lzokay-native = { version = "0.2.1", optional = true }
 openssl = { version = "0.10.82", features = ["vendored"], optional = true }
@@ -141,8 +123,6 @@ rand.workspace = true
 rapidhash = "4.5.1"
 reed-solomon-erasure = "6.0.0"
 ring = { workspace = true, optional = true }
-rustls = { workspace = true, features = ["ring", "std", "tls12"], optional = true }
-rustls-platform-verifier = { version = "0.7.1", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -172,19 +152,18 @@ tokio = {
     "time",
   ]
 }
-tokio-rustls = { workspace = true, optional = true }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 toml.workspace = true
 tracing.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
-webpki-roots = { version = "1.0.12", optional = true }
 wildmatch = "2.7.0"
 x25519-dalek = { workspace = true, features = ["getrandom", "static_secrets"] }
 zerocopy = { workspace = true, features = ["derive"] }
 zstd = { version = "0.14.5", optional = true }
 
 [dev-dependencies]
+easytier-smoltcp = { workspace = true, features = ["test-utils"] }
 futures = { workspace = true, features = ["executor"] }
 # Tests read the (easytier.flag) annotations off the schema itself.
 prost-reflect.workspace = true
@@ -194,7 +173,6 @@ getrandom-02 = { package = "getrandom", version = "0.2.17", features = ["js"] }
 getrandom-03 = { package = "getrandom", version = "0.3.4", features = ["wasm_js"] }
 getrandom-04 = { package = "getrandom", version = "0.4.3", features = ["wasm_js"] }
 ring = { workspace = true, features = ["wasm32_unknown_unknown_js"], optional = true }
-rustls-pki-types = { version = "1.16.0", features = ["web"], optional = true }
 uuid = { workspace = true, features = ["js"] }
 wasm-bindgen = "0.2.130"
 

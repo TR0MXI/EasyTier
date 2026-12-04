@@ -1,14 +1,23 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+#[cfg(feature = "proxy-cidr-monitor")]
+use crate::{
+    events::{CoreEvent, CoreEventSink},
+    peers::route::ArcRoute,
+};
+use std::collections::BTreeSet;
+#[cfg(any(feature = "proxy-cidr-monitor", test))]
+use std::sync::Arc;
+#[cfg(feature = "proxy-cidr-monitor")]
+use std::time::Duration;
 
 use cidr::Ipv4Cidr;
 #[cfg(feature = "proxy-cidr-monitor")]
 use tokio::sync::Mutex;
+#[cfg(feature = "proxy-cidr-monitor")]
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     config::runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
-    events::{CoreEvent, CoreEventSink},
-    peers::peer_manager::PeerManagerCore,
+    peers::route::Route,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,19 +54,13 @@ impl ProxyCidrMonitorRuntime {
         self.enabled
     }
 
-    pub(crate) async fn start(
-        &self,
-        peer_manager: &Arc<PeerManagerCore>,
-        runtime_config: CoreRuntimeConfigStore,
-    ) {
+    pub(crate) async fn start(&self, route: &ArcRoute, runtime_config: CoreRuntimeConfigStore) {
         if !self.enabled {
             return;
         }
         let mut task = self.task.lock().await;
         if task.is_none() {
-            task.replace(
-                ProxyCidrMonitor::new(peer_manager, runtime_config, self.events.clone()).start(),
-            );
+            task.replace(ProxyCidrMonitor::new(route, runtime_config, self.events.clone()).start());
         }
     }
 
@@ -101,10 +104,10 @@ pub(crate) fn diff_proxy_cidrs(
 }
 
 pub(crate) async fn collect_proxy_cidrs(
-    peer_manager: &PeerManagerCore,
+    route: &(dyn Route + Send + Sync),
     config: &CoreInstanceRuntimeConfig,
 ) -> BTreeSet<Ipv4Cidr> {
-    let peer_routes = peer_manager.get_route().list_proxy_cidrs().await;
+    let peer_routes = route.list_proxy_cidrs().await;
     resolve_proxy_cidrs_from_runtime(peer_routes, config)
 }
 
@@ -116,39 +119,39 @@ fn resolve_proxy_cidrs_from_runtime(
 }
 
 pub(crate) async fn collect_proxy_cidr_diff(
-    peer_manager: &PeerManagerCore,
+    route: &(dyn Route + Send + Sync),
     runtime_config: &CoreRuntimeConfigStore,
     previous: &BTreeSet<Ipv4Cidr>,
 ) -> ProxyCidrDiff {
     let config = runtime_config.snapshot();
-    collect_proxy_cidr_diff_from_snapshot(peer_manager, config.as_ref(), previous).await
+    collect_proxy_cidr_diff_from_snapshot(route, config.as_ref(), previous).await
 }
 
 async fn collect_proxy_cidr_diff_from_snapshot(
-    peer_manager: &PeerManagerCore,
+    route: &(dyn Route + Send + Sync),
     config: &CoreInstanceRuntimeConfig,
     previous: &BTreeSet<Ipv4Cidr>,
 ) -> ProxyCidrDiff {
-    let current = collect_proxy_cidrs(peer_manager, config).await;
+    let current = collect_proxy_cidrs(route, config).await;
     diff_proxy_cidrs(previous, current)
 }
 
-#[cfg_attr(not(feature = "proxy-cidr-monitor"), allow(dead_code))]
+#[cfg(feature = "proxy-cidr-monitor")]
 pub(crate) struct ProxyCidrMonitor {
-    peer_manager: std::sync::Weak<PeerManagerCore>,
+    route: std::sync::Weak<dyn Route + Send + Sync>,
     runtime_config: CoreRuntimeConfigStore,
     events: Arc<dyn CoreEventSink>,
 }
 
-#[cfg_attr(not(feature = "proxy-cidr-monitor"), allow(dead_code))]
+#[cfg(feature = "proxy-cidr-monitor")]
 impl ProxyCidrMonitor {
     pub(crate) fn new(
-        peer_manager: &Arc<PeerManagerCore>,
+        route: &ArcRoute,
         runtime_config: CoreRuntimeConfigStore,
         events: Arc<dyn CoreEventSink>,
     ) -> Self {
         Self {
-            peer_manager: Arc::downgrade(peer_manager),
+            route: Arc::downgrade(route),
             runtime_config,
             events,
         }
@@ -162,13 +165,10 @@ impl ProxyCidrMonitor {
 
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(1)).await;
-                let Some(peer_manager) = self.peer_manager.upgrade() else {
+                let Some(route) = self.route.upgrade() else {
                     break;
                 };
-                let update = peer_manager
-                    .get_route()
-                    .get_peer_info_last_update_time()
-                    .await;
+                let update = route.get_peer_info_last_update_time().await;
                 let runtime_config = self.runtime_config.snapshot();
                 let runtime_config_changed = last_runtime_config
                     .as_ref()
@@ -181,7 +181,7 @@ impl ProxyCidrMonitor {
                 last_runtime_config = Some(runtime_config.clone());
 
                 let diff = collect_proxy_cidr_diff_from_snapshot(
-                    peer_manager.as_ref(),
+                    route.as_ref(),
                     runtime_config.as_ref(),
                     &current,
                 )

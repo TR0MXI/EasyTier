@@ -21,6 +21,7 @@ use url::Url;
 
 use crate::tunnel::ring::RingTunnelRegistry;
 use crate::{
+    connectivity::peer::{ManagedIpv6Lookup, ManualConnectorPeer},
     connectivity::{
         protocol::{ClientProtocolUpgrader, ProtocolTransport, protocol_transport},
         transport::{self, ConnectedByteStream, ConnectedTransport, UdpSessionMode},
@@ -28,7 +29,6 @@ use crate::{
     events::{CoreEvent, CoreEventSink},
     foundation::time,
     host::dns::{DnsQuery, DnsResolver},
-    peers::connectivity::{ManagedIpv6Lookup, ManualConnectorPeer},
     proto::common::TunnelInfo,
     socket::{
         IpVersion, SocketContext,
@@ -142,8 +142,30 @@ pub trait ExternalTunnelConnector: Send + Sync + 'static {
     async fn connect(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>>;
 }
 
+/// 解析手动拨号的 HTTP、HTTPS、TXT 和 SRV 发现端点。
+///
+/// 通过 [`ConnectivityAdapters::endpoint_resolver`](crate::instance::ConnectivityAdapters::endpoint_resolver)
+/// 为实例安装解析器，或通过 [`CoreProcessRuntime::manual_connector_with_resolver`](crate::process_runtime::CoreProcessRuntime::manual_connector_with_resolver)
+/// 为一次性拨号安装。自定义实现也可用于关闭 `endpoint-discovery` 的构建。
+///
+/// ```
+/// use async_trait::async_trait;
+/// use easytier_core::connectivity::manual::ManualEndpointResolver;
+/// use url::Url;
+///
+/// struct Bootstrap(Url);
+///
+/// #[async_trait]
+/// impl ManualEndpointResolver for Bootstrap {
+///     async fn resolve_endpoint(&self, url: &Url) -> anyhow::Result<Url> {
+///         anyhow::ensure!(url.as_str() == "txt://bootstrap.example", "unknown endpoint");
+///         Ok(self.0.clone())
+///     }
+/// }
+/// ```
 #[async_trait]
-pub(crate) trait ManualEndpointResolver: Send + Sync + 'static {
+pub trait ManualEndpointResolver: Send + Sync + 'static {
+    /// 将已规范化的发现 URL 解析一跳。可返回传输 URL 或下一级发现 URL；核心检查循环和跳数。
     async fn resolve_endpoint(&self, url: &Url) -> anyhow::Result<Url>;
 }
 
@@ -157,7 +179,7 @@ where
     endpoint_resolver: Arc<dyn ManualEndpointResolver>,
     protocol: Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>,
     options: ManualConnectorOptions,
-    ring_registry: Option<Arc<RingTunnelRegistry>>,
+    ring_registry: Arc<RingTunnelRegistry>,
 }
 
 impl<H> ManualTunnelConnector<H>
@@ -170,6 +192,7 @@ where
         endpoint_resolver: Arc<dyn ManualEndpointResolver>,
         protocol: Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>,
         options: ManualConnectorOptions,
+        ring_registry: Arc<RingTunnelRegistry>,
     ) -> Self {
         Self {
             host,
@@ -177,13 +200,16 @@ where
             endpoint_resolver,
             protocol,
             options,
-            ring_registry: None,
+            ring_registry,
         }
     }
 
-    pub(crate) fn with_ring_registry(mut self, ring_registry: Arc<RingTunnelRegistry>) -> Self {
-        self.ring_registry = Some(ring_registry);
-        self
+    async fn resolve_endpoint(&self, url: &Url) -> anyhow::Result<ResolvedManualEndpoint> {
+        resolve_manual_endpoint(
+            self.endpoint_resolver.as_ref(),
+            convert_idn_to_ascii(url.clone())?,
+        )
+        .await
     }
 
     /// 建立指定端点的隧道连接。
@@ -193,17 +219,9 @@ where
         ip_version: IpVersion,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
         validate_manual_url(&requested_url)?;
-        let endpoint = resolve_manual_endpoint(
-            self.endpoint_resolver.as_ref(),
-            convert_idn_to_ascii(requested_url.clone())?,
-        )
-        .await?;
+        let endpoint = self.resolve_endpoint(&requested_url).await?;
         if endpoint.url.scheme() == "ring" {
-            let registry = self
-                .ring_registry
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("ring registry is not configured"))?;
-            let tunnel = connect_ring_tunnel(registry, &endpoint.url)?;
+            let tunnel = connect_ring_tunnel(&self.ring_registry, &endpoint.url)?;
             return Ok(apply_resolved_endpoint_info(
                 tunnel,
                 requested_url,
@@ -398,13 +416,8 @@ where
 {
     state: Arc<ManualConnectorState>,
     peer: Weak<P>,
-    host: Arc<H>,
-    dns: Arc<dyn DnsResolver>,
-    endpoint_resolver: Arc<dyn ManualEndpointResolver>,
-    protocol: Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>,
-    ring_registry: Arc<RingTunnelRegistry>,
+    dialer: ManualTunnelConnector<H>,
     events: Arc<dyn CoreEventSink>,
-    options: ManualConnectorOptions,
 }
 
 pub(crate) struct ManualConnectorManager<H, P>
@@ -469,27 +482,16 @@ where
     H: ManualConnectorHost,
     P: ManualConnectorPeer + 'static,
 {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         peer: Weak<P>,
-        host: Arc<H>,
-        dns: Arc<dyn DnsResolver>,
-        endpoint_resolver: Arc<dyn ManualEndpointResolver>,
-        protocol: Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>,
-        ring_registry: Arc<RingTunnelRegistry>,
-        options: ManualConnectorOptions,
+        dialer: ManualTunnelConnector<H>,
         events: Arc<dyn CoreEventSink>,
     ) -> Self {
         let data = Arc::new(ManualConnectorData {
             state: Arc::new(ManualConnectorState::default()),
             peer,
-            host,
-            dns,
-            endpoint_resolver,
-            protocol,
-            ring_registry,
+            dialer,
             events,
-            options,
         });
         Self {
             data,
@@ -591,7 +593,8 @@ where
     }
 
     async fn run(data: Arc<ManualConnectorData<H, P>>, cancel: CancellationToken) {
-        let mut interval = crate::foundation::time::interval(data.options.reconnect_interval);
+        let mut interval =
+            crate::foundation::time::interval(data.dialer.options.reconnect_interval);
         let mut reconnect_tasks = JoinSet::new();
 
         loop {
@@ -606,7 +609,7 @@ where
                         let reservation =
                             ReconnectReservation::new(data.state.clone(), url.clone());
                         reconnect_tasks.spawn(async move {
-                            let interval = task_data.options.reconnect_interval;
+                            let interval = task_data.dialer.options.reconnect_interval;
                             reservation.record_result(reconnect(task_data, url).await, interval);
                         });
                     }
@@ -752,9 +755,6 @@ async fn resolve_reconnect_ip_versions(
     ) {
         return Ok(vec![IpVersion::Both]);
     }
-    if matches!(url.scheme(), "txt" | "srv") {
-        return Ok(vec![IpVersion::Both]);
-    }
 
     let addrs = with_timeout_budget(
         "resolve",
@@ -786,48 +786,38 @@ where
     P: ManualConnectorPeer,
 {
     validate_manual_url(&url)?;
-    let connect_timeout = data.options.connect_timeout(&url, data.protocol.as_ref());
+    let dialer = &data.dialer;
+    let connect_timeout = dialer
+        .options
+        .connect_timeout(&url, dialer.protocol.as_ref());
     tracing::debug!(%url, "manual reconnect start");
-    let normalized_url = match convert_idn_to_ascii(url.clone()) {
-        Ok(url) => url,
-        Err(error) => {
-            emit_connect_error(&data, &url, IpVersion::Both, &error);
-            return Err(error);
-        }
-    };
-    let ip_versions = match if data.host.supports_external_tunnel(normalized_url.scheme()) {
-        Ok(vec![IpVersion::Both])
+    let discovery_start = Instant::now();
+    let endpoint = with_timeout_budget(
+        "discover",
+        discovery_start,
+        connect_timeout,
+        dialer.resolve_endpoint(&url),
+    )
+    .await
+    .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error))?;
+    let remaining = connect_timeout.saturating_sub(discovery_start.elapsed());
+    let ip_versions = if dialer.host.supports_external_tunnel(endpoint.url.scheme()) {
+        vec![IpVersion::Both]
     } else {
+        let transport = ManualTransport::from_url(&endpoint.url)?;
         resolve_reconnect_ip_versions(
-            &normalized_url,
-            connect_timeout,
-            ManualTransport::from_url(&normalized_url)
-                .ok()
-                .map(|transport| data.options.socket_context(transport, IpVersion::Both))
-                .unwrap_or_default(),
-            data.dns.as_ref(),
+            &endpoint.url,
+            remaining,
+            dialer.options.socket_context(transport, IpVersion::Both),
+            dialer.dns.as_ref(),
         )
         .await
-    } {
-        Ok(ip_versions) => ip_versions,
-        Err(error) => {
-            emit_connect_error(&data, &url, IpVersion::Both, &error);
-            return Err(error);
-        }
+        .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error))?
     };
 
     let mut last_error = anyhow::anyhow!("cannot get IP from URL");
     for ip_version in ip_versions {
-        let started_at = Instant::now();
-        match reconnect_with_ip_version(
-            data.clone(),
-            url.clone(),
-            ip_version,
-            started_at,
-            connect_timeout,
-        )
-        .await
-        {
+        match reconnect_with_ip_version(&data, &url, &endpoint, ip_version, remaining).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 emit_connect_error(&data, &url, ip_version, &error);
@@ -839,30 +829,22 @@ where
 }
 
 async fn reconnect_with_ip_version<H, P>(
-    data: Arc<ManualConnectorData<H, P>>,
-    requested_url: Url,
+    data: &ManualConnectorData<H, P>,
+    requested_url: &Url,
+    endpoint: &ResolvedManualEndpoint,
     ip_version: IpVersion,
-    started_at: Instant,
     connect_timeout: Duration,
 ) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
     P: ManualConnectorPeer,
 {
-    let endpoint = with_timeout_budget(
-        "discover",
-        started_at,
-        connect_timeout,
-        resolve_manual_endpoint(
-            data.endpoint_resolver.as_ref(),
-            convert_idn_to_ascii(requested_url.clone())?,
-        ),
-    )
-    .await?;
-    let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme());
+    let started_at = Instant::now();
+    let dialer = &data.dialer;
+    let uses_external_tunnel = dialer.host.supports_external_tunnel(endpoint.url.scheme());
     if endpoint.url.scheme() != "ring"
         && !uses_external_tunnel
-        && !data.protocol.supports_scheme(endpoint.url.scheme())
+        && !dialer.protocol.supports_scheme(endpoint.url.scheme())
     {
         anyhow::bail!(
             "unsupported client protocol upgrader: {}",
@@ -881,20 +863,20 @@ where
                 })?;
                 let remote_addr = resolve_remote_addr(
                     peer.as_ref(),
-                    data.host.as_ref(),
-                    data.dns.as_ref(),
+                    dialer.host.as_ref(),
+                    dialer.dns.as_ref(),
                     &endpoint.url,
                     manual_default_port(&endpoint.url),
-                    data.options.socket_context(transport, ip_version),
+                    dialer.options.socket_context(transport, ip_version),
                 )
                 .await?;
-                let bind_addrs = if data.options.bind_device
-                    && data.options.allow_interface_bind
+                let bind_addrs = if dialer.options.bind_device
+                    && dialer.options.allow_interface_bind
                     && transport.supports_interface_bind()
                 {
                     collect_bind_addrs(
                         peer.as_ref(),
-                        data.host.as_ref(),
+                        dialer.host.as_ref(),
                         transport.is_udp(),
                         remote_addr,
                     )
@@ -914,10 +896,10 @@ where
     let mut interface_connect_pending = false;
     let tunnel = with_timeout_budget("connect", started_at, connect_timeout, async {
         if endpoint.url.scheme() == "ring" {
-            return connect_ring_tunnel(&data.ring_registry, &endpoint.url);
+            return connect_ring_tunnel(&dialer.ring_registry, &endpoint.url);
         }
         if uses_external_tunnel {
-            return data
+            return dialer
                 .host
                 .connect_external_tunnel(&endpoint.url)
                 .await?
@@ -930,22 +912,25 @@ where
             Some((remote_addr, bind_addrs)) => {
                 interface_connect_pending = !bind_addrs.is_empty();
                 let result = connect_resolved(
-                    data.host.clone(),
+                    dialer.host.clone(),
                     transport,
                     remote_addr,
                     bind_addrs,
-                    data.options.tcp_bind.clone(),
-                    data.options.udp_bind.clone(),
+                    dialer.options.tcp_bind.clone(),
+                    dialer.options.udp_bind.clone(),
                 )
                 .await;
                 interface_connect_pending = false;
                 result?
             }
-            None => {
-                ConnectedTransport::ByteStream(data.host.connect_byte_stream(&endpoint.url).await?)
-            }
+            None => ConnectedTransport::ByteStream(
+                dialer.host.connect_byte_stream(&endpoint.url).await?,
+            ),
         };
-        data.protocol.upgrade_client(connected, endpoint.url).await
+        dialer
+            .protocol
+            .upgrade_client(connected, endpoint.url.clone())
+            .await
     })
     .await
     .map_err(|error| {
@@ -955,8 +940,11 @@ where
             error
         }
     })?;
-    let tunnel =
-        apply_resolved_endpoint_info(tunnel, requested_url.clone(), endpoint.tunnel_prefixes);
+    let tunnel = apply_resolved_endpoint_info(
+        tunnel,
+        requested_url.clone(),
+        endpoint.tunnel_prefixes.clone(),
+    );
     let peer = data
         .peer
         .upgrade()
@@ -1225,12 +1213,14 @@ mod tests {
         let peer = Arc::new(ConnectedPeer);
         let manager = ManualConnectorManager::new(
             Arc::downgrade(&peer),
-            Arc::new(TestHost::default()),
-            Arc::new(TestDns),
-            Arc::new(ChainedEndpointResolver),
-            Arc::new(CoreClientProtocolUpgrader::new(Default::default())),
-            Arc::default(),
-            Default::default(),
+            ManualTunnelConnector::new(
+                Arc::new(TestHost::default()),
+                Arc::new(TestDns),
+                Arc::new(ChainedEndpointResolver),
+                Arc::new(CoreClientProtocolUpgrader::new(Default::default())),
+                Default::default(),
+                Arc::default(),
+            ),
             Arc::new(()),
         );
         manager
@@ -1466,25 +1456,6 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("cycle detected"));
-    }
-
-    #[tokio::test]
-    async fn txt_discovery_does_not_require_address_records() {
-        let resolver = StaticDnsResolver {
-            ips: Vec::new(),
-            queries: Mutex::new(Vec::new()),
-        };
-        let versions = resolve_reconnect_ip_versions(
-            &"txt://discovery.example".parse().unwrap(),
-            Duration::from_secs(1),
-            SocketContext::default(),
-            &resolver,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(versions, [IpVersion::Both]);
-        assert!(resolver.queries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

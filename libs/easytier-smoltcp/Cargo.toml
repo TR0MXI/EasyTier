@@ -1,0 +1,31 @@
+[package]
+name = "easytier-smoltcp"
+version = "2.7.2"
+edition.workspace = true
+rust-version.workspace = true
+description = "Asynchronous smoltcp sockets on a caller-provided packet device."
+repository = "https://github.com/EasyTier/EasyTier"
+license-file = "../../LICENSE"
+
+[features]
+test-utils = []
+
+[dependencies]
+bytes.workspace = true
+futures = { workspace = true, features = ["async-await", "std"] }
+parking_lot.workspace = true
+smoltcp = {
+  workspace = true,
+  features = [
+    "async",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-udp",
+    "std",
+  ]
+}
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true

@@ -11,7 +11,7 @@ where
 {
     /// 读取 TCP 代理映射表快照。
     pub fn tcp_proxy_entry_snapshots(&self) -> Vec<TcpNatEntrySnapshot> {
-        self.packet_proxy.tcp_entry_snapshots()
+        self.gateway.packet_proxy.tcp_entry_snapshots()
     }
 
     /// 读取封装传输的 TCP 代理映射。
@@ -20,7 +20,8 @@ where
         transport: WrappedTransportKind,
         role: WrappedTransportRole,
     ) -> Vec<TcpNatEntrySnapshot> {
-        self.wrapped_transport
+        self.gateway
+            .wrapped_transport
             .as_ref()
             .map_or_else(Vec::new, |proxy| match role {
                 WrappedTransportRole::Source => proxy.source_entry_snapshots(transport),
@@ -34,7 +35,8 @@ where
         transport: WrappedTransportKind,
         role: WrappedTransportRole,
     ) -> bool {
-        self.wrapped_transport
+        self.gateway
+            .wrapped_transport
             .as_ref()
             .is_some_and(|proxy| match role {
                 WrappedTransportRole::Source => proxy.source_is_started(transport),

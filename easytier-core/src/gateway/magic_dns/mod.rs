@@ -5,6 +5,7 @@ mod records;
 mod packet;
 
 pub use configuration::{Zone, configured_zones, dns_domain, normalized_dns, parse_origin};
+pub(crate) use records::magic_dns_route_snapshot;
 pub use records::{
     MagicDnsRecordSnapshot, MagicDnsRecordStore, MagicDnsRoute, MagicDnsRouteAdvertisement,
     MagicDnsRoutePublisher, MagicDnsRouteSnapshot, MagicDnsRouteSource,

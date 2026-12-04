@@ -13,15 +13,14 @@ use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::runtime::CoreRuntimeConfigStore, connectivity::direct::DirectConnectorHost,
-    connectivity::hole_punch::tcp::TcpHolePunchHost, listener::RunningListenerRegistry,
-    peers::peer_manager::PeerManagerCore, process_runtime::ProtectedTcpPortRegistry,
-    socket::SocketContext,
+    connectivity::direct::DirectConnectorHost,
+    connectivity::hole_punch::tcp::TcpHolePunchHost,
+    peers::{acl::AclFilter, route::ArcRoute},
 };
 
 use super::{
     cidr_table::ProxyCidrTable,
-    service::CoreProxyRuntime,
+    service::{CoreProxyRuntime, ProxyNetwork},
     tcp_proxy_engine::{TcpNatEntrySnapshot, TcpNatEntryState},
     tcp_socket_connector::TcpSocketProxyConnector,
     traits::TcpProxyDestinationConnector,
@@ -134,7 +133,8 @@ where
     runtime: Arc<CoreProxyRuntime<H>>,
     connector: TcpSocketProxyConnector<H>,
     cidr_table: Arc<ProxyCidrTable>,
-    peer_manager: Arc<PeerManagerCore>,
+    route: ArcRoute,
+    acl: Arc<AclFilter>,
     entries: DashMap<uuid::Uuid, Arc<DestinationEntry>>,
     run: Mutex<Option<DestinationRun>>,
     active: AtomicBool,
@@ -159,27 +159,14 @@ where
 {
     const INGRESS_CAPACITY: usize = 128;
 
-    pub(crate) fn new(
-        peer_manager: Arc<PeerManagerCore>,
-        host: Arc<H>,
-        protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
-        running_listeners: Arc<RunningListenerRegistry>,
-        runtime_config: CoreRuntimeConfigStore,
-        cidr_table: Arc<ProxyCidrTable>,
-        socket_context: SocketContext,
-    ) -> Arc<Self> {
+    pub(crate) fn new(network: &ProxyNetwork<H>) -> Arc<Self> {
         Arc::new(Self {
-            runtime: CoreProxyRuntime::new(
-                peer_manager.clone(),
-                host.clone(),
-                protected_tcp_ports,
-                running_listeners,
-                runtime_config,
-                "TCP",
-            ),
-            connector: TcpSocketProxyConnector::new(host).with_socket_context(socket_context),
-            cidr_table,
-            peer_manager,
+            runtime: CoreProxyRuntime::new(network, "TCP"),
+            connector: TcpSocketProxyConnector::new(network.host.clone())
+                .with_socket_context(network.tcp_socket_context.clone()),
+            cidr_table: network.cidr_table.clone(),
+            route: network.route.clone(),
+            acl: network.acl.clone(),
             entries: DashMap::new(),
             run: Mutex::new(None),
             active: AtomicBool::new(false),
@@ -278,7 +265,6 @@ where
             self.remove_entry(entry_id);
         }
 
-        let route = self.peer_manager.get_route();
         let plan = plan_wrapped_tcp_destination(
             WrappedTcpDestinationRequest {
                 src: accepted.stream.src,
@@ -287,8 +273,8 @@ where
             },
             self.cidr_table.as_ref(),
             self.runtime.as_ref(),
-            route.as_ref(),
-            self.peer_manager.acl_filter(),
+            self.route.as_ref(),
+            self.acl.clone(),
         )
         .await?;
         entry.set_mapped_dst(plan.socket_dst);

@@ -1,12 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
-use crate::{
-    connectivity::stun::StunSocketMapper, peers::conn::peer_conn::PeerConnId,
-    socket::udp::VirtualUdpSocketFactory,
-};
+use crate::peers::PeerConnId;
 
 use super::{
-    CoreHostAdapters, CoreInstance, CoreInstanceConfig, CoreInstanceHost, PeerRelaySessionSnapshot,
+    CoreInstance, CoreInstanceConfig, CoreInstanceHost, PeerRelaySessionSnapshot,
     build_capabilities,
 };
 
@@ -17,23 +14,44 @@ impl CoreInstanceConfig {
     }
 }
 
-impl<H> CoreHostAdapters<H>
-where
-    H: CoreInstanceHost,
-{
-    #[doc(hidden)]
-    pub fn replace_stun_provider(
-        &mut self,
-        provider: Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>>,
-    ) {
-        self.stun_override = Some(provider);
-    }
-}
-
 impl<H> CoreInstance<H>
 where
     H: CoreInstanceHost,
 {
+    #[doc(hidden)]
+    pub async fn remote_listeners_for_test(
+        &self,
+        peer_id: crate::config::PeerId,
+        network: &str,
+    ) -> anyhow::Result<Vec<url::Url>> {
+        use crate::proto::{
+            peer_rpc::{DirectConnectorRpc, DirectConnectorRpcClientFactory, GetIpListRequest},
+            rpc_types::controller::BaseController,
+        };
+        let response = self
+            .peer_manager
+            .get_peer_rpc_mgr()
+            .rpc_client()
+            .scoped_client::<DirectConnectorRpcClientFactory<BaseController>>(
+                self.peer_id(),
+                peer_id,
+                network.to_owned(),
+            )
+            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .await?;
+        Ok(response.listeners.into_iter().map(Into::into).collect())
+    }
+
+    #[doc(hidden)]
+    pub async fn has_ipv4_destination_for_test(&self, dst: std::net::Ipv4Addr) -> bool {
+        !self
+            .peer_manager
+            .get_msg_dst_peer_ipv4(&dst)
+            .await
+            .0
+            .is_empty()
+    }
+
     #[doc(hidden)]
     pub async fn connected_peers(&self) -> Vec<crate::config::PeerId> {
         self.peer_manager

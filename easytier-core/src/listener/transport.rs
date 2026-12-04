@@ -15,8 +15,8 @@ use crate::{
     events::{CoreEvent, CoreEventSink},
     host::dns::DnsResolver,
     listener::{
-        AcceptedSocketHandler, ListenerFactory, ListenerManager, RunningListenerRegistry,
-        plan::ListenerPlanFailure,
+        AcceptedSocketHandler, ListenerManager, RunningListenerRegistry,
+        plan::{ListenerPlanFailure, TransportListenerPlan},
     },
     socket::{
         IpVersion, ListenerConnectionCounter, SocketContext, SocketListener,
@@ -606,14 +606,11 @@ impl<H> CoreListenerRuntime<H>
 where
     H: VirtualTcpListenerFactory + VirtualUdpSocketFactory,
 {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_events(
         host: Arc<H>,
         dns: Arc<dyn DnsResolver>,
         ring_registry: Arc<RingTunnelRegistry>,
-        configs: Vec<TransportListenerConfig>,
-        external_factories: Vec<ListenerFactory<AcceptedTransport<HostAcceptedTcpSocket<H>>>>,
-        plan_failures: Vec<ListenerPlanFailure>,
+        plan: TransportListenerPlan<AcceptedTransport<HostAcceptedTcpSocket<H>>>,
         handler: Arc<dyn AcceptedSocketHandler<AcceptedTransport<HostAcceptedTcpSocket<H>>>>,
         events: Arc<dyn CoreEventSink>,
         registry: Arc<RunningListenerRegistry>,
@@ -625,6 +622,11 @@ where
             crate::listener::ListenerManagerOptions::default(),
         );
 
+        let TransportListenerPlan {
+            transports: configs,
+            external_factories,
+            failures: plan_failures,
+        } = plan;
         for config in configs {
             let must_succeed = config.must_succeed();
             match config {
@@ -1505,32 +1507,36 @@ mod tests {
             host.clone(),
             Arc::new(MockDns),
             Arc::new(RingTunnelRegistry::default()),
-            vec![
-                TransportListenerConfig::Tcp {
-                    url: "tcp://127.0.0.1:0".parse().unwrap(),
-                    options: TcpListenOptions::manual_connect("127.0.0.1:0".parse().unwrap()),
-                    max_pending_upgrades: None,
-                    must_succeed: true,
-                },
-                TransportListenerConfig::Udp {
-                    url: "udp://127.0.0.1:0".parse().unwrap(),
-                    request: UdpSessionListenRequest::new(UdpBindOptions::port_bound_listener(
-                        "127.0.0.1:0".parse().unwrap(),
-                    )),
-                    accept_kind: UdpSessionAcceptKind::EasyTierMux,
-                    must_succeed: true,
-                },
-                TransportListenerConfig::Udp {
-                    url: "wg://127.0.0.1:0".parse().unwrap(),
-                    request: UdpSessionListenRequest::new(UdpBindOptions::port_bound_listener(
-                        "127.0.0.1:0".parse().unwrap(),
-                    )),
-                    accept_kind: UdpSessionAcceptKind::Classified(UdpSessionProtocol::WireGuard),
-                    must_succeed: true,
-                },
-            ],
-            Vec::new(),
-            Vec::new(),
+            TransportListenerPlan {
+                transports: vec![
+                    TransportListenerConfig::Tcp {
+                        url: "tcp://127.0.0.1:0".parse().unwrap(),
+                        options: TcpListenOptions::manual_connect("127.0.0.1:0".parse().unwrap()),
+                        max_pending_upgrades: None,
+                        must_succeed: true,
+                    },
+                    TransportListenerConfig::Udp {
+                        url: "udp://127.0.0.1:0".parse().unwrap(),
+                        request: UdpSessionListenRequest::new(UdpBindOptions::port_bound_listener(
+                            "127.0.0.1:0".parse().unwrap(),
+                        )),
+                        accept_kind: UdpSessionAcceptKind::EasyTierMux,
+                        must_succeed: true,
+                    },
+                    TransportListenerConfig::Udp {
+                        url: "wg://127.0.0.1:0".parse().unwrap(),
+                        request: UdpSessionListenRequest::new(UdpBindOptions::port_bound_listener(
+                            "127.0.0.1:0".parse().unwrap(),
+                        )),
+                        accept_kind: UdpSessionAcceptKind::Classified(
+                            UdpSessionProtocol::WireGuard,
+                        ),
+                        must_succeed: true,
+                    },
+                ],
+                external_factories: Vec::new(),
+                failures: Vec::new(),
+            },
             handler,
             Arc::new(RecordingListenerEvents::default()),
             Arc::new(RunningListenerRegistry::default()),
@@ -1579,12 +1585,14 @@ mod tests {
             Arc::new(MockHost::new()),
             Arc::new(MockDns),
             Arc::new(RingTunnelRegistry::default()),
-            Vec::new(),
-            Vec::new(),
-            vec![ListenerPlanFailure {
-                url: "unsupported://listener".parse().unwrap(),
-                message: "unsupported listener".to_owned(),
-            }],
+            TransportListenerPlan {
+                transports: Vec::new(),
+                external_factories: Vec::new(),
+                failures: vec![ListenerPlanFailure {
+                    url: "unsupported://listener".parse().unwrap(),
+                    message: "unsupported listener".to_owned(),
+                }],
+            },
             Arc::new(|_: AcceptedTransport<MockTcpSocket>| async { Ok(()) }),
             events.clone(),
             Arc::new(RunningListenerRegistry::default()),

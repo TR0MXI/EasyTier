@@ -68,7 +68,7 @@ impl TestInstance {
             #[cfg(feature = "tun")]
             Arc::new(Mutex::new(SharedVirtualNicRegistry::new())),
             move |adapters| {
-                adapters.replace_stun_provider(provider);
+                adapters.connectivity.stun = Some(provider);
             },
         )
     }

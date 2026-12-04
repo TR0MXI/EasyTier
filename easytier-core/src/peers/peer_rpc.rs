@@ -5,7 +5,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     config::PeerId,
-    foundation::stats::{ArcRpcMetrics, RpcMetricsProvider},
+    foundation::stats::RpcMetricsProvider,
     packet::ZCPacket,
     rpc::{self, bidirect::BidirectRpcManager},
 };
@@ -48,14 +48,6 @@ impl PeerRpcManager {
         Self {
             tspt: Arc::new(Box::new(tspt)),
             bidirect_rpc: BidirectRpcManager::new_with_stats_manager(stats_manager),
-            tasks: Mutex::new(JoinSet::new()),
-        }
-    }
-
-    pub fn new_with_metrics(tspt: impl PeerRpcManagerTransport, metrics: ArcRpcMetrics) -> Self {
-        Self {
-            tspt: Arc::new(Box::new(tspt)),
-            bidirect_rpc: BidirectRpcManager::new_with_metrics(metrics),
             tasks: Mutex::new(JoinSet::new()),
         }
     }

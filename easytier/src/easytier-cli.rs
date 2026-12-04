@@ -2138,12 +2138,12 @@ impl<'a> CommandHandler<'a> {
                     };
                 }
 
-                let a_is_public = a.hostname.starts_with(
-                    easytier_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX,
-                );
-                let b_is_public = b.hostname.starts_with(
-                    easytier_core::peers::foreign_network::PUBLIC_SERVER_HOSTNAME_PREFIX,
-                );
+                let a_is_public = a
+                    .hostname
+                    .starts_with(easytier_core::peers::PUBLIC_SERVER_HOSTNAME_PREFIX);
+                let b_is_public = b
+                    .hostname
+                    .starts_with(easytier_core::peers::PUBLIC_SERVER_HOSTNAME_PREFIX);
                 if a_is_public != b_is_public {
                     return if a_is_public {
                         std::cmp::Ordering::Less

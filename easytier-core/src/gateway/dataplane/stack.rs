@@ -15,7 +15,7 @@ use crate::{
     foundation::task::reap_joinset_background,
     gateway::smoltcp::{BufferSize, Net, NetConfig, channel_device},
     packet::ZCPacket,
-    peers::peer_manager::PeerManagerCore,
+    peers::peer_manager::PeerPacketIo,
 };
 
 use super::{DataPlaneErrorKind, DataPlaneIoGuard};
@@ -30,7 +30,7 @@ pub(super) struct SmoltcpPlane {
 impl SmoltcpPlane {
     pub(super) fn new(
         ipv4_addr: cidr::Ipv4Inet,
-        peer_manager: Weak<PeerManagerCore>,
+        packets: Weak<PeerPacketIo>,
         packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
     ) -> Self {
         let mut forward_tasks = JoinSet::new();
@@ -45,7 +45,7 @@ impl SmoltcpPlane {
             let mut packet_recv = packet_recv.lock().await;
             while let Some(packet) = packet_recv.recv().await {
                 tracing::trace!(?packet, "deliver peer packet to smoltcp");
-                if let Err(error) = stack_sink.send(Ok(packet.payload().to_vec())).await {
+                if let Err(error) = stack_sink.send(Ok(packet.payload_bytes())).await {
                     tracing::error!(?error, "deliver peer packet to smoltcp failed");
                 }
             }
@@ -59,11 +59,11 @@ impl SmoltcpPlane {
                     continue;
                 };
                 let destination = ipv4.dst_addr();
-                let Some(peer_manager) = peer_manager.upgrade() else {
+                let Some(packets) = packets.upgrade() else {
                     tracing::debug!("smoltcp-to-peer bridge lost PeerManager");
                     return;
                 };
-                if let Err(error) = peer_manager
+                if let Err(error) = packets
                     .send_msg_by_ip(
                         ZCPacket::new_with_payload(&data),
                         IpAddr::V4(destination),
@@ -79,7 +79,7 @@ impl SmoltcpPlane {
 
         // 末个使用方关闭后会重建网络栈；固定种子将重复分配先前的 IP 标识，可能命中对端缓存的旧路由。
         let interface_config = Self::interface_config(rand::random());
-        let net = Net::new(
+        let net = Net::with_timer(
             device,
             NetConfig::new(
                 interface_config,
@@ -102,6 +102,7 @@ impl SmoltcpPlane {
                     udp_tx_meta_size: 128,
                 }),
             ),
+            crate::foundation::time::sleep,
         );
 
         let forward_tasks = Arc::new(std::sync::Mutex::new(forward_tasks));

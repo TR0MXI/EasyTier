@@ -12,20 +12,21 @@ use super::device::AsyncDevice;
 
 /// 使用通道收发数据包的网络设备。
 pub struct ChannelDevice {
-    recv: Receiver<io::Result<Vec<u8>>>,
+    recv: Receiver<io::Result<super::device::Packet>>,
     send: PollSender<Vec<u8>>,
     caps: DeviceCapabilities,
 }
 
-pub type ChannelDeviceNewRet = (
+/// 网络设备、接收外部 IP 包的发送端，以及输出已编码 IP 包的接收端。
+pub type DeviceChannels = (
     ChannelDevice,
-    Sender<io::Result<Vec<u8>>>,
+    Sender<io::Result<super::device::Packet>>,
     Receiver<Vec<u8>>,
 );
 
 impl ChannelDevice {
     /// 从收发通道创建网络设备。`caps` 描述设备能力，调用方须设置 `DeviceCapabilities::max_transmission_unit`。
-    pub fn new(caps: DeviceCapabilities) -> ChannelDeviceNewRet {
+    pub fn new(caps: DeviceCapabilities) -> DeviceChannels {
         let (tx1, rx1) = channel(1000);
         let (tx2, rx2) = channel(1000);
         (
@@ -41,7 +42,7 @@ impl ChannelDevice {
 }
 
 impl Stream for ChannelDevice {
-    type Item = io::Result<Vec<u8>>;
+    type Item = io::Result<super::device::Packet>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.recv.poll_recv(cx)
@@ -64,11 +65,11 @@ impl Sink<Vec<u8>> for ChannelDevice {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.send.poll_reserve(cx).map_err(map_err)
+        Pin::new(&mut self.send).poll_flush(cx).map_err(map_err)
     }
 
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.send).poll_close(cx).map_err(map_err)
     }
 }
 

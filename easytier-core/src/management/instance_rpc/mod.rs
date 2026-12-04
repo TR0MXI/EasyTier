@@ -34,9 +34,9 @@ use super::{ConfigFileStorage, ConfigPatchPersistence};
 
 #[cfg(feature = "web-client")]
 mod config;
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub(super) mod full;
-#[cfg(all(feature = "management", feature = "proxy-packet"))]
+#[cfg(all(feature = "management-server", feature = "proxy-packet"))]
 pub(super) mod packet_proxy;
 mod projection;
 
@@ -189,7 +189,7 @@ where
         }
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     pub(super) fn manager(&self) -> &Arc<InstanceManager<F>> {
         &self.resolver.manager
     }

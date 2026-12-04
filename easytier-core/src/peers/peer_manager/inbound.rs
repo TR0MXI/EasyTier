@@ -2,14 +2,14 @@ use std::sync::Arc;
 
 use super::{
     PeerManagerCore,
-    outbound::{send_msg_internal, try_compress_and_encrypt},
+    outbound::{PeerPacketEncoding, send_msg_internal},
     pipeline::{PeerPacketPipeline, PeerPipelineEntry},
 };
 use crate::{
     config::PeerId,
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     packet::{
-        CompressorAlgo, PacketType, ZCPacket,
+        PacketType, ZCPacket,
         compressor::{Compressor as _, DefaultCompressor},
     },
     peers::{
@@ -31,15 +31,16 @@ use crate::{
 impl PeerManagerCore {
     pub(super) fn start_peer_recv(&self) {
         let packet_recv = self.packet_recv.lock().take().unwrap();
-        let is_credential_node =
-            self.context.network_identity().network_secret.is_none() && self.is_secure_mode_enabled;
+        let is_credential_node = self.context.network_identity().network_secret.is_none()
+            && self.encoding.is_secure_mode_enabled;
         let stats = self.context.stats_manager();
         let labels =
             LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name.clone()));
         let counter = |name| stats.get_counter(name, labels.clone());
         let local = Arc::new(LocalPacketDelivery {
-            decryptor: (!self.is_secure_mode_enabled).then(|| self.encryptor.clone()),
-            pipeline: self.peer_packet_process_pipeline.clone(),
+            decryptor: (!self.encoding.is_secure_mode_enabled)
+                .then(|| self.encoding.encryptor.clone()),
+            pipeline: self.packet_io.peer_packet_process_pipeline.clone(),
             acl_filter: self.acl_filter.clone(),
             context: self.context.clone(),
             route: self.route.clone(),
@@ -56,10 +57,8 @@ impl PeerManagerCore {
             foreign_client: self.foreign_network_client.clone(),
             relay_peer_map: self.relay_peer_map.clone(),
             foreign_network_manager: self.foreign_network_manager.clone(),
-            encryptor: self.encryptor.clone(),
-            compress_algo: self.data_compress_algo,
+            encoding: self.encoding.clone(),
             context: self.context.clone(),
-            secure_mode_enabled: self.is_secure_mode_enabled,
             is_credential_node,
             traffic_metrics: self.traffic_metrics.clone(),
             counters: PeerPacketRouterCounters {
@@ -112,10 +111,8 @@ struct PeerPacketRouter {
     foreign_client: Arc<ForeignNetworkClient>,
     relay_peer_map: Arc<RelayPeerMap>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
-    encryptor: Arc<dyn Encryptor>,
-    compress_algo: CompressorAlgo,
+    encoding: PeerPacketEncoding,
     context: ArcPeerContext,
-    secure_mode_enabled: bool,
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
@@ -212,13 +209,7 @@ impl PeerPacketRouter {
                 || packet_type == PacketType::KcpSrc as u8
                 || packet_type == PacketType::KcpDst as u8
             {
-                let _ = try_compress_and_encrypt(
-                    self.compress_algo,
-                    &self.encryptor,
-                    &mut ret,
-                    self.secure_mode_enabled,
-                )
-                .await;
+                let _ = self.encoding.encode(&mut ret).await;
             }
 
             let encoded_len = ret.batch_buf_len() as u64;
@@ -274,7 +265,7 @@ impl PeerPacketRouter {
             let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
             return;
         }
-        if self.secure_mode_enabled && is_encrypted {
+        if self.encoding.is_secure_mode_enabled && is_encrypted {
             match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
                 Ok(true) => {}
                 Ok(false) => {

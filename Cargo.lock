@@ -2864,7 +2864,9 @@ dependencies = [
  "cidr",
  "crossbeam-utils",
  "dashmap",
+ "easytier-discovery",
  "easytier-proto",
+ "easytier-smoltcp",
  "easytier-utils",
  "futures",
  "getrandom 0.2.17",
@@ -2873,9 +2875,6 @@ dependencies = [
  "guarden",
  "hickory-proto",
  "hmac 0.13.0",
- "http-body-util",
- "hyper",
- "hyper-util",
  "idna",
  "lzokay-native",
  "openssl",
@@ -2894,9 +2893,6 @@ dependencies = [
  "rapidhash",
  "reed-solomon-erasure",
  "ring",
- "rustls",
- "rustls-pki-types",
- "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2 0.11.2",
@@ -2906,18 +2902,40 @@ dependencies = [
  "stun_codec",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "url",
  "uuid",
  "wasm-bindgen",
- "webpki-roots",
  "wildmatch",
  "x25519-dalek 3.0.0",
  "zerocopy 0.8.66",
  "zstd",
+]
+
+[[package]]
+name = "easytier-discovery"
+version = "2.7.2"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand 0.10.4",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3051,6 +3069,19 @@ dependencies = [
  "uuid",
  "x25519-dalek 3.0.0",
  "zip",
+]
+
+[[package]]
+name = "easytier-smoltcp"
+version = "2.7.2"
+dependencies = [
+ "bytes",
+ "futures",
+ "parking_lot 0.13.0",
+ "smoltcp",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

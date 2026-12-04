@@ -7,6 +7,59 @@ portable networking domains. `foundation` contains infrastructure Modules
 that have no dependency on a networking domain and may be used by any higher
 layer.
 
+## Instance composition and host API
+
+`instance::CoreInstance` owns the lifecycle lock, the packet plane, and the shared
+configuration store. Its connectivity runtime owns inbound listeners, dialers,
+and hole punching. Its gateway runtime owns DHCP, packet proxies, portal
+sessions, and forwarding services. Lifecycle orchestration starts listeners
+before peers, prepares host resources before starting gateways, and waits for
+route withdrawal before tearing down transports. A stopped instance is single-use.
+
+Hosts create `CoreHostAdapters`, supply transport policy and discovery through
+`adapters.connectivity`, and configure optional gateway engines through
+`adapters.gateway`. A full-connectivity instance uses the same injected STUN
+mapper for peer announcements and socket mapping. The default mapper uses the
+host's DNS and socket implementation. Use `accept_peer_tunnel` for an already
+accepted tunnel, `packet_plane` for IP traffic, and the instance snapshot
+methods for diagnostics.
+
+The concrete peer manager stays inside the crate. `config::peers::PeerNetworkConfig`
+describes its inputs. Read-only node and connection snapshots live in `peers`.
+Connectivity declares its peer capabilities in `connectivity::peer`.
+Implementations in `peers::peer_manager::connectivity` translate these operations
+to route snapshots, authenticated tunnel admission and network-scoped RPC.
+The portal requests attached sessions through its own network interface.
+The packet module owns strict IP datagram validation used by both the host
+packet plane and the outbound peer router.
+
+### Implementation crates and packet ownership
+
+Workspace libraries live under `libs/`. Core enables `easytier-discovery` and
+`easytier-smoltcp` through `endpoint-discovery` and `proxy-smoltcp-stack`.
+All three libraries build without depending on Core or its protobuf messages.
+
+| Crate | Responsibility | Interface used by Core |
+| --- | --- | --- |
+| `easytier-utils` | Shared concurrent collections and expiry | Typed maps and sets |
+| `easytier-discovery` | TXT/SRV endpoint selection and one HTTP(S) discovery request | Borrowed request metadata, a connected byte stream or a record lookup |
+| `easytier-smoltcp` | IP device, socket buffers, TCP/UDP sockets and asynchronous polling | Owned ingress buffers, an egress channel and a resettable timer |
+
+Core applies host DNS and dial policies, follows redirects, and controls the
+lifecycle of each instance. The smoltcp adapter supplies the WASI scheduling
+domain's timer. A packet proxy registers its filter through a registration
+handle and takes ownership of the packet it forwards. Ordinary UDP forwarding
+can lend the socket a view into that packet's storage. The smoltcp device
+takes the original ingress buffer, including its payload offset. Its transmit
+side allocates the packet encoded by the stack.
+
+The TCP, UDP and ICMP proxy services use the peer capabilities declared in
+`gateway/proxy/peer.rs`. The production implementations share one
+`PeerPacketIo`. The portal keeps client sessions, cancellation and counters in
+Core and accesses attached peers through `PortalPeerSession`.
+`management-server` enables the management RPC server and web client. The
+legacy `management` feature also enables `extended-services`.
+
 ## Operation broker
 
 An operation broker owns the lifecycle of asynchronous work submitted by an

@@ -1,3 +1,4 @@
+use super::peer::TcpProxyPeer;
 use std::future::Future;
 use std::sync::{Arc, Weak, atomic::Ordering};
 use std::time::Duration;
@@ -10,10 +11,7 @@ use tokio::task::JoinSet;
 use crate::{
     foundation::time::timeout,
     packet::ZCPacket,
-    peers::{
-        NicPacketFilter, PeerPacketFilter, PeerPacketFilterResult,
-        peer_manager::{PeerManagerCore, PipelineRegistrationGuard},
-    },
+    peers::{NicPacketFilter, PeerPacketFilter, PeerPacketFilterResult},
     socket::{
         SocketContext,
         tcp::{TcpBindOptions, TcpListenOptions, VirtualTcpListener, VirtualTcpListenerFactory},
@@ -47,19 +45,20 @@ fn spawn_tcp_proxy_task(
 }
 
 pub struct TcpProxyService<
+    P: TcpProxyPeer,
     R: TcpProxyRuntime + 'static,
     F: VirtualTcpListenerFactory,
     C: TcpProxyDestinationConnector,
 > {
-    peer_manager: Arc<PeerManagerCore>,
+    packets: Arc<P>,
     runtime: Arc<R>,
     listener_factory: Arc<F>,
     socket_context: SocketContext,
     connector: Arc<C>,
     engine: Arc<TcpProxyEngine>,
     mode: TcpProxyMode,
-    peer_pipeline_guard: Mutex<Option<PipelineRegistrationGuard>>,
-    nic_pipeline_guard: Mutex<Option<PipelineRegistrationGuard>>,
+    peer_pipeline_guard: Mutex<Option<P::Registration>>,
+    nic_pipeline_guard: Mutex<Option<P::Registration>>,
     kernel_listener: Mutex<Option<Arc<F::Listener>>>,
     #[cfg(feature = "proxy-smoltcp-stack")]
     smoltcp_stack: Mutex<Option<Arc<SmolTcpStack>>>,
@@ -67,11 +66,15 @@ pub struct TcpProxyService<
     lifecycle: AtomicU64,
 }
 
-impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDestinationConnector>
-    TcpProxyService<R, F, C>
+impl<
+    P: TcpProxyPeer,
+    R: TcpProxyRuntime + 'static,
+    F: VirtualTcpListenerFactory,
+    C: TcpProxyDestinationConnector,
+> TcpProxyService<P, R, F, C>
 {
     pub fn new_with_socket_context(
-        peer_manager: Arc<PeerManagerCore>,
+        packets: Arc<P>,
         runtime: Arc<R>,
         listener_factory: Arc<F>,
         connector: Arc<C>,
@@ -80,7 +83,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
     ) -> Arc<Self> {
         let mode = connector.proxy_mode();
         Arc::new(Self {
-            peer_manager,
+            packets,
             runtime,
             listener_factory,
             socket_context,
@@ -151,7 +154,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         }
 
         if register_pipeline {
-            self.register_pipeline().await;
+            self.register_pipeline();
         }
         self.spawn_syn_cleanup(generation);
 
@@ -188,12 +191,8 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                 break;
             }
         }
-        if let Some(guard) = self.peer_pipeline_guard.lock().take() {
-            guard.close();
-        }
-        if let Some(guard) = self.nic_pipeline_guard.lock().take() {
-            guard.close();
-        }
+        drop(self.peer_pipeline_guard.lock().take());
+        drop(self.nic_pipeline_guard.lock().take());
         if let Some(listener) = self.kernel_listener.lock().take() {
             drop(listener);
         }
@@ -203,35 +202,27 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         }
     }
 
-    async fn register_pipeline(self: &Arc<Self>) {
-        self.register_peer_pipeline().await;
-        self.register_nic_pipeline().await;
+    fn register_pipeline(self: &Arc<Self>) {
+        self.register_peer_pipeline();
+        self.register_nic_pipeline();
     }
 
-    pub async fn register_peer_pipeline(self: &Arc<Self>) {
-        if self.peer_pipeline_guard.lock().is_some() {
-            return;
-        }
-        let peer_guard = self
-            .peer_manager
-            .add_managed_packet_process_pipeline(Box::new(TcpProxyServiceFilter {
-                service: Arc::downgrade(self),
-            }))
-            .await;
-        self.peer_pipeline_guard.lock().replace(peer_guard);
+    pub fn register_peer_pipeline(self: &Arc<Self>) {
+        self.peer_pipeline_guard.lock().get_or_insert_with(|| {
+            self.packets
+                .register_peer_filter(Arc::new(TcpProxyServiceFilter {
+                    service: Arc::downgrade(self),
+                }))
+        });
     }
 
-    pub async fn register_nic_pipeline(self: &Arc<Self>) {
-        if self.nic_pipeline_guard.lock().is_some() {
-            return;
-        }
-        let nic_guard = self
-            .peer_manager
-            .add_managed_nic_packet_process_pipeline(Box::new(TcpProxyServiceFilter {
-                service: Arc::downgrade(self),
-            }))
-            .await;
-        self.nic_pipeline_guard.lock().replace(nic_guard);
+    pub fn register_nic_pipeline(self: &Arc<Self>) {
+        self.nic_pipeline_guard.lock().get_or_insert_with(|| {
+            self.packets
+                .register_nic_filter(Arc::new(TcpProxyServiceFilter {
+                    service: Arc::downgrade(self),
+                }))
+        });
     }
 
     fn spawn_syn_cleanup(self: &Arc<Self>, generation: u64) {
@@ -315,7 +306,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         self.engine.set_local_port(stack.local_port());
 
         let mut output_rx = stack.take_output_rx().await?;
-        let peer_manager = self.peer_manager.clone();
+        let packets = self.packets.clone();
         let _ = spawn_tcp_proxy_task(&self.lifecycle, generation, &self.tasks, async move {
             while let Some(data) = output_rx.recv().await {
                 tracing::trace!(?data, "receive from smoltcp stack and send to peer manager");
@@ -327,7 +318,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                     }
                 };
                 let packet = ZCPacket::new_with_payload(&data);
-                if let Err(err) = peer_manager.send_msg_by_ip(packet, dst, false).await {
+                if let Err(err) = packets.send_stack_packet(packet, dst).await {
                     tracing::error!(?err, "send to peer failed in smoltcp sender");
                 }
             }
@@ -477,8 +468,8 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             #[cfg(not(feature = "proxy-smoltcp-stack"))]
             tracing::error!("smoltcp packet received but proxy-smoltcp-stack is disabled");
         } else if let Err(err) = self
-            .peer_manager
-            .get_nic_channel()
+            .packets
+            .nic_sender()
             .send(crate::host::packet::HostPacket::from_core_packet(packet))
             .await
         {
@@ -507,7 +498,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             TcpProxyNicContext {
                 local_inet: snapshot.local_inet,
                 local_port: self.engine.local_port(),
-                my_peer_id: self.peer_manager.my_peer_id(),
+                my_peer_id: self.packets.my_peer_id(),
                 smoltcp_enabled: snapshot.smoltcp_enabled,
             },
         )
@@ -523,8 +514,12 @@ async fn copy_bidirectional(
     Ok(())
 }
 
-impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDestinationConnector>
-    Drop for TcpProxyService<R, F, C>
+impl<
+    P: TcpProxyPeer,
+    R: TcpProxyRuntime + 'static,
+    F: VirtualTcpListenerFactory,
+    C: TcpProxyDestinationConnector,
+> Drop for TcpProxyService<P, R, F, C>
 {
     fn drop(&mut self) {
         self.stop();
@@ -532,16 +527,21 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 }
 
 struct TcpProxyServiceFilter<
+    P: TcpProxyPeer,
     R: TcpProxyRuntime + 'static,
     F: VirtualTcpListenerFactory,
     C: TcpProxyDestinationConnector,
 > {
-    service: Weak<TcpProxyService<R, F, C>>,
+    service: Weak<TcpProxyService<P, R, F, C>>,
 }
 
 #[async_trait::async_trait]
-impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDestinationConnector>
-    PeerPacketFilter for TcpProxyServiceFilter<R, F, C>
+impl<
+    P: TcpProxyPeer,
+    R: TcpProxyRuntime + 'static,
+    F: VirtualTcpListenerFactory,
+    C: TcpProxyDestinationConnector,
+> PeerPacketFilter for TcpProxyServiceFilter<P, R, F, C>
 {
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let Some(service) = self.service.upgrade() else {
@@ -552,8 +552,12 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 }
 
 #[async_trait::async_trait]
-impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDestinationConnector>
-    NicPacketFilter for TcpProxyServiceFilter<R, F, C>
+impl<
+    P: TcpProxyPeer,
+    R: TcpProxyRuntime + 'static,
+    F: VirtualTcpListenerFactory,
+    C: TcpProxyDestinationConnector,
+> NicPacketFilter for TcpProxyServiceFilter<P, R, F, C>
 {
     async fn try_process_packet_from_nic(&self, mut packet: ZCPacket) -> Option<ZCPacket> {
         if let Some(service) = self.service.upgrade() {

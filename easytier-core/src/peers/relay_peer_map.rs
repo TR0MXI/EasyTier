@@ -14,7 +14,9 @@ use crate::{
     peers::{
         conn::{
             peer_map::PeerMap,
-            peer_session::{PeerSession, PeerSessionAction, PeerSessionStore, SessionKey},
+            peer_session::{
+                NegotiatedPeerSession, PeerSession, PeerSessionAction, PeerSessionStore, SessionKey,
+            },
         },
         context::ArcPeerContext,
         error::Error,
@@ -289,15 +291,6 @@ impl RelayPeerMap {
         }
     }
 
-    pub fn has_session(&self, dst_peer_id: PeerId) -> bool {
-        self.peer_session_store
-            .get(&SessionKey::new(
-                self.context.network_identity().network_name,
-                dst_peer_id,
-            ))
-            .is_some()
-    }
-
     pub async fn ensure_session(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
@@ -487,13 +480,15 @@ impl RelayPeerMap {
             .peer_session_store
             .apply_initiator_action(
                 &session_key,
-                session_action,
-                msg2_pb.b_session_generation,
-                root_key_bytes,
-                msg2_pb.initial_epoch,
-                algo,
-                msg2_pb.server_encryption_algorithm.clone(),
-                remote_static_key,
+                NegotiatedPeerSession {
+                    action: session_action,
+                    b_session_generation: msg2_pb.b_session_generation,
+                    root_key_32: root_key_bytes,
+                    initial_epoch: msg2_pb.initial_epoch,
+                    send_algorithm: algo,
+                    recv_algorithm: msg2_pb.server_encryption_algorithm.clone(),
+                    peer_static_pubkey: remote_static_key,
+                },
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
 
@@ -730,22 +725,9 @@ impl RelayPeerMap {
         shrink_dashmap(&self.pending_packets, None);
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn has_state(&self, peer_id: PeerId) -> bool {
         self.states.contains_key(&peer_id)
-    }
-
-    /// 清除指定节点的中继状态。会话由 PeerSessionStore 单独持有，直连或使用 Join 快速重连时仍可复用。
-    pub fn remove_peer(&self, peer_id: PeerId) {
-        self.states.remove(&peer_id);
-        self.pending_handshakes.remove(&peer_id);
-        self.handshake_locks.remove(&peer_id);
-        self.pending_packets.remove(&peer_id);
-        shrink_dashmap(&self.states, None);
-        shrink_dashmap(&self.pending_handshakes, None);
-        shrink_dashmap(&self.handshake_locks, None);
-        shrink_dashmap(&self.pending_packets, None);
-
-        tracing::debug!(?peer_id, "RelayPeerMap removed peer relay state");
     }
 }
 

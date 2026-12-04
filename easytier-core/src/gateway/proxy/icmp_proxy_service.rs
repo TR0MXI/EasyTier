@@ -1,3 +1,4 @@
+use super::peer::DatagramPeer;
 use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{
@@ -15,10 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     packet::ZCPacket,
-    peers::{
-        PeerPacketFilter, PeerPacketFilterResult,
-        peer_manager::{PeerManagerCore, PipelineRegistrationGuard},
-    },
+    peers::{PeerPacketFilter, PeerPacketFilterResult},
 };
 
 use super::{
@@ -27,13 +25,13 @@ use super::{
     traits::{IcmpProxyRuntime, IcmpProxySocket, ProxyRuntimeError},
 };
 
-pub struct IcmpProxyService<R: IcmpProxyRuntime + 'static> {
-    peer_manager: Arc<PeerManagerCore>,
+pub struct IcmpProxyService<P: DatagramPeer, R: IcmpProxyRuntime + 'static> {
+    packets: Arc<P>,
     runtime: Arc<R>,
     engine: Arc<IcmpProxyEngine>,
     response_tx: UnboundedSender<ZCPacket>,
     response_rx: std::sync::Mutex<Option<UnboundedReceiver<ZCPacket>>>,
-    pipeline_guard: std::sync::Mutex<Option<PipelineRegistrationGuard>>,
+    pipeline_guard: std::sync::Mutex<Option<P::Registration>>,
     tasks: std::sync::Mutex<JoinSet<()>>,
     socket: std::sync::Mutex<Option<Arc<R::Socket>>>,
     socket_init: tokio::sync::Mutex<()>,
@@ -42,16 +40,16 @@ pub struct IcmpProxyService<R: IcmpProxyRuntime + 'static> {
     started: AtomicBool,
 }
 
-impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
+impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
     pub fn new(
-        peer_manager: Arc<PeerManagerCore>,
+        packets: Arc<P>,
         runtime: Arc<R>,
         cidr_table: Arc<ProxyCidrTable>,
         fragment_timeout: Duration,
     ) -> Arc<Self> {
         let (response_tx, response_rx) = unbounded_channel();
         Arc::new(Self {
-            peer_manager,
+            packets,
             runtime,
             engine: Arc::new(IcmpProxyEngine::new(cidr_table, fragment_timeout)),
             response_tx,
@@ -74,7 +72,7 @@ impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
         let snapshot = self.runtime.proxy_runtime_snapshot();
 
         if let Some(mut response_rx) = self.response_rx.lock().unwrap().take() {
-            let peer_manager = self.peer_manager.clone();
+            let packets = self.packets.clone();
             let latency_first = snapshot.latency_first;
             self.tasks.lock().unwrap().spawn(async move {
                 while let Some(mut packet) = response_rx.recv().await {
@@ -83,7 +81,7 @@ impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
                     };
                     header.set_latency_first(latency_first);
                     let to_peer_id = header.to_peer_id.into();
-                    if let Err(err) = peer_manager.send_msg_for_proxy(packet, to_peer_id).await {
+                    if let Err(err) = packets.send_msg_for_proxy(packet, to_peer_id).await {
                         tracing::error!(?err, "send ICMP proxy response to peer failed");
                     }
                 }
@@ -102,11 +100,10 @@ impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
         });
 
         let guard = self
-            .peer_manager
-            .add_managed_packet_process_pipeline(Box::new(IcmpProxyServiceFilter {
+            .packets
+            .register_peer_filter(Arc::new(IcmpProxyServiceFilter {
                 service: Arc::downgrade(self),
-            }))
-            .await;
+            }));
         self.pipeline_guard.lock().unwrap().replace(guard);
 
         let service = Arc::downgrade(self);
@@ -132,9 +129,7 @@ impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
             return;
         }
         self.stopped.cancel();
-        if let Some(guard) = self.pipeline_guard.lock().unwrap().take() {
-            guard.close();
-        }
+        drop(self.pipeline_guard.lock().unwrap().take());
         self.tasks.lock().unwrap().abort_all();
         if self.runtime_started.swap(false, Ordering::AcqRel) {
             self.runtime.stop_icmp();
@@ -233,7 +228,7 @@ impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
     }
 }
 
-impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
+impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
     fn handle_socket_response(&self, peer_ip: Ipv4Addr, packet: &mut [u8]) {
         for response in self.engine.handle_socket_response(peer_ip, packet) {
             if let Err(err) = self.response_tx.send(response) {
@@ -243,18 +238,20 @@ impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
     }
 }
 
-impl<R: IcmpProxyRuntime + 'static> Drop for IcmpProxyService<R> {
+impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> Drop for IcmpProxyService<P, R> {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-struct IcmpProxyServiceFilter<R: IcmpProxyRuntime + 'static> {
-    service: Weak<IcmpProxyService<R>>,
+struct IcmpProxyServiceFilter<P: DatagramPeer, R: IcmpProxyRuntime + 'static> {
+    service: Weak<IcmpProxyService<P, R>>,
 }
 
 #[async_trait::async_trait]
-impl<R: IcmpProxyRuntime + 'static> PeerPacketFilter for IcmpProxyServiceFilter<R> {
+impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> PeerPacketFilter
+    for IcmpProxyServiceFilter<P, R>
+{
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let Some(service) = self.service.upgrade() else {
             return PeerPacketFilterResult::Pass(packet);
@@ -271,14 +268,15 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
+    use crate::peers::peer_manager::PeerManagerCore;
     use crate::{
+        config::peers::PeerNetworkConfig,
         config::peers::PeerRuntimeSnapshot,
         gateway::proxy::{
             cidr_table::{ProxyCidrRule, ProxyCidrSnapshot},
             traits::{ProxyRuntimeInfo, ProxyRuntimeSnapshot},
         },
         packet::PacketType,
-        peers::peer_manager::PortablePeerManagerConfig,
     };
 
     #[derive(Default)]
@@ -351,16 +349,21 @@ mod tests {
     fn service(
         runtime: Arc<TestRuntime>,
         table: Arc<ProxyCidrTable>,
-    ) -> Arc<IcmpProxyService<TestRuntime>> {
+    ) -> Arc<IcmpProxyService<crate::peers::peer_manager::PeerPacketIo, TestRuntime>> {
         let (packet_tx, _packet_rx) = crate::host::packet::host_packet_channel();
         let peer_manager = Arc::new(
             PeerManagerCore::new_portable_for_test(
-                PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime),
+                PeerNetworkConfig::new(PeerRuntimeSnapshot::default().runtime),
                 packet_tx,
             )
             .unwrap(),
         );
-        IcmpProxyService::new(peer_manager, runtime, table, Duration::from_secs(10))
+        IcmpProxyService::new(
+            peer_manager.packet_io(),
+            runtime,
+            table,
+            Duration::from_secs(10),
+        )
     }
 
     fn runtime(no_tun: bool, enable_exit_node: bool) -> Arc<TestRuntime> {

@@ -4,6 +4,8 @@ pub(crate) mod cidr_table;
 /// 宿主 ICMP 套接字接口。
 pub mod icmp_host;
 #[cfg(feature = "proxy-packet")]
+pub(crate) mod peer;
+#[cfg(feature = "proxy-packet")]
 pub(crate) mod proxy_acl;
 #[cfg(feature = "proxy-packet")]
 pub(crate) mod service;

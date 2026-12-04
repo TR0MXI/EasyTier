@@ -8,7 +8,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use easytier_utils::collections::ExpiringSet;
-use quanta::Instant;
+
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
@@ -16,7 +16,7 @@ use url::{Host, Url};
 
 use crate::{
     config::PeerId,
-    connectivity::hole_punch::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
+    connectivity::peer::{DirectConnectorPeer, ManagedIpv6Lookup},
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
         LocalListenerUrls,
@@ -27,18 +27,13 @@ use crate::{
     },
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
-    peers::{
-        PeerConnectionOrigin, conn::peer_conn::PeerConnId, connectivity::ManagedIpv6Lookup,
-        foreign_network::ForeignNetworkRpcRegistrar, peer_manager::PeerManagerCore,
-        peer_rpc::PeerRpcManager,
-    },
+    peers::PeerConnId,
     process_runtime::ProtectedTcpPortRegistry,
     proto::{
         common::Void,
         peer_rpc::{
-            DirectConnectorRpc, DirectConnectorRpcClientFactory,
-            DirectConnectorRpcServer as GeneratedDirectConnectorRpcServer, GetIpListRequest,
-            GetIpListResponse, SendUdpHolePunchPacketRequest,
+            DirectConnectorRpc, DirectConnectorRpcServer as GeneratedDirectConnectorRpcServer,
+            GetIpListRequest, GetIpListResponse, SendUdpHolePunchPacketRequest,
         },
         rpc_types::{self, controller::BaseController},
     },
@@ -177,11 +172,20 @@ impl DirectConnectorOptions {
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
 struct ListenerBlacklistKey(PeerId, String);
 
-struct DirectConnectorData<H>
+pub(crate) struct DirectConnectorAdapters<H: DirectConnectorHost> {
+    pub host: Arc<H>,
+    pub stun: Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>>,
+    pub dns: Arc<dyn DnsResolver>,
+    pub protocol:
+        Arc<dyn ClientProtocolUpgrader<<H as crate::socket::tcp::VirtualTcpSocketFactory>::Socket>>,
+}
+
+struct DirectConnectorData<H, P>
 where
     H: DirectConnectorHost,
+    P: DirectConnectorPeer,
 {
-    peer_manager: Arc<PeerManagerCore>,
+    peer_manager: Arc<P>,
     host: Arc<H>,
     protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
     stun: Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>>,
@@ -194,43 +198,33 @@ where
     peer_blacklist: ExpiringSet<PeerId>,
 }
 
-impl<H> std::fmt::Debug for DirectConnectorData<H>
+pub(crate) struct DirectConnectorManager<H, P>
 where
     H: DirectConnectorHost,
+    P: DirectConnectorPeer,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DirectConnectorData")
-            .field("peer_id", &self.peer_manager.my_peer_id())
-            .field("network_name", &self.peer_manager.network_name())
-            .finish()
-    }
+    data: Arc<DirectConnectorData<H, P>>,
+    client: PeerTaskManager<DirectConnectorLauncher<H, P>>,
 }
 
-pub(crate) struct DirectConnectorManager<H>
+impl<H, P> DirectConnectorManager<H, P>
 where
     H: DirectConnectorHost,
+    P: DirectConnectorPeer,
 {
-    data: Arc<DirectConnectorData<H>>,
-    client: PeerTaskManager<DirectConnectorLauncher<H>>,
-}
-
-impl<H> DirectConnectorManager<H>
-where
-    H: DirectConnectorHost,
-{
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_running_listeners(
-        peer_manager: Arc<PeerManagerCore>,
-        host: Arc<H>,
+        peer_manager: Arc<P>,
+        adapters: DirectConnectorAdapters<H>,
         protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
-        stun: Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>>,
         running_listeners: Arc<dyn LocalListenerUrls>,
-        dns: Arc<dyn DnsResolver>,
-        protocol: Arc<
-            dyn ClientProtocolUpgrader<<H as crate::socket::tcp::VirtualTcpSocketFactory>::Socket>,
-        >,
         options: DirectConnectorOptions,
     ) -> Self {
+        let DirectConnectorAdapters {
+            host,
+            stun,
+            dns,
+            protocol,
+        } = adapters;
         let data = Arc::new(DirectConnectorData {
             peer_manager: peer_manager.clone(),
             host,
@@ -255,7 +249,7 @@ where
         self.run_as_client();
     }
 
-    fn rpc_handler(&self) -> DirectConnectorRpcHandler<H, PeerManagerCore> {
+    fn rpc_handler(&self) -> DirectConnectorRpcHandler<H, P> {
         DirectConnectorRpcHandler {
             host: self.data.host.clone(),
             managed_ipv6: Arc::downgrade(&self.data.peer_manager),
@@ -269,13 +263,7 @@ where
     pub fn run_as_server(&self) {
         self.data
             .peer_manager
-            .get_peer_rpc_mgr()
-            .rpc_server()
-            .registry()
-            .register(
-                GeneratedDirectConnectorRpcServer::new(self.rpc_handler()),
-                self.data.peer_manager.network_name(),
-            );
+            .register_rpc_service(GeneratedDirectConnectorRpcServer::new(self.rpc_handler()));
     }
 
     pub fn run_as_client(&self) {
@@ -286,13 +274,7 @@ where
         self.client.stop().await;
         self.data
             .peer_manager
-            .get_peer_rpc_mgr()
-            .rpc_server()
-            .registry()
-            .unregister(
-                GeneratedDirectConnectorRpcServer::new(self.rpc_handler()),
-                self.data.peer_manager.network_name(),
-            );
+            .unregister_rpc_service(GeneratedDirectConnectorRpcServer::new(self.rpc_handler()));
     }
 
     pub(crate) async fn local_address_observations_with_stun(
@@ -310,13 +292,15 @@ where
     }
 }
 
-struct DirectConnectorLauncher<H>(Arc<DirectConnectorData<H>>)
-where
-    H: DirectConnectorHost;
-
-impl<H> Clone for DirectConnectorLauncher<H>
+struct DirectConnectorLauncher<H, P>(Arc<DirectConnectorData<H, P>>)
 where
     H: DirectConnectorHost,
+    P: DirectConnectorPeer;
+
+impl<H, P> Clone for DirectConnectorLauncher<H, P>
+where
+    H: DirectConnectorHost,
+    P: DirectConnectorPeer,
 {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -324,9 +308,10 @@ where
 }
 
 #[async_trait]
-impl<H> PeerTaskLauncher for DirectConnectorLauncher<H>
+impl<H, P> PeerTaskLauncher for DirectConnectorLauncher<H, P>
 where
     H: DirectConnectorHost,
+    P: DirectConnectorPeer,
 {
     type CollectPeerItem = PeerId;
     type TaskRet = ();
@@ -334,34 +319,11 @@ where
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
         let data = &self.0;
         data.peer_blacklist.cleanup();
-        let my_peer_id = data.peer_manager.my_peer_id();
-        let policy = data.peer_manager.p2p_policy_flags();
-        let now = Instant::now();
         data.peer_manager
-            .get_route()
-            .list_routes()
+            .dial_candidates(data.options.allow_public_server)
             .await
             .into_iter()
-            .filter(|route| {
-                let static_allowed = should_background_p2p_with_peer(
-                    route.feature_flag.as_ref(),
-                    data.options.allow_public_server,
-                    policy.lazy_p2p,
-                    policy.disable_p2p,
-                    policy.need_p2p,
-                );
-                let dynamic_allowed = should_try_p2p_with_peer(
-                    route.feature_flag.as_ref(),
-                    data.options.allow_public_server,
-                    policy.disable_p2p,
-                    policy.need_p2p,
-                ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
-                route.peer_id != my_peer_id
-                    && (static_allowed || dynamic_allowed)
-                    && !data.peer_manager.has_directly_connected_conn(route.peer_id)
-                    && !data.peer_blacklist.contains(&route.peer_id)
-            })
-            .map(|route| route.peer_id)
+            .filter(|peer_id| !data.peer_blacklist.contains(peer_id))
             .collect()
     }
 
@@ -375,9 +337,10 @@ where
     }
 }
 
-impl<H> DirectConnectorData<H>
+impl<H, P> DirectConnectorData<H, P>
 where
     H: DirectConnectorHost,
+    P: DirectConnectorPeer,
 {
     async fn try_direct_connect(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
         let backoffs_ms = [1000, 2000, 2000, 5000, 5000, 10000, 30000, 60000];
@@ -395,15 +358,7 @@ where
             }
             attempt += 1;
 
-            let rpc_stub = self
-                .peer_manager
-                .get_peer_rpc_mgr()
-                .rpc_client()
-                .scoped_client::<DirectConnectorRpcClientFactory<BaseController>>(
-                self.peer_manager.my_peer_id(),
-                dst_peer_id,
-                self.peer_manager.network_name().to_owned(),
-            );
+            let rpc_stub = self.peer_manager.direct_rpc(dst_peer_id);
             let ip_list = match rpc_stub
                 .get_ip_list(BaseController::default(), GetIpListRequest {})
                 .await
@@ -705,7 +660,9 @@ where
         };
 
         if peer_id != dst_peer_id && !self.options.testing {
-            self.peer_manager.close_peer_conn(peer_id, &conn_id).await?;
+            self.peer_manager
+                .close_direct_connection(peer_id, &conn_id)
+                .await?;
             anyhow::bail!("direct peer mismatch for {url}: expected {dst_peer_id}, got {peer_id}");
         }
         Ok(())
@@ -898,15 +855,7 @@ where
         }
         let listener_port = mapped_listener_port(remote_url)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {remote_url}"))?;
-        let rpc_stub = self
-            .peer_manager
-            .get_peer_rpc_mgr()
-            .rpc_client()
-            .scoped_client::<DirectConnectorRpcClientFactory<BaseController>>(
-            self.peer_manager.my_peer_id(),
-            dst_peer_id,
-            self.peer_manager.network_name().to_owned(),
-        );
+        let rpc_stub = self.peer_manager.direct_rpc(dst_peer_id);
         rpc_stub
             .send_udp_hole_punch_packet(
                 BaseController::default(),
@@ -928,13 +877,8 @@ where
         dst_peer_id: PeerId,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
         self.peer_manager
-            .add_client_tunnel_with_peer_id_hint(
-                tunnel,
-                PeerConnectionOrigin::Direct,
-                Some(dst_peer_id),
-            )
+            .admit_direct_tunnel(tunnel, dst_peer_id)
             .await
-            .map_err(Into::into)
     }
 }
 
@@ -966,7 +910,7 @@ where
     }
 }
 
-impl<H> DirectConnectorRpcHandler<H, PeerManagerCore>
+impl<H> DirectConnectorRpcHandler<H, ()>
 where
     H: DirectConnectorHost,
 {
@@ -1029,56 +973,6 @@ where
         }
     }
     response
-}
-
-pub(crate) struct ForeignDirectConnectorRpcRegistrar<H>
-where
-    H: DirectConnectorHost,
-{
-    host: Arc<H>,
-    stun: Arc<dyn StunInfoProvider>,
-    running_listeners: Arc<dyn LocalListenerUrls>,
-}
-
-impl<H> ForeignDirectConnectorRpcRegistrar<H>
-where
-    H: DirectConnectorHost,
-{
-    pub fn new(
-        host: Arc<H>,
-        stun: Arc<dyn StunInfoProvider>,
-        running_listeners: Arc<dyn LocalListenerUrls>,
-    ) -> Self {
-        Self {
-            host,
-            stun,
-            running_listeners,
-        }
-    }
-}
-
-impl<H> ForeignNetworkRpcRegistrar for ForeignDirectConnectorRpcRegistrar<H>
-where
-    H: DirectConnectorHost,
-{
-    fn register_peer_rpc_services(
-        &self,
-        peer_rpc: &Arc<PeerRpcManager>,
-        network_name: &str,
-        socket_context: SocketContext,
-    ) {
-        peer_rpc.rpc_server().registry().register(
-            GeneratedDirectConnectorRpcServer::new(
-                DirectConnectorRpcHandler::new_for_foreign_network_with_stun(
-                    self.host.clone(),
-                    self.running_listeners.clone(),
-                    socket_context,
-                    Some(self.stun.clone()),
-                ),
-            ),
-            network_name,
-        );
-    }
 }
 
 #[async_trait]
@@ -1268,7 +1162,7 @@ mod tests {
         host::testkit::{TestDns, TestHost},
     };
 
-    impl<H> DirectConnectorRpcHandler<H, PeerManagerCore>
+    impl<H> DirectConnectorRpcHandler<H, ()>
     where
         H: DirectConnectorHost,
     {

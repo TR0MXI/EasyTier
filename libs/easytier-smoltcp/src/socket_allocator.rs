@@ -16,12 +16,18 @@ pub(super) const TCP_LISTENER_TIMEOUT: Duration = Duration::from_secs(5);
 /// 指定套接字缓冲区的容量。
 #[derive(Debug, Clone, Copy)]
 pub struct BufferSize {
+    /// TCP 接收容量，单位字节。
     pub tcp_rx_size: usize,
+    /// TCP 发送容量，单位字节。
     pub tcp_tx_size: usize,
 
+    /// UDP 接收容量，单位字节。
     pub udp_rx_size: usize,
+    /// UDP 发送容量，单位字节。
     pub udp_tx_size: usize,
+    /// UDP 接收队列的数据报槽位数。
     pub udp_rx_meta_size: usize,
+    /// UDP 发送队列的数据报槽位数。
     pub udp_tx_meta_size: usize,
 }
 
@@ -42,15 +48,15 @@ impl Default for BufferSize {
 type SharedSocketSet = Arc<Mutex<SocketSet<'static>>>;
 
 #[derive(Clone)]
-pub struct SocketAlloctor {
+pub struct SocketAllocator {
     sockets: SharedSocketSet,
     buffer_size: BufferSize,
 }
 
-impl SocketAlloctor {
-    pub(crate) fn new(buffer_size: BufferSize) -> SocketAlloctor {
+impl SocketAllocator {
+    pub(crate) fn new(buffer_size: BufferSize) -> SocketAllocator {
         let sockets = Arc::new(Mutex::new(SocketSet::new(Vec::new())));
-        SocketAlloctor {
+        SocketAllocator {
             sockets,
             buffer_size,
         }

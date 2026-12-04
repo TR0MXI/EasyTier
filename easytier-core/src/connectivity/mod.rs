@@ -9,6 +9,7 @@ pub mod composite;
 pub mod direct;
 /// NAT 打洞与网关端口映射。
 pub mod hole_punch;
+pub(crate) mod peer;
 // 宿主驱动的适配器链用于 WASI。在原生目标也保留公开入口，以反映该接口在 WASI 构建中的用途。
 pub mod connector_host;
 /// 手动端点的拨号和重连。

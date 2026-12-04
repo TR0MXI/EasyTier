@@ -6,8 +6,8 @@ use tokio::task::JoinSet;
 
 use crate::packet::ZCPacket;
 
-use super::tokio_smoltcp::{BufferSize, Net, NetConfig, TcpListener, channel_device};
 use crate::gateway::proxy::traits::TcpProxyStream;
+use easytier_smoltcp::{BufferSize, Net, NetConfig, TcpListener, channel_device};
 
 pub struct SmolTcpStack {
     ingress_tx: mpsc::Sender<ZCPacket>,
@@ -34,7 +34,7 @@ impl SmolTcpStack {
                     ?packet,
                     "receive from peer send to smoltcp packet"
                 );
-                if let Err(err) = stack_sink.send(Ok(packet.payload().to_vec())).await {
+                if let Err(err) = stack_sink.send(Ok(packet.payload_bytes())).await {
                     tracing::error!(
                         target: "easytier_core::gateway::stack",
                         ?err,
@@ -49,7 +49,7 @@ impl SmolTcpStack {
         });
 
         let interface_config = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
-        let net = Net::new(
+        let net = Net::with_timer(
             dev,
             NetConfig::new(
                 interface_config,
@@ -61,6 +61,7 @@ impl SmolTcpStack {
                     ..Default::default()
                 }),
             ),
+            crate::foundation::time::sleep,
         );
         net.set_any_ip(true);
         let listener = net
@@ -133,10 +134,8 @@ mod tests {
     use smoltcp::wire::{Ipv4Address, TcpControl, TcpSeqNumber};
 
     use super::SmolTcpStack;
-    use crate::{
-        gateway::smoltcp::tokio_smoltcp::test_utils::{TcpPackets, recv_tcp},
-        packet::ZCPacket,
-    };
+    use crate::packet::ZCPacket;
+    use easytier_smoltcp::test_utils::{TcpPackets, recv_tcp};
 
     const LOCAL_ADDR: Ipv4Address = Ipv4Address::new(192, 88, 99, 254);
     const LOCAL_PORT: u16 = 8900;
@@ -190,5 +189,61 @@ mod tests {
         }
         peers.sort_unstable();
         assert_eq!(peers, vec![40000, 40001]);
+    }
+
+    #[tokio::test]
+    #[ignore = "release performance baseline"]
+    async fn bench_smoltcp_echo() {
+        use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+        let stack = SmolTcpStack::new(LOCAL_ADDR, LOCAL_PORT).await.unwrap();
+        let mut output = stack.take_output_rx().await.unwrap();
+        let socket = stack
+            ._net
+            .udp_bind((LOCAL_ADDR, LOCAL_PORT).into())
+            .await
+            .unwrap();
+        let client = Ipv4Address::new(192, 88, 99, 1);
+        let mut bytes = [0x37; 1200];
+        let mut ip = Ipv4Packet::new_unchecked(&mut bytes[..]);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(1200);
+        ip.clear_flags();
+        ip.set_frag_offset(0);
+        ip.set_hop_limit(64);
+        ip.set_next_header(IpProtocol::Udp);
+        ip.set_src_addr(client);
+        ip.set_dst_addr(LOCAL_ADDR);
+        ip.fill_checksum();
+        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+        udp.set_len(1180);
+        udp.set_src_port(40000);
+        udp.set_dst_port(LOCAL_PORT);
+        udp.fill_checksum(&client.into(), &LOCAL_ADDR.into());
+        let mut buffer = [0; 1172];
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                for _ in 0..2000 {
+                    stack
+                        .send_ingress(ZCPacket::new_with_payload(&bytes))
+                        .await
+                        .unwrap();
+                    let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                    socket.send_to(&buffer[..size], peer).await.unwrap();
+                    let reply = output.recv().await.unwrap();
+                    let ip = Ipv4Packet::new_checked(&reply).unwrap();
+                    assert_eq!(ip.dst_addr(), client);
+                    let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+                    assert_eq!(udp.dst_port(), 40000);
+                    assert_eq!(udp.payload(), &bytes[28..]);
+                }
+            })
+            .await
+            .unwrap();
+            if sample > 0 {
+                println!("smoltcp_echo_ns {}", start.elapsed().as_nanos() / 2000);
+            }
+        }
     }
 }

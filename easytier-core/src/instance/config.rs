@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
+use crate::config::peers::{PeerNetworkConfig, RoutingAlgorithm};
 use crate::{
+    config::peers::PeerRuntimeSnapshotInput,
     config::{
         EncryptionAlgorithm, NodeConfig, ProxyNetworkConfig, RouteConfig,
         gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig},
@@ -18,10 +20,6 @@ use crate::{
     gateway::vpn_portal::{PortalClientConfig, PortalRuntimeConfig},
     listener::plan::ListenerRuntimeConfig,
     packet::CompressorAlgo,
-    peers::{
-        context::PeerRuntimeSnapshotInput,
-        peer_manager::{PortablePeerManagerConfig, RouteAlgoType},
-    },
     socket::{NetNamespace, SocketContext, tcp::TcpBindOptions, udp::UdpBindOptions},
     tunnel::encrypt::algorithm_is_available,
 };
@@ -270,9 +268,9 @@ impl CoreInstanceConfig {
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
             });
-        let peer = PortablePeerManagerConfig {
+        let peer = PeerNetworkConfig {
             snapshot: peer_snapshot,
-            route_algo: RouteAlgoType::Ospf,
+            route_algo: RoutingAlgorithm::Ospf,
             exit_nodes: if host.ignore_unsupported_config && !host.proxy_enabled {
                 Vec::new()
             } else {

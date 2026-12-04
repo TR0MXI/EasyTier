@@ -37,3 +37,51 @@ cargo bench --bench packet_bytes_extraction -- --quiet
 | `PACKET_BYTES_MEASUREMENT_SECS` | `10`    | Criterion `measurement_time` |
 | `PACKET_BYTES_WARMUP_SECS`      | `3`     | Criterion `warm_up_time`     |
 | `PACKET_BYTES_SAMPLE_SIZE`      | `10`    | Criterion `sample_size` (min 10) |
+
+## Core implementation crate comparison
+
+From the workspace root, build a test executable for each revision with the
+same Rust toolchain, features, optimization settings and benchmark fixtures.
+For a revision that predates the workloads, apply only their test instrumentation
+to a copy of that revision. Keep each executable before building the next one.
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=thin cargo test --locked -p easytier-core \
+  --release --features proxy-smoltcp-stack --lib --no-run --message-format=json |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "easytier_core" and .executable != null) | .executable' |
+  xargs -I '{}' cp '{}' /tmp/easytier-core-before
+# Repeat in the candidate tree and copy to /tmp/easytier-core-after.
+python3 script/benchmark-core-libs.py /tmp/easytier-core-before /tmp/easytier-core-after
+```
+
+Each process runs a warm-up and nine timed samples per workload on a single
+test thread. The driver alternates the order of the two executables over six
+pairs. It reports the median time per operation for each executable and the
+median of the within-pair ratios. The default gate allows at most 5% higher
+latency on each workload. Run on an idle machine.
+
+| Workload | Timed operation |
+| --- | --- |
+| `txt_resolver` | Resolve one TXT URL using an in-memory host resolver with two valid candidates. |
+| `proxy_ring` | Deliver an ICMP packet from one running Core instance through a ring tunnel to the other instance's proxy host. |
+| `udp_nat_64`, `udp_nat_1200` | Construct and classify an outbound NAT datagram and return its 64- or 1200-byte payload. |
+| `smoltcp_echo` | Inject a 1200-byte IPv4 datagram, receive and echo it on a smoltcp UDP socket, then check the complete reply payload. |
+
+These workloads measure local latency. Separate pointer-identity tests cover
+unfragmented UDP forwarding and smoltcp ingress buffer ownership.
+
+### Reference run
+
+Measured on an Apple M5 (macOS arm64, Rust 1.95.0) with thin LTO and one
+codegen unit. The baseline was a snapshot of the working tree immediately
+before extracting the libraries, including its existing uncommitted changes.
+Both executables used the same workloads and assertions. Each percentage
+comes from paired runs, so it can differ from the ratio of the two columns.
+
+| Workload | Before (ns/op) | After (ns/op) | Paired change |
+| --- | ---: | ---: | ---: |
+| `txt_resolver` | 469.0 | 414.5 | −11.08% |
+| `proxy_ring` | 12,343.5 | 12,341.0 | +0.46% |
+| `udp_nat_64` | 69.0 | 64.5 | −4.33% |
+| `udp_nat_1200` | 94.0 | 76.0 | −19.68% |
+| `smoltcp_echo` | 24,157.5 | 24,093.5 | −0.14% |

@@ -8,7 +8,7 @@ on:
       - "Cargo.lock"
       - "easytier-core/**"
       - "easytier-proto/**"
-      - "easytier-utils/**"
+      - "libs/**"
       - "easytier-js/**"
       - ".github/workflows/js.yml"
   pull_request:
@@ -19,7 +19,7 @@ on:
       - "Cargo.lock"
       - "easytier-core/**"
       - "easytier-proto/**"
-      - "easytier-utils/**"
+      - "libs/**"
       - "easytier-js/**"
       - ".github/workflows/js.yml"
 

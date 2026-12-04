@@ -6,12 +6,11 @@ use std::{
 use async_trait::async_trait;
 
 use crate::{
-    config::runtime::CoreRuntimeConfigStore,
     connectivity::direct::DirectConnectorHost,
     connectivity::hole_punch::tcp::TcpHolePunchHost,
     gateway::proxy::{
         cidr_table::ProxyCidrTable,
-        service::CoreProxyRuntime,
+        service::{CoreProxyRuntime, ProxyNetwork},
         tcp_proxy_engine::{TcpNatEntrySnapshot, TcpProxyMode, TcpProxyNicContext},
         tcp_proxy_service::TcpProxyService,
         traits::{ProxyRuntimeInfo, TcpProxyDestinationConnector, TcpProxyStream},
@@ -24,10 +23,8 @@ use crate::{
             WrappedTransportDestinationModule,
         },
     },
-    listener::RunningListenerRegistry,
     packet::ZCPacket,
-    peers::peer_manager::{PeerManagerCore, PipelineRegistrationGuard},
-    process_runtime::ProtectedTcpPortRegistry,
+    peers::peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
     socket::SocketContext,
 };
 
@@ -35,7 +32,8 @@ pub use crate::gateway::proxy::wrapped_transport_destination::WrappedTransportDe
 
 use super::{
     WrappedTransportConnect, WrappedTransportDatagram, WrappedTransportDirections,
-    WrappedTransportEngine, WrappedTransportEngineStart, WrappedTransportKind,
+    WrappedTransportEngine, WrappedTransportEngineStart, WrappedTransportEngines,
+    WrappedTransportKind,
 };
 
 #[derive(Default)]
@@ -57,7 +55,7 @@ impl WrappedTransportPacketState {
 }
 
 #[derive(Default)]
-pub(super) struct WrappedTransportPacketPlane {
+pub(crate) struct WrappedTransportPacketPlane {
     pub(super) kcp_source: Option<Arc<dyn WrappedTransportSourceLifecycle>>,
     pub(super) quic_source: Option<Arc<dyn WrappedTransportSourceLifecycle>>,
     pub(super) destination: Option<Arc<dyn WrappedTransportDestinationLifecycle>>,
@@ -65,13 +63,13 @@ pub(super) struct WrappedTransportPacketPlane {
 
 #[derive(Clone)]
 struct WrappedTransportSourceConnector {
-    peer_manager: Arc<PeerManagerCore>,
+    packets: Arc<PeerPacketIo>,
     engine: Weak<dyn WrappedTransportEngine>,
     transport: WrappedTransportKind,
 }
 
 pub(super) async fn connect_wrapped_transport_source(
-    peer_manager: &PeerManagerCore,
+    packets: &PeerPacketIo,
     engine: Arc<dyn WrappedTransportEngine>,
     src: SocketAddr,
     dst: SocketAddr,
@@ -79,14 +77,13 @@ pub(super) async fn connect_wrapped_transport_source(
     let SocketAddr::V4(dst_v4) = dst else {
         anyhow::bail!("IPv6 is not supported by wrapped TCP proxy");
     };
-    let dst_peer_id = peer_manager
-        .get_peer_map()
-        .get_peer_id_by_ipv4(dst_v4.ip())
+    let dst_peer_id = packets
+        .peer_for_ipv4(dst_v4.ip())
         .await
         .ok_or_else(|| anyhow::anyhow!("no peer found for wrapped TCP dst: {dst}"))?;
     engine
         .connect_source(WrappedTransportConnect {
-            my_peer_id: peer_manager.my_peer_id(),
+            my_peer_id: packets.my_peer_id(),
             dst_peer_id,
             src,
             dst,
@@ -103,7 +100,7 @@ impl TcpProxyDestinationConnector for WrappedTransportSourceConnector {
             .engine
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("wrapped transport engine is not available"))?;
-        connect_wrapped_transport_source(&self.peer_manager, engine, src, dst).await
+        connect_wrapped_transport_source(&self.packets, engine, src, dst).await
     }
 
     fn proxy_mode(&self) -> TcpProxyMode {
@@ -115,13 +112,13 @@ impl TcpProxyDestinationConnector for WrappedTransportSourceConnector {
 }
 
 type WrappedTransportSourceService<H> =
-    TcpProxyService<CoreProxyRuntime<H>, H, WrappedTransportSourceConnector>;
+    TcpProxyService<PeerPacketIo, CoreProxyRuntime<H>, H, WrappedTransportSourceConnector>;
 
 pub(super) struct WrappedTransportSource<H>
 where
     H: DirectConnectorHost + TcpHolePunchHost,
 {
-    peer_manager: Arc<PeerManagerCore>,
+    packets: Arc<PeerPacketIo>,
     runtime: Arc<CoreProxyRuntime<H>>,
     host: Arc<H>,
     connector: Arc<WrappedTransportSourceConnector>,
@@ -135,15 +132,8 @@ impl<H> WrappedTransportSource<H>
 where
     H: DirectConnectorHost + TcpHolePunchHost,
 {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        peer_manager: Arc<PeerManagerCore>,
-        host: Arc<H>,
-        protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
-        running_listeners: Arc<RunningListenerRegistry>,
-        runtime_config: CoreRuntimeConfigStore,
-        cidr_table: Arc<ProxyCidrTable>,
-        socket_context: SocketContext,
+    fn new(
+        network: &ProxyNetwork<H>,
         engine: &Arc<dyn WrappedTransportEngine>,
         transport: WrappedTransportKind,
     ) -> Arc<Self> {
@@ -151,26 +141,19 @@ where
             WrappedTransportKind::Kcp => "KCP",
             WrappedTransportKind::Quic => "QUIC",
         };
-        let runtime = CoreProxyRuntime::new(
-            peer_manager.clone(),
-            host.clone(),
-            protected_tcp_ports,
-            running_listeners,
-            runtime_config,
-            protocol_label,
-        );
+        let runtime = CoreProxyRuntime::new(network, protocol_label);
         let connector = Arc::new(WrappedTransportSourceConnector {
-            peer_manager: peer_manager.clone(),
+            packets: network.packets.clone(),
             engine: Arc::downgrade(engine),
             transport,
         });
         Arc::new(Self {
-            peer_manager,
+            packets: network.packets.clone(),
             runtime,
-            host,
+            host: network.host.clone(),
             connector,
-            cidr_table,
-            socket_context,
+            cidr_table: network.cidr_table.clone(),
+            socket_context: network.tcp_socket_context.clone(),
             service: StdMutex::new(None),
             transport,
         })
@@ -178,7 +161,7 @@ where
 
     fn build_service(&self) -> Arc<WrappedTransportSourceService<H>> {
         TcpProxyService::new_with_socket_context(
-            self.peer_manager.clone(),
+            self.packets.clone(),
             self.runtime.clone(),
             self.host.clone(),
             self.connector.clone(),
@@ -199,12 +182,11 @@ where
         };
         self.runtime.latch_smoltcp();
         let guard = self
-            .peer_manager
-            .add_managed_nic_packet_process_pipeline(Box::new(WrappedTransportSourceFilter {
+            .packets
+            .register_nic_filter(Arc::new(WrappedTransportSourceFilter {
                 source: Arc::downgrade(self),
-            }))
-            .await;
-        service.register_peer_pipeline().await;
+            }));
+        service.register_peer_pipeline();
         if let Err(error) = service.start(false).await {
             guard.close();
             self.stop_service().await;
@@ -239,7 +221,7 @@ where
             TcpProxyNicContext {
                 local_inet: snapshot.local_inet,
                 local_port: engine.local_port(),
-                my_peer_id: self.peer_manager.my_peer_id(),
+                my_peer_id: self.packets.my_peer_id(),
                 smoltcp_enabled: snapshot.smoltcp_enabled,
             },
         ) {
@@ -247,7 +229,7 @@ where
         }
 
         let connection_engine = engine.clone();
-        let peer_manager = self.peer_manager.clone();
+        let packets = self.packets.clone();
         let transport = self.transport;
         try_process_wrapped_tcp_packet_from_nic(
             packet,
@@ -256,7 +238,7 @@ where
                     WrappedTransportKind::Kcp => WrappedTcpProxyTransport::Kcp,
                     WrappedTransportKind::Quic => WrappedTcpProxyTransport::Quic,
                 },
-                my_peer_id: self.peer_manager.my_peer_id(),
+                my_peer_id: self.packets.my_peer_id(),
                 local_ipv4: snapshot.virtual_ipv4,
                 smoltcp_enabled: snapshot.smoltcp_enabled,
             },
@@ -264,14 +246,10 @@ where
             move |dst_ip| async move {
                 match transport {
                     WrappedTransportKind::Kcp => {
-                        peer_manager
-                            .check_allow_kcp_to_dst(&IpAddr::V4(dst_ip))
-                            .await
+                        packets.check_allow_kcp_to_dst(&IpAddr::V4(dst_ip)).await
                     }
                     WrappedTransportKind::Quic => {
-                        peer_manager
-                            .check_allow_quic_to_dst(&IpAddr::V4(dst_ip))
-                            .await
+                        packets.check_allow_quic_to_dst(&IpAddr::V4(dst_ip)).await
                     }
                 }
             },
@@ -470,57 +448,25 @@ impl WrappedTransportPacketPlane {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new<H>(
-        peer_manager: Arc<PeerManagerCore>,
-        runtime_config: CoreRuntimeConfigStore,
-        kcp: &Option<Arc<dyn WrappedTransportEngine>>,
-        quic: &Option<Arc<dyn WrappedTransportEngine>>,
-        host: Arc<H>,
-        protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
-        running_listeners: Arc<RunningListenerRegistry>,
-        cidr_table: Arc<ProxyCidrTable>,
-        socket_context: SocketContext,
-    ) -> Self
+    pub(crate) fn new<H>(network: &ProxyNetwork<H>, engines: &WrappedTransportEngines) -> Self
     where
         H: DirectConnectorHost + TcpHolePunchHost,
     {
-        let kcp_source = kcp.as_ref().map(|engine| {
-            WrappedTransportSource::new(
-                peer_manager.clone(),
-                host.clone(),
-                protected_tcp_ports.clone(),
-                running_listeners.clone(),
-                runtime_config.clone(),
-                cidr_table.clone(),
-                socket_context.clone(),
-                engine,
-                WrappedTransportKind::Kcp,
-            ) as Arc<dyn WrappedTransportSourceLifecycle>
-        });
-        let quic_source = quic.as_ref().map(|engine| {
-            WrappedTransportSource::new(
-                peer_manager.clone(),
-                host.clone(),
-                protected_tcp_ports.clone(),
-                running_listeners.clone(),
-                runtime_config.clone(),
-                cidr_table.clone(),
-                socket_context.clone(),
-                engine,
-                WrappedTransportKind::Quic,
-            ) as Arc<dyn WrappedTransportSourceLifecycle>
-        });
-        let destination = (kcp.is_some() || quic.is_some()).then(|| {
-            WrappedTransportDestinationModule::new(
-                peer_manager,
-                host,
-                protected_tcp_ports,
-                running_listeners,
-                runtime_config,
-                cidr_table,
-                socket_context,
-            ) as Arc<dyn WrappedTransportDestinationLifecycle>
+        let source = |engine: &Arc<dyn WrappedTransportEngine>, kind| {
+            WrappedTransportSource::new(network, engine, kind)
+                as Arc<dyn WrappedTransportSourceLifecycle>
+        };
+        let kcp_source = engines
+            .kcp
+            .as_ref()
+            .map(|engine| source(engine, WrappedTransportKind::Kcp));
+        let quic_source = engines
+            .quic
+            .as_ref()
+            .map(|engine| source(engine, WrappedTransportKind::Quic));
+        let destination = (engines.kcp.is_some() || engines.quic.is_some()).then(|| {
+            WrappedTransportDestinationModule::new(network)
+                as Arc<dyn WrappedTransportDestinationLifecycle>
         });
         Self {
             kcp_source,

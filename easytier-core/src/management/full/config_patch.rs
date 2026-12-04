@@ -134,6 +134,7 @@ where
 
         // 最后验证客户端，使其能看到同一补丁已设置的路由和节点 IPv4 地址。
         if !patch.vpn_portal_clients.is_empty() {
+            #[cfg(feature = "vpn-portal")]
             let previous = config.detached_snapshot();
             apply_vpn_portal_client_patches(&candidate, patch.vpn_portal_clients)?;
             // 先完整校验并持久化，再应用到运行中的入口。写入失败时维持现状；宿主拒绝更新时先恢复旧的持久化快照，防止重启加载被拒绝的客户端集。

@@ -11,6 +11,7 @@ use tokio::{runtime::Handle, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::config::peers::{PeerNetworkConfig, RoutingAlgorithm};
 use crate::{
     config::{
         PeerId,
@@ -20,9 +21,8 @@ use crate::{
     host::packet::{HostPacket, HostPacketReceiver, host_packet_channel},
     packet::ZCPacket,
     peers::{
-        conn::peer_conn::PeerConnId,
-        peer_manager::{PeerManagerCore, PortablePeerManagerConfig, RouteAlgoType},
-        public_ipv6::CorePublicIpv6Runtime,
+        conn::peer_conn::PeerConnId, context::CorePeerContextAdapters,
+        peer_manager::PeerManagerCore, public_ipv6::CorePublicIpv6Runtime,
     },
     tunnel::ring::create_ring_tunnel_pair,
 };
@@ -191,23 +191,24 @@ impl AttachedPeerRuntime {
         let public_ipv6_runtime =
             CorePublicIpv6Runtime::new(runtime_config.clone(), Arc::new(()), Arc::new(()));
         let flags = peer_snapshot.flags.clone();
-        let mut peer_manager = PeerManagerCore::new(
-            PortablePeerManagerConfig {
+        let peer_manager = PeerManagerCore::new(
+            PeerNetworkConfig {
                 snapshot: peer_snapshot,
-                route_algo: RouteAlgoType::Ospf,
+                route_algo: RoutingAlgorithm::Ospf,
                 exit_nodes: Vec::new(),
                 foreign_context_default_flags: flags,
             },
             Vec::new(),
             runtime_config,
-            Arc::new(()),
-            packet_sender,
+            CorePeerContextAdapters {
+                stun_info_source: Some(Arc::new(())),
+                events: Arc::new(()),
+                credential_storage: None,
+            },
+            network_peer_manager.attached_packet_binding(packet_sender),
             public_ipv6_runtime,
             Arc::new(()),
-            None,
-            Arc::new(()),
         )?;
-        peer_manager.inherit_exit_nodes(&network_peer_manager);
         let peer_manager = Arc::new(peer_manager);
         if let Err(error) = peer_manager
             .follow_network_policy(network_runtime_config, config.groups)
@@ -560,7 +561,7 @@ mod tests {
             secure_mode,
             host_routing: HostRoutingPolicy::default(),
         };
-        let mut portable = PortablePeerManagerConfig::for_test(runtime);
+        let mut portable = PeerNetworkConfig::for_test(runtime);
         portable.snapshot.acl_group_declarations = vec![PeerGroupIdentity {
             group_name: "ops".to_owned(),
             group_secret: "ops-secret".to_owned(),
@@ -593,11 +594,13 @@ mod tests {
                 portable,
                 Vec::new(),
                 store.clone(),
-                Arc::new(()),
+                CorePeerContextAdapters {
+                    stun_info_source: Some(Arc::new(())),
+                    events: Arc::new(()),
+                    credential_storage: None,
+                },
                 packet_sender,
                 public_ipv6_runtime,
-                Arc::new(()),
-                None,
                 Arc::new(()),
             )
             .unwrap(),
@@ -629,19 +632,21 @@ mod tests {
         let public_ipv6 = CorePublicIpv6Runtime::new(store.clone(), Arc::new(()), Arc::new(()));
         let peer = Arc::new(
             PeerManagerCore::new(
-                PortablePeerManagerConfig {
+                PeerNetworkConfig {
                     snapshot,
-                    route_algo: RouteAlgoType::Ospf,
+                    route_algo: RoutingAlgorithm::Ospf,
                     exit_nodes: Vec::new(),
                     foreign_context_default_flags: flags,
                 },
                 Vec::new(),
                 store,
-                Arc::new(()),
+                CorePeerContextAdapters {
+                    stun_info_source: Some(Arc::new(())),
+                    events: Arc::new(()),
+                    credential_storage: None,
+                },
                 sender,
                 public_ipv6,
-                Arc::new(()),
-                None,
                 Arc::new(()),
             )
             .unwrap(),

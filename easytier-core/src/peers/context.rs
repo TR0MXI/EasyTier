@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::config::{NodeConfig, RouteConfig};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -22,11 +24,13 @@ use tokio::sync::Semaphore;
 
 pub use crate::config::{NetworkIdentity, NetworkSecretDigest};
 use crate::{
-    config::peers::{HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot},
+    config::peers::{
+        HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot,
+        PeerRuntimeSnapshotInput,
+    },
     config::runtime::CoreRuntimeConfigStore,
     config::{
-        CoreConfig, NodeConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig, RouteConfig,
-        TrafficConfig, checked_ipv4_cidr,
+        CoreConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig, TrafficConfig, checked_ipv4_cidr,
     },
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
@@ -63,37 +67,6 @@ pub(crate) enum PeerContextEvent {
 }
 
 pub(crate) type PeerContextEventSubscriber = tokio::sync::broadcast::Receiver<PeerContextEvent>;
-
-/// 用于生成节点运行版本的产品配置和宿主输入。宿主归一化平台相关的节点、路由、身份和能力，核心根据标志和 ACL 推导节点策略。
-#[derive(Debug, Clone)]
-pub struct PeerRuntimeSnapshotInput {
-    /// 本地节点配置。
-    pub node: NodeConfig,
-    /// 虚拟地址和对外通告的路由。
-    pub routes: RouteConfig,
-    /// 当前网络的认证身份。
-    pub network_identity: NetworkIdentity,
-    /// STUN 探测状态。
-    pub stun_info: StunInfo,
-    /// 协议和服务功能开关。
-    pub flags: Flags,
-    /// 节点认证使用的安全模式参数。
-    pub secure_mode: Option<SecureModeConfig>,
-    /// 宿主的地址选择和转发策略。
-    pub host_routing: HostRoutingPolicy,
-    /// 访问控制配置。
-    pub acl: Option<Acl>,
-    /// 向邻居通告的软件版本。
-    pub easytier_version: String,
-    /// 固定连接的端点和公钥。
-    pub pinned_peers: Vec<(url::Url, Option<String>)>,
-    /// 本地外部网络信息的 OSPF 更新间隔，单位为秒。
-    pub ospf_update_my_foreign_network_interval_sec: u64,
-    /// 外部网络中每个对端的直连上限。
-    pub max_direct_conns_per_peer_in_foreign_network: usize,
-    /// 是否使用 HMAC 密钥摘要。
-    pub hmac_secret_digest: bool,
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PeerTrafficLimits {

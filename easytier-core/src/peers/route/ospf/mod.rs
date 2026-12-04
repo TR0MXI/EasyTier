@@ -15,7 +15,7 @@ use std::{
 };
 
 use atomic_shim::AtomicU64;
-use cidr::{IpCidr, Ipv4Cidr, Ipv6Cidr, Ipv6Inet};
+use cidr::{IpCidr, Ipv4Cidr, Ipv6Inet};
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashMap;
 use ordered_hash_map::OrderedHashMap;
@@ -2980,6 +2980,11 @@ impl Drop for PeerRouteServiceImpl {
     }
 }
 
+struct ReceivedPeerInfos {
+    decoded: Vec<RoutePeerInfo>,
+    raw: Vec<RawRoutePeerInfo>,
+}
+
 #[derive(Clone)]
 struct RouteSessionManager {
     service_impl: Weak<PeerRouteServiceImpl>,
@@ -3010,15 +3015,15 @@ impl OspfRouteRpc for RouteSessionManager {
         let peer_infos = request.peer_infos.map(|x| x.items);
         let conn_info = request.conn_info;
         let foreign_network = request.foreign_network_infos;
-        let raw_peer_infos = if let Some(peer_infos_ref) = &peer_infos {
+        let peer_infos = if let Some(decoded) = peer_infos {
             let raw_input = ctrl.get_raw_input().ok_or_else(|| {
                 rpc_types::error::Error::MalformatRpcPacket(
                     "OSPF route request is missing raw protobuf input".to_owned(),
                 )
             })?;
             let r = extract_route_peer_infos(&raw_input).map_err(anyhow::Error::new)?;
-            let raw_matches_decoded = r.len() == peer_infos_ref.len()
-                && r.iter().zip(peer_infos_ref).all(|(raw, decoded)| {
+            let raw_matches_decoded = r.len() == decoded.len()
+                && r.iter().zip(&decoded).all(|(raw, decoded)| {
                     RoutePeerInfo::decode(raw.clone())
                         .map(|raw_decoded| raw_decoded.peer_id == decoded.peer_id)
                         .unwrap_or(false)
@@ -3028,7 +3033,7 @@ impl OspfRouteRpc for RouteSessionManager {
                     "raw and decoded OSPF RoutePeerInfo values do not match".to_owned(),
                 ));
             }
-            Some(r)
+            Some(ReceivedPeerInfos { decoded, raw: r })
         } else {
             None
         };
@@ -3039,7 +3044,6 @@ impl OspfRouteRpc for RouteSessionManager {
                 from_session_id,
                 is_initiator,
                 peer_infos,
-                raw_peer_infos,
                 conn_info,
                 foreign_network,
             )
@@ -3342,14 +3346,12 @@ impl RouteSessionManager {
         Some((info, raw_info))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn do_sync_route_info(
         &self,
         from_peer_id: PeerId,
         from_session_id: SessionId,
         is_initiator: bool,
-        peer_infos: Option<Vec<RoutePeerInfo>>,
-        raw_peer_infos: Option<Vec<RawRoutePeerInfo>>,
+        peer_infos: Option<ReceivedPeerInfos>,
         conn_info: Option<crate::proto::peer_rpc::sync_route_info_request::ConnInfo>,
         foreign_network: Option<RouteForeignNetworkInfos>,
     ) -> Result<SyncRouteInfoResponse, Error> {
@@ -3417,13 +3419,17 @@ impl RouteSessionManager {
         let mut untrusted_peers = Vec::new();
         let mut accepted_conn_info = None;
 
-        if let Some(peer_infos) = &peer_infos {
+        if let Some(ReceivedPeerInfos {
+            decoded: peer_infos,
+            raw: raw_peer_infos,
+        }) = &peer_infos
+        {
             // 凭证节点只能发布自己的路由信息。
             let (pi, rpi) = if from_is_credential {
                 if let Some(ret) = self.extract_credential_peer_info(
                     from_peer_id,
                     peer_infos,
-                    raw_peer_infos.as_deref().unwrap(),
+                    raw_peer_infos,
                     credential_info.as_ref().unwrap(),
                 ) {
                     (&vec![ret.0], &vec![ret.1])
@@ -3431,7 +3437,7 @@ impl RouteSessionManager {
                     (&vec![], &vec![])
                 }
             } else {
-                (peer_infos, raw_peer_infos.as_ref().unwrap())
+                (peer_infos, raw_peer_infos)
             };
             if !pi.is_empty() {
                 let trust_admin_groups_without_proof = service_impl
@@ -3499,7 +3505,7 @@ impl RouteSessionManager {
             "handling sync_route_info rpc: from_peer_id: {:?}, is_initiator: {:?}, peer_infos: {:?}, conn_info: {:?}, synced_route_info: {:?} session: {:?}, new_route_table: {:?}",
             from_peer_id,
             is_initiator,
-            peer_infos,
+            peer_infos.as_ref().map(|infos| &infos.decoded),
             conn_info,
             service_impl.synced_route_info,
             session,
@@ -3945,12 +3951,6 @@ impl Route for PeerRoute {
         self.service_impl
             .route_table
             .list_proxy_cidrs_excluding(self.my_peer_id)
-    }
-
-    async fn list_proxy_cidrs_v6(&self) -> BTreeSet<Ipv6Cidr> {
-        self.service_impl
-            .route_table
-            .list_proxy_cidrs_v6_excluding(self.my_peer_id)
     }
 
     async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {

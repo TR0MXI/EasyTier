@@ -166,15 +166,15 @@ pub(super) fn new_wasi_core_runtime(
     #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
     {
         adapters.config.connectivity = crate::instance::CoreConnectivityMode::InboundOnly;
-        adapters.external_listener_factory = Some(tunnel_ingress.listener_factory());
-        adapters
-            .host_listener_registrations
-            .push(crate::listener::ExternalListenerRequest {
+        adapters.connectivity.external_listener_factory = Some(tunnel_ingress.listener_factory());
+        adapters.connectivity.host_listener_registrations.push(
+            crate::listener::ExternalListenerRequest {
                 url: "wss://0.0.0.0:443"
                     .parse()
                     .expect("Host Tunnel listener URL must be valid"),
                 socket_context: crate::socket::SocketContext::default(),
-            });
+            },
+        );
     }
     let core = CoreInstance::from_toml(config, adapters)?;
 
@@ -219,7 +219,7 @@ mod abi {
     mod data_plane;
     #[cfg(feature = "management-rpc")]
     mod rpc;
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     mod web_client;
 
     const MAX_CREATE_CONFIG_LEN: usize = 16 * 1024 * 1024;
@@ -264,7 +264,7 @@ mod abi {
     struct WasiContext {
         factory: WasiInstanceFactory,
         instances: RefCell<BTreeMap<uuid::Uuid, Arc<WasiInstance>>>,
-        #[cfg(feature = "management")]
+        #[cfg(feature = "management-server")]
         web_client: RefCell<Option<crate::wasi::web_client::WasiWebClientRuntime>>,
         abi: RefCell<WasiAbiState>,
     }
@@ -277,7 +277,7 @@ mod abi {
             Self {
                 factory,
                 instances: RefCell::new(BTreeMap::new()),
-                #[cfg(feature = "management")]
+                #[cfg(feature = "management-server")]
                 web_client: RefCell::new(None),
                 abi: RefCell::new(WasiAbiState::default()),
             }

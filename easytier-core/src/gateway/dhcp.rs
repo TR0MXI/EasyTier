@@ -5,7 +5,7 @@ use cidr::{Inet, Ipv4Inet, Ipv6Inet};
 use rand::{Rng, RngExt};
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::{config::runtime::CoreRuntimeConfigStore, peers::peer_manager::PeerManagerCore};
+use crate::config::runtime::CoreRuntimeConfigStore;
 
 #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
 use tokio::sync::Mutex;
@@ -240,24 +240,6 @@ pub struct DhcpRouteSnapshot {
 pub trait DhcpRouteSource: Send + Sync + 'static {
     /// 读取本轮分配使用的路由快照。
     async fn dhcp_route_snapshot(&self) -> DhcpRouteSnapshot;
-}
-
-#[async_trait]
-impl DhcpRouteSource for PeerManagerCore {
-    async fn dhcp_route_snapshot(&self) -> DhcpRouteSnapshot {
-        let routes = self.get_route().list_routes().await;
-        DhcpRouteSnapshot {
-            has_routes: !routes.is_empty(),
-            used_ipv4: routes
-                .iter()
-                .filter_map(|route| route.ipv4_addr.map(Into::into))
-                .collect(),
-            used_ipv6: routes
-                .iter()
-                .filter_map(|route| route.ipv6_addr.map(Ipv6Inet::from))
-                .collect(),
-        }
-    }
 }
 
 /// 负责应用和发布地址的宿主接口。

@@ -1,16 +1,18 @@
+use super::admission::check_resolved_remote_addr_not_from_virtual_network;
 use super::inbound::{is_relay_data_zc_packet, process_peer_packet, should_drop_relay_data};
 use crate::peers::{PeerPacketIngress, traffic_metrics::is_relay_data_packet_type};
+use crate::{peers::conn::peer_conn::PeerConn, proto::common::Url as ProtoUrl};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
+use tokio::sync::mpsc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use dashmap::DashMap;
-use quanta::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::*;
+use crate::peers::{context::PeerStunInfoSource, public_ipv6::CorePublicIpv6Runtime};
 use crate::{
     config::EncryptionAlgorithm,
     config::peers::HostRoutingPolicy,
@@ -22,7 +24,9 @@ use crate::{
     tunnel::encrypt::algorithm_is_available,
 };
 
-impl PortablePeerManagerConfig {
+use crate::config::peers::{PeerRuntimeConfig, PeerRuntimeSnapshot};
+
+impl PeerNetworkConfig {
     pub(crate) fn for_test(runtime: PeerRuntimeConfig) -> Self {
         let mut config = Self::new(runtime);
         if !algorithm_is_available(EncryptionAlgorithm::AesGcm) {
@@ -41,7 +45,7 @@ impl PortablePeerManagerConfig {
 
 impl PeerManagerCore {
     pub(crate) fn new_portable_for_test(
-        config: PortablePeerManagerConfig,
+        config: PeerNetworkConfig,
         nic_channel: HostPacketSender,
     ) -> anyhow::Result<Self> {
         let runtime_config = CoreRuntimeConfigStore::new(
@@ -55,11 +59,13 @@ impl PeerManagerCore {
             config,
             Vec::new(),
             runtime_config,
-            stun_info_source,
+            CorePeerContextAdapters {
+                stun_info_source: Some(stun_info_source),
+                events: Arc::new(()),
+                credential_storage: None,
+            },
             nic_channel,
             public_ipv6_runtime,
-            Arc::new(()),
-            None,
             Arc::new(()),
         )
     }
@@ -69,7 +75,7 @@ impl PeerManagerCore {
 async fn direct_and_routed_data_reach_the_same_host_receiver() {
     use crate::tunnel::ring::create_ring_tunnel_pair;
 
-    let mut config = PortablePeerManagerConfig::for_test(portable_runtime_config("host-ingress"));
+    let mut config = PeerNetworkConfig::for_test(portable_runtime_config("host-ingress"));
     config.snapshot.flags.enable_encryption = false;
     config.snapshot.flags.disable_relay_data = true;
     let (host_tx, mut host_rx) = host_packet_channel();
@@ -146,7 +152,7 @@ async fn blocked_peer_preserves_order_and_another_peer_keeps_running() {
         }
     }
 
-    let mut config = PortablePeerManagerConfig::for_test(portable_runtime_config("peer-rx-order"));
+    let mut config = PeerNetworkConfig::for_test(portable_runtime_config("peer-rx-order"));
     config.snapshot.flags.enable_encryption = false;
     let core = build_portable_config_for_test(config).unwrap();
     let slow_queue = core.data_workers.open_queue();
@@ -402,12 +408,10 @@ fn credential_secure_mode() -> crate::proto::common::SecureModeConfig {
 }
 
 fn build_portable_for_test(runtime: PeerRuntimeConfig) -> anyhow::Result<PeerManagerCore> {
-    build_portable_config_for_test(PortablePeerManagerConfig::for_test(runtime))
+    build_portable_config_for_test(PeerNetworkConfig::for_test(runtime))
 }
 
-fn build_portable_config_for_test(
-    config: PortablePeerManagerConfig,
-) -> anyhow::Result<PeerManagerCore> {
+fn build_portable_config_for_test(config: PeerNetworkConfig) -> anyhow::Result<PeerManagerCore> {
     let (packet_tx, _packet_rx) = host_packet_channel();
     PeerManagerCore::new_portable_for_test(config, packet_tx)
 }
@@ -419,7 +423,7 @@ async fn portable_peer_manager_builds_and_stops_from_normalized_config() {
 
     assert_eq!(core.context.network_name(), "portable-net");
     assert_ne!(core.context.instance_id(), uuid::Uuid::nil());
-    assert_eq!(core.data_compress_algo, CompressorAlgo::None);
+    assert_eq!(core.encoding.data_compress_algo, CompressorAlgo::None);
     assert!(core.list_foreign_network_infos(false).await.is_empty());
 
     core.run().await.unwrap();
@@ -472,7 +476,7 @@ async fn runtime_updates_retain_manager_owned_peer_identity() {
 #[cfg(not(feature = "zstd"))]
 #[tokio::test]
 async fn portable_peer_manager_rejects_requested_unavailable_zstd() {
-    let mut config = PortablePeerManagerConfig::for_test(portable_runtime_config("portable-net"));
+    let mut config = PeerNetworkConfig::for_test(portable_runtime_config("portable-net"));
     config.snapshot.flags.data_compress_algo = crate::proto::common::CompressionAlgoPb::Zstd.into();
 
     let error = build_portable_config_for_test(config).err().unwrap();
@@ -490,7 +494,7 @@ async fn portable_peer_manager_rejects_requested_unavailable_zstd() {
 )))]
 #[tokio::test]
 async fn portable_peer_manager_rejects_requested_unavailable_aes() {
-    let mut config = PortablePeerManagerConfig::for_test(portable_runtime_config("portable-net"));
+    let mut config = PeerNetworkConfig::for_test(portable_runtime_config("portable-net"));
     config.snapshot.flags.enable_encryption = true;
     config.snapshot.flags.encryption_algorithm = "aes-gcm".to_owned();
 
@@ -504,7 +508,7 @@ async fn portable_peer_manager_rejects_requested_unavailable_aes() {
 
 #[tokio::test]
 async fn portable_peer_manager_rejects_unknown_encryption_algorithm() {
-    let mut config = PortablePeerManagerConfig::for_test(portable_runtime_config("portable-net"));
+    let mut config = PeerNetworkConfig::for_test(portable_runtime_config("portable-net"));
     config.snapshot.flags.enable_encryption = true;
     config.snapshot.flags.encryption_algorithm = "rot13".to_owned();
 
@@ -551,7 +555,7 @@ async fn proxy_ip_responses_get_flow_keys_without_classifying_fragments_or_wrapp
         }
     }
 
-    let mut config = PortablePeerManagerConfig::for_test(portable_runtime_config("proxy-flow-key"));
+    let mut config = PeerNetworkConfig::for_test(portable_runtime_config("proxy-flow-key"));
     config.snapshot.flags.enable_encryption = true;
     config.snapshot.flags.encryption_algorithm = "aes-gcm".to_owned();
     let core = build_portable_config_for_test(config).unwrap();
@@ -648,11 +652,9 @@ async fn check_nic_filter_destination_routing(addresses: [IpAddr; 4]) {
             IpAddr::V6(ip) => runtime.core.routes.ipv6 = Some(cidr::Ipv6Inet::new(ip, 64).unwrap()),
         }
         let (sender, receiver) = host_packet_channel();
-        let peer = PeerManagerCore::new_portable_for_test(
-            PortablePeerManagerConfig::for_test(runtime),
-            sender,
-        )
-        .unwrap();
+        let peer =
+            PeerManagerCore::new_portable_for_test(PeerNetworkConfig::for_test(runtime), sender)
+                .unwrap();
         peer.run().await.unwrap();
         peers.push(peer);
         receivers.push(receiver);
@@ -791,7 +793,7 @@ async fn foreign_network_stop_waits_for_inflight_admission() {
 
 #[tokio::test]
 async fn portable_peer_manager_uses_host_context_adapters() {
-    let config = PortablePeerManagerConfig::for_test(portable_runtime_config("portable-net"));
+    let config = PeerNetworkConfig::for_test(portable_runtime_config("portable-net"));
     let runtime_config = CoreRuntimeConfigStore::new(
         CoreRuntimeConfig::default(),
         Arc::new(config.snapshot.clone()),
@@ -805,11 +807,13 @@ async fn portable_peer_manager_uses_host_context_adapters() {
         config,
         Vec::new(),
         runtime_config,
-        Arc::new(()),
+        CorePeerContextAdapters {
+            stun_info_source: Some(Arc::new(())),
+            events: events.clone(),
+            credential_storage: None,
+        },
         packet_tx,
         public_ipv6_runtime,
-        events.clone(),
-        None,
         Arc::new(()),
     )
     .unwrap();
@@ -821,7 +825,7 @@ async fn portable_peer_manager_uses_host_context_adapters() {
 
 #[tokio::test]
 async fn portable_peer_assembly_preserves_submitted_acl_groups() {
-    let mut config = PortablePeerManagerConfig::for_test(portable_runtime_config("portable-net"));
+    let mut config = PeerNetworkConfig::for_test(portable_runtime_config("portable-net"));
     let acl = crate::proto::acl::Acl {
         acl_v1: Some(crate::proto::acl::AclV1 {
             chains: Vec::new(),
@@ -1052,7 +1056,7 @@ async fn ipv4_broadcast_uses_local_subnet() {
             prefix.map(|len| cidr::Ipv4Inet::new("10.126.126.10".parse().unwrap(), len).unwrap());
         let core = build_portable_for_test(runtime).unwrap();
         assert_eq!(
-            core.outbound_packet_router
+            core.packet_io
                 .is_all_peers_broadcast_ipv4(&dst.parse().unwrap()),
             expected,
             "prefix {prefix:?}, destination {dst}",
@@ -1084,10 +1088,8 @@ async fn portable_peer_manager_rejects_inconsistent_network_names() {
     runtime.core.node.network_name = "node-net".to_owned();
     let (packet_tx, _packet_rx) = host_packet_channel();
 
-    let result = PeerManagerCore::new_portable_for_test(
-        PortablePeerManagerConfig::for_test(runtime),
-        packet_tx,
-    );
+    let result =
+        PeerManagerCore::new_portable_for_test(PeerNetworkConfig::for_test(runtime), packet_tx);
 
     assert!(result.is_err());
 }
@@ -1134,19 +1136,17 @@ async fn portable_peer_manager_accepts_credential_client_config() {
     let core = build_portable_for_test(runtime).unwrap();
     assert!(core.context.feature_flags().is_credential_peer);
     assert!(core.context.network_identity().network_secret.is_none());
-    assert!(core.is_secure_mode_enabled);
+    assert!(core.encoding.is_secure_mode_enabled);
     core.clear_resources().await;
 }
 
 #[tokio::test]
 async fn portable_peer_manager_accepts_legacy_unlimited_limits() {
     let runtime = portable_runtime_config("portable-net");
-    let mut flags = PortablePeerManagerConfig::for_test(runtime.clone())
-        .snapshot
-        .flags;
+    let mut flags = PeerNetworkConfig::for_test(runtime.clone()).snapshot.flags;
     flags.instance_recv_bps_limit = u64::MAX;
     flags.foreign_relay_bps_limit = u64::MAX;
-    let mut config = PortablePeerManagerConfig::for_test(runtime.clone());
+    let mut config = PeerNetworkConfig::for_test(runtime.clone());
     config.snapshot = PeerRuntimeSnapshot::new(runtime, flags);
 
     let core = build_portable_config_for_test(config).unwrap();
@@ -1426,74 +1426,7 @@ fn ipv4_broadcast_peer_selection_skips_peers_without_ipv4() {
     ];
 
     assert_eq!(
-        PeerOutboundPacketRouter::select_ipv4_broadcast_peers(&routes, 3),
+        PeerPacketIo::select_ipv4_broadcast_peers(&routes, 3),
         vec![1]
     );
-}
-
-#[test]
-fn gc_recent_traffic_removes_expired_and_connected_entries() {
-    let stale_peer = 1;
-    let direct_peer = 2;
-    let active_peer = 3;
-    let recent_have_traffic = DashMap::new();
-
-    recent_have_traffic.insert(
-        stale_peer,
-        Instant::now() - RECENT_HAVE_TRAFFIC_TTL - Duration::from_millis(1),
-    );
-    recent_have_traffic.insert(direct_peer, Instant::now());
-    recent_have_traffic.insert(active_peer, Instant::now());
-
-    let future_peer = 4;
-    recent_have_traffic.insert(future_peer, Instant::now() + Duration::from_secs(1));
-
-    gc_recent_traffic_entries(&recent_have_traffic, Instant::now(), |peer_id| {
-        peer_id == direct_peer
-    });
-
-    assert!(!recent_have_traffic.contains_key(&stale_peer));
-    assert!(!recent_have_traffic.contains_key(&direct_peer));
-    assert!(recent_have_traffic.contains_key(&active_peer));
-    assert!(recent_have_traffic.contains_key(&future_peer));
-}
-
-#[test]
-fn recent_traffic_notifies_only_when_demand_becomes_active() {
-    let tracker = RecentTrafficTracker::new(1);
-    let peer_id = 2;
-    let signal = tracker.p2p_demand_notify();
-
-    let initial_version = signal.version();
-    tracker.mark(peer_id, false, true, |_| false);
-    assert_eq!(signal.version(), initial_version + 1);
-
-    let first_seen = *tracker.recent_have_traffic.get(&peer_id).unwrap();
-    std::thread::sleep(Duration::from_millis(5));
-    tracker.mark(peer_id, false, true, |_| false);
-    assert_eq!(
-        signal.version(),
-        initial_version + 1,
-        "fresh demand should not wake all p2p workers again"
-    );
-    let refreshed_seen = *tracker.recent_have_traffic.get(&peer_id).unwrap();
-    assert!(refreshed_seen > first_seen);
-
-    if let Some(mut last_seen) = tracker.recent_have_traffic.get_mut(&peer_id) {
-        *last_seen = Instant::now() - RECENT_HAVE_TRAFFIC_TTL - Duration::from_millis(1);
-    }
-    tracker.mark(peer_id, false, true, |_| false);
-    assert_eq!(signal.version(), initial_version + 2);
-}
-
-#[test]
-fn recent_traffic_tolerates_future_timestamps() {
-    let tracker = RecentTrafficTracker::new(1);
-    let peer_id = 2;
-    tracker
-        .recent_have_traffic
-        .insert(peer_id, Instant::now() + Duration::from_secs(1));
-
-    assert!(tracker.has(peer_id, Instant::now(), |_| false));
-    tracker.mark(peer_id, false, true, |_| false);
 }

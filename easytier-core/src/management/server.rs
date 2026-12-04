@@ -17,7 +17,7 @@ use crate::{
     tunnel::Tunnel,
 };
 
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 use super::{ConfigFileStorage, InstanceMutationHooks, LoggerControl, register_management_rpc};
 use super::{InstanceManager, ManagementRpcServerHook, register_read_only_management_rpc};
 
@@ -88,7 +88,7 @@ fn protect_tcp_port(
 }
 
 /// 在隧道上提供实例管理 RPC 的服务。
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub struct ManagementServer<L>
 where
     L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
@@ -96,7 +96,7 @@ where
     listener: ManagementListener<L>,
 }
 
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 impl<L> ManagementServer<L>
 where
     L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,

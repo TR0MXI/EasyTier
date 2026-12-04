@@ -446,19 +446,6 @@ impl PeerMap {
         vec![]
     }
 
-    pub async fn need_relay_by_foreign_network(&self, dst_peer_id: PeerId) -> Result<bool, Error> {
-        // 网关节点未与本地直连时，需要经外部网络中继。
-        let gateway_id = self
-            .get_gateway_peer_id(dst_peer_id, NextHopPolicy::LeastHop)
-            .await
-            .ok_or(Error::RouteError(Some(format!(
-                "peer map need_relay_by_foreign_network no gateway for dst_peer_id: {}",
-                dst_peer_id
-            ))))?;
-
-        Ok(!self.has_peer(gateway_id))
-    }
-
     pub fn my_peer_id(&self) -> PeerId {
         self.my_peer_id
     }
@@ -552,10 +539,6 @@ mod tests {
         }
 
         async fn list_proxy_cidrs(&self) -> BTreeSet<cidr::Ipv4Cidr> {
-            BTreeSet::new()
-        }
-
-        async fn list_proxy_cidrs_v6(&self) -> BTreeSet<cidr::Ipv6Cidr> {
             BTreeSet::new()
         }
 

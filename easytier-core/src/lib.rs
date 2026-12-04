@@ -6,7 +6,7 @@
 //!
 //! 公开模块和 API 使用中文 Rustdoc，说明用途、调用条件及返回值；缺少文档的公开项会导致编译失败。
 
-#![deny(missing_docs)]
+#![deny(missing_docs, clippy::too_many_arguments)]
 
 #[cfg(all(feature = "system-certificates", target_os = "android"))]
 compile_error!("the system-certificates feature is not supported on Android");

@@ -1,3 +1,4 @@
+use crate::peers::peer_manager::PeerManagerCore;
 use std::{
     collections::HashMap,
     sync::{
@@ -8,13 +9,13 @@ use std::{
 
 use super::super::*;
 use crate::{
+    config::peers::PeerNetworkConfig,
     config::peers::PeerRuntimeSnapshot,
     connectivity::{NoLocalListeners, manual::ManualInterfaceAddrs, stun::StunInfoCollector},
     host::{
         packet::host_packet_channel,
         testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
     },
-    peers::peer_manager::PortablePeerManagerConfig,
     socket::tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
     tunnel::ring::create_ring_tunnel_pair,
 };
@@ -143,8 +144,7 @@ fn peer_manager() -> Arc<PeerManagerCore> {
     runtime.core.peer_policy.encryption_required = false;
     let (sender, _receiver) = host_packet_channel();
     Arc::new(
-        PeerManagerCore::new_portable_for_test(PortablePeerManagerConfig::new(runtime), sender)
-            .unwrap(),
+        PeerManagerCore::new_portable_for_test(PeerNetworkConfig::new(runtime), sender).unwrap(),
     )
 }
 
@@ -154,7 +154,7 @@ fn connector(
     interface_result: DialResult,
     public_result: DialResult,
 ) -> (
-    Arc<DirectConnectorData<DialHost>>,
+    Arc<DirectConnectorData<DialHost, PeerManagerCore>>,
     Arc<PeerProtocol>,
     Attempts,
 ) {
@@ -208,7 +208,7 @@ fn ip_list() -> GetIpListResponse {
 }
 
 fn start(
-    data: Arc<DirectConnectorData<DialHost>>,
+    data: Arc<DirectConnectorData<DialHost, PeerManagerCore>>,
     peer_id: PeerId,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
@@ -217,7 +217,7 @@ fn start(
     })
 }
 
-async fn stop(data: &DirectConnectorData<DialHost>, protocol: &PeerProtocol) {
+async fn stop(data: &DirectConnectorData<DialHost, PeerManagerCore>, protocol: &PeerProtocol) {
     data.peer_manager.clear_resources().await;
     protocol.remote.clear_resources().await;
 }

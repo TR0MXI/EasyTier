@@ -3,12 +3,12 @@ use std::{net::SocketAddr, sync::Arc};
 use url::Url;
 
 use crate::{
+    connectivity::peer::ManagedIpv6Lookup,
     connectivity::{
         manual::{ManualConnectorHost, resolve_remote_addr},
         transport::ConnectedUdpSession,
     },
     host::dns::DnsResolver,
-    peers::connectivity::ManagedIpv6Lookup,
     socket::{
         IpVersion, SocketContext,
         udp::{UdpBindOptions, UdpSessionLayer, VirtualUdpSocketFactory},

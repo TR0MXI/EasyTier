@@ -227,9 +227,11 @@ fn configure_runtime_core_host_adapters(
     host_config: easytier_core::instance::CoreInstanceHostConfig,
 ) -> CoreHostAdapters<NativeInstanceHost> {
     #[cfg(test)]
-    adapters.replace_stun_provider(Arc::new(crate::common::stun::MockStunInfoCollector {
-        udp_nat_type: crate::proto::common::NatType::Unknown,
-    }));
+    {
+        adapters.connectivity.stun = Some(Arc::new(crate::common::stun::MockStunInfoCollector {
+            udp_nat_type: crate::proto::common::NatType::Unknown,
+        }));
+    }
     adapters.config = host_config.clone();
     adapters.credential_storage = (!host_config.ignore_unsupported_config)
         .then(|| runtime_peer_credential_storage(&global_ctx))
@@ -237,14 +239,16 @@ fn configure_runtime_core_host_adapters(
     adapters.events = global_ctx.clone();
     #[cfg(feature = "wrapped-transport")]
     {
-        adapters.wrapped_transports = runtime_wrapped_transport_engines(&host_config);
+        adapters.gateway.wrapped_transports = runtime_wrapped_transport_engines(&host_config);
     }
-    adapters.protocol = Some(runtime_client_protocol_upgrader(global_ctx.clone()));
-    adapters.external_listener_factory = Some(Arc::new(RuntimeExternalListenerFactory));
-    adapters.server_protocol = Some(runtime_server_protocol_upgrader(global_ctx.clone()));
+    adapters.connectivity.protocol = Some(runtime_client_protocol_upgrader(global_ctx.clone()));
+    adapters.connectivity.external_listener_factory =
+        Some(Arc::new(RuntimeExternalListenerFactory));
+    adapters.connectivity.server_protocol =
+        Some(runtime_server_protocol_upgrader(global_ctx.clone()));
     #[cfg(feature = "upnp")]
     if host_config.upnp_enabled {
-        adapters.udp_hole_punch_platform = Some(
+        adapters.connectivity.udp_hole_punch_platform = Some(
             crate::instance::udp_hole_punch::runtime_udp_hole_punch_platform(
                 global_ctx.net_ns.clone(),
             ),
@@ -252,11 +256,12 @@ fn configure_runtime_core_host_adapters(
     }
     #[cfg(feature = "icmp-proxy")]
     {
-        adapters.icmp_proxy_host = Some(Arc::new(crate::gateway::icmp_proxy::RuntimeIcmpProxyHost));
+        adapters.gateway.icmp_proxy_host =
+            Some(Arc::new(crate::gateway::icmp_proxy::RuntimeIcmpProxyHost));
     }
     #[cfg(feature = "proxy-cidr-monitor")]
     {
-        adapters.proxy_cidr_monitor_enabled = true;
+        adapters.gateway.proxy_cidr_monitor_enabled = true;
     }
     #[cfg(feature = "public-ipv6-provider")]
     if host_config.public_ipv6_provider_supported {
@@ -272,10 +277,10 @@ fn configure_runtime_core_host_adapters(
             .get_vpn_portal_config()
             .filter(|config| config.enabled != Some(false))
         {
-            adapters.vpn_portal = Some(crate::vpn_portal::wireguard::WireGuardPortalHost::new(
-                global_ctx.clone(),
-                config,
-            ) as Arc<dyn PortalHost>);
+            adapters.gateway.vpn_portal = Some(
+                crate::vpn_portal::wireguard::WireGuardPortalHost::new(global_ctx.clone(), config)
+                    as Arc<dyn PortalHost>,
+            );
         }
     }
     adapters
@@ -342,9 +347,9 @@ mod tests {
             CoreProcessRuntime::new(),
             Arc::new(packet_sink),
         );
-        adapters.proxy_cidr_monitor_enabled = false;
+        adapters.gateway.proxy_cidr_monitor_enabled = false;
         let service = Arc::new(KcpProxyService::new());
-        adapters.wrapped_transports = WrappedTransportEngines {
+        adapters.gateway.wrapped_transports = WrappedTransportEngines {
             kcp: Some(service.clone()),
             quic: None,
         };

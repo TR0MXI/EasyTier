@@ -4,14 +4,15 @@ use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
+use crate::peers::peer_manager::PeerManagerCore;
 use crate::{
     config::NetworkIdentity,
+    config::peers::PeerNetworkConfig,
     config::peers::PeerRuntimeSnapshot,
     host::{
         packet::{HostPacketReceiver, host_packet_channel},
         testkit::TestHost,
     },
-    peers::peer_manager::PortablePeerManagerConfig,
     tunnel::ring::RingTunnelRegistry,
 };
 
@@ -27,7 +28,7 @@ fn test_gateway() -> Arc<DataPlaneRuntime<TestHost>> {
         runtime_started: AtomicBool::new(false),
         runtime_guard: DataPlaneIoGuard::new(),
         runtime_config,
-        peer_manager: Weak::new(),
+        packet_io: Weak::new(),
         transport_proxy: None,
         host: host.clone(),
         socket_context: SocketContext::default(),
@@ -62,7 +63,7 @@ fn data_plane_endpoint(host: Arc<TestHost>, ip: cidr::Ipv4Inet) -> DataPlaneEndp
         network_secret: Some("shared-secret".to_owned()),
         network_secret_digest: None,
     };
-    let peer_config = PortablePeerManagerConfig::new(runtime);
+    let peer_config = PeerNetworkConfig::new(runtime);
     let runtime_config = CoreRuntimeConfigStore::new(
         crate::config::runtime::CoreRuntimeConfig::default(),
         Arc::new(peer_config.snapshot.clone()),
@@ -74,7 +75,7 @@ fn data_plane_endpoint(host: Arc<TestHost>, ip: cidr::Ipv4Inet) -> DataPlaneEndp
     );
     let gateway = DataPlaneRuntime::new(
         runtime_config,
-        peer_manager.clone(),
+        peer_manager.packet_io(),
         None,
         host,
         SocketContext::default(),

@@ -38,7 +38,7 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::{
         PeerPacketFilter, PeerPacketFilterResult,
-        peer_manager::{PeerManagerCore, PipelineRegistrationGuard},
+        peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
     },
     socket::{
         SocketContext,
@@ -192,7 +192,7 @@ where
     pub(super) runtime_started: AtomicBool,
     runtime_guard: DataPlaneIoGuard,
     runtime_config: CoreRuntimeConfigStore,
-    pub(super) peer_manager: Weak<PeerManagerCore>,
+    pub(super) packet_io: Weak<PeerPacketIo>,
     pub(super) transport_proxy: Option<Weak<WrappedTransportProxyModule>>,
     pub(super) host: Arc<H>,
     pub(super) socket_context: SocketContext,
@@ -332,7 +332,7 @@ where
 {
     pub(crate) fn new(
         runtime_config: CoreRuntimeConfigStore,
-        peer_manager: Arc<PeerManagerCore>,
+        packet_io: Arc<PeerPacketIo>,
         transport_proxy: Option<&Arc<WrappedTransportProxyModule>>,
         host: Arc<H>,
         socket_context: SocketContext,
@@ -343,7 +343,7 @@ where
             runtime_started: AtomicBool::new(false),
             runtime_guard: DataPlaneIoGuard::new(),
             runtime_config,
-            peer_manager: Arc::downgrade(&peer_manager),
+            packet_io: Arc::downgrade(&packet_io),
             transport_proxy: transport_proxy.map(Arc::downgrade),
             host,
             socket_context,
@@ -374,7 +374,7 @@ where
     async fn run_net_update_task(self: &Arc<Self>) {
         let net = self.net.clone();
         let runtime_config = self.runtime_config.clone();
-        let peer_manager = self.peer_manager.clone();
+        let packet_io = self.packet_io.clone();
         let packet_recv = self.packet_recv.clone();
         let entries = self.entries.clone();
         let udp_fragments = self.udp_fragments.clone();
@@ -455,7 +455,7 @@ where
                     if let Some(cur_ipv4) = cur_ipv4 {
                         net.lock().await.replace(SmoltcpPlane::new(
                             cur_ipv4,
-                            peer_manager.clone(),
+                            packet_io.clone(),
                             packet_recv.clone(),
                         ));
                         tracing::trace!(
@@ -485,12 +485,10 @@ where
     }
 
     async fn start_runtime_inner(self: &Arc<Self>) -> anyhow::Result<()> {
-        let Some(peer_manager) = self.peer_manager.upgrade() else {
+        let Some(packet_io) = self.packet_io.upgrade() else {
             return Err(anyhow::anyhow!("peer manager is gone"));
         };
-        let guard = peer_manager
-            .add_managed_packet_process_pipeline(Box::new(self.clone()))
-            .await;
+        let guard = packet_io.register_peer_filter(self.clone());
         self.pipeline_guard.lock().await.replace(guard);
 
         self.runtime_tasks
@@ -574,7 +572,7 @@ where
                 kind: TCP_LISTEN_ENTRY,
             });
 
-        let peer_manager = self.peer_manager.upgrade().ok_or_else(|| {
+        let packet_io = self.packet_io.upgrade().ok_or_else(|| {
             DataPlaneError::new(
                 DataPlaneErrorKind::InstanceStopped,
                 "peer manager is no longer available",
@@ -586,7 +584,7 @@ where
             let (peers, _) = options
                 .deadline
                 .run(async {
-                    Ok::<_, DataPlaneError>(peer_manager.get_msg_dst_peer(&dst_addr.ip()).await)
+                    Ok::<_, DataPlaneError>(packet_io.get_msg_dst_peer(&dst_addr.ip()).await)
                 })
                 .await?;
             !peers.is_empty()
@@ -615,9 +613,7 @@ where
             options
                 .deadline
                 .run(async {
-                    Ok::<_, DataPlaneError>(
-                        peer_manager.check_allow_kcp_to_dst(&dst_addr.ip()).await,
-                    )
+                    Ok::<_, DataPlaneError>(packet_io.check_allow_kcp_to_dst(&dst_addr.ip()).await)
                 })
                 .await?
         } else {

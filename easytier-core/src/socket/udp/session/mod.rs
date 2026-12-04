@@ -639,13 +639,16 @@ impl Drop for UdpSessionCleanup {
     }
 }
 
+pub(super) struct UdpSessionInfo {
+    pub(super) local_addr: SocketAddr,
+    pub(super) peer_addr: SocketAddr,
+    pub(super) kind: UdpSessionKind,
+}
+
 impl UdpSession {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new<S>(
         socket: Arc<S>,
-        local_addr: SocketAddr,
-        peer_addr: SocketAddr,
-        kind: UdpSessionKind,
+        info: UdpSessionInfo,
         codec: UdpSessionCodec,
         rings: UdpSessionRingParts,
         close: UdpSessionClose,
@@ -654,6 +657,11 @@ impl UdpSession {
     where
         S: VirtualUdpSocket,
     {
+        let UdpSessionInfo {
+            local_addr,
+            peer_addr,
+            kind,
+        } = info;
         if *shutdown.borrow() {
             let _ = rings.close_tx.send(true);
         }
@@ -1049,9 +1057,11 @@ mod tests {
             ));
             let mut session = Self::new(
                 socket.clone(),
-                local_addr,
-                peer_addr,
-                kind,
+                UdpSessionInfo {
+                    local_addr,
+                    peer_addr,
+                    kind,
+                },
                 UdpSessionCodec::Identity,
                 rings,
                 close,

@@ -51,6 +51,6 @@ impl WrappedTransportProxyModule {
         }
         .ok_or_else(|| anyhow::anyhow!("{transport:?} engine is not available"))?;
 
-        connect_wrapped_transport_source(&self.peer_manager, engine, src, dst).await
+        connect_wrapped_transport_source(&self.packets, engine, src, dst).await
     }
 }

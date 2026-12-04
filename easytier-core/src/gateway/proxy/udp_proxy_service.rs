@@ -1,3 +1,4 @@
+use super::peer::DatagramPeer;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, Ordering},
@@ -9,34 +10,33 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinSet;
 
 use crate::packet::ZCPacket;
-use crate::peers::peer_manager::{PeerManagerCore, PipelineRegistrationGuard};
 use crate::peers::{PeerPacketFilter, PeerPacketFilterResult};
 
 use super::cidr_table::ProxyCidrTable;
 use super::traits::{UdpProxyResponseSink, UdpProxyRuntime};
 use super::udp_proxy_engine::{UdpNatEntryId, UdpProxyAction, UdpProxyEngine, UdpProxyPeerContext};
 
-pub struct UdpProxyService<R: UdpProxyRuntime + 'static> {
-    peer_manager: Arc<PeerManagerCore>,
+pub struct UdpProxyService<P: DatagramPeer, R: UdpProxyRuntime + 'static> {
+    packets: Arc<P>,
     runtime: Arc<R>,
     engine: Arc<UdpProxyEngine>,
     response_tx: Sender<ZCPacket>,
     response_rx: std::sync::Mutex<Option<Receiver<ZCPacket>>>,
-    pipeline_guard: std::sync::Mutex<Option<PipelineRegistrationGuard>>,
+    pipeline_guard: std::sync::Mutex<Option<P::Registration>>,
     tasks: std::sync::Mutex<JoinSet<()>>,
     started: AtomicBool,
 }
 
-impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
+impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyService<P, R> {
     pub fn new(
-        peer_manager: Arc<PeerManagerCore>,
+        packets: Arc<P>,
         runtime: Arc<R>,
         cidr_table: Arc<ProxyCidrTable>,
         fragment_timeout: Duration,
     ) -> Arc<Self> {
         let (response_tx, response_rx) = mpsc::channel(1024);
         Arc::new(Self {
-            peer_manager,
+            packets,
             runtime,
             engine: Arc::new(UdpProxyEngine::new(cidr_table, fragment_timeout)),
             response_tx,
@@ -47,17 +47,16 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
         })
     }
 
-    pub async fn start(self: &Arc<Self>) {
+    pub fn start(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::AcqRel) {
             return;
         }
 
         let guard = self
-            .peer_manager
-            .add_managed_packet_process_pipeline(Box::new(UdpProxyServiceFilter {
+            .packets
+            .register_peer_filter(Arc::new(UdpProxyServiceFilter {
                 service: Arc::downgrade(self),
-            }))
-            .await;
+            }));
         self.pipeline_guard.lock().unwrap().replace(guard);
 
         if let Some(mut response_rx) = self.response_rx.lock().unwrap().take() {
@@ -75,7 +74,7 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
                     let dst_peer_id = hdr.to_peer_id.into();
                     tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response send");
                     if let Err(err) = service
-                        .peer_manager
+                        .packets
                         .send_msg_for_proxy(packet, dst_peer_id)
                         .await
                     {
@@ -116,9 +115,7 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
         if !self.started.swap(false, Ordering::AcqRel) {
             return;
         }
-        if let Some(guard) = self.pipeline_guard.lock().unwrap().take() {
-            guard.close();
-        }
+        drop(self.pipeline_guard.lock().unwrap().take());
         self.tasks.lock().unwrap().abort_all();
         for entry_id in self.engine.entry_ids() {
             self.engine.remove_entry(entry_id);
@@ -129,7 +126,7 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
     async fn handle_peer_packet(self: Arc<Self>, packet: ZCPacket) -> Option<ZCPacket> {
         let snapshot = self.runtime.proxy_runtime_snapshot();
         let action = self.engine.handle_peer_packet(
-            &packet,
+            packet,
             UdpProxyPeerContext {
                 virtual_ipv4: snapshot.virtual_ipv4,
                 enable_exit_node: snapshot.enable_exit_node,
@@ -138,13 +135,14 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
             self.runtime.as_ref(),
         );
 
-        let UdpProxyAction::ForwardToSocket {
-            entry_id,
-            dst,
-            payload,
-        } = action
-        else {
-            return matches!(action, UdpProxyAction::Pass).then_some(packet);
+        let (entry_id, dst, payload) = match action {
+            UdpProxyAction::Pass(packet) => return Some(packet),
+            UdpProxyAction::Drop => return None,
+            UdpProxyAction::ForwardToSocket {
+                entry_id,
+                dst,
+                payload,
+            } => (entry_id, dst, payload),
         };
 
         let sink: Arc<dyn UdpProxyResponseSink> = self.clone();
@@ -162,14 +160,14 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
     }
 }
 
-impl<R: UdpProxyRuntime + 'static> Drop for UdpProxyService<R> {
+impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> Drop for UdpProxyService<P, R> {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
 #[async_trait::async_trait]
-impl<R: UdpProxyRuntime + 'static> UdpProxyResponseSink for UdpProxyService<R> {
+impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyResponseSink for UdpProxyService<P, R> {
     async fn handle_socket_response(
         &self,
         entry_id: UdpNatEntryId,
@@ -204,12 +202,14 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyResponseSink for UdpProxyService<R> {
     }
 }
 
-struct UdpProxyServiceFilter<R: UdpProxyRuntime + 'static> {
-    service: Weak<UdpProxyService<R>>,
+struct UdpProxyServiceFilter<P: DatagramPeer, R: UdpProxyRuntime + 'static> {
+    service: Weak<UdpProxyService<P, R>>,
 }
 
 #[async_trait::async_trait]
-impl<R: UdpProxyRuntime + 'static> PeerPacketFilter for UdpProxyServiceFilter<R> {
+impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> PeerPacketFilter
+    for UdpProxyServiceFilter<P, R>
+{
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let Some(service) = self.service.upgrade() else {
             return PeerPacketFilterResult::Pass(packet);

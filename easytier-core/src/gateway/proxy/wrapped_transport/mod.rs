@@ -6,17 +6,11 @@ use tokio::{sync::Mutex, task::JoinSet};
 
 use crate::{
     config::runtime::CoreRuntimeConfigStore,
-    connectivity::direct::DirectConnectorHost,
-    connectivity::hole_punch::tcp::TcpHolePunchHost,
-    gateway::proxy::cidr_table::ProxyCidrTable,
-    listener::RunningListenerRegistry,
     packet::{PacketType, ZCPacket, ZCPacketType},
     peers::{
         PeerPacketFilter, PeerPacketFilterResult,
-        peer_manager::{PeerManagerCore, PipelineRegistrationGuard},
+        peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
     },
-    process_runtime::ProtectedTcpPortRegistry,
-    socket::SocketContext,
 };
 
 #[cfg(all(feature = "proxy-packet", any(feature = "proxy-smoltcp-stack", test)))]
@@ -36,7 +30,8 @@ pub use engine_api::{WrappedTransportAcceptedStream, WrappedTransportConnect};
 pub use engine_api::{WrappedTransportEngine, WrappedTransportEngineStart};
 #[cfg(feature = "proxy-packet")]
 pub use packet_plane::WrappedTransportDestinationIngress;
-use packet_plane::{WrappedTransportPacketPlane, WrappedTransportPacketState};
+pub(crate) use packet_plane::WrappedTransportPacketPlane;
+use packet_plane::WrappedTransportPacketState;
 
 /// 封装传输代理启用的方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +189,7 @@ impl PeerPacketFilter for WrappedTransportPeerFilter {
 }
 
 pub(crate) struct WrappedTransportProxyModule {
-    peer_manager: Arc<PeerManagerCore>,
+    packets: Arc<PeerPacketIo>,
     runtime_config: CoreRuntimeConfigStore,
     kcp: Option<Arc<dyn WrappedTransportEngine>>,
     quic: Option<Arc<dyn WrappedTransportEngine>>,
@@ -205,37 +200,18 @@ pub(crate) struct WrappedTransportProxyModule {
 impl WrappedTransportProxyModule {
     const DATAGRAM_QUEUE_CAPACITY: usize = 1024;
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new<H>(
-        peer_manager: Arc<PeerManagerCore>,
+    pub(crate) fn new(
+        packets: Arc<PeerPacketIo>,
         runtime_config: CoreRuntimeConfigStore,
-        kcp: Option<Arc<dyn WrappedTransportEngine>>,
-        quic: Option<Arc<dyn WrappedTransportEngine>>,
-        host: Arc<H>,
-        protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
-        running_listeners: Arc<RunningListenerRegistry>,
-        cidr_table: Arc<ProxyCidrTable>,
-        socket_context: SocketContext,
-    ) -> Option<Arc<Self>>
-    where
-        H: DirectConnectorHost + TcpHolePunchHost,
-    {
+        engines: WrappedTransportEngines,
+        packet_plane: WrappedTransportPacketPlane,
+    ) -> Option<Arc<Self>> {
+        let WrappedTransportEngines { kcp, quic } = engines;
         if kcp.is_none() && quic.is_none() {
             return None;
         }
-        let packet_plane = WrappedTransportPacketPlane::new(
-            peer_manager.clone(),
-            runtime_config.clone(),
-            &kcp,
-            &quic,
-            host,
-            protected_tcp_ports,
-            running_listeners,
-            cidr_table,
-            socket_context,
-        );
         Some(Arc::new(Self {
-            peer_manager,
+            packets,
             runtime_config,
             kcp,
             quic,
@@ -265,14 +241,14 @@ impl WrappedTransportProxyModule {
     ) -> tokio::sync::mpsc::Sender<WrappedTransportDatagram> {
         let (tx, mut rx) =
             tokio::sync::mpsc::channel::<WrappedTransportDatagram>(Self::DATAGRAM_QUEUE_CAPACITY);
-        let peer_manager = self.peer_manager.clone();
+        let packets = self.packets.clone();
         state.tasks.spawn(async move {
             while let Some(datagram) = rx.recv().await {
                 let peer_id = datagram.peer_id;
                 let transport = datagram.transport;
                 let role = datagram.role;
-                let packet = datagram.into_packet(peer_manager.my_peer_id());
-                if let Err(error) = peer_manager.send_msg_for_proxy(packet, peer_id).await {
+                let packet = datagram.into_packet(packets.my_peer_id());
+                if let Err(error) = packets.send_msg_for_proxy(packet, peer_id).await {
                     tracing::error!(
                         ?error,
                         ?transport,
@@ -286,7 +262,7 @@ impl WrappedTransportProxyModule {
         tx
     }
 
-    async fn register_peer_filters(
+    fn register_peer_filters(
         &self,
         state: &mut WrappedTransportProxyState,
         engine: &Arc<dyn WrappedTransportEngine>,
@@ -295,24 +271,22 @@ impl WrappedTransportProxyModule {
     ) {
         if directions.source {
             let guard = self
-                .peer_manager
-                .add_managed_packet_process_pipeline(Box::new(WrappedTransportPeerFilter {
+                .packets
+                .register_peer_filter(Arc::new(WrappedTransportPeerFilter {
                     engine: Arc::downgrade(engine),
                     transport,
                     role: WrappedTransportRole::Source,
-                }))
-                .await;
+                }));
             state.pipeline_guards.push(guard);
         }
         if directions.destination {
             let guard = self
-                .peer_manager
-                .add_managed_packet_process_pipeline(Box::new(WrappedTransportPeerFilter {
+                .packets
+                .register_peer_filter(Arc::new(WrappedTransportPeerFilter {
                     engine: Arc::downgrade(engine),
                     transport,
                     role: WrappedTransportRole::Destination,
-                }))
-                .await;
+                }));
             state.pipeline_guards.push(guard);
         }
     }
@@ -378,15 +352,14 @@ impl WrappedTransportProxyModule {
                 &state.packet,
                 WrappedTransportKind::Kcp,
                 kcp_directions,
-                self.peer_manager.my_peer_id(),
+                self.packets.my_peer_id(),
                 datagrams,
             );
             if let Err(error) = kcp.prepare(options).await {
                 self.stop_started(&mut state).await;
                 return Err(error);
             }
-            self.register_peer_filters(&mut state, kcp, WrappedTransportKind::Kcp, kcp_directions)
-                .await;
+            self.register_peer_filters(&mut state, kcp, WrappedTransportKind::Kcp, kcp_directions);
             if let Err(error) = self
                 .packet_plane
                 .start_source(&mut state.packet, WrappedTransportKind::Kcp, kcp_directions)
@@ -414,7 +387,7 @@ impl WrappedTransportProxyModule {
                 &state.packet,
                 WrappedTransportKind::Quic,
                 quic_directions,
-                self.peer_manager.my_peer_id(),
+                self.packets.my_peer_id(),
                 datagrams,
             );
             if let Err(error) = quic.prepare(options).await {
@@ -426,8 +399,7 @@ impl WrappedTransportProxyModule {
                 quic,
                 WrappedTransportKind::Quic,
                 quic_directions,
-            )
-            .await;
+            );
             if let Err(error) = self
                 .packet_plane
                 .start_source(
@@ -479,13 +451,14 @@ mod tests {
         },
     };
     use crate::{
+        config::peers::PeerNetworkConfig,
         config::peers::{HostRoutingPolicy, PeerRuntimeConfig, PeerRuntimeSnapshot},
         config::runtime::CoreRuntimeConfig,
         config::{CoreConfig, NetworkIdentity, NodeConfig},
-        peers::peer_manager::PortablePeerManagerConfig,
     };
 
     use super::*;
+    use crate::peers::peer_manager::PeerManagerCore;
 
     #[cfg(feature = "proxy-packet")]
     #[derive(Default)]
@@ -552,7 +525,7 @@ mod tests {
             let packet_plane = WrappedTransportPacketPlane::default();
 
             Some(Arc::new(Self {
-                peer_manager,
+                packets: peer_manager.packet_io(),
                 runtime_config,
                 kcp,
                 quic,
@@ -768,7 +741,7 @@ mod tests {
         let (packet_tx, _packet_rx) = crate::host::packet::host_packet_channel();
         Arc::new(
             PeerManagerCore::new_portable_for_test(
-                PortablePeerManagerConfig::for_test(PeerRuntimeConfig {
+                PeerNetworkConfig::for_test(PeerRuntimeConfig {
                     core: CoreConfig {
                         node: NodeConfig {
                             peer_id: Some(1),

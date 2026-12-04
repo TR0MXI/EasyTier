@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::peers::{NicPacketFilter, PeerPacketFilter, error::Error};
+use crate::peers::{NicPacketFilter, PeerPacketFilter};
 
 #[derive(Clone)]
 pub(super) struct PipelineEntry<T> {
@@ -85,25 +85,6 @@ pub(super) fn register<T: Clone + Send + Sync + 'static>(
             }
         }),
     }
-}
-
-pub(super) fn remove_nic_filter(pipeline: &NicPacketPipeline, id: &str) -> Result<(), Error> {
-    let snapshot = pipeline.load_full();
-    let target = snapshot
-        .iter()
-        .filter_map(PipelineEntry::filter_if_active)
-        .find(|filter| filter.id() == id)
-        .ok_or(Error::NotFound)?;
-    pipeline.rcu(|current| {
-        Arc::new(
-            current
-                .iter()
-                .filter(|entry| !Arc::ptr_eq(&entry.filter, target))
-                .cloned()
-                .collect(),
-        )
-    });
-    Ok(())
 }
 
 #[derive(Clone)]

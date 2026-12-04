@@ -874,9 +874,11 @@ where
     let close = UdpSessionClose::easy_tier(key, rings.close_tx.clone(), sessions);
     UdpSession::new(
         socket,
-        local_addr,
-        key.peer_addr,
-        UdpSessionKind::EasyTierMux,
+        UdpSessionInfo {
+            local_addr,
+            peer_addr: key.peer_addr,
+            kind: UdpSessionKind::EasyTierMux,
+        },
         UdpSessionCodec::EasyTierData {
             conn_id: key.conn_id,
         },
@@ -1690,17 +1692,20 @@ async fn udp_session_recv_loop_error_closes_registered_sessions() {
     let (mux_accepted_tx, _mux_accepted_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
     let (control_tx, _control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
 
-    udp_session_layer_recv_task(
+    EasyTierUdpDispatcher {
         socket,
-        sessions.clone(),
+        sessions: sessions.clone(),
+        pending_connects: pending_connects.clone(),
+        hole_punch_observers: Arc::new(DashMap::new()),
+        mux_accepted: mux_accepted_tx,
+        control: control_tx,
+        shutdown: session_shutdown_tx,
+        control_permits: Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
+    }
+    .run(
         classified_sessions.clone(),
         classified_accepts,
-        pending_connects.clone(),
-        Arc::new(DashMap::new()),
-        mux_accepted_tx,
-        control_tx,
         Arc::new(NoopUdpSessionStunResponder),
-        session_shutdown_tx,
     )
     .await;
 
@@ -2071,18 +2076,23 @@ async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
     let (control_tx, _control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
     let stun_responder = Arc::new(BlockingUdpSessionStunResponder::default());
     let (session_shutdown_tx, _) = watch::channel(false);
-    let recv_task = tokio::spawn(udp_session_layer_recv_task(
-        socket,
-        sessions,
-        classified_sessions,
-        classified_accepts,
-        pending_connects,
-        Arc::new(DashMap::new()),
-        mux_accepted_tx,
-        control_tx,
-        stun_responder.clone(),
-        session_shutdown_tx,
-    ));
+    let recv_task = tokio::spawn(
+        EasyTierUdpDispatcher {
+            socket,
+            sessions,
+            pending_connects,
+            hole_punch_observers: Arc::new(DashMap::new()),
+            mux_accepted: mux_accepted_tx,
+            control: control_tx,
+            shutdown: session_shutdown_tx,
+            control_permits: Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
+        }
+        .run(
+            classified_sessions,
+            classified_accepts,
+            stun_responder.clone(),
+        ),
+    );
 
     tokio::time::timeout(Duration::from_secs(1), stun_responder.started.notified())
         .await

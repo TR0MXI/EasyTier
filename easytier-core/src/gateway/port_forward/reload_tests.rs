@@ -4,12 +4,13 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::*;
 use crate::{
+    config::peers::PeerNetworkConfig,
     config::{peers::PeerRuntimeSnapshot, runtime::CoreRuntimeConfig},
     host::{
         packet::{HostPacketReceiver, host_packet_channel},
         testkit::TestHost,
     },
-    peers::peer_manager::{PeerManagerCore, PortablePeerManagerConfig},
+    peers::peer_manager::PeerManagerCore,
     socket::tcp::TcpConnectOptions,
 };
 
@@ -111,7 +112,7 @@ impl UdpReloadTest {
     async fn new() -> Self {
         let mut runtime = PeerRuntimeSnapshot::default().runtime;
         runtime.core.routes.ipv4 = Some("10.144.0.2/24".parse().unwrap());
-        let peer_config = PortablePeerManagerConfig::new(runtime);
+        let peer_config = PeerNetworkConfig::new(runtime);
         let runtime_config = CoreRuntimeConfigStore::new(
             CoreRuntimeConfig::default(),
             Arc::new(peer_config.snapshot.clone()),
@@ -130,7 +131,7 @@ impl UdpReloadTest {
         });
         let data_plane = DataPlaneRuntime::new(
             runtime_config.clone(),
-            peer_manager.clone(),
+            peer_manager.packet_io(),
             None,
             host.clone(),
             SocketContext::default(),

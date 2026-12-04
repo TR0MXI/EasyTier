@@ -13,7 +13,7 @@ use smoltcp::wire::{
 use crate::{
     config::PeerId,
     packet::ZCPacket,
-    peers::{BoxNicPacketFilter, NicPacketFilter, PacketRecvChan},
+    peers::{NicPacketFilter, PacketRecvChan},
 };
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -161,8 +161,8 @@ pub(crate) fn magic_dns_packet_filter(
     fake_ip: Ipv4Addr,
     resolver: std::sync::Arc<dyn MagicDnsQueryResolver>,
     state: Arc<MagicDnsResolverState>,
-) -> BoxNicPacketFilter {
-    Box::new(MagicDnsPacketFilter {
+) -> Arc<dyn NicPacketFilter + Send + Sync> {
+    Arc::new(MagicDnsPacketFilter {
         fake_ip,
         resolver,
         state,
@@ -182,10 +182,6 @@ impl NicPacketFilter for MagicDnsPacketFilter {
         self.state
             .submit(packet, info, query, self.resolver.clone());
         None
-    }
-
-    fn id(&self) -> String {
-        "magic_dns_server".to_owned()
     }
 }
 
@@ -291,7 +287,6 @@ impl MagicDnsPacketInfo {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_udp_response(
     packet: &mut ZCPacket,
     source_ip: Ipv4Addr,

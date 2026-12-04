@@ -8,7 +8,7 @@ use crate::{
 
 pub(crate) const WASI_CORE_INSTANCE_CONFIG_VERSION: u32 =
     crate::wasi::abi::CORE_INSTANCE_CONFIG_VERSION;
-#[cfg(all(target_os = "wasi", feature = "management"))]
+#[cfg(all(target_os = "wasi", feature = "management-server"))]
 pub(crate) const WASI_WEB_CLIENT_CONFIG_VERSION: u32 = crate::wasi::abi::WEB_CLIENT_CONFIG_VERSION;
 
 /// 宿主驱动的实例前端使用的版本化输入。
@@ -35,7 +35,7 @@ impl WasiCoreInstanceCreateConfig {
     }
 }
 
-#[cfg(all(target_os = "wasi", feature = "management"))]
+#[cfg(all(target_os = "wasi", feature = "management-server"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WasiWebClientCreateConfig {
     pub version: u32,
@@ -47,7 +47,7 @@ pub(crate) struct WasiWebClientCreateConfig {
     pub environment: HostConnectorEnvironmentSnapshot,
 }
 
-#[cfg(all(target_os = "wasi", feature = "management"))]
+#[cfg(all(target_os = "wasi", feature = "management-server"))]
 impl WasiWebClientCreateConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.version != WASI_WEB_CLIENT_CONFIG_VERSION {

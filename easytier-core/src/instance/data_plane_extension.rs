@@ -12,7 +12,7 @@ where
 {
     /// 获取实例的数据面会话。
     pub fn data_plane_session(&self) -> Arc<DataPlaneSession<H>> {
-        self.data_plane_session.clone()
+        self.gateway.data_plane_session.clone()
     }
 
     /// 通过实例数据面连接 TCP 端点。
@@ -21,7 +21,8 @@ where
         dst_addr: SocketAddr,
         timeout: Duration,
     ) -> Result<DataPlaneTcpStream, DataPlaneError> {
-        self.data_plane_runtime
+        self.gateway
+            .data_plane_runtime
             .data_plane_tcp_connect(dst_addr, timeout)
             .await
     }
@@ -32,7 +33,8 @@ where
         local_port: u16,
         timeout: Duration,
     ) -> Result<DataPlaneTcpListener, DataPlaneError> {
-        self.data_plane_runtime
+        self.gateway
+            .data_plane_runtime
             .data_plane_tcp_bind(local_port, timeout)
             .await
     }
@@ -43,7 +45,8 @@ where
         local_port: u16,
         timeout: Duration,
     ) -> Result<DataPlaneUdpSocket, DataPlaneError> {
-        self.data_plane_runtime
+        self.gateway
+            .data_plane_runtime
             .data_plane_udp_bind(local_port, timeout)
             .await
     }

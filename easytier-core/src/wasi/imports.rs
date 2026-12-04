@@ -138,11 +138,11 @@ unsafe extern "C" {
     pub(crate) fn take_local_addr_for_remote(operation: u64, result: u32, result_len: u32) -> i32;
 
     /// 复制请求并提交进程级 WebClient 管理调用。
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     pub(crate) fn start_management_call(operation: u64, request: u32, request_len: u32) -> i32;
 
     /// 查询管理响应的长度或取回编码后的响应。
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     pub(crate) fn take_management_call(operation: u64, result: u32, result_capacity: u32) -> i32;
 
     /// 向宿主输出端交付一个完整 IP 包。成功后宿主持有完整副本；返回 [`HOST_WOULD_BLOCK`] 时核心保留此包并等待可写。

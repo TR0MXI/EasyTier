@@ -1,29 +1,29 @@
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub mod application_client;
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 mod application_rpc;
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub mod application_snapshot;
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 mod compiled;
 mod config_patch;
 mod instance_info;
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 mod logger_rpc;
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub(super) mod packet_proxy;
 mod process_rpc;
 /// 通过管理 RPC 操作远端实例及持久化配置。
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub mod remote_client;
 mod web_client;
 
 use std::sync::Arc;
 
-#[cfg(any(not(feature = "management"), test))]
+#[cfg(any(not(feature = "management-server"), test))]
 use easytier_proto::api::config::ConfigRpcServer;
 use easytier_proto::api::manage::WebClientServiceServer;
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 use easytier_proto::{
     api::logger::{LoggerRpc, LoggerRpcServer},
     rpc_types::controller::BaseController,
@@ -42,11 +42,11 @@ use super::{
     ConfigFileControl, ConfigFilePermission, DaemonGuard, resolve_optional_instance_by_name,
 };
 
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub use compiled::register_instance_management_rpc;
 pub use config_patch::{ConfigPatchPersistence, apply_config_patch};
 pub use instance_info::network_instance_running_info;
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub use logger_rpc::{
     LoggerControl, LoggerManagementRpc, UnsupportedLoggerControl, log_level_name, parse_log_level,
 };
@@ -58,7 +58,7 @@ pub use process_rpc::{
 pub(crate) use web_client::WebClientBackend;
 pub use web_client::{ConfigServerEndpoint, WebClient, WebClientConfig};
 
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub use super::instance_rpc::full::call_instance_json_rpc;
 
 /// 从 RPC 表示解析配置来源。
@@ -79,7 +79,7 @@ pub fn config_source_to_rpc(source: ConfigSource) -> i32 {
 }
 
 /// 为整个进程注册完整的管理服务。
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub fn register_management_rpc<F, H>(
     instances: Arc<InstanceManager<F>>,
     registry: &ServiceRegistry,
@@ -100,7 +100,7 @@ pub fn register_management_rpc<F, H>(
 }
 
 /// 注册 easytier-web 所需的精简反向 RPC 服务。
-#[cfg(any(not(feature = "management"), test))]
+#[cfg(any(not(feature = "management-server"), test))]
 pub(crate) fn register_web_client_rpc<F, H>(
     instances: Arc<InstanceManager<F>>,
     registry: &ServiceRegistry,
@@ -123,7 +123,7 @@ pub(crate) fn register_web_client_rpc<F, H>(
 }
 
 /// 调用管理接口并返回 JSON RPC 结果。
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub async fn call_management_json_rpc<F, H>(
     manager: &Arc<InstanceManager<F>>,
     logger: Arc<dyn LoggerControl>,

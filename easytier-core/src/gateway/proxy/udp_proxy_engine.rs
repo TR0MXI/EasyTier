@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use dashmap::{DashMap, mapref::entry::Entry};
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 
@@ -132,7 +132,7 @@ pub enum UdpProxyAction {
         payload: Bytes,
     },
     Drop,
-    Pass,
+    Pass(ZCPacket),
 }
 
 #[derive(Debug)]
@@ -200,30 +200,30 @@ impl UdpProxyEngine {
 
     pub fn handle_peer_packet(
         &self,
-        packet: &ZCPacket,
+        packet: ZCPacket,
         ctx: UdpProxyPeerContext,
         runtime: &impl UdpProxyRuntime,
     ) -> UdpProxyAction {
         if self.cidr_table.is_empty() && !ctx.enable_exit_node && !ctx.no_tun {
-            return UdpProxyAction::Pass;
+            return UdpProxyAction::Pass(packet);
         }
 
         let Some(virtual_ipv4) = ctx.virtual_ipv4 else {
-            return UdpProxyAction::Pass;
+            return UdpProxyAction::Pass(packet);
         };
         let Some(hdr) = packet.peer_manager_header() else {
-            return UdpProxyAction::Pass;
+            return UdpProxyAction::Pass(packet);
         };
         let is_exit_node = hdr.is_exit_node();
         if hdr.packet_type != PacketType::Data as u8 || hdr.is_no_proxy() {
-            return UdpProxyAction::Pass;
+            return UdpProxyAction::Pass(packet);
         };
 
         let Ok(ipv4) = Ipv4Packet::new_checked(packet.payload()) else {
-            return UdpProxyAction::Pass;
+            return UdpProxyAction::Pass(packet);
         };
         if ipv4.version() != 4 || ipv4.next_header() != IpProtocol::Udp {
-            return UdpProxyAction::Pass;
+            return UdpProxyAction::Pass(packet);
         }
 
         let origin_dst_ip = ipv4.dst_addr();
@@ -233,24 +233,20 @@ impl UdpProxyEngine {
         if let Some(mapped_real_ip) = self.cidr_table.lookup_v4(origin_dst_ip) {
             real_dst_ip = mapped_real_ip;
         } else if !is_exit_node && !no_tun_local_virtual_ip {
-            return UdpProxyAction::Pass;
+            return UdpProxyAction::Pass(packet);
         }
 
-        let reassembled_buf;
-        let udp_packet = if IpReassembler::is_packet_fragmented(&ipv4) {
+        let reassembled = if IpReassembler::is_packet_fragmented(&ipv4) {
             let Some(buf) = self.ip_reassembler.add_fragment(&ipv4) else {
                 return UdpProxyAction::Drop;
             };
-            reassembled_buf = buf;
-            let Ok(udp_packet) = UdpPacket::new_checked(reassembled_buf.as_slice()) else {
-                return UdpProxyAction::Pass;
-            };
-            udp_packet
+            Some(buf)
         } else {
-            let Ok(udp_packet) = UdpPacket::new_checked(ipv4.payload()) else {
-                return UdpProxyAction::Pass;
-            };
-            udp_packet
+            None
+        };
+        let udp_bytes = reassembled.as_deref().unwrap_or_else(|| ipv4.payload());
+        let Ok(udp_packet) = UdpPacket::new_checked(udp_bytes) else {
+            return UdpProxyAction::Pass(packet);
         };
 
         let dst_socket = if runtime.is_ip_local_virtual_ip(&IpAddr::V4(real_dst_ip)) {
@@ -299,10 +295,23 @@ impl UdpProxyEngine {
         }
 
         nat_entry.mark_active();
+        // UDP 长度可以小于 IP 载荷。将原缓冲区交给套接字，并去掉 IP 选项和尾部填充。
+        let len = udp_packet.payload().len();
+        let payload = match reassembled {
+            Some(buf) => Bytes::from(buf)
+                .slice(smoltcp::wire::UDP_HEADER_LEN..smoltcp::wire::UDP_HEADER_LEN + len),
+            None => {
+                let offset = usize::from(ipv4.header_len()) + smoltcp::wire::UDP_HEADER_LEN;
+                let mut bytes = packet.payload_bytes();
+                bytes.advance(offset);
+                bytes.truncate(len);
+                bytes.freeze()
+            }
+        };
         UdpProxyAction::ForwardToSocket {
             entry_id: nat_entry.id(),
             dst: dst_socket,
-            payload: Bytes::copy_from_slice(udp_packet.payload()),
+            payload,
         }
     }
 
@@ -413,11 +422,17 @@ mod tests {
         traits::{ProxyRuntimeError, ProxyRuntimeInfo, ProxyRuntimeSnapshot, UdpProxyResponseSink},
     };
 
-    struct TestRuntime;
+    #[derive(Default)]
+    struct TestRuntime {
+        sent: std::sync::Mutex<Option<UdpNatEntryId>>,
+    }
 
     impl ProxyRuntimeInfo for TestRuntime {
         fn proxy_runtime_snapshot(&self) -> ProxyRuntimeSnapshot {
-            ProxyRuntimeSnapshot::default()
+            ProxyRuntimeSnapshot {
+                virtual_ipv4: Some(Ipv4Addr::LOCALHOST),
+                ..Default::default()
+            }
         }
 
         fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
@@ -437,17 +452,124 @@ mod tests {
 
         async fn send_udp_to_socket(
             &self,
-            _entry_id: UdpNatEntryId,
+            entry_id: UdpNatEntryId,
             _dst: SocketAddr,
             _payload: bytes::Bytes,
             _response_sink: std::sync::Weak<dyn UdpProxyResponseSink>,
         ) -> Result<(), ProxyRuntimeError> {
+            *self.sent.lock().unwrap() = Some(entry_id);
             Ok(())
         }
 
         fn close_udp_socket(&self, _entry_id: UdpNatEntryId) {}
 
         fn maintain_socket_capacity(&self) {}
+    }
+
+    #[tokio::test]
+    async fn udp_service_registers_and_returns_packets_without_a_node() {
+        use crate::gateway::proxy::{
+            peer::{DatagramPeer, PeerFilterRegistry},
+            udp_proxy_service::UdpProxyService,
+        };
+        use crate::peers::{PeerPacketFilter, error::Error};
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+        type Filter = Arc<dyn PeerPacketFilter + Send + Sync>;
+
+        struct Registration(Arc<Mutex<Option<Filter>>>);
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().take();
+            }
+        }
+
+        struct Network {
+            filter: Arc<Mutex<Option<Filter>>>,
+            packets: mpsc::UnboundedSender<(PeerId, ZCPacket)>,
+        }
+        impl PeerFilterRegistry for Network {
+            type Registration = Registration;
+            fn register_peer_filter(&self, filter: Filter) -> Registration {
+                assert!(self.filter.lock().unwrap().replace(filter).is_none());
+                Registration(self.filter.clone())
+            }
+        }
+        impl DatagramPeer for Network {
+            async fn send_msg_for_proxy(
+                &self,
+                packet: ZCPacket,
+                peer: PeerId,
+            ) -> Result<(), Error> {
+                self.packets.send((peer, packet)).unwrap();
+                Ok(())
+            }
+        }
+
+        let (packets, mut received) = mpsc::unbounded_channel();
+        let network = Arc::new(Network {
+            packets,
+            filter: Default::default(),
+        });
+        let runtime = Arc::new(TestRuntime::default());
+        let service = UdpProxyService::new(
+            network.clone(),
+            runtime.clone(),
+            Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
+                rules: vec![ProxyCidrRule {
+                    cidr: "192.0.2.0/24".parse().unwrap(),
+                    mapped_cidr: None,
+                }],
+            })),
+            Duration::from_secs(10),
+        );
+        service.start();
+        service.start();
+        let filter = network.filter.lock().unwrap().clone().unwrap();
+        let packet = ZCPacket::new_with_payload(b"pass");
+        let original = packet.payload().as_ptr();
+        let crate::peers::PeerPacketFilterResult::Pass(packet) =
+            filter.try_process_packet_from_peer(packet).await
+        else {
+            panic!("expected passthrough");
+        };
+        assert_eq!(original, packet.payload().as_ptr());
+        // Prime a NAT mapping and send an actual response through the service's reply task.
+        let mut request = [0_u8; 29];
+        let mut ip = Ipv4Packet::new_unchecked(&mut request);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(29);
+        ip.set_next_header(IpProtocol::Udp);
+        ip.set_src_addr(Ipv4Addr::new(10, 0, 0, 2));
+        ip.set_dst_addr(Ipv4Addr::new(192, 0, 2, 1));
+        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+        udp.set_len(9);
+        udp.set_src_port(8000);
+        udp.set_dst_port(9000);
+        let mut request = ZCPacket::new_with_payload(&request);
+        request.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(matches!(
+            filter.try_process_packet_from_peer(request).await,
+            crate::peers::PeerPacketFilterResult::Consumed
+        ));
+        let entry = runtime.sent.lock().unwrap().take().unwrap();
+        service
+            .handle_socket_response(
+                entry,
+                "192.0.2.1:9000".parse().unwrap(),
+                Bytes::from_static(b"reply"),
+            )
+            .await;
+        let (peer, response) = tokio::time::timeout(Duration::from_secs(1), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, 1);
+        assert_eq!(&response.payload()[28..], b"reply");
+        service.stop();
+        service.stop();
+        assert!(network.filter.lock().unwrap().is_none());
     }
 
     #[test]
@@ -461,13 +583,13 @@ mod tests {
         let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
 
         let mut request =
-            vec![0; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + 7];
+            vec![0; smoltcp::wire::IPV4_HEADER_LEN + 4 + smoltcp::wire::UDP_HEADER_LEN + 7 + 5];
         {
             let mut ipv4 = Ipv4Packet::new_unchecked(&mut request);
             ipv4.set_version(4);
-            ipv4.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8);
+            ipv4.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8 + 4);
             ipv4.set_total_len(
-                (smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + 7) as u16,
+                (smoltcp::wire::IPV4_HEADER_LEN + 4 + smoltcp::wire::UDP_HEADER_LEN + 7 + 5) as u16,
             );
             ipv4.set_hop_limit(64);
             ipv4.set_next_header(IpProtocol::Udp);
@@ -476,7 +598,8 @@ mod tests {
             ipv4.fill_checksum();
         }
         {
-            let mut udp = UdpPacket::new_unchecked(&mut request[smoltcp::wire::IPV4_HEADER_LEN..]);
+            let mut udp =
+                UdpPacket::new_unchecked(&mut request[smoltcp::wire::IPV4_HEADER_LEN + 4..]);
             udp.set_src_port(53864);
             udp.set_dst_port(12345);
             udp.set_len((smoltcp::wire::UDP_HEADER_LEN + 7) as u16);
@@ -490,19 +613,25 @@ mod tests {
         let mut zc = ZCPacket::new_with_payload(&request);
         zc.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
 
+        let expected_ptr = zc.payload()[32..].as_ptr();
         let action = engine.handle_peer_packet(
-            &zc,
+            zc,
             UdpProxyPeerContext {
                 virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
                 enable_exit_node: false,
                 no_tun: false,
             },
-            &TestRuntime,
+            &TestRuntime::default(),
         );
-        let UdpProxyAction::ForwardToSocket { entry_id, .. } = action else {
+        let UdpProxyAction::ForwardToSocket {
+            entry_id, payload, ..
+        } = action
+        else {
             panic!("expected forward action");
         };
 
+        assert_eq!(payload.as_ref(), b"request");
+        assert_eq!(payload.as_ptr(), expected_ptr);
         let packets = engine
             .handle_socket_response(entry_id, "127.0.0.1:12345".parse().unwrap(), b"reply", 1280)
             .unwrap();
@@ -514,5 +643,56 @@ mod tests {
         assert_eq!(udp.src_port(), 12345);
         assert_eq!(udp.dst_port(), 53864);
         assert_eq!(udp.payload(), b"reply");
+    }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_udp_nat_forward() {
+        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
+            rules: vec![ProxyCidrRule {
+                cidr: "192.0.2.0/24".parse().unwrap(),
+                mapped_cidr: None,
+            }],
+        }));
+        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
+        let ctx = UdpProxyPeerContext {
+            virtual_ipv4: Some(Ipv4Addr::LOCALHOST),
+            enable_exit_node: false,
+            no_tun: false,
+        };
+        let runtime = TestRuntime::default();
+        for payload_len in [64, 1200] {
+            let size = 28 + payload_len;
+            let mut request = vec![0u8; size];
+            let mut ip = Ipv4Packet::new_unchecked(&mut request);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(size as u16);
+            ip.set_next_header(IpProtocol::Udp);
+            ip.set_src_addr(Ipv4Addr::new(10, 0, 0, 2));
+            ip.set_dst_addr(Ipv4Addr::new(192, 0, 2, 1));
+            let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+            udp.set_len((8 + payload_len) as u16);
+            udp.set_src_port(8000);
+            udp.set_dst_port(9000);
+            for sample in 0..10 {
+                let start = std::time::Instant::now();
+                for _ in 0..100_000 {
+                    let mut packet = ZCPacket::new_with_payload(&request);
+                    packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+                    let action = engine.handle_peer_packet(packet, ctx, &runtime);
+                    let UdpProxyAction::ForwardToSocket { payload, .. } = action else {
+                        panic!("expected UDP forward");
+                    };
+                    assert_eq!(std::hint::black_box(payload).len(), payload_len);
+                }
+                if sample > 0 {
+                    println!(
+                        "udp_nat_{payload_len}_ns {}",
+                        start.elapsed().as_nanos() / 100_000
+                    );
+                }
+            }
+        }
     }
 }

@@ -2,9 +2,6 @@
 
 use std::sync::{Arc, Weak};
 
-#[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
-use crate::gateway::dhcp::{DhcpHost, DhcpRouteSource};
-
 use super::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 
 struct RecoveryGuard<F>
@@ -55,50 +52,6 @@ where
         })
     }
 
-    async fn start_listener(&self) -> anyhow::Result<()> {
-        match &self.listener {
-            Some(listener) => listener.start().await,
-            None => Ok(()),
-        }
-    }
-
-    #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
-    async fn start_dhcp(&self, host: Option<Arc<dyn DhcpHost>>) -> anyhow::Result<()> {
-        let config = self.runtime_config.snapshot();
-        if !config.services.dhcp_ipv4 && !config.services.dhcp_ipv6 {
-            return Ok(());
-        }
-        let host = host
-            .ok_or_else(|| anyhow::anyhow!("DHCP is enabled but no host adapter was provided"))?;
-        let route_source: Arc<dyn DhcpRouteSource> = self.peer_manager.clone();
-        self.dhcp
-            .start(route_source, self.runtime_config.clone(), host)
-            .await;
-        Ok(())
-    }
-
-    #[cfg(feature = "proxy-packet")]
-    pub(super) async fn start_packet_proxy(&self) -> anyhow::Result<()> {
-        let config = self.runtime_config.snapshot();
-        let has_proxy_networks = !config.peer.runtime.core.routes.proxy_networks.is_empty();
-        if config.services.proxy.should_start(has_proxy_networks) {
-            if let Some(runtime) = self.runtime_handle() {
-                let proxy = self.packet_proxy.clone();
-                tokio_util::task::AbortOnDropHandle::new(
-                    runtime.spawn(async move { proxy.start().await }),
-                )
-                .await
-                .map_err(|error| anyhow::anyhow!("packet proxy start task failed: {error}"))??;
-            } else {
-                self.packet_proxy
-                    .start()
-                    .await
-                    .map_err(anyhow::Error::new)?;
-            }
-        }
-        Ok(())
-    }
-
     async fn start_components(&self) -> anyhow::Result<()> {
         #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.validate_before_start().await?;
@@ -107,7 +60,7 @@ where
             .set_route_cost_fn(self.peer_center.get_cost_calculator())
             .await;
 
-        self.start_listener().await?;
+        self.connectivity.start_listener().await?;
         let packet_receiver = self
             .packet_receiver
             .lock()
@@ -116,53 +69,35 @@ where
             .ok_or_else(|| anyhow::anyhow!("packet egress is one-shot and already started"))?;
         self.packet_egress.start(packet_receiver).await?;
         self.peer_manager.run().await.map_err(anyhow::Error::from)?;
-        if let Some(direct) = &self.direct {
-            direct.run();
-        }
-        #[cfg(feature = "tcp-hole-punch")]
-        if let Some(tcp_hole_punch) = &self.tcp_hole_punch {
-            tcp_hole_punch.run();
-        }
-        if let Some(manual) = &self.manual {
-            manual.start();
-        }
+        self.connectivity.start_dialers();
         #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.start().await;
 
         let dhcp_host = self.instance_runtime.prepare(self.packet_plane()).await?;
         #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
-        self.start_dhcp(dhcp_host).await?;
+        self.gateway
+            .start_dhcp(dhcp_host, &self.runtime_config, self.peer_manager.clone())
+            .await?;
         #[cfg(not(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6")))]
         let _ = dhcp_host;
-        #[cfg(feature = "wrapped-transport")]
-        if let Some(wrapped_transport) = &self.wrapped_transport {
-            wrapped_transport.start().await?;
-        }
-        #[cfg(feature = "proxy-packet")]
-        if self.startup_plan.packet_proxy {
-            self.start_packet_proxy().await?;
-        }
-        if let Some(udp_hole_punch) = &self.udp_hole_punch {
-            udp_hole_punch.start().await?;
-        }
+        self.gateway
+            .start_proxies(
+                #[cfg(feature = "proxy-packet")]
+                &self.runtime_config,
+                #[cfg(feature = "proxy-packet")]
+                self.runtime_handle(),
+            )
+            .await?;
+        self.connectivity.start_udp_hole_punch().await?;
         self.peer_center.init().await;
-        #[cfg(feature = "proxy-cidr-monitor")]
-        self.proxy_cidr_monitor
-            .start(&self.peer_manager, self.runtime_config.clone())
-            .await;
-        #[cfg(feature = "vpn-portal")]
-        self.vpn_portal.start().await?;
-        #[cfg(feature = "proxy-smoltcp-stack")]
-        self.data_plane_runtime.start_runtime().await?;
-        #[cfg(feature = "proxy-smoltcp-stack")]
-        self.data_plane_session
-            .start()
-            .map_err(anyhow::Error::new)?;
-        #[cfg(feature = "proxy-smoltcp-stack")]
-        if self.startup_plan.gateway {
-            self.socks5_adapter.start().await?;
-            self.port_forward_adapter.start().await?;
-        }
+        self.gateway
+            .start_gateways(
+                #[cfg(feature = "proxy-cidr-monitor")]
+                self.peer_manager.get_route(),
+                #[cfg(feature = "proxy-cidr-monitor")]
+                &self.runtime_config,
+            )
+            .await?;
         Ok(())
     }
 
@@ -175,43 +110,13 @@ where
         }
 
         #[cfg(feature = "vpn-portal")]
-        self.vpn_portal.stop().await;
+        self.gateway.vpn_portal.stop().await;
         #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.stop().await;
-        #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
-        self.dhcp.stop().await;
-        #[cfg(feature = "proxy-cidr-monitor")]
-        self.proxy_cidr_monitor.stop().await;
-        if let Some(listener) = &self.listener {
-            listener.stop().await;
-        }
-        if let Some(udp_hole_punch) = &self.udp_hole_punch {
-            udp_hole_punch.stop().await;
-        }
-        #[cfg(feature = "proxy-smoltcp-stack")]
-        self.port_forward_adapter.stop().await;
-        #[cfg(feature = "proxy-smoltcp-stack")]
-        self.socks5_adapter.stop().await;
-        #[cfg(feature = "proxy-smoltcp-stack")]
-        self.data_plane_session.stop();
-        #[cfg(feature = "proxy-smoltcp-stack")]
-        self.data_plane_runtime.stop_runtime().await;
-        #[cfg(feature = "wrapped-transport")]
-        if let Some(wrapped_transport) = &self.wrapped_transport {
-            wrapped_transport.stop().await;
-        }
-        #[cfg(feature = "proxy-packet")]
-        self.packet_proxy.stop().await;
-        if let Some(manual) = &self.manual {
-            manual.stop().await;
-        }
-        #[cfg(feature = "tcp-hole-punch")]
-        if let Some(tcp_hole_punch) = &self.tcp_hole_punch {
-            tcp_hole_punch.stop().await;
-        }
-        if let Some(direct) = &self.direct {
-            direct.stop().await;
-        }
+        self.gateway.stop_address_services().await;
+        self.connectivity.stop_listening().await;
+        self.gateway.stop_forwarding().await;
+        self.connectivity.stop_dialers().await;
         self.peer_center.stop().await;
 
         // 宿主数据包任务仍可调用数据面，清理节点管理器资源前先停止这些任务。

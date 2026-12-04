@@ -4,8 +4,6 @@ use async_trait::async_trait;
 use hickory_proto::rr::LowerName;
 use quanta::Instant;
 
-use crate::peers::peer_manager::PeerManagerCore;
-
 /// 节点通过路由信息公布的 DNS 数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MagicDnsRoute {
@@ -51,7 +49,7 @@ fn magic_dns_route_advertisement(
     }
 }
 
-fn magic_dns_route_snapshot(
+pub(crate) fn magic_dns_route_snapshot(
     revision: Instant,
     routes: Vec<crate::proto::core_peer::peer::Route>,
     local_identity: (String, Option<crate::proto::common::Ipv4Inet>),
@@ -66,22 +64,6 @@ fn magic_dns_route_snapshot(
         ipv4_addr,
     });
     MagicDnsRouteSnapshot { revision, routes }
-}
-
-#[async_trait]
-impl MagicDnsRouteSource for PeerManagerCore {
-    async fn snapshot(&self) -> MagicDnsRouteSnapshot {
-        let revision = self.get_route().get_peer_info_last_update_time().await;
-        magic_dns_route_snapshot(
-            revision,
-            self.list_route_snapshots().await,
-            self.dns_route_identity(),
-        )
-    }
-
-    async fn revision(&self) -> Instant {
-        self.get_route().get_peer_info_last_update_time().await
-    }
 }
 
 /// 向宿主发布路由记录的接口。

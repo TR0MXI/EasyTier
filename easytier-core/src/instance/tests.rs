@@ -1,9 +1,13 @@
+use crate::{
+    connectivity::protocol::ServerProtocolUpgrader,
+    listener::{ExternalListenerFactory, plan::prepare_listener_plan},
+};
 use async_trait::async_trait;
 
 use super::*;
 use crate::{
     config::toml::ConfigLoader as _,
-    listener::transport::TransportListenerConfig,
+    listener::{ExternalListenerRequest, transport::TransportListenerConfig},
     socket::{
         SocketContext, SocketListener,
         udp::{UdpSessionAcceptKind, UdpSessionProtocol},
@@ -157,7 +161,7 @@ fn core_instance_config_round_trips_as_normalized_json() {
     core.routes.ipv6 = Some("2001:db8::7/64".parse().unwrap());
     core.peer_policy.encryption_required = false;
     core.peer_policy.p2p_enabled = false;
-    let peer = crate::peers::peer_manager::PortablePeerManagerConfig::for_test(
+    let peer = crate::config::peers::PeerNetworkConfig::for_test(
         crate::config::peers::PeerRuntimeConfig {
             core,
             network_identity: crate::config::NetworkIdentity {
@@ -234,6 +238,12 @@ fn acl_config_rejects_invalid_whitelist() {
 }
 
 mod portable_runtime {
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    use crate::config::gateway::PortForwardConfig;
+    use crate::{
+        connectivity::direct::DirectConnectorHost, gateway::dhcp::DhcpHost,
+        host::packet::PacketSink, process_runtime::CoreProcessRuntime,
+    };
     use std::{
         net::{IpAddr, Ipv6Addr, SocketAddr},
         sync::{
@@ -251,13 +261,13 @@ mod portable_runtime {
 
     use super::*;
     use crate::{
+        config::peers::PeerNetworkConfig,
         config::peers::{HostRoutingPolicy, PeerRuntimeConfig},
         config::runtime::CoreInstanceRuntimeConfig,
-        config::{CoreConfig, NetworkIdentity, ProxyNetworkConfig, gateway::PortForwardConfig},
-        connectivity::manual::{ManualConnectorHost, ManualInterfaceAddrs},
+        config::{CoreConfig, NetworkIdentity, ProxyNetworkConfig},
+        connectivity::manual::{ManualConnectorHost, ManualEndpointResolver, ManualInterfaceAddrs},
         host::testkit::{TestDns, TestHost, TestTcpSocket},
         listener::transport::AcceptedTransport,
-        peers::peer_manager::PortablePeerManagerConfig,
         proto::{common::StunInfo, peer_rpc::GetIpListResponse},
         socket::{SocketContext, udp::PreferredIpv6Source},
     };
@@ -320,7 +330,7 @@ mod portable_runtime {
         let mut core = CoreConfig::default();
         core.node.network_name = network_name.to_owned();
         core.peer_policy.encryption_required = false;
-        let peer = PortablePeerManagerConfig::for_test(PeerRuntimeConfig {
+        let peer = PeerNetworkConfig::for_test(PeerRuntimeConfig {
             core,
             network_identity: NetworkIdentity {
                 network_name: network_name.to_owned(),
@@ -425,7 +435,7 @@ mod portable_runtime {
     ) -> CoreHostAdapters<TestHost> {
         let dns = Arc::new(TestDns);
         let mut adapters = CoreHostAdapters::new(host, dns, packet_sink, process_runtime);
-        adapters.external_listener_factory = external_listener_factory;
+        adapters.connectivity.external_listener_factory = external_listener_factory;
         adapters
     }
 
@@ -436,13 +446,58 @@ mod portable_runtime {
         adapters(listener, Arc::new(packet_sink))
     }
 
+    #[tokio::test]
+    async fn injected_stun_is_used_by_node_and_direct_address_snapshots() {
+        use crate::{
+            connectivity::stun::{StunInfoProvider, StunSocketMapper},
+            host::testkit::TestUdpSocket,
+        };
+        struct FixedStun;
+        #[async_trait]
+        impl StunInfoProvider for FixedStun {
+            fn get_stun_info(&self) -> StunInfo {
+                StunInfo {
+                    public_ip: vec!["203.0.113.19".into()],
+                    ..Default::default()
+                }
+            }
+            async fn get_udp_port_mapping(&self, _: u16) -> anyhow::Result<SocketAddr> {
+                unreachable!("reading a snapshot should not map a port")
+            }
+            async fn get_tcp_port_mapping(&self, _: u16) -> anyhow::Result<SocketAddr> {
+                unreachable!("reading a snapshot should not map a port")
+            }
+            fn update_stun_info(&self) {}
+        }
+        #[async_trait]
+        impl StunSocketMapper<TestUdpSocket> for FixedStun {
+            async fn get_udp_port_mapping_with_socket(
+                &self,
+                _: Arc<TestUdpSocket>,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!("reading a snapshot should not bind a socket")
+            }
+        }
+
+        let mut adapters = test_adapters(None);
+        adapters.connectivity.stun = Some(Arc::new(FixedStun));
+        let instance = CoreInstance::new(test_config("injected-stun"), adapters).unwrap();
+        let snapshot = instance.node_snapshot().await;
+        assert_eq!(snapshot.stun_info.public_ip, ["203.0.113.19"]);
+        assert_eq!(
+            snapshot.ip_list.public_ipv4.map(std::net::Ipv4Addr::from),
+            Some(std::net::Ipv4Addr::new(203, 0, 113, 19))
+        );
+        instance.stop().await;
+    }
+
     #[cfg(feature = "wrapped-transport")]
     fn build_with_engines(
         config: CoreInstanceConfig,
         engines: WrappedTransportEngines,
     ) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
         let mut adapters = test_adapters(None);
-        adapters.wrapped_transports = engines;
+        adapters.gateway.wrapped_transports = engines;
         CoreInstance::new(config, adapters)
     }
 
@@ -450,13 +505,13 @@ mod portable_runtime {
         CoreInstance::new(config, test_adapters(None))
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     struct RecordingConfigPatchPersistence {
         writes: std::sync::Mutex<Vec<String>>,
         fail: AtomicBool,
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     #[async_trait]
     impl crate::management::ConfigPatchPersistence for RecordingConfigPatchPersistence {
         async fn persist(
@@ -697,7 +752,7 @@ mod portable_runtime {
         );
     }
 
-    #[cfg(all(feature = "proxy-packet", feature = "management"))]
+    #[cfg(all(feature = "proxy-packet", feature = "management-server"))]
     #[tokio::test]
     async fn process_management_rpc_resolves_and_calls_core_instance_directly() {
         use crate::{
@@ -856,7 +911,7 @@ network_secret = "network-secret"
         assert_eq!(runtime.peer.easytier_version, "host-version");
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn config_patch_rejects_instance_before_host_startup_is_complete() {
         let instance = build_instance(test_config("not-ready-for-patch")).unwrap();
@@ -875,7 +930,7 @@ network_secret = "network-secret"
         assert!(error.to_string().contains("instance is not ready"));
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn manual_route_patch_preserves_empty_mode_without_restart() {
         use easytier_proto::api::config::{ConfigPatchAction, InstanceConfigPatch, RoutePatch};
@@ -957,7 +1012,7 @@ network_secret = "network-secret"
         instance.stop().await;
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn managed_credential_patch_is_durable_atomic_and_does_not_restart() {
         use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -1052,7 +1107,7 @@ source = "web"
         assert!(persisted[0].contains(&secret));
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn ordinary_config_patch_is_durable_before_commit() {
         use easytier_proto::api::config::InstanceConfigPatch;
@@ -1119,7 +1174,7 @@ source = "web"
         instance.stop().await;
     }
 
-    #[cfg(all(feature = "management", feature = "vpn-portal"))]
+    #[cfg(all(feature = "management-server", feature = "vpn-portal"))]
     #[tokio::test]
     async fn portal_client_patch_restores_durable_state_after_failures() {
         use easytier_proto::api::{
@@ -1129,7 +1184,7 @@ source = "web"
 
         let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
         let mut host_adapters = adapters(None, Arc::new(packet_sink));
-        host_adapters.vpn_portal = Some(Arc::new(RejectingPortalHost));
+        host_adapters.gateway.vpn_portal = Some(Arc::new(RejectingPortalHost));
         let instance = CoreInstance::from_toml(
             TomlConfig::new_from_str(
                 r#"
@@ -1254,7 +1309,7 @@ source = "web"
         instance.peer_manager.clear_resources().await;
     }
 
-    #[cfg(all(feature = "management", not(feature = "proxy-smoltcp-stack")))]
+    #[cfg(all(feature = "management-server", not(feature = "proxy-smoltcp-stack")))]
     #[tokio::test]
     async fn unavailable_gateway_patch_does_not_commit_shared_toml() {
         use easytier_proto::{
@@ -1325,7 +1380,7 @@ source = "web"
         );
         instance.stop().await;
     }
-    #[cfg(all(feature = "management", feature = "vpn-portal"))]
+    #[cfg(all(feature = "management-server", feature = "vpn-portal"))]
     #[tokio::test]
     async fn rejected_portal_address_patch_does_not_commit_shared_toml() {
         use easytier_proto::api::config::InstanceConfigPatch;
@@ -1802,7 +1857,7 @@ virtual_ip = "10.82.0.2/24"
         assert_eq!(runtime_host.shutdown_calls.load(Ordering::Relaxed), 1);
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn cancelled_delete_finishes_stop_and_keeps_wait_blocked() {
         use std::{path::Path, path::PathBuf};
@@ -2054,6 +2109,22 @@ virtual_ip = "10.82.0.2/24"
             }),
             Some("validate_config".to_owned())
         );
+        #[cfg(feature = "management-server")]
+        {
+            let services = ServiceRegistry::new();
+            crate::management::register_instance_management_rpc(
+                instances.clone(),
+                &services,
+                Arc::new(UnsupportedConfigFileStorage),
+            );
+            let method = services.get_method_name(&RpcDescriptor {
+                domain_name: String::new(),
+                service_name: "VpnPortalRpc".to_owned(),
+                proto_name: "VpnPortalRpc".to_owned(),
+                method_index: 1,
+            });
+            assert_eq!(method.is_some(), cfg!(feature = "vpn-portal"));
+        }
         let rpc = ProcessManagementRpc::<ManagementTestFactory>::new(
             instances.clone(),
             Arc::new(()),
@@ -2065,6 +2136,7 @@ virtual_ip = "10.82.0.2/24"
                 RunNetworkInstanceRequest {
                     config: Some(NetworkConfig {
                         network_name: Some("managed-process-rpc".to_owned()),
+                        encryption_algorithm: Some("xor".to_owned()),
                         networking_method: Some(NetworkingMethod::Standalone.into()),
                         ..Default::default()
                     }),
@@ -2175,7 +2247,11 @@ virtual_ip = "10.82.0.2/24"
         let requested_id = uuid::Uuid::new_v4();
         let unrequested_id = uuid::Uuid::new_v4();
         for instance_id in [requested_id, unrequested_id] {
-            let config = TomlConfig::default();
+            let config = TomlConfig::new_from_str(
+                r#"[flags]
+encryption_algorithm = "xor""#,
+            )
+            .unwrap();
             config.set_id(instance_id);
             config.set_listeners(Vec::new());
             instances
@@ -2232,7 +2308,7 @@ virtual_ip = "10.82.0.2/24"
         );
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn owned_selection_and_cleanup_share_the_canonical_transaction() {
         use crate::{
@@ -2394,7 +2470,7 @@ virtual_ip = "10.82.0.2/24"
         assert!(selection_ran.load(std::sync::atomic::Ordering::Acquire));
     }
 
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn process_management_rpc_rolls_back_instance_and_file_on_hook_failure() {
         use std::{
@@ -2500,7 +2576,11 @@ virtual_ip = "10.82.0.2/24"
             .lock()
             .unwrap()
             .insert(config_path.clone(), original_file.clone());
-        let original = TomlConfig::default();
+        let original = TomlConfig::new_from_str(
+            r#"[flags]
+encryption_algorithm = "xor""#,
+        )
+        .unwrap();
         original.set_id(instance_id);
         original.set_inst_name("original-instance".to_owned());
         original.set_listeners(Vec::new());
@@ -2523,6 +2603,7 @@ virtual_ip = "10.82.0.2/24"
                     inst_id: Some(instance_id.into()),
                     config: Some(NetworkConfig {
                         network_name: Some("replacement".to_owned()),
+                        encryption_algorithm: Some("xor".to_owned()),
                         networking_method: Some(NetworkingMethod::Standalone.into()),
                         ..Default::default()
                     }),
@@ -2838,12 +2919,14 @@ virtual_ip = "10.82.0.2/24"
         match node.hostname.as_str() {
             "full" => assert_eq!(
                 instance
+                    .gateway
                     .proxy_cidr_table
                     .lookup_v4("198.51.100.42".parse().unwrap()),
                 Some("192.0.2.42".parse().unwrap())
             ),
             "peer" => assert_eq!(
                 instance
+                    .gateway
                     .proxy_cidr_table
                     .lookup_v4("10.20.30.42".parse().unwrap()),
                 Some("203.0.113.42".parse().unwrap())
@@ -2986,7 +3069,7 @@ virtual_ip = "10.82.0.2/24"
         assert_eq!(host.active_tcp_listeners.load(Ordering::Relaxed), 0);
     }
 
-    #[cfg(all(feature = "management", feature = "proxy-smoltcp-stack"))]
+    #[cfg(all(feature = "management-server", feature = "proxy-smoltcp-stack"))]
     mod port_forward_reload {
         use super::*;
         use easytier_proto::api::config::{
@@ -3304,7 +3387,7 @@ virtual_ip = "10.82.0.2/24"
         });
         let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
         let mut adapters = adapters_with_host(host, None, Arc::new(packet_sink));
-        adapters.wrapped_transports = WrappedTransportEngines {
+        adapters.gateway.wrapped_transports = WrappedTransportEngines {
             kcp: Some(engine.clone()),
             quic: None,
         };
@@ -3558,6 +3641,59 @@ virtual_ip = "10.82.0.2/24"
             packet
         }
 
+        // Current-thread Ring transport measures node forwarding, ACL and the real proxy
+        // filter without requiring a TUN device or privileges.
+        #[tokio::test]
+        #[ignore = "release performance baseline"]
+        async fn bench_proxy_ring_delivery() {
+            let mut config = test_config("proxy-benchmark");
+            config.peer.snapshot.runtime.core.routes.ipv4 = Some("10.0.0.1/24".parse().unwrap());
+            config.peer.snapshot.runtime.core.routes.proxy_networks =
+                vec![proxy_network("192.0.2.0/24", Some("198.51.100.0/24"))];
+            let host = Arc::new(TestHost::default());
+            let (packets, _rx) = tokio::sync::mpsc::channel(16);
+            let (requests, mut destinations) = tokio::sync::mpsc::unbounded_channel();
+            let mut adapters = adapters_with_host(host, None, Arc::new(packets));
+            adapters.gateway.icmp_proxy_host = Some(Arc::new(RecordingIcmpHost {
+                opens: AtomicUsize::new(0),
+                requests,
+            }));
+            let instance = CoreInstance::new(config.clone(), adapters).unwrap();
+            config.peer.snapshot.runtime.core.routes.ipv4 = Some("10.0.0.2/24".parse().unwrap());
+            let source = build_instance(config).unwrap();
+            instance.start().await.unwrap();
+            source.start().await.unwrap();
+            let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (client, server) = tokio::join!(
+                source.peer_manager.add_client_tunnel(client),
+                instance.peer_manager.add_tunnel_as_server(server),
+            );
+            client.unwrap();
+            server.unwrap();
+            let packet = echo_request(source.peer_id(), instance.peer_id());
+            let expected = Ipv4Addr::new(192, 0, 2, 42);
+            for sample in 0..10 {
+                let start = std::time::Instant::now();
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    for _ in 0..1000 {
+                        source
+                            .peer_manager
+                            .send_msg_for_proxy(packet.clone(), instance.peer_id())
+                            .await
+                            .unwrap();
+                        assert_eq!(destinations.recv().await, Some(expected));
+                    }
+                })
+                .await
+                .unwrap();
+                if sample > 0 {
+                    println!("proxy_ring_ns {}", start.elapsed().as_nanos() / 1000);
+                }
+            }
+            source.stop().await;
+            instance.stop().await;
+        }
+
         #[tokio::test]
         async fn first_dynamic_proxy_network_starts_forwarding_and_reuses_resources() {
             let mut config = test_config("dynamic-packet-proxy");
@@ -3571,7 +3707,7 @@ virtual_ip = "10.82.0.2/24"
                 requests,
             });
             let mut adapters = adapters_with_host(host.clone(), None, Arc::new(packet_sink));
-            adapters.icmp_proxy_host = Some(icmp_host.clone());
+            adapters.gateway.icmp_proxy_host = Some(icmp_host.clone());
             let instance = CoreInstance::new(config.clone(), adapters).unwrap();
             config.peer.snapshot.runtime.core.routes.ipv4 = Some("10.0.0.2/24".parse().unwrap());
             let source = build_instance(config).unwrap();
@@ -4064,6 +4200,64 @@ virtual_ip = "10.82.0.2/24"
     }
 
     #[tokio::test]
+    async fn instance_dials_discovery_urls_using_the_host_resolver() {
+        use crate::connectivity::manual::ManualConnectorStatus;
+
+        struct Bootstrap(url::Url);
+        #[async_trait]
+        impl ManualEndpointResolver for Bootstrap {
+            async fn resolve_endpoint(&self, url: &Url) -> anyhow::Result<Url> {
+                match url.scheme() {
+                    "https" => Ok("txt://bootstrap.invalid".parse()?),
+                    "txt" => Ok(self.0.clone()),
+                    _ => anyhow::bail!("unexpected discovery URL {url}"),
+                }
+            }
+        }
+
+        let mut server_config = test_config("bootstrap");
+        server_config.connectivity.startup_plan.connectivity = CoreConnectivityMode::InboundOnly;
+        server_config.connectivity.listeners = Some(ListenerRuntimeConfig::new(
+            Vec::new(),
+            false,
+            SocketContext::default(),
+        ));
+        let server_adapters = test_adapters(None);
+        let process = server_adapters.platform.process_runtime.clone();
+        let server = CoreInstance::new(server_config, server_adapters).unwrap();
+        server.start().await.unwrap();
+        let ring = server
+            .running_listeners()
+            .into_iter()
+            .find(|url| url.scheme() == "ring")
+            .unwrap();
+
+        let mut config = test_config("bootstrap");
+        config.connectivity.startup_plan.connectivity = CoreConnectivityMode::OutboundOnly;
+        let bootstrap: Url = "https://bootstrap.invalid/mesh".parse().unwrap();
+        config.connectivity.initial_peers = vec![bootstrap.clone()];
+        let (sink, _) = tokio::sync::mpsc::channel(16);
+        let mut adapters = adapters_with_process_runtime(None, Arc::new(sink), process);
+        adapters.connectivity.endpoint_resolver = Some(Arc::new(Bootstrap(ring)));
+        let client = CoreInstance::new(config, adapters).unwrap();
+        client.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let peers = client.list_connectors();
+                if peers[0].url == bootstrap && peers[0].status == ManualConnectorStatus::Connected
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("host discovery should reach the Ring listener");
+        client.stop().await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
     async fn invalid_initial_peer_fails_during_construction() {
         let mut config = test_config("invalid-initial-peer");
         config.connectivity.initial_peers =
@@ -4159,7 +4353,7 @@ virtual_ip = "10.82.0.2/24"
         let instance = build_instance(config).unwrap();
         let handler = DirectConnectorRpcHandler::new_for_foreign_network_with_stun(
             Arc::new(TestHost::default()),
-            instance.running_listeners.clone(),
+            instance.connectivity.running_listeners.clone(),
             SocketContext::default(),
             None,
         );
@@ -4225,6 +4419,7 @@ virtual_ip = "10.82.0.2/24"
             Arc::new(packet_sink),
         );
         adapters
+            .connectivity
             .host_listener_registrations
             .push(ExternalListenerRequest {
                 url: external_url.clone(),
@@ -4285,6 +4480,7 @@ virtual_ip = "10.82.0.2/24"
             Arc::new(packet_sink),
         );
         adapters
+            .connectivity
             .host_listener_registrations
             .push(ExternalListenerRequest {
                 url: host_url,

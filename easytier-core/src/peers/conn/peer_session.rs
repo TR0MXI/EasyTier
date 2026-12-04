@@ -49,6 +49,16 @@ pub struct PeerSessionStore {
     sessions: Arc<DashMap<SessionKey, PeerSessionEntry>>,
 }
 
+pub(crate) struct NegotiatedPeerSession {
+    pub action: PeerSessionAction,
+    pub b_session_generation: u32,
+    pub root_key_32: Option<[u8; 32]>,
+    pub initial_epoch: u32,
+    pub send_algorithm: String,
+    pub recv_algorithm: String,
+    pub peer_static_pubkey: Option<[u8; 32]>,
+}
+
 struct PeerSessionEntry {
     session: Arc<PeerSession>,
     last_used_at: AtomicCell<Instant>,
@@ -92,10 +102,6 @@ impl PeerSessionStore {
             self.sessions.remove(key);
             None
         }
-    }
-
-    pub fn remove(&self, key: &SessionKey) {
-        self.sessions.remove(key);
     }
 
     pub fn evict_unused_sessions(&self) {
@@ -181,20 +187,22 @@ impl PeerSessionStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(self))]
-    pub fn apply_initiator_action(
+    #[tracing::instrument(skip(self, negotiated), fields(action = ?negotiated.action))]
+    pub(crate) fn apply_initiator_action(
         &self,
         key: &SessionKey,
-        action: PeerSessionAction,
-        b_session_generation: u32,
-        root_key_32: Option<[u8; 32]>,
-        initial_epoch: u32,
-        send_algorithm: String,
-        recv_algorithm: String,
-        peer_static_pubkey: Option<[u8; 32]>,
+        negotiated: NegotiatedPeerSession,
     ) -> Result<Arc<PeerSession>, anyhow::Error> {
         tracing::event!(tracing::Level::INFO, "apply_initiator_action {:?}", key);
+        let NegotiatedPeerSession {
+            action,
+            b_session_generation,
+            root_key_32,
+            initial_epoch,
+            send_algorithm,
+            recv_algorithm,
+            peer_static_pubkey,
+        } = negotiated;
         match action {
             PeerSessionAction::Join => {
                 let Some(session) = self.get(key) else {
@@ -285,10 +293,7 @@ impl PeerSession {
         }
     }
 
-    pub fn peer_id(&self) -> PeerId {
-        self.peer_id
-    }
-
+    #[cfg(test)]
     pub fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Relaxed);
         self.datagram.invalidate();

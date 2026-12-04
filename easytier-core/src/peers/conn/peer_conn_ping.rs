@@ -166,17 +166,17 @@ impl PingIntervalController {
 
 pub struct PeerConnPinger {
     pub(super) fast_ping: Arc<AtomicBool>,
-    my_peer_id: PeerId,
-    peer_id: PeerId,
-    sink: MpscTunnelSender,
-    ctrl_sender: broadcast::Sender<ZCPacket>,
-    latency_stats: Arc<WindowLatency>,
-    loss_rate_stats: Arc<AtomicU32>,
-    throughput_stats: Arc<Throughput>,
-    context: ArcPeerContext,
-    network_name: String,
-    liveness: PeerConnLiveness,
-    max_interval: Duration,
+    pub(super) my_peer_id: PeerId,
+    pub(super) peer_id: PeerId,
+    pub(super) sink: MpscTunnelSender,
+    pub(super) ctrl_sender: broadcast::Sender<ZCPacket>,
+    pub(super) latency_stats: Arc<WindowLatency>,
+    pub(super) loss_rate_stats: Arc<AtomicU32>,
+    pub(super) throughput_stats: Arc<Throughput>,
+    pub(super) context: ArcPeerContext,
+    pub(super) network_name: String,
+    pub(super) liveness: PeerConnLiveness,
+    pub(super) max_interval: Duration,
 }
 
 impl std::fmt::Debug for PeerConnPinger {
@@ -189,36 +189,6 @@ impl std::fmt::Debug for PeerConnPinger {
 }
 
 impl PeerConnPinger {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        my_peer_id: PeerId,
-        peer_id: PeerId,
-        sink: MpscTunnelSender,
-        ctrl_sender: broadcast::Sender<ZCPacket>,
-        latency_stats: Arc<WindowLatency>,
-        loss_rate_stats: Arc<AtomicU32>,
-        throughput_stats: Arc<Throughput>,
-        context: ArcPeerContext,
-        network_name: String,
-        liveness: PeerConnLiveness,
-        max_interval: Duration,
-    ) -> Self {
-        Self {
-            my_peer_id,
-            fast_ping: Arc::new(AtomicBool::new(false)),
-            peer_id,
-            sink,
-            latency_stats,
-            ctrl_sender,
-            loss_rate_stats,
-            throughput_stats,
-            context,
-            network_name,
-            liveness,
-            max_interval,
-        }
-    }
-
     fn new_ping_packet(my_node_id: PeerId, peer_id: PeerId, seq: u32) -> ZCPacket {
         let mut packet = ZCPacket::new_with_payload(&seq.to_le_bytes());
         packet.fill_peer_manager_hdr(my_node_id, peer_id, PacketType::Ping as u8);
@@ -443,19 +413,20 @@ mod tests {
         );
 
         let (ctrl_sender, mut receiver) = broadcast::channel(16);
-        let pinger = PeerConnPinger::new(
-            1,
-            2,
-            sender,
-            ctrl_sender.clone(),
-            Arc::new(WindowLatency::new(15)),
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(Throughput::new()),
-            Arc::new(NoopPeerContext::default()),
-            "test".to_owned(),
-            PeerConnLiveness::new(),
-            Duration::from_secs(1),
-        );
+        let pinger = PeerConnPinger {
+            my_peer_id: 1,
+            peer_id: 2,
+            sink: sender,
+            ctrl_sender: ctrl_sender.clone(),
+            latency_stats: Arc::new(WindowLatency::new(15)),
+            loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            throughput_stats: Arc::new(Throughput::new()),
+            context: Arc::new(NoopPeerContext::default()),
+            network_name: "test".to_owned(),
+            liveness: PeerConnLiveness::new(),
+            max_interval: Duration::from_secs(1),
+            fast_ping: Arc::default(),
+        };
         let probe = pinger.do_pingpong_once(&mut receiver, 1, None);
         tokio::pin!(probe);
         assert!(
@@ -544,19 +515,20 @@ mod tests {
         let tunnel = MpscTunnel::new(local_tunnel, None);
         let (ctrl_sender, _) = broadcast::channel(16);
         let throughput = Arc::new(Throughput::new());
-        let mut pinger = PeerConnPinger::new(
-            1,
-            2,
-            tunnel.get_sink(),
+        let mut pinger = PeerConnPinger {
+            my_peer_id: 1,
+            peer_id: 2,
+            sink: tunnel.get_sink(),
             ctrl_sender,
-            Arc::new(WindowLatency::new(15)),
-            Arc::new(AtomicU32::new(0)),
-            throughput.clone(),
-            Arc::new(NoopPeerContext::default()),
-            "test".to_owned(),
-            PeerConnLiveness::new(),
-            Duration::from_secs(32),
-        );
+            latency_stats: Arc::new(WindowLatency::new(15)),
+            loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            throughput_stats: throughput.clone(),
+            context: Arc::new(NoopPeerContext::default()),
+            network_name: "test".to_owned(),
+            liveness: PeerConnLiveness::new(),
+            max_interval: Duration::from_secs(32),
+            fast_ping: Arc::default(),
+        };
 
         let ingress = tokio::spawn(async move {
             loop {
@@ -603,19 +575,20 @@ mod tests {
         });
 
         let (ctrl_sender, _) = broadcast::channel(16);
-        let mut pinger = PeerConnPinger::new(
-            1,
-            2,
-            local_tunnel.get_sink(),
+        let mut pinger = PeerConnPinger {
+            my_peer_id: 1,
+            peer_id: 2,
+            sink: local_tunnel.get_sink(),
             ctrl_sender,
-            Arc::new(WindowLatency::new(15)),
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(Throughput::new()),
-            Arc::new(NoopPeerContext::default()),
-            "test".to_owned(),
-            local_liveness,
-            Duration::from_secs(32),
-        );
+            latency_stats: Arc::new(WindowLatency::new(15)),
+            loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            throughput_stats: Arc::new(Throughput::new()),
+            context: Arc::new(NoopPeerContext::default()),
+            network_name: "test".to_owned(),
+            liveness: local_liveness,
+            max_interval: Duration::from_secs(32),
+            fast_ping: Arc::default(),
+        };
 
         let result = timeout(Duration::from_secs(12), pinger.pingpong()).await;
         remote.abort();

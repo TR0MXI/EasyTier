@@ -24,10 +24,10 @@ use crate::{
     tunnel::{Tunnel, web_security},
 };
 
-#[cfg(not(feature = "management"))]
+#[cfg(not(feature = "management-server"))]
 use super::register_web_client_rpc;
 use super::{ConfigFileStorage, DaemonGuard, InstanceManager, InstanceMutationHooks};
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 use super::{LoggerControl, register_management_rpc};
 
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -188,7 +188,7 @@ where
     instances: Arc<InstanceManager<F>>,
     hooks: Arc<dyn InstanceMutationHooks>,
     storage: Arc<dyn ConfigFileStorage>,
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     logger: Arc<dyn LoggerControl>,
 }
 
@@ -200,7 +200,7 @@ where
     H: CoreInstanceHost,
 {
     fn register(&self, registry: &ServiceRegistry) {
-        #[cfg(feature = "management")]
+        #[cfg(feature = "management-server")]
         register_management_rpc(
             self.instances.clone(),
             registry,
@@ -208,7 +208,7 @@ where
             self.storage.clone(),
             self.logger.clone(),
         );
-        #[cfg(not(feature = "management"))]
+        #[cfg(not(feature = "management-server"))]
         register_web_client_rpc(
             self.instances.clone(),
             registry,
@@ -264,14 +264,14 @@ where
         instances: Arc<InstanceManager<F>>,
         hooks: Arc<dyn InstanceMutationHooks>,
         storage: Arc<dyn ConfigFileStorage>,
-        #[cfg(feature = "management")] logger: Arc<dyn LoggerControl>,
+        #[cfg(feature = "management-server")] logger: Arc<dyn LoggerControl>,
     ) -> Self {
         let manager_guard = instances.register_daemon();
         let backend = Arc::new(NativeWebClientBackend {
             instances,
             hooks,
             storage,
-            #[cfg(feature = "management")]
+            #[cfg(feature = "management-server")]
             logger,
         });
         Self::start(connector, config, backend, Some(manager_guard))

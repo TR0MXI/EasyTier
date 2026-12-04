@@ -1,14 +1,18 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-use crate::socket::{IpVersion, SocketContext, tcp::TcpBindOptions};
+use super::ManualEndpointResolver;
+use crate::{
+    host::dns::{DnsRecordResolver, DnsResolver},
+    socket::{
+        IpVersion, SocketContext,
+        tcp::{TcpBindOptions, VirtualTcpSocketFactory},
+    },
+};
 
 #[cfg(feature = "endpoint-discovery")]
 mod implementation;
-
-#[cfg(feature = "endpoint-discovery")]
-pub(crate) use implementation::CoreManualEndpointResolver;
 
 /// 从 HTTP 和 DNS 发现手动连接端点的参数。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,38 +47,35 @@ impl Default for ManualEndpointDiscoveryConfig {
     }
 }
 
-#[cfg(not(feature = "endpoint-discovery"))]
-pub(crate) struct CoreManualEndpointResolver<H>
-where
-    H: crate::socket::tcp::VirtualTcpSocketFactory,
-{
-    _host: std::marker::PhantomData<fn() -> H>,
-}
+pub(crate) fn default_endpoint_resolver<H: VirtualTcpSocketFactory>(
+    host: Arc<H>,
+    dns: Arc<dyn DnsResolver>,
+    dns_records: Arc<dyn DnsRecordResolver>,
+    config: ManualEndpointDiscoveryConfig,
+) -> Arc<dyn ManualEndpointResolver> {
+    #[cfg(feature = "endpoint-discovery")]
+    {
+        Arc::new(implementation::CoreManualEndpointResolver::new(
+            host,
+            dns,
+            dns_records,
+            config,
+        ))
+    }
 
-#[cfg(not(feature = "endpoint-discovery"))]
-impl<H> CoreManualEndpointResolver<H>
-where
-    H: crate::socket::tcp::VirtualTcpSocketFactory,
-{
-    pub fn new(
-        host: std::sync::Arc<H>,
-        dns: std::sync::Arc<dyn crate::host::dns::DnsResolver>,
-        dns_records: std::sync::Arc<dyn crate::host::dns::DnsRecordResolver>,
-        config: ManualEndpointDiscoveryConfig,
-    ) -> Self {
+    #[cfg(not(feature = "endpoint-discovery"))]
+    {
         let _ = (host, dns, dns_records, config);
-        Self {
-            _host: std::marker::PhantomData,
-        }
+        Arc::new(DisabledEndpointDiscovery)
     }
 }
 
 #[cfg(not(feature = "endpoint-discovery"))]
+struct DisabledEndpointDiscovery;
+
+#[cfg(not(feature = "endpoint-discovery"))]
 #[async_trait::async_trait]
-impl<H> super::ManualEndpointResolver for CoreManualEndpointResolver<H>
-where
-    H: crate::socket::tcp::VirtualTcpSocketFactory,
-{
+impl ManualEndpointResolver for DisabledEndpointDiscovery {
     async fn resolve_endpoint(&self, url: &url::Url) -> anyhow::Result<url::Url> {
         anyhow::bail!("endpoint discovery is disabled for {url}")
     }

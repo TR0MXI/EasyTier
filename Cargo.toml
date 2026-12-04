@@ -11,7 +11,7 @@ members = [
   "easytier-core",
   "easytier-gui/src-tauri",
   "easytier-proto",
-  "easytier-utils",
+  "libs/*",
   "easytier-web",
 ]
 exclude = []
@@ -45,7 +45,9 @@ easytier = { path = "easytier", version = "2.7.2", default-features = false }
 easytier-core = { path = "easytier-core", version = "2.7.2", default-features = false }
 easytier-ffi = { path = "easytier-contrib/easytier-ffi", version = "0.1.0", default-features = false }
 easytier-proto = { path = "easytier-proto", version = "2.7.2", default-features = false }
-easytier-utils = { path = "easytier-utils", version = "2.7.2" }
+easytier-discovery = { path = "libs/easytier-discovery", version = "2.7.2" }
+easytier-smoltcp = { path = "libs/easytier-smoltcp", version = "2.7.2" }
+easytier-utils = { path = "libs/easytier-utils", version = "2.7.2" }
 educe = "0.8.2"
 futures = { version = "0.3.34", default-features = false }
 gethostname = "1.1.0"

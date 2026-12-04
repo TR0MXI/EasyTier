@@ -599,15 +599,6 @@ impl OspfRouteTable {
             .map(|(cidr, _)| cidr)
             .collect()
     }
-
-    pub fn list_proxy_cidrs_v6_excluding(&self, peer_id: PeerId) -> BTreeSet<Ipv6Cidr> {
-        self.cidr_v6_peer_id_map
-            .load()
-            .iter()
-            .filter(|(_, pv)| pv.peer_id != peer_id)
-            .map(|(cidr, _)| cidr)
-            .collect()
-    }
 }
 
 #[cfg(test)]

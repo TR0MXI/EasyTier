@@ -4,7 +4,7 @@
 pub mod dns;
 pub mod environment;
 /// 宿主提供的管理 RPC 调用。
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub mod management;
 /// 宿主与核心之间的 IP 包收发接口。
 pub mod packet;

@@ -442,5 +442,4 @@ fn peer_length(symbol: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-#[path = "codec_tests.rs"]
 mod tests;

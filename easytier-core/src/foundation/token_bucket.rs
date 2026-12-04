@@ -14,6 +14,7 @@ pub(crate) trait ByteLimiter: Send + Sync {
     fn try_consume(&self, bytes: u64) -> bool;
 
     /// 限速器已扣除的字节数，按 2 的 64 次方取模。
+    #[cfg(any(test, feature = "test-utils"))]
     fn metered_bytes(&self) -> u64 {
         0
     }
@@ -142,10 +143,12 @@ impl TokenBucket {
     }
 
     /// 当前桶累计扣费的字节数，按 2 的 64 次方取模。
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn metered_bytes(&self) -> u64 {
         self.state.lock().metered_bytes
     }
 
+    #[cfg(test)]
     /// 等待令牌可用并扣费。
     pub async fn consume(&self, tokens: u64) {
         let mut remaining = tokens;
@@ -159,6 +162,7 @@ impl TokenBucket {
         }
     }
 
+    #[cfg(test)]
     async fn consume_chunk(&self, tokens: u64) {
         loop {
             let stopped = self.stop_notifier.notified();
@@ -199,6 +203,7 @@ impl ByteLimiter for TokenBucket {
         TokenBucket::try_consume(self, bytes)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     fn metered_bytes(&self) -> u64 {
         TokenBucket::metered_bytes(self)
     }

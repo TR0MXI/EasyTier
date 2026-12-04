@@ -1,8 +1,8 @@
 use super::{
-    device::{BufferDevice, Packet},
+    device::BufferDevice,
     socket::TCP_LISTENER_MAX_PENDING,
     socket_allocator::{
-        BufferSize, SocketAlloctor, SocketHandle as OwnedSocketHandle, TCP_LISTENER_TIMEOUT,
+        BufferSize, SocketAllocator, SocketHandle as OwnedSocketHandle, TCP_LISTENER_TIMEOUT,
         TCP_TIMEOUT,
     },
 };
@@ -29,7 +29,7 @@ use tokio::{
     sync::{Notify, mpsc},
 };
 
-use crate::foundation::time::sleep;
+use crate::StackTimer;
 
 pub(crate) type BufferInterface = Arc<Mutex<Interface>>;
 const MAX_BURST_SIZE: usize = 100;
@@ -62,19 +62,9 @@ struct ClosingTcpSocket {
 pub(crate) struct Reactor {
     notify: Arc<Notify>,
     iface: BufferInterface,
-    socket_allocator: SocketAlloctor,
+    socket_allocator: SocketAllocator,
     tcp_listeners: SharedTcpListenerRegistry,
     closing_tcp: mpsc::UnboundedSender<ClosingTcpSocket>,
-}
-
-async fn receive(
-    async_iface: &mut impl super::device::AsyncDevice,
-    recv_buf: &mut VecDeque<Packet>,
-) -> io::Result<()> {
-    if let Some(packet) = async_iface.next().await {
-        recv_buf.push_back(packet?);
-    }
-    Ok(())
 }
 
 fn tcp_syn_endpoints(packet: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
@@ -145,7 +135,7 @@ fn prepare_tcp_listener_socket(
     local_endpoint: IpEndpoint,
     listeners: &mut TcpListenerRegistry,
     sockets: &mut SocketSet<'static>,
-    socket_allocator: &SocketAlloctor,
+    socket_allocator: &SocketAllocator,
 ) -> bool {
     let Some(listener) = listeners
         .entries
@@ -211,32 +201,45 @@ fn update_tcp_listeners(
     wakers
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run(
+struct ReactorSockets {
+    allocator: SocketAllocator,
+    listeners: SharedTcpListenerRegistry,
+    closing: mpsc::UnboundedReceiver<ClosingTcpSocket>,
+}
+
+async fn run<T: StackTimer>(
     mut async_iface: impl super::device::AsyncDevice,
     iface: BufferInterface,
     mut device: BufferDevice,
-    socket_allocator: SocketAlloctor,
-    tcp_listeners: SharedTcpListenerRegistry,
-    mut closing_tcp: mpsc::UnboundedReceiver<ClosingTcpSocket>,
+    sockets: ReactorSockets,
     notify: Arc<Notify>,
     stopper: Arc<Notify>,
+    sleep: impl FnOnce(std::time::Duration) -> T,
 ) -> io::Result<()> {
+    let ReactorSockets {
+        allocator: socket_allocator,
+        listeners: tcp_listeners,
+        closing: mut closing_tcp,
+    } = sockets;
     let default_timeout = Duration::from_secs(60);
     let timer = sleep(default_timeout.into());
     let max_burst_size = async_iface
         .capabilities()
         .max_burst_size
         .unwrap_or(MAX_BURST_SIZE);
+    let mut sends = VecDeque::with_capacity(max_burst_size);
     let mut recv_buf = VecDeque::with_capacity(max_burst_size);
+    let mut ingress_open = true;
     let mut closing = Vec::<ClosingTcpSocket>::new();
     let mut closed = Vec::new();
     pin!(timer);
 
     loop {
-        let packets = device.take_send_queue();
+        device.swap_send_queue(&mut sends);
 
-        async_iface.send_all(&mut iter(packets).map(Ok)).await?;
+        async_iface
+            .send_all(&mut iter(sends.drain(..)).map(Ok))
+            .await?;
         // 保留路由及协议栈租约直到最后一个协议包离开设备队列。在套接字集合锁外释放句柄。
         closed.clear();
         while let Ok(socket) = closing_tcp.try_recv() {
@@ -260,23 +263,25 @@ async fn run(
             }
 
             if deadline != Duration::ZERO {
-                timer
-                    .as_mut()
-                    .reset(crate::foundation::time::Instant::now() + deadline.into());
+                timer.as_mut().reset_after(deadline.into());
                 select! {
                     _ = &mut timer => {},
-                    _ = receive(&mut async_iface,&mut recv_buf) => {}
+                    packet = async_iface.next(), if ingress_open => match packet {
+                        Some(packet) => recv_buf.push_back(packet?),
+                        None => ingress_open = false,
+                    },
                     _ = notify.notified() => {}
                     Some(socket) = closing_tcp.recv() => closing.push(socket),
                     _ = stopper.notified() => break,
                 };
             }
 
-            while let (true, Some(Ok(p))) = (
-                recv_buf.len() < max_burst_size,
-                async_iface.next().now_or_never().flatten(),
-            ) {
-                recv_buf.push_back(p);
+            while ingress_open && recv_buf.len() < max_burst_size {
+                match async_iface.next().now_or_never() {
+                    Some(Some(packet)) => recv_buf.push_back(packet?),
+                    Some(None) => ingress_open = false,
+                    None => break,
+                }
             }
         }
 
@@ -284,7 +289,7 @@ async fn run(
         let mut iface = iface.lock();
         let mut listeners = tcp_listeners.lock();
         let mut sockets = socket_allocator.sockets().lock();
-        let recv_count = device.avaliable_recv_queue().min(recv_buf.len());
+        let recv_count = device.available_recv_queue().min(recv_buf.len());
         let mut listener_wakers = Vec::new();
         for packet in recv_buf.drain(..recv_count) {
             let listener_socket_added =
@@ -369,27 +374,31 @@ fn prepare_tcp_close(
 }
 
 impl Reactor {
-    pub fn new(
+    pub fn new<T: StackTimer>(
         async_device: impl super::device::AsyncDevice,
         iface: Interface,
         device: BufferDevice,
         buffer_size: BufferSize,
         stopper: Arc<Notify>,
+        sleep: impl FnOnce(std::time::Duration) -> T + Send,
     ) -> (Self, impl Future<Output = io::Result<()>> + Send) {
         let iface = Arc::new(Mutex::new(iface));
         let notify = Arc::new(Notify::new());
-        let socket_allocator = SocketAlloctor::new(buffer_size);
+        let socket_allocator = SocketAllocator::new(buffer_size);
         let tcp_listeners = Arc::new(Mutex::new(TcpListenerRegistry::default()));
         let (closing_tx, closing_rx) = mpsc::unbounded_channel();
         let fut = run(
             async_device,
             iface.clone(),
             device,
-            socket_allocator.clone(),
-            tcp_listeners.clone(),
-            closing_rx,
+            ReactorSockets {
+                allocator: socket_allocator.clone(),
+                listeners: tcp_listeners.clone(),
+                closing: closing_rx,
+            },
             notify.clone(),
             stopper,
+            sleep,
         );
 
         (
@@ -429,7 +438,7 @@ impl Reactor {
     pub fn context(&self) -> MappedMutexGuard<'_, Context> {
         MutexGuard::map(self.iface.lock(), |iface| iface.context())
     }
-    pub fn socket_allocator(&self) -> &SocketAlloctor {
+    pub fn socket_allocator(&self) -> &SocketAllocator {
         &self.socket_allocator
     }
     pub(super) fn register_tcp_listener(

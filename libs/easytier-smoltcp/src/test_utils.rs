@@ -9,20 +9,22 @@ use smoltcp::{
 };
 use tokio::sync::mpsc;
 
-pub(crate) struct TcpPackets {
+/// 构造发往指定测试监听器的 TCP 数据包。
+pub struct TcpPackets {
     local_addr: Ipv4Address,
     local_port: u16,
 }
 
 impl TcpPackets {
-    pub(crate) const fn new(local_addr: Ipv4Address, local_port: u16) -> Self {
+    /// 绑定测试监听器地址和端口。
+    pub const fn new(local_addr: Ipv4Address, local_port: u16) -> Self {
         Self {
             local_addr,
             local_port,
         }
     }
 
-    fn packet(&self, src_addr: Ipv4Address, repr: TcpRepr<'_>) -> Vec<u8> {
+    fn packet(&self, src_addr: Ipv4Address, repr: TcpRepr<'_>) -> bytes::BytesMut {
         let ipv4_repr = Ipv4Repr {
             src_addr,
             dst_addr: self.local_addr,
@@ -30,7 +32,7 @@ impl TcpPackets {
             payload_len: repr.buffer_len(),
             hop_limit: 64,
         };
-        let mut packet = vec![0; ipv4_repr.buffer_len() + repr.buffer_len()];
+        let mut packet = bytes::BytesMut::zeroed(ipv4_repr.buffer_len() + repr.buffer_len());
         let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut packet);
         ipv4_repr.emit(&mut ipv4_packet, &ChecksumCapabilities::default());
         repr.emit(
@@ -42,7 +44,8 @@ impl TcpPackets {
         packet
     }
 
-    pub(crate) fn syn(&self, src_addr: Ipv4Address, src_port: u16, sequence: i32) -> Vec<u8> {
+    /// 构造建立连接的 SYN。
+    pub fn syn(&self, src_addr: Ipv4Address, src_port: u16, sequence: i32) -> bytes::BytesMut {
         self.packet(
             src_addr,
             TcpRepr {
@@ -62,23 +65,25 @@ impl TcpPackets {
         )
     }
 
-    pub(crate) fn ack(
+    /// 构造对已收数据的 ACK。
+    pub fn ack(
         &self,
         src_addr: Ipv4Address,
         src_port: u16,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> bytes::BytesMut {
         self.control(src_addr, src_port, TcpControl::None, sequence, ack_number)
     }
 
-    pub(crate) fn fin(
+    /// 构造关闭连接的 FIN。
+    pub fn fin(
         &self,
         src_addr: Ipv4Address,
         src_port: u16,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> bytes::BytesMut {
         self.control(src_addr, src_port, TcpControl::Fin, sequence, ack_number)
     }
 
@@ -89,7 +94,7 @@ impl TcpPackets {
         control: TcpControl,
         sequence: TcpSeqNumber,
         ack_number: TcpSeqNumber,
-    ) -> Vec<u8> {
+    ) -> bytes::BytesMut {
         self.packet(
             src_addr,
             TcpRepr {
@@ -110,14 +115,20 @@ impl TcpPackets {
     }
 }
 
-pub(crate) struct TcpPacketSummary {
-    pub(crate) control: TcpControl,
-    pub(crate) sequence: TcpSeqNumber,
-    pub(crate) dst_port: u16,
-    pub(crate) ack_number: Option<TcpSeqNumber>,
+/// 用于断言 TCP 数据段的字段。
+pub struct TcpPacketSummary {
+    /// TCP 控制标志。
+    pub control: TcpControl,
+    /// 数据段序列号。
+    pub sequence: TcpSeqNumber,
+    /// 目标 TCP 端口。
+    pub dst_port: u16,
+    /// 对端序列的确认号。
+    pub ack_number: Option<TcpSeqNumber>,
 }
 
-pub(crate) async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacketSummary {
+/// 读取下一个 TCP 数据段并提取断言字段。
+pub async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacketSummary {
     let packet = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
         .await
         .unwrap()
@@ -138,7 +149,8 @@ pub(crate) async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacke
     }
 }
 
-pub(crate) async fn recv_tcp_for_port(
+/// 等待指定目标端口的 TCP 数据段。
+pub async fn recv_tcp_for_port(
     receiver: &mut mpsc::Receiver<Vec<u8>>,
     dst_port: u16,
 ) -> TcpPacketSummary {

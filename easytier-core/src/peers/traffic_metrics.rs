@@ -164,10 +164,6 @@ impl LogicalTrafficMetrics {
         shrink_dashmap(&self.per_peer, None);
     }
 
-    fn contains_peer_cache(&self, peer_id: PeerId) -> bool {
-        self.per_peer.contains_key(&peer_id)
-    }
-
     fn build_peer_counters(&self, instance_id: &str) -> TrafficCounters {
         let instance_label = match self.label_kind {
             InstanceLabelKind::To => LabelType::ToInstanceId(instance_id.to_string()),
@@ -285,10 +281,6 @@ impl TrafficMetricRecorder {
         }
     }
 
-    pub async fn record_tx(&self, peer_id: PeerId, packet_type: u8, bytes: u64) {
-        self.record_tx_batch(peer_id, packet_type, bytes, 1).await;
-    }
-
     pub(crate) async fn record_tx_batch(
         &self,
         peer_id: PeerId,
@@ -329,13 +321,6 @@ impl TrafficMetricRecorder {
         self.tx_metrics.control.clear_peer_cache();
         self.rx_metrics.data.clear_peer_cache();
         self.rx_metrics.control.clear_peer_cache();
-    }
-
-    pub fn contains_peer_cache(&self, peer_id: PeerId) -> bool {
-        self.tx_metrics.data.contains_peer_cache(peer_id)
-            || self.tx_metrics.control.contains_peer_cache(peer_id)
-            || self.rx_metrics.data.contains_peer_cache(peer_id)
-            || self.rx_metrics.control.contains_peer_cache(peer_id)
     }
 
     fn resolve_instance_id(&self, peer_id: PeerId) -> BoxFuture<'static, Option<String>> {

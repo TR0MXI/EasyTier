@@ -17,7 +17,7 @@ use crate::{
     },
     foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
     listener::RunningListenerRegistry,
-    peers::peer_manager::PeerManagerCore,
+    peers::peer_manager::PeerPacketIo,
     process_runtime::ProtectedTcpPortRegistry,
     socket::{IpVersion, SocketContext, udp::UdpBindOptions},
 };
@@ -64,11 +64,27 @@ fn runtime_snapshot(
     }
 }
 
+pub(crate) struct ProxyNetwork<H>
+where
+    H: DirectConnectorHost,
+{
+    pub packets: Arc<PeerPacketIo>,
+    pub stats: Arc<StatsManager>,
+    pub acl: Arc<crate::peers::acl::AclFilter>,
+    pub route: crate::peers::route::ArcRoute,
+    pub host: Arc<H>,
+    pub protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
+    pub running_listeners: Arc<RunningListenerRegistry>,
+    pub config: CoreRuntimeConfigStore,
+    pub cidr_table: Arc<ProxyCidrTable>,
+    pub tcp_socket_context: SocketContext,
+}
+
 pub(crate) struct CoreProxyRuntime<H>
 where
     H: DirectConnectorHost,
 {
-    peer_manager: Arc<PeerManagerCore>,
+    packets: Arc<PeerPacketIo>,
     host: Arc<H>,
     protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
     running_listeners: Arc<RunningListenerRegistry>,
@@ -82,22 +98,14 @@ impl<H> CoreProxyRuntime<H>
 where
     H: DirectConnectorHost,
 {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        peer_manager: Arc<PeerManagerCore>,
-        host: Arc<H>,
-        protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
-        running_listeners: Arc<RunningListenerRegistry>,
-        config: CoreRuntimeConfigStore,
-        protocol_label: &'static str,
-    ) -> Arc<Self> {
+    pub(super) fn new(network: &ProxyNetwork<H>, protocol_label: &'static str) -> Arc<Self> {
         Arc::new(Self {
-            stats: peer_manager.stats_manager(),
-            peer_manager,
-            host,
-            protected_tcp_ports,
-            running_listeners,
-            config,
+            stats: network.stats.clone(),
+            packets: network.packets.clone(),
+            host: network.host.clone(),
+            protected_tcp_ports: network.protected_tcp_ports.clone(),
+            running_listeners: network.running_listeners.clone(),
+            config: network.config.clone(),
             protocol_label,
             smoltcp_enabled: AtomicBool::new(false),
         })
@@ -112,7 +120,7 @@ where
 
     fn should_deny_proxy(&self, destination: SocketAddr, is_udp: bool) -> bool {
         let destination_is_local = self.host.is_local_ip(&destination.ip())
-            || self.peer_manager.is_local_virtual_ip(&destination.ip());
+            || self.packets.is_local_virtual_ip(&destination.ip());
         if !destination_is_local {
             return false;
         }
@@ -140,7 +148,7 @@ where
     }
 
     fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
-        self.peer_manager.is_local_virtual_ip(ip)
+        self.packets.is_local_virtual_ip(ip)
     }
 }
 
@@ -239,10 +247,11 @@ where
     }
 }
 
-type CoreTcpProxy<H> = TcpProxyService<CoreProxyRuntime<H>, H, TcpSocketProxyConnector<H>>;
+type CoreTcpProxy<H> =
+    TcpProxyService<PeerPacketIo, CoreProxyRuntime<H>, H, TcpSocketProxyConnector<H>>;
 type CoreUdpProxyRuntime<H> = UdpSocketProxyRuntime<H, CoreProxyRuntime<H>>;
-type CoreUdpProxy<H> = UdpProxyService<CoreUdpProxyRuntime<H>>;
-type CoreIcmpProxy<H> = IcmpProxyService<CoreIcmpProxyRuntime<H>>;
+type CoreUdpProxy<H> = UdpProxyService<PeerPacketIo, CoreUdpProxyRuntime<H>>;
+type CoreIcmpProxy<H> = IcmpProxyService<PeerPacketIo, CoreIcmpProxyRuntime<H>>;
 
 /// 实例持有的可移植代理服务。宿主提供套接字和可选的原始 ICMP 能力，核心维护代理策略、网段、包过滤链、NAT 映射和服务生命周期。
 pub(crate) struct CoreProxyModule<H>
@@ -264,60 +273,49 @@ impl<H> CoreProxyModule<H>
 where
     H: DirectConnectorHost + TcpHolePunchHost,
 {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        peer_manager: Arc<PeerManagerCore>,
-        host: Arc<H>,
-        protected_tcp_ports: Arc<ProtectedTcpPortRegistry>,
-        running_listeners: Arc<RunningListenerRegistry>,
-        config: CoreRuntimeConfigStore,
-        cidr_table: Arc<ProxyCidrTable>,
-        tcp_socket_context: SocketContext,
-        udp_socket_context: SocketContext,
-        icmp_socket_context: SocketContext,
+        network: &ProxyNetwork<H>,
+        datagram_context: SocketContext,
         icmp_host: Option<Arc<dyn IcmpProxyHost>>,
     ) -> Arc<Self> {
-        let runtime = CoreProxyRuntime::new(
-            peer_manager.clone(),
-            host.clone(),
-            protected_tcp_ports,
-            running_listeners,
-            config.clone(),
-            "TCP",
-        );
+        let runtime = CoreProxyRuntime::new(network, "TCP");
+        let packets = &network.packets;
+        let host = &network.host;
+        let cidr_table = &network.cidr_table;
+        let tcp_socket_context = &network.tcp_socket_context;
         let tcp_connector = Arc::new(
             TcpSocketProxyConnector::new(host.clone())
                 .with_socket_context(tcp_socket_context.clone()),
         );
         let tcp = TcpProxyService::new_with_socket_context(
-            peer_manager.clone(),
+            packets.clone(),
             runtime.clone(),
             host.clone(),
             tcp_connector,
             cidr_table.clone(),
-            tcp_socket_context,
+            tcp_socket_context.clone(),
         );
         let icmp = icmp_host.map(|host| {
             IcmpProxyService::new(
-                peer_manager.clone(),
+                packets.clone(),
                 Arc::new(CoreIcmpProxyRuntime {
                     policy: runtime.clone(),
                     host,
                     socket: std::sync::Mutex::new(None),
-                    context: icmp_socket_context.with_ip_version(IpVersion::V4),
+                    context: datagram_context.clone().with_ip_version(IpVersion::V4),
                 }),
                 cidr_table.clone(),
                 PROXY_FRAGMENT_TIMEOUT,
             )
         });
         let udp_runtime = Arc::new(UdpSocketProxyRuntime::new(
-            host,
+            host.clone(),
             runtime.clone(),
-            udp_proxy_bind_options(udp_socket_context),
+            udp_proxy_bind_options(datagram_context),
             UDP_PROXY_SOCKET_IDLE_TIMEOUT,
         ));
         let udp = UdpProxyService::new(
-            peer_manager,
+            packets.clone(),
             udp_runtime.clone(),
             cidr_table.clone(),
             PROXY_FRAGMENT_TIMEOUT,
@@ -386,7 +384,7 @@ where
         }
 
         self.udp_started.store(true, Ordering::Release);
-        self.udp.start().await;
+        self.udp.start();
         rollback.defuse();
         Ok(())
     }

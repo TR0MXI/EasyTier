@@ -19,7 +19,7 @@ pub const HOST_CRYPTO_AUTH_FAILED: i32 = -10;
 pub const CORE_INSTANCE_CONFIG_VERSION: u32 = 14;
 
 /// `easytier_web_client_create` 接受的 JSON 文档版本。
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub const WEB_CLIENT_CONFIG_VERSION: u32 = 1;
 
 /// 公共数据面导出接口的版本。
@@ -73,7 +73,7 @@ pub const GUEST_EXPORTS: &[&str] = &[
 ];
 
 /// 启用进程级 WebClient 管理时提供的导出符号。
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub const WEB_CLIENT_GUEST_EXPORTS: &[&str] = &[
     "easytier_web_client_create",
     "easytier_web_client_drive",

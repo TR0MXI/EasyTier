@@ -22,7 +22,7 @@ use crate::{
         peer_rpc::{
             GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, GlobalPeerMap, PeerCenterRpc,
             PeerCenterRpcClientFactory, PeerCenterRpcServer, PeerInfoForGlobalMap,
-            ReportPeersRequest, ReportPeersResponse,
+            ReportPeersRequest,
         },
         rpc_types::{self, controller::BaseController},
     },
@@ -168,38 +168,6 @@ impl PeerCenterBase {
         let mut tasks = self.tasks.lock().await;
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
-    }
-}
-
-/// 节点中心对外提供的服务。
-#[derive(Clone)]
-pub struct PeerCenterInstanceService {
-    global_peer_map: Arc<RwLock<GlobalPeerMap>>,
-    global_peer_map_digest: Arc<AtomicCell<Digest>>,
-}
-
-#[async_trait::async_trait]
-impl PeerCenterRpc for PeerCenterInstanceService {
-    type Controller = BaseController;
-
-    async fn get_global_peer_map(
-        &self,
-        _: BaseController,
-        _: GetGlobalPeerMapRequest,
-    ) -> Result<GetGlobalPeerMapResponse, rpc_types::error::Error> {
-        let global_peer_map = self.global_peer_map.read().unwrap();
-        Ok(GetGlobalPeerMapResponse {
-            global_peer_map: global_peer_map.map.clone(),
-            digest: Some(self.global_peer_map_digest.load()),
-        })
-    }
-
-    async fn report_peers(
-        &self,
-        _: BaseController,
-        _req: ReportPeersRequest,
-    ) -> Result<ReportPeersResponse, rpc_types::error::Error> {
-        Err(anyhow::anyhow!("not implemented").into())
     }
 }
 
@@ -365,14 +333,6 @@ impl PeerCenterInstance {
                 Ok(5000)
             })
             .await;
-    }
-
-    /// 取得节点中心的 RPC 服务。
-    pub fn get_rpc_service(&self) -> PeerCenterInstanceService {
-        PeerCenterInstanceService {
-            global_peer_map: self.global_peer_map.clone(),
-            global_peer_map_digest: self.global_peer_map_digest.clone(),
-        }
     }
 
     /// 取得根据全局拓扑计算的链路代价。

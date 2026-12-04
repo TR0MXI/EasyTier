@@ -3,12 +3,96 @@
 use cidr::Ipv6Cidr;
 use easytier_proto::common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo};
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 use crate::proto::acl::{
     Acl, AclPortRange, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule,
 };
 
-use super::{CoreConfig, NetworkIdentity};
+use super::{CoreConfig, NetworkIdentity, NodeConfig, RouteConfig};
+
+/// 用于生成节点运行版本的产品配置和宿主输入。宿主归一化平台相关的节点、路由、身份和能力，核心根据标志和 ACL 推导节点策略。
+#[derive(Debug, Clone)]
+pub struct PeerRuntimeSnapshotInput {
+    /// 本地节点配置。
+    pub node: NodeConfig,
+    /// 虚拟地址和对外通告的路由。
+    pub routes: RouteConfig,
+    /// 当前网络的认证身份。
+    pub network_identity: NetworkIdentity,
+    /// STUN 探测状态。
+    pub stun_info: StunInfo,
+    /// 协议和服务功能开关。
+    pub flags: Flags,
+    /// 节点认证使用的安全模式参数。
+    pub secure_mode: Option<SecureModeConfig>,
+    /// 宿主的地址选择和转发策略。
+    pub host_routing: HostRoutingPolicy,
+    /// 访问控制配置。
+    pub acl: Option<Acl>,
+    /// 向邻居通告的软件版本。
+    pub easytier_version: String,
+    /// 固定连接的端点和公钥。
+    pub pinned_peers: Vec<(url::Url, Option<String>)>,
+    /// 本地外部网络信息的 OSPF 更新间隔，单位为秒。
+    pub ospf_update_my_foreign_network_interval_sec: u64,
+    /// 外部网络中每个对端的直连上限。
+    pub max_direct_conns_per_peer_in_foreign_network: usize,
+    /// 是否使用 HMAC 密钥摘要。
+    pub hmac_secret_digest: bool,
+}
+
+/// 实例选用的路由算法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoutingAlgorithm {
+    /// 启用 OSPF 路由。
+    Ospf,
+    /// 禁用动态路由。
+    None,
+}
+
+/// 构建可移植节点管理器所需的配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerNetworkConfig {
+    /// 用于初始化节点的运行快照。
+    pub snapshot: PeerRuntimeSnapshot,
+    /// 要启用的路由算法。
+    pub route_algo: RoutingAlgorithm,
+    /// 出口节点的地址集合。
+    pub exit_nodes: Vec<IpAddr>,
+    /// 传递给外部网络上下文的默认值。外部网络参与相同的握手，但只继承明确选择的策略标志。
+    pub foreign_context_default_flags: Flags,
+}
+
+impl PeerNetworkConfig {
+    /// 构建节点管理配置并归一化身份。
+    pub fn new(mut runtime: PeerRuntimeConfig) -> Self {
+        let policy = &runtime.core.peer_policy;
+        let traffic = &runtime.core.traffic;
+        let flags = Flags {
+            enable_encryption: policy.encryption_required,
+            encryption_algorithm: crate::config::EncryptionAlgorithm::default().to_string(),
+            disable_p2p: !policy.p2p_enabled,
+            relay_all_peer_rpc: policy.relay_peer_rpc,
+            disable_relay_data: !policy.relay_data,
+            latency_first: policy.latency_first,
+            data_compress_algo: crate::proto::common::CompressionAlgoPb::None.into(),
+            mtu: traffic.mtu.map(u32::from).unwrap_or_default(),
+            instance_recv_bps_limit: traffic.instance_recv_bps_limit.unwrap_or_default(),
+            foreign_relay_bps_limit: traffic.foreign_relay_bps_limit.unwrap_or_default(),
+            ..Default::default()
+        };
+        runtime.feature_flags.disable_p2p = flags.disable_p2p;
+        runtime.feature_flags.avoid_relay_data |= flags.disable_relay_data;
+        let foreign_context_default_flags = flags.clone();
+        Self {
+            snapshot: PeerRuntimeSnapshot::new(runtime, flags),
+            route_algo: RoutingAlgorithm::Ospf,
+            exit_nodes: Vec::new(),
+            foreign_context_default_flags,
+        }
+    }
+}
 
 /// 用于构建节点 ACL 的规则及端口白名单。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

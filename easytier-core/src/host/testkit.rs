@@ -138,7 +138,7 @@ pub struct TestHost {
 }
 
 impl TestHost {
-    #[cfg(all(feature = "management", feature = "proxy-smoltcp-stack"))]
+    #[cfg(all(feature = "management-server", feature = "proxy-smoltcp-stack"))]
     pub fn connect_to_listener(&self, address: SocketAddr) -> tokio::io::DuplexStream {
         let (socket, peer) = tokio::io::duplex(1024);
         self.tcp_listeners

@@ -2887,11 +2887,6 @@ pub async fn foreign_network_functional_cluster() {
 async fn foreign_network_advertises_listeners_for_direct_connect(
     #[values("tcp", "udp")] protocol: &str,
 ) {
-    use easytier_proto::{
-        peer_rpc::{DirectConnectorRpc, DirectConnectorRpcClientFactory, GetIpListRequest},
-        rpc_types::controller::BaseController,
-    };
-
     let mut network = TestNetwork::new();
     network.create_bridge("br");
     let process_runtime = CoreProcessRuntime::new();
@@ -2997,23 +2992,10 @@ async fn foreign_network_advertises_listeners_for_direct_connect(
             "client peer learned by remote server in client-net",
         )
         .await;
-        let rpc = client
-            .peer_manager()
-            .get_peer_rpc_mgr()
-            .rpc_client()
-            .scoped_client::<DirectConnectorRpcClientFactory<BaseController>>(
-            client.peer_id(),
-            remote_peer_id,
-            "client-net".to_owned(),
-        );
-        let listeners = rpc
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
+        let listeners = client
+            .remote_listeners_for_test(remote_peer_id, "client-net")
             .await
-            .unwrap()
-            .listeners
-            .into_iter()
-            .map(url::Url::from)
-            .collect::<Vec<_>>();
+            .unwrap();
         assert_eq!(listeners, remote_server.running_listeners());
         wait_for_condition_named(
             || async {
@@ -3350,13 +3332,10 @@ pub async fn port_forward_with_inbound_default_drop_acl_test(
         let dst: std::net::Ipv4Addr = dst.parse().unwrap();
         wait_for_condition_named(
             || async {
-                !insts[0]
+                insts[0]
                     .get_core_instance()
-                    .peer_manager()
-                    .get_msg_dst_peer_ipv4(&dst)
+                    .has_ipv4_destination_for_test(dst)
                     .await
-                    .0
-                    .is_empty()
             },
             Duration::from_secs(10),
             "port forward destination route",

@@ -31,7 +31,6 @@ impl PeerRoute {
 }
 
 struct CountingInterface {
-    my_peer_id: PeerId,
     peers: Arc<Mutex<Vec<PeerId>>>,
     peer_identity_types: Arc<Mutex<HashMap<PeerId, Option<PeerIdentityType>>>>,
     list_peers_calls: Arc<AtomicU32>,
@@ -77,10 +76,6 @@ impl RouteInterface for BlockingInterface {
     async fn get_peer_identity_type(&self, _peer_id: PeerId) -> Option<PeerIdentityType> {
         Some(PeerIdentityType::Admin)
     }
-
-    fn my_peer_id(&self) -> PeerId {
-        1
-    }
 }
 
 struct TestPeerRpcTransport;
@@ -120,7 +115,10 @@ impl PublicIpv6Runtime for TestPublicIpv6Runtime {
         "default".to_owned()
     }
 
-    async fn collect_reserved_public_ipv6_addrs(&self, _prefix: Ipv6Cidr) -> HashSet<Ipv6Addr> {
+    async fn collect_reserved_public_ipv6_addrs(
+        &self,
+        _prefix: cidr::Ipv6Cidr,
+    ) -> HashSet<Ipv6Addr> {
         HashSet::new()
     }
 
@@ -149,10 +147,6 @@ impl RouteInterface for CountingInterface {
     async fn get_peer_public_key(&self, peer_id: PeerId) -> Option<Vec<u8>> {
         Some(vec![peer_id as u8; 32])
     }
-
-    fn my_peer_id(&self) -> PeerId {
-        self.my_peer_id
-    }
 }
 
 #[async_trait::async_trait]
@@ -160,10 +154,6 @@ impl RouteInterface for PeriodicRequeryInterface {
     async fn list_peers(&self) -> Vec<PeerId> {
         self.list_peers_calls.fetch_add(1, Ordering::Relaxed);
         self.peers.clone()
-    }
-
-    fn my_peer_id(&self) -> PeerId {
-        1
     }
 
     fn need_periodic_requery_peers(&self) -> bool {
@@ -278,7 +268,6 @@ async fn test_route_with_admin_peer(
         peer_rpc.clone(),
     );
     *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers: Arc::new(Mutex::new(vec![2])),
         peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
             2,
@@ -559,7 +548,6 @@ async fn peer_relay_projection_reconciles_forwarded_row_without_interface_change
     let peers = Arc::new(Mutex::new(vec![2, 4]));
     let list_peers_calls = Arc::new(AtomicU32::new(0));
     *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers,
         peer_identity_types: Arc::new(Mutex::new(HashMap::from([
             (2, Some(PeerIdentityType::Credential)),
@@ -599,7 +587,6 @@ async fn interface_peer_cache_refreshes_only_when_marked_dirty() {
     let list_peers_calls = Arc::new(AtomicU32::new(0));
     let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
     *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers: peers.clone(),
         peer_identity_types,
         list_peers_calls: list_peers_calls.clone(),
@@ -629,7 +616,6 @@ async fn update_my_conn_info_skips_interface_scan_when_topology_is_unchanged() {
     let list_peers_calls = Arc::new(AtomicU32::new(0));
     let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
     *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers: peers.clone(),
         peer_identity_types,
         list_peers_calls: list_peers_calls.clone(),
@@ -713,7 +699,6 @@ async fn shutdown_withdrawal_preserves_local_physical_routes() {
 async fn empty_self_conn_info_round_trips_through_list_and_bitmap() {
     let source = test_service_impl(1);
     *source.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers: Arc::new(Mutex::new(vec![2])),
         peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
             2,
@@ -803,7 +788,6 @@ async fn enabling_peer_relay_refreshes_authenticated_interface_metadata() {
     ])));
     let list_peers_calls = Arc::new(AtomicU32::new(0));
     *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers: Arc::new(Mutex::new(vec![2, 3])),
         peer_identity_types,
         list_peers_calls: list_peers_calls.clone(),
@@ -846,7 +830,6 @@ async fn get_peer_identity_type_reuses_snapshot_until_topology_changes() {
     let list_peers_calls = Arc::new(AtomicU32::new(0));
     let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
     *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers: peers.clone(),
         peer_identity_types: peer_identity_types.clone(),
         list_peers_calls: list_peers_calls.clone(),
@@ -966,7 +949,7 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
         };
         let response = receiver
             .session_mgr
-            .do_sync_route_info(2, 10, true, None, None, Some(conn_info), None)
+            .do_sync_route_info(2, 10, true, None, Some(conn_info), None)
             .await
             .unwrap();
         assert_eq!(response.missing_peer_ids, vec![3]);
@@ -975,7 +958,7 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
         // 丢弃首次响应。即使没有拓扑变化，重试或保活也应继续报告缺失的节点，无须定期遍历整个拓扑。
         let response = receiver
             .session_mgr
-            .do_sync_route_info(2, 10, true, None, None, None, None)
+            .do_sync_route_info(2, 10, true, None, None, None)
             .await
             .unwrap();
         assert_eq!(response.missing_peer_ids, vec![3]);
@@ -1009,8 +992,10 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
                 2,
                 10,
                 true,
-                Some(infos.clone()),
-                Some(infos.iter().map(raw_route_peer_info).collect()),
+                Some(ReceivedPeerInfos {
+                    decoded: infos.clone(),
+                    raw: infos.iter().map(raw_route_peer_info).collect(),
+                }),
                 None,
                 None,
             )
@@ -1029,7 +1014,7 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
         }
         let response = receiver
             .session_mgr
-            .do_sync_route_info(2, 10, true, None, None, conn_info.clone(), None)
+            .do_sync_route_info(2, 10, true, None, conn_info.clone(), None)
             .await
             .unwrap();
         assert!(response.missing_peer_ids.is_empty());
@@ -1341,7 +1326,6 @@ async fn initiator_sync_creates_session_and_marks_contact() {
     );
     let peers = Arc::new(Mutex::new(vec![2]));
     *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers,
         peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
             2,
@@ -1353,7 +1337,7 @@ async fn initiator_sync_creates_session_and_marks_contact() {
 
     route
         .session_mgr
-        .do_sync_route_info(2, 1, true, None, None, None, None)
+        .do_sync_route_info(2, 1, true, None, None, None)
         .await
         .expect("initiator sync should succeed");
 
@@ -1383,7 +1367,6 @@ async fn stale_non_initiator_sync_does_not_create_session() {
     );
     let peers = Arc::new(Mutex::new(vec![2]));
     *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        my_peer_id: 1,
         peers,
         peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
             2,
@@ -1395,7 +1378,7 @@ async fn stale_non_initiator_sync_does_not_create_session() {
 
     let result = route
         .session_mgr
-        .do_sync_route_info(2, 1, false, None, None, None, None)
+        .do_sync_route_info(2, 1, false, None, None, None)
         .await;
 
     assert!(matches!(result, Err(Error::Stopped)));
@@ -1410,7 +1393,7 @@ async fn stale_non_initiator_sync_preserves_newer_session_generation() {
 
     route
         .session_mgr
-        .do_sync_route_info(2, 22, true, None, None, None, None)
+        .do_sync_route_info(2, 22, true, None, None, None)
         .await
         .expect("new initiator generation should be accepted");
     let contact = session.last_contact_instant.load();
@@ -1427,8 +1410,10 @@ async fn stale_non_initiator_sync_preserves_newer_session_generation() {
             2,
             11,
             false,
-            Some(vec![stale_peer_info.clone()]),
-            Some(vec![raw_route_peer_info(&stale_peer_info)]),
+            Some(ReceivedPeerInfos {
+                decoded: vec![stale_peer_info.clone()],
+                raw: vec![raw_route_peer_info(&stale_peer_info)],
+            }),
             None,
             None,
         )
@@ -1468,7 +1453,10 @@ async fn stale_peer_info_does_not_restore_removed_acl_group() {
     };
     let sync_peer_info = |info: RoutePeerInfo| {
         let raw = raw_route_peer_info(&info);
-        (Some(vec![info]), Some(vec![raw]))
+        Some(ReceivedPeerInfos {
+            decoded: vec![info],
+            raw: vec![raw],
+        })
     };
 
     let v1 = peer_info(
@@ -1478,27 +1466,27 @@ async fn stale_peer_info_does_not_restore_removed_acl_group() {
             group_proof: Vec::new(),
         }],
     );
-    let (peer_infos, raw_peer_infos) = sync_peer_info(v1.clone());
+    let peer_infos = sync_peer_info(v1.clone());
     route
         .session_mgr
-        .do_sync_route_info(2, 22, true, peer_infos, raw_peer_infos, None, None)
+        .do_sync_route_info(2, 22, true, peer_infos, None, None)
         .await
         .expect("v1 peer info should be accepted");
     assert_eq!(route.service_impl.get_peer_groups(3).as_ref(), &["legacy"]);
 
     let v2 = peer_info(2, Vec::new());
-    let (peer_infos, raw_peer_infos) = sync_peer_info(v2);
+    let peer_infos = sync_peer_info(v2);
     route
         .session_mgr
-        .do_sync_route_info(2, 22, true, peer_infos, raw_peer_infos, None, None)
+        .do_sync_route_info(2, 22, true, peer_infos, None, None)
         .await
         .expect("v2 peer info should be accepted");
     assert!(route.service_impl.get_peer_groups(3).is_empty());
 
-    let (peer_infos, raw_peer_infos) = sync_peer_info(v1);
+    let peer_infos = sync_peer_info(v1);
     route
         .session_mgr
-        .do_sync_route_info(2, 22, true, peer_infos, raw_peer_infos, None, None)
+        .do_sync_route_info(2, 22, true, peer_infos, None, None)
         .await
         .expect("stale peer info should be ignored");
 
@@ -1595,7 +1583,7 @@ async fn stop_waits_for_in_flight_route_sync_before_draining_sessions() {
         let session_mgr = route.session_mgr.clone();
         async move {
             session_mgr
-                .do_sync_route_info(2, 1, true, None, None, None, None)
+                .do_sync_route_info(2, 1, true, None, None, None)
                 .await
         }
     });

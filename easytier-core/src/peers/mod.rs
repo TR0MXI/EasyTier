@@ -1,19 +1,26 @@
 pub(crate) mod acl;
 pub(crate) mod admission;
+#[cfg(any(feature = "vpn-portal", test))]
 pub(crate) mod attached;
 pub(crate) mod conn;
-pub(crate) mod connectivity;
 /// 节点运行时上下文。
-pub mod context;
+pub(crate) mod context;
+pub use context::TrustedKeySource;
 /// 受管凭证的签发、存储和撤销。
 pub mod credential_manager;
 /// 节点连接与路由错误。
 pub mod error;
-pub mod foreign_network;
+pub(crate) mod foreign_network;
+pub use foreign_network::{
+    ForeignNetworkEntryInfo, ForeignNetworkPeerInfo, ForeignNetworkTrustedKeyInfo,
+    PUBLIC_SERVER_HOSTNAME_PREFIX,
+};
 /// 节点中心与全局连接图。
-pub mod peer_center;
+pub(crate) mod peer_center;
 /// 节点连接、路由和转发的协调器。
-pub mod peer_manager;
+pub(crate) mod peer_manager;
+mod snapshot;
+pub use snapshot::{NodeSnapshot, PeerSnapshot};
 pub(crate) mod peer_rpc;
 /// 公网 IPv6 前缀分配和路由。
 pub mod public_ipv6;
@@ -33,7 +40,8 @@ use crate::packet::ZCPacket;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
 
-use self::conn::peer_conn::PeerConnId;
+/// 一条节点连接的标识。
+pub type PeerConnId = uuid::Uuid;
 use crate::config::PeerId;
 
 /// 在本地创建节点连接的入口类型。
@@ -104,7 +112,7 @@ impl PeerPacketEnvelope {
 
 /// 向节点处理队列注入本地包的发送端。
 #[derive(Clone)]
-pub struct PacketRecvChan(mpsc::Sender<PeerPacketEnvelope>);
+pub(crate) struct PacketRecvChan(mpsc::Sender<PeerPacketEnvelope>);
 
 impl PacketRecvChan {
     #[cfg(feature = "proxy-packet")]
@@ -122,9 +130,10 @@ impl PacketRecvChan {
 }
 
 /// 节点处理队列的接收端。
-pub struct PacketRecvChanReceiver(tokio::sync::mpsc::Receiver<PeerPacketEnvelope>);
+pub(crate) struct PacketRecvChanReceiver(tokio::sync::mpsc::Receiver<PeerPacketEnvelope>);
 
 impl PacketRecvChanReceiver {
+    #[cfg(test)]
     /// 等待下一包，队列关闭后返回 `None`。
     pub async fn recv(&mut self) -> Option<ZCPacket> {
         self.0.recv().await.map(|envelope| envelope.packet)
@@ -132,7 +141,9 @@ impl PacketRecvChanReceiver {
 }
 
 /// 创建指定容量的节点收包队列。
-pub fn packet_recv_chan_with_capacity(capacity: usize) -> (PacketRecvChan, PacketRecvChanReceiver) {
+pub(crate) fn packet_recv_chan_with_capacity(
+    capacity: usize,
+) -> (PacketRecvChan, PacketRecvChanReceiver) {
     let (sender, receiver) = mpsc::channel(capacity);
     (PacketRecvChan(sender), PacketRecvChanReceiver(receiver))
 }
@@ -169,7 +180,7 @@ pub(crate) async fn recv_packet_envelope_from_chan(
 }
 
 /// 等待并取出下一个节点包。
-pub async fn recv_packet_from_chan(
+pub(crate) async fn recv_packet_from_chan(
     packet_recv_chan_receiver: &mut PacketRecvChanReceiver,
 ) -> Result<ZCPacket, anyhow::Error> {
     recv_packet_envelope_from_chan(packet_recv_chan_receiver)
@@ -179,7 +190,7 @@ pub async fn recv_packet_from_chan(
 
 /// 需要继续转发的数据包将交给下一个节点过滤器。
 #[derive(Debug)]
-pub enum PeerPacketFilterResult {
+pub(crate) enum PeerPacketFilterResult {
     /// 过滤器已消费数据包。
     Consumed,
     /// 将单包交给后续过滤器。
@@ -200,7 +211,7 @@ impl From<Option<ZCPacket>> for PeerPacketFilterResult {
 /// 多线程管理器可以并发过滤不同节点的包，同一节点直接交付的本地数据按队列顺序处理。
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
-pub trait PeerPacketFilter {
+pub(crate) trait PeerPacketFilter {
     /// 处理来自对端的数据包，返回后续过滤器应接收的包。
     async fn try_process_packet_from_peer(&self, zc_packet: ZCPacket) -> PeerPacketFilterResult {
         PeerPacketFilterResult::Pass(zc_packet)
@@ -210,17 +221,14 @@ pub trait PeerPacketFilter {
 /// 处理虚拟网卡出站包的过滤接口。
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
-pub trait NicPacketFilter {
+pub(crate) trait NicPacketFilter {
     /// 返回需要继续转发的数据包，或消费该包并返回空值。
     async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket>;
-
-    /// 返回用于移除该过滤器的标识。
-    fn id(&self) -> String {
-        format!("{:p}", self)
-    }
 }
 
 /// 可跨任务共享的节点包过滤器对象。
-pub type BoxPeerPacketFilter = Box<dyn PeerPacketFilter + Send + Sync>;
+#[cfg(test)]
+pub(crate) type BoxPeerPacketFilter = Box<dyn PeerPacketFilter + Send + Sync>;
 /// 可跨任务共享的网卡包过滤器对象。
-pub type BoxNicPacketFilter = Box<dyn NicPacketFilter + Send + Sync>;
+#[cfg(test)]
+pub(crate) type BoxNicPacketFilter = Box<dyn NicPacketFilter + Send + Sync>;

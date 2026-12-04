@@ -31,80 +31,77 @@ use crate::{
     tunnel::{TunnelError, encrypt::Encryptor},
 };
 
-pub(super) async fn try_compress_and_encrypt(
-    compress_algo: CompressorAlgo,
-    encryptor: &Arc<dyn Encryptor + 'static>,
-    msg: &mut ZCPacket,
-    secure_mode_enabled: bool,
-) -> Result<(), Error> {
-    let compressor = DefaultCompressor {};
-    compressor
-        .compress(msg, compress_algo)
-        .await
-        .with_context(|| "compress failed")?;
-    if !secure_mode_enabled {
-        encryptor.encrypt(msg).with_context(|| "encrypt failed")?;
-    }
-    Ok(())
+#[derive(Clone)]
+pub(super) struct PeerPacketEncoding {
+    pub(super) encryptor: Arc<dyn Encryptor>,
+    pub(super) data_compress_algo: CompressorAlgo,
+    pub(super) is_secure_mode_enabled: bool,
 }
 
-pub(super) struct PeerOutboundPacketRouter {
-    my_peer_id: PeerId,
-    context: ArcPeerContext,
-    host_routing: HostRoutingPolicy,
-    peers: Arc<PeerMap>,
-    route: ArcRoute,
-    foreign_network_client: Arc<ForeignNetworkClient>,
-    relay_peer_map: Arc<RelayPeerMap>,
-    nic_packet_process_pipeline: NicPacketPipeline,
-    encryptor: Arc<dyn Encryptor>,
-    data_compress_algo: CompressorAlgo,
-    pub(super) exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
-    recent_traffic: RecentTrafficTracker,
-    traffic_metrics: Arc<TrafficMetricRecorder>,
-    acl_filter: Arc<AclFilter>,
-    is_secure_mode_enabled: bool,
-    counters: PeerManagerTrafficCounters,
-}
-
-impl PeerOutboundPacketRouter {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        my_peer_id: PeerId,
-        context: ArcPeerContext,
-        peers: Arc<PeerMap>,
-        route: ArcRoute,
-        foreign_network_client: Arc<ForeignNetworkClient>,
-        relay_peer_map: Arc<RelayPeerMap>,
-        nic_packet_process_pipeline: NicPacketPipeline,
-        encryptor: Arc<dyn Encryptor>,
-        data_compress_algo: CompressorAlgo,
-        exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
-        recent_traffic: RecentTrafficTracker,
-        traffic_metrics: Arc<TrafficMetricRecorder>,
-        acl_filter: Arc<AclFilter>,
-        is_secure_mode_enabled: bool,
-        counters: PeerManagerTrafficCounters,
-    ) -> Self {
-        let host_routing = context.host_routing_policy();
-        Self {
-            my_peer_id,
-            context,
-            host_routing,
-            peers,
-            route,
-            foreign_network_client,
-            relay_peer_map,
-            nic_packet_process_pipeline,
-            encryptor,
-            data_compress_algo,
-            exit_nodes,
-            recent_traffic,
-            traffic_metrics,
-            acl_filter,
-            is_secure_mode_enabled,
-            counters,
+impl PeerPacketEncoding {
+    pub(super) async fn encode(&self, msg: &mut ZCPacket) -> Result<(), Error> {
+        let compressor = DefaultCompressor {};
+        compressor
+            .compress(msg, self.data_compress_algo)
+            .await
+            .with_context(|| "compress failed")?;
+        if !self.is_secure_mode_enabled {
+            self.encryptor
+                .encrypt(msg)
+                .with_context(|| "encrypt failed")?;
         }
+        Ok(())
+    }
+}
+
+/// 节点的数据包接口。网关持有此接口时不持有节点管理器、准入服务或维护任务。
+pub(crate) struct PeerPacketIo {
+    pub(super) peer_packet_process_pipeline: super::pipeline::PeerPacketPipeline,
+    pub(super) nic_channel: crate::host::packet::HostPacketSender,
+    pub(super) my_peer_id: PeerId,
+    pub(super) context: ArcPeerContext,
+    pub(super) host_routing: HostRoutingPolicy,
+    pub(super) peers: Arc<PeerMap>,
+    pub(super) route: ArcRoute,
+    pub(super) foreign_network_client: Arc<ForeignNetworkClient>,
+    pub(super) relay_peer_map: Arc<RelayPeerMap>,
+    pub(super) nic_packet_process_pipeline: NicPacketPipeline,
+    pub(super) encoding: PeerPacketEncoding,
+    pub(super) exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+    pub(super) recent_traffic: RecentTrafficTracker,
+    pub(super) traffic_metrics: Arc<TrafficMetricRecorder>,
+    pub(super) acl_filter: Arc<AclFilter>,
+    pub(super) counters: PeerManagerTrafficCounters,
+}
+
+impl PeerPacketIo {
+    pub(crate) fn register_peer_filter(
+        &self,
+        filter: Arc<dyn crate::peers::PeerPacketFilter + Send + Sync>,
+    ) -> super::PipelineRegistrationGuard {
+        super::pipeline::register(&self.peer_packet_process_pipeline, filter)
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn register_nic_filter(
+        &self,
+        filter: Arc<dyn crate::peers::NicPacketFilter + Send + Sync>,
+    ) -> super::PipelineRegistrationGuard {
+        super::pipeline::register(&self.nic_packet_process_pipeline, filter)
+    }
+
+    pub(crate) fn my_peer_id(&self) -> PeerId {
+        self.my_peer_id
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
+        self.context.is_ip_local_virtual_ip(ip)
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) async fn peer_for_ipv4(&self, ip: &Ipv4Addr) -> Option<PeerId> {
+        self.peers.get_peer_id_by_ipv4(ip).await
     }
 
     fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
@@ -240,13 +237,7 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
+        self.encoding.encode(&mut msg).await?;
 
         self.counters
             .compress_tx_bytes_after
@@ -395,7 +386,7 @@ impl PeerOutboundPacketRouter {
         };
 
         if filters_registered
-            && let Ok(meta) = crate::instance::packet_io::parse_ip_packet(msg.payload())
+            && let Ok(meta) = crate::packet::datagram::datagram_endpoints(msg.payload())
             && meta.destination != ip_addr
         {
             tracing::trace!(
@@ -438,13 +429,7 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
+        self.encoding.encode(&mut msg).await?;
 
         self.counters
             .compress_tx_bytes_after

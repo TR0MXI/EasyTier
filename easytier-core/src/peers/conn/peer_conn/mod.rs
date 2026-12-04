@@ -33,7 +33,7 @@ use super::{
     fec::{PeerConnFec, PeerConnFecIo},
     peer_conn_liveness::{FEATURE as LIVENESS_ECHO_FEATURE, PeerConnLiveness},
     peer_conn_ping::PeerConnPinger,
-    peer_session::{PeerSession, PeerSessionAction},
+    peer_session::{NegotiatedPeerSession, PeerSession, PeerSessionAction},
 };
 use crate::peers::{
     PacketRecvChan, PeerConnectionOrigin, PeerPacketIngress,
@@ -63,7 +63,7 @@ use crate::{
     },
 };
 
-pub type PeerConnId = uuid::Uuid;
+pub(crate) use crate::peers::PeerConnId;
 
 const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;
@@ -73,6 +73,14 @@ const VERSION: u32 = 1;
 struct SecretProof {
     challenge: Vec<u8>,
     proof: Vec<u8>,
+}
+
+enum HandshakeRole<'a> {
+    Initiator {
+        pinned_pubkey: Option<&'a [u8]>,
+        has_network_secret: bool,
+    },
+    Responder,
 }
 
 /// Noise 握手协商结果。
@@ -727,15 +735,12 @@ impl PeerConn {
     /// | Admin | SharedNode | 本地未要求固定公钥 | EncryptedUnauthenticated | EncryptedUnauthenticated | SharedNode | Admin |
     /// | Credential | SharedNode | 无固定公钥且未建立信任 | EncryptedUnauthenticated | EncryptedUnauthenticated | SharedNode | Credential |
     /// | Credential | Credential | 应拒绝 | 拒绝握手 | 拒绝握手 | 未知 | 未知 |
-    #[allow(clippy::too_many_arguments)]
     fn verify_remote_auth(
         &self,
         proof: Option<&[u8]>,
         handshake_hash: &[u8],
         remote_pubkey: &[u8],
-        pinned_pubkey: Option<&[u8]>,
-        has_network_secret: bool,
-        is_initiator: bool,
+        role: HandshakeRole<'_>,
         remote_network_name: &str,
     ) -> Result<SecureAuthLevel, Error> {
         // 校验证明。
@@ -747,7 +752,11 @@ impl PeerConn {
         }
 
         // 检查固定的对端公钥。
-        if let Some(pinned) = pinned_pubkey {
+        if let HandshakeRole::Initiator {
+            pinned_pubkey: Some(pinned),
+            ..
+        } = role
+        {
             if pinned != remote_pubkey {
                 return Err(Error::WaitRespError(
                     "pinned remote static pubkey mismatch".to_owned(),
@@ -765,7 +774,13 @@ impl PeerConn {
         }
 
         // 未持有网络密钥的发起方仅保留加密通道。
-        if is_initiator && !has_network_secret {
+        if matches!(
+            role,
+            HandshakeRole::Initiator {
+                has_network_secret: false,
+                ..
+            }
+        ) {
             return Ok(SecureAuthLevel::EncryptedUnauthenticated);
         }
 
@@ -928,9 +943,10 @@ impl PeerConn {
                 msg2_pb.secret_proof_32.as_deref(),
                 &server_handshake_hash,
                 &remote_static,
-                pinned_remote_pubkey.as_deref(),
-                network.network_secret.is_some(),
-                true, // 本端为发起方。
+                HandshakeRole::Initiator {
+                    pinned_pubkey: pinned_remote_pubkey.as_deref(),
+                    has_network_secret: network.network_secret.is_some(),
+                },
                 &remote_network_name,
             )?
         };
@@ -959,13 +975,15 @@ impl PeerConn {
         };
         let session = self.get_peer_session_store().apply_initiator_action(
             &SessionKey::new(network.network_name.clone(), remote_peer_id),
-            session_action,
-            msg2_pb.b_session_generation,
-            root_key,
-            msg2_pb.initial_epoch,
-            algo,
-            msg2_pb.server_encryption_algorithm.clone(),
-            remote_static_key,
+            NegotiatedPeerSession {
+                action: session_action,
+                b_session_generation: msg2_pb.b_session_generation,
+                root_key_32: root_key,
+                initial_epoch: msg2_pb.initial_epoch,
+                send_algorithm: algo,
+                recv_algorithm: msg2_pb.server_encryption_algorithm.clone(),
+                peer_static_pubkey: remote_static_key,
+            },
         )?;
 
         Ok(NoiseHandshakeResult {
@@ -1169,9 +1187,7 @@ impl PeerConn {
                 msg3_pb.secret_proof_32.as_deref(),
                 &handshake_hash_for_proof,
                 &remote_static,
-                None, // 服务端未设置固定的远端公钥。
-                self.context.network_identity().network_secret.is_some(),
-                false, // 本端为回应方。
+                HandshakeRole::Responder,
                 &remote_network_name,
             )?
         } else {
@@ -1339,6 +1355,7 @@ impl PeerConn {
         self.context.record_control_rx(network_name, bytes);
     }
 
+    #[cfg(test)]
     pub async fn start_recv_loop(&mut self, general: PacketRecvChan) {
         self.start_recv_loop_with_data_queue(general, None);
     }
@@ -1443,20 +1460,20 @@ impl PeerConn {
     }
 
     pub fn start_pingpong(&mut self) {
-        let mut pingpong = PeerConnPinger::new(
-            self.my_peer_id,
-            self.get_peer_id(),
-            self.sink.clone(),
-            self.ctrl_resp_sender.clone(),
-            self.latency_stats.clone(),
-            self.loss_rate_stats.clone(),
-            self.throughput.clone(),
-            self.context.clone(),
-            self.get_conn_info().network_name,
-            self.liveness.clone(),
-            self.max_ping_interval(),
-        );
-        pingpong.fast_ping = self.fast_ping.clone();
+        let mut pingpong = PeerConnPinger {
+            my_peer_id: self.my_peer_id,
+            peer_id: self.get_peer_id(),
+            sink: self.sink.clone(),
+            ctrl_sender: self.ctrl_resp_sender.clone(),
+            latency_stats: self.latency_stats.clone(),
+            loss_rate_stats: self.loss_rate_stats.clone(),
+            throughput_stats: self.throughput.clone(),
+            context: self.context.clone(),
+            network_name: self.get_conn_info().network_name,
+            liveness: self.liveness.clone(),
+            max_interval: self.max_ping_interval(),
+            fast_ping: self.fast_ping.clone(),
+        };
 
         let close_event_notifier = self.close_event_notifier.clone();
         let conn_id = self.conn_id;
@@ -1631,7 +1648,6 @@ impl Drop for PeerConn {
 }
 
 #[cfg(test)]
-#[path = "peer_conn_fec_tests.rs"]
 mod fec_tests;
 
 #[cfg(test)]

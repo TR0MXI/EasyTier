@@ -15,9 +15,7 @@ use easytier::{
     tunnel::IpScheme,
 };
 use easytier_core::{
-    config::toml::ManagedCredentialConfig,
-    peers::{error::Error as PeerError, peer_manager::PeerManagerCore},
-    tunnel::Tunnel,
+    config::toml::ManagedCredentialConfig, peers::error::Error as PeerError, tunnel::Tunnel,
 };
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -119,11 +117,12 @@ impl GatewayRuntimeSpec {
 pub(crate) trait GatewayRuntime: Send + Sync {
     async fn start(&self) -> anyhow::Result<()>;
     async fn stop(&self);
-    fn peer_manager(&self) -> Option<Arc<PeerManagerCore>>;
+    async fn accept_peer_tunnel(&self, _tunnel: Box<dyn Tunnel>) -> Option<Result<(), PeerError>> {
+        None
+    }
 
     async fn observe_network(&self) -> Option<GatewayNetworkObservation> {
-        let peer_manager = self.peer_manager()?;
-        Some(observe_peer_manager(&peer_manager).await)
+        None
     }
 }
 
@@ -143,8 +142,16 @@ impl GatewayRuntime for NativeGatewayRuntime {
         self.0.stop().await;
     }
 
-    fn peer_manager(&self) -> Option<Arc<PeerManagerCore>> {
-        Some(self.0.peer_manager().clone())
+    async fn accept_peer_tunnel(&self, tunnel: Box<dyn Tunnel>) -> Option<Result<(), PeerError>> {
+        Some(self.0.accept_peer_tunnel(tunnel).await)
+    }
+
+    async fn observe_network(&self) -> Option<GatewayNetworkObservation> {
+        let peers = self.0.peer_snapshots().await;
+        Some(GatewayNetworkObservation {
+            connections: peers.into_iter().flat_map(|peer| peer.conns).collect(),
+            routes: self.0.route_snapshots().await,
+        })
     }
 }
 
@@ -372,14 +379,14 @@ impl NetworkInstanceManager {
         let state = self.state.read().await;
         let key = state.mesh_name_to_key.get(mesh_name)?;
         let published = state.by_key.get(key)?;
-        let peer_manager = published.runtime.peer_manager()?;
+        let runtime = published.runtime.clone();
         let retiring = published.retiring.clone();
         let _admission = published.admissions.clone().read_owned().await;
         drop(state);
         tokio::select! {
             biased;
             _ = retiring.cancelled() => None,
-            result = peer_manager.add_tunnel_as_server(tunnel) => Some(result),
+            result = runtime.accept_peer_tunnel(tunnel) => result,
         }
     }
 
@@ -441,15 +448,6 @@ impl NetworkInstanceManager {
     }
 }
 
-async fn observe_peer_manager(peer_manager: &PeerManagerCore) -> GatewayNetworkObservation {
-    let mut observation = GatewayNetworkObservation::default();
-    for peer in peer_manager.list_peer_snapshots().await {
-        observation.connections.extend(peer.conns);
-    }
-    observation.routes = peer_manager.list_route_snapshots().await;
-    observation
-}
-
 fn hostname_or_default() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
@@ -496,10 +494,6 @@ mod tests {
 
         async fn stop(&self) {
             self.stopped.lock().unwrap().push(self.id);
-        }
-
-        fn peer_manager(&self) -> Option<Arc<easytier_core::peers::peer_manager::PeerManagerCore>> {
-            None
         }
 
         async fn observe_network(&self) -> Option<GatewayNetworkObservation> {

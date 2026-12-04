@@ -7,11 +7,10 @@ use crate::{
     connectivity::manual::ManualConnectorSnapshot,
     foundation::stats::MetricSnapshot,
     peers::{
-        conn::peer_conn::PeerConnId,
+        PeerConnId, PeerSnapshot,
         credential_manager::{
             CredentialCreateOptions, CredentialInfo, CredentialUpsertOptions, GeneratedCredential,
         },
-        peer_manager::PeerSnapshot,
     },
 };
 
@@ -33,7 +32,8 @@ where
 
     /// 添加需要持续拨号的端点。
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
-        self.manual
+        self.connectivity
+            .manual
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("inbound-only connectivity has no outbound connectors"))?
             .add_connector(url)
@@ -41,21 +41,23 @@ where
 
     /// 移除指定的手动端点。
     pub fn remove_connector(&self, url: &Url) -> bool {
-        self.manual
+        self.connectivity
+            .manual
             .as_ref()
             .is_some_and(|manual| manual.remove_connector(url))
     }
 
     /// 清除手动连接端点。
     pub fn clear_connectors(&self) {
-        if let Some(manual) = &self.manual {
+        if let Some(manual) = &self.connectivity.manual {
             manual.clear_connectors();
         }
     }
 
     /// 读取手动连接器的状态。
     pub fn list_connectors(&self) -> Vec<ManualConnectorSnapshot> {
-        self.manual
+        self.connectivity
+            .manual
             .as_ref()
             .map(|manual| manual.list_connectors())
             .unwrap_or_default()
@@ -63,7 +65,7 @@ where
 
     /// 列出实际运行的监听端点。
     pub fn running_listeners(&self) -> Vec<Url> {
-        self.running_listeners.running_listeners()
+        self.connectivity.running_listeners.running_listeners()
     }
 
     /// 返回本地节点标识。
@@ -113,12 +115,12 @@ where
     }
 
     /// 读取本地节点状态。
-    pub async fn node_snapshot(&self) -> crate::peers::peer_manager::NodeSnapshot {
+    pub async fn node_snapshot(&self) -> crate::peers::NodeSnapshot {
         let mut snapshot = self
             .peer_manager
             .node_snapshot(self.running_listeners())
             .await;
-        if let Some(direct) = &self.direct {
+        if let Some(direct) = &self.connectivity.direct {
             snapshot.ip_list = direct
                 .local_address_observations_with_stun(&snapshot.stun_info)
                 .await;
@@ -154,8 +156,7 @@ where
     pub async fn foreign_network_snapshots(
         &self,
         include_trusted_keys: bool,
-    ) -> std::collections::HashMap<String, crate::peers::foreign_network::ForeignNetworkEntryInfo>
-    {
+    ) -> std::collections::HashMap<String, crate::peers::ForeignNetworkEntryInfo> {
         self.peer_manager
             .list_foreign_network_infos(include_trusted_keys)
             .await

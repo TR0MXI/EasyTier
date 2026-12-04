@@ -1,5 +1,6 @@
 //! 为 UDP 打洞创建套接字并管理会话。
 
+use crate::connectivity::peer::ConnectorRpcRegistry;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
@@ -11,8 +12,8 @@ use async_trait::async_trait;
 use crate::{
     connectivity::{
         direct::DirectConnectorHost,
+        hole_punch::HolePunchTunnelSink,
         hole_punch::port_mapping::{UdpPortMappingPlatform, start_udp_port_mapping},
-        hole_punch::{HolePunchRpcRegistry, HolePunchTunnelSink},
         protocol::ClientProtocolUpgrader,
         stun::{StunInfoProvider, StunSocketMapper},
     },
@@ -114,7 +115,7 @@ where
     P: UdpHolePunchPeerSource
         + HolePunchTunnelSink
         + UdpHolePunchRpcSource
-        + HolePunchRpcRegistry
+        + ConnectorRpcRegistry
         + 'static,
 {
     server: Arc<CoreUdpHolePunchEndpoint<H, P>>,
@@ -129,7 +130,7 @@ where
     P: UdpHolePunchPeerSource
         + HolePunchTunnelSink
         + UdpHolePunchRpcSource
-        + HolePunchRpcRegistry
+        + ConnectorRpcRegistry
         + 'static,
 {
     pub(crate) fn new(

@@ -1344,10 +1344,6 @@ mod tests {
         }
 
         async fn stop(&self) {}
-
-        fn peer_manager(&self) -> Option<Arc<easytier_core::peers::peer_manager::PeerManagerCore>> {
-            None
-        }
     }
 
     struct NoopGatewayFactory;
@@ -1378,10 +1374,6 @@ mod tests {
         }
 
         async fn stop(&self) {}
-
-        fn peer_manager(&self) -> Option<Arc<easytier_core::peers::peer_manager::PeerManagerCore>> {
-            None
-        }
     }
 
     impl crate::central_network::gateway::GatewayRuntimeFactory for FailingGatewayFactory {
@@ -1411,10 +1403,6 @@ mod tests {
         }
 
         async fn stop(&self) {}
-
-        fn peer_manager(&self) -> Option<Arc<easytier_core::peers::peer_manager::PeerManagerCore>> {
-            None
-        }
 
         async fn observe_network(
             &self,

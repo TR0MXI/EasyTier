@@ -3,10 +3,9 @@ use super::{
     socket_allocator::SocketHandle,
 };
 use futures::future::{self, poll_fn};
-pub use smoltcp::socket::tcp;
+use smoltcp::socket::tcp;
 use smoltcp::socket::udp;
-use smoltcp::wire::{IpAddress, IpEndpoint};
-use std::net::IpAddr;
+use smoltcp::wire::IpEndpoint;
 use std::{
     io,
     net::SocketAddr,
@@ -43,6 +42,7 @@ impl TcpListener {
         })
     }
 
+    /// 轮询下一个已建立的连接，未就绪时登记当前唤醒器。
     pub fn poll_accept(&mut self, cx: &Context<'_>) -> Poll<io::Result<(TcpStream, SocketAddr)>> {
         match self.reactor.poll_tcp_accept(self.id, cx) {
             Poll::Ready(Ok((handle, remote_endpoint, local_endpoint))) => Poll::Ready(Ok((
@@ -57,9 +57,11 @@ impl TcpListener {
             Poll::Pending => Poll::Pending,
         }
     }
+    /// 等待并取出下一个已建立的连接和对端地址。
     pub async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         poll_fn(|cx| self.poll_accept(cx)).await
     }
+    /// 返回该套接字的本地地址。
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
     }
@@ -72,12 +74,7 @@ impl Drop for TcpListener {
 }
 
 fn ep2sa(ep: &IpEndpoint) -> SocketAddr {
-    match ep.addr {
-        IpAddress::Ipv4(v4) => SocketAddr::new(IpAddr::V4(v4), ep.port),
-        IpAddress::Ipv6(v6) => SocketAddr::new(IpAddr::V6(v6), ep.port),
-        #[allow(unreachable_patterns)]
-        _ => unreachable!(),
-    }
+    SocketAddr::new(ep.addr.into(), ep.port)
 }
 
 fn sa2ep(addr: SocketAddr) -> IpEndpoint {
@@ -96,7 +93,7 @@ pub struct TcpStream {
 
 impl TcpStream {
     /// 释放应用持有的流，由协议栈继续完成 TCP 关闭过程。
-    pub(crate) fn close(self, keep_alive: impl Send + 'static) {
+    pub fn close(self, keep_alive: impl Send + 'static) {
         self.reactor.close_tcp(
             self.handle,
             Box::new(keep_alive),
@@ -136,10 +133,11 @@ impl TcpStream {
         Ok(tcp)
     }
 
+    /// 返回该套接字的本地地址。
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
     }
-    pub fn poll_connected(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_connected(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
         let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
         if socket.state() == tcp::State::Established {
             return Poll::Ready(Ok(()));
@@ -299,6 +297,7 @@ impl UdpSocket {
         poll_fn(|cx| self.poll_recv_from(cx, buf)).await
     }
 
+    /// 轮询一个数据报，只取前 max_len 个字节，同时返回来源和截断标记。
     pub fn poll_recv_from_limited(
         &self,
         cx: &Context<'_>,
@@ -322,6 +321,7 @@ impl UdpSocket {
         Poll::Pending
     }
 
+    /// 等待一个数据报并返回内容、来源和截断标记。
     pub async fn recv_from_limited(
         &self,
         max_len: usize,
@@ -329,6 +329,7 @@ impl UdpSocket {
         poll_fn(|cx| self.poll_recv_from_limited(cx, max_len)).await
     }
 
+    /// 返回该套接字的本地地址。
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
     }
@@ -358,7 +359,7 @@ mod tests {
 
     type TestNet = (
         Net,
-        tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+        tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
         tokio::sync::mpsc::Receiver<Vec<u8>>,
     );
 
@@ -380,7 +381,7 @@ mod tests {
     }
 
     async fn begin_handshake(
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
         egress: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
         client_addr: Ipv4Address,
         client_port: u16,
@@ -396,7 +397,7 @@ mod tests {
     }
 
     async fn finish_handshake(
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
         client_addr: Ipv4Address,
         client_port: u16,
         client_sequence: i32,
@@ -424,7 +425,7 @@ mod tests {
 
     async fn connected_stream(
         net: &Net,
-        ingress: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+        ingress: &tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
         egress: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) -> TcpStream {
         let mut listener = net

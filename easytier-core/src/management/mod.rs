@@ -1,6 +1,6 @@
 //! 通过进程共享的实例集合执行管理操作。
 
-#[cfg(all(feature = "management", any(test, target_os = "wasi")))]
+#[cfg(all(feature = "management-server", any(test, target_os = "wasi")))]
 mod forwarded_rpc;
 #[cfg(feature = "web-client")]
 mod full;
@@ -15,18 +15,18 @@ use crate::{
     instance::{CoreInstance, CoreInstanceHost, manager::InstanceFactory},
     rpc::service_registry::ServiceRegistry,
 };
-#[cfg(all(feature = "management", target_os = "wasi"))]
+#[cfg(all(feature = "management-server", target_os = "wasi"))]
 use easytier_proto::api::config::ConfigRpcServer;
 use easytier_proto::api::instance::{ConnectorManageRpcServer, PeerManageRpcServer};
 
 pub use crate::instance::manager::{
     ConfigFileControl, ConfigFilePermission, DaemonGuard, InstanceManager, ProcessRuntimeProvider,
 };
-#[cfg(all(feature = "management", target_os = "wasi"))]
+#[cfg(all(feature = "management-server", target_os = "wasi"))]
 pub(crate) use forwarded_rpc::{
     ManagementRpcForwarder, register_forwarded_instance_management_rpc,
 };
-#[cfg(all(feature = "management", target_os = "wasi"))]
+#[cfg(all(feature = "management-server", target_os = "wasi"))]
 pub(crate) use full::WebClientBackend;
 #[cfg(all(feature = "web-client", test))]
 pub(crate) use full::register_web_client_rpc;
@@ -37,13 +37,13 @@ pub use full::{
     WebClient, WebClientConfig, apply_config_patch, config_source_from_rpc, config_source_to_rpc,
     network_instance_running_info,
 };
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub use full::{
     LoggerControl, LoggerManagementRpc, UnsupportedLoggerControl, call_instance_json_rpc,
     call_management_json_rpc, log_level_name, parse_log_level, register_instance_management_rpc,
     register_management_rpc,
 };
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub use full::{application_client, application_snapshot, remote_client};
 pub use instance_rpc::InstanceManagementRpc;
 pub use rpc_server_hook::ManagementRpcServerHook;
@@ -51,7 +51,7 @@ pub use selector::{
     ManagementInstance, ManagementSelector, resolve_instance, resolve_management_instance,
     resolve_optional_instance_by_name,
 };
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub use server::ManagementServer;
 pub use server::ReadOnlyManagementServer;
 /// 注册精简原生节点使用的只读状态服务。
@@ -77,6 +77,6 @@ pub(crate) fn register_bound_management_rpc<H>(
     let rpc = instance_rpc::bound_rpc(instance);
     registry.register(PeerManageRpcServer::new(rpc.clone()), "");
     registry.register(ConnectorManageRpcServer::new(rpc.clone()), "");
-    #[cfg(feature = "management")]
+    #[cfg(feature = "management-server")]
     registry.register(ConfigRpcServer::new(rpc), "");
 }

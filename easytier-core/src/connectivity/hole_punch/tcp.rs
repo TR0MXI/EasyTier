@@ -1,5 +1,6 @@
 #![cfg_attr(not(feature = "tcp-hole-punch"), allow(dead_code))]
 
+use crate::connectivity::peer::ConnectorRpcRegistry;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
@@ -21,7 +22,7 @@ use crate::{
     config::{P2pPolicyFlags, PeerId},
     connectivity::{
         hole_punch::{
-            HolePunchRpcRegistry, HolePunchTunnelSink,
+            HolePunchTunnelSink,
             policy::{BackOff, should_background_p2p_with_peer, should_try_p2p_with_peer},
         },
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
@@ -841,7 +842,7 @@ where
 pub struct TcpHolePunchConnector<H, P>
 where
     H: TcpHolePunchHost,
-    P: TcpHolePunchPeerSource + HolePunchTunnelSink + HolePunchRpcRegistry,
+    P: TcpHolePunchPeerSource + HolePunchTunnelSink + ConnectorRpcRegistry,
 {
     server: Arc<TcpHolePunchServer<H>>,
     client: PeerTaskManager<TcpHolePunchPeerTaskLauncher<H, P>>,
@@ -851,7 +852,7 @@ where
 impl<H, P> TcpHolePunchConnector<H, P>
 where
     H: TcpHolePunchHost,
-    P: TcpHolePunchPeerSource + HolePunchTunnelSink + HolePunchRpcRegistry,
+    P: TcpHolePunchPeerSource + HolePunchTunnelSink + ConnectorRpcRegistry,
 {
     pub fn new(
         peer_source: Arc<P>,

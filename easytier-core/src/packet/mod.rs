@@ -1,6 +1,7 @@
 //! 节点数据包的缓冲区、封装布局及线格式。
 
 pub(crate) mod compressor;
+pub(crate) mod datagram;
 pub(crate) mod flow;
 mod hole_punch;
 pub(crate) mod ip;

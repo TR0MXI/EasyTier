@@ -6,7 +6,7 @@ use easytier_proto::{
         instance::{
             AclManageRpcServer, ConnectorManageRpcServer, CredentialManageRpcServer,
             MappedListenerManageRpcServer, PeerManageRpcServer, PortForwardManageRpcServer,
-            StatsRpcServer, VpnPortalRpcServer,
+            StatsRpcServer,
         },
     },
     peer_rpc::PeerCenterRpcServer,
@@ -35,7 +35,11 @@ pub fn register_instance_management_rpc<F, H>(
     registry.register(PeerManageRpcServer::new(rpc.clone()), "");
     registry.register(ConnectorManageRpcServer::new(rpc.clone()), "");
     registry.register(MappedListenerManageRpcServer::new(rpc.clone()), "");
-    registry.register(VpnPortalRpcServer::new(rpc.clone()), "");
+    #[cfg(feature = "vpn-portal")]
+    registry.register(
+        easytier_proto::api::instance::VpnPortalRpcServer::new(rpc.clone()),
+        "",
+    );
     super::packet_proxy::register(manager.clone(), registry);
     registry.register(AclManageRpcServer::new(rpc.clone()), "");
     registry.register(PortForwardManageRpcServer::new(rpc.clone()), "");

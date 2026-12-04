@@ -20,7 +20,7 @@ use crate::gateway::magic_dns::{
 #[cfg(feature = "proxy-packet")]
 use crate::gateway::udp_broadcast::UdpBroadcastRelayStats;
 
-use super::packet_io::parse_ip_packet;
+use crate::packet::datagram::datagram_endpoints;
 
 /// 为平台集成提供收发包和查询路由的接口。
 pub struct CorePacketPlane {
@@ -44,7 +44,7 @@ impl CorePacketPlane {
 
     /// 通过实例发送一个 IP 包。
     pub async fn send_ip_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
-        let meta = parse_ip_packet(packet.payload())?;
+        let meta = datagram_endpoints(packet.payload())?;
         let source_is_local = self.peer_manager.is_local_virtual_ip(&meta.source);
         if matches!(meta.source, IpAddr::V6(ip) if ip.is_unicast_link_local()) && !source_is_local {
             return Ok(());
@@ -57,7 +57,7 @@ impl CorePacketPlane {
 
     /// 向实例注入本地产生的 IP 包。
     pub async fn send_local_ip_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
-        let destination = parse_ip_packet(packet.payload())?.destination;
+        let destination = datagram_endpoints(packet.payload())?.destination;
         self.peer_manager
             .send_msg_by_ip(packet.into_core_packet(), destination, true)
             .await
@@ -73,8 +73,12 @@ impl CorePacketPlane {
             return None;
         }
         Some(
-            collect_proxy_cidr_diff(self.peer_manager.as_ref(), &self.runtime_config, previous)
-                .await,
+            collect_proxy_cidr_diff(
+                self.peer_manager.get_route().as_ref(),
+                &self.runtime_config,
+                previous,
+            )
+            .await,
         )
     }
 
@@ -125,12 +129,8 @@ impl CorePacketPlane {
         );
         let pipeline = self
             .peer_manager
-            .add_managed_nic_packet_process_pipeline(magic_dns_packet_filter(
-                fake_ip,
-                resolver,
-                state.clone(),
-            ))
-            .await;
+            .packet_io()
+            .register_nic_filter(magic_dns_packet_filter(fake_ip, resolver, state.clone()));
         MagicDnsResolverRegistration::new(pipeline, state)
     }
 }

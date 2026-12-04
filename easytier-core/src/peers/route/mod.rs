@@ -5,8 +5,8 @@ mod ospf;
 pub(crate) use ospf::PeerRoute;
 mod route_peer_wire;
 
+use cidr::Ipv4Cidr;
 use cidr::Ipv6Inet;
-use cidr::{Ipv4Cidr, Ipv6Cidr};
 use dashmap::DashMap;
 use quanta::Instant;
 use std::{
@@ -40,7 +40,6 @@ pub type ForeignNetworkRouteInfoMap =
 #[async_trait::async_trait]
 pub trait RouteInterface {
     async fn list_peers(&self) -> Vec<PeerId>;
-    fn my_peer_id(&self) -> PeerId;
     fn need_periodic_requery_peers(&self) -> bool {
         false
     }
@@ -69,10 +68,6 @@ pub trait RouteCostCalculatorInterface: Send + Sync {
 
     fn need_update(&self) -> bool {
         false
-    }
-
-    fn dump(&self) -> String {
-        "All routes have cost 1".to_string()
     }
 }
 
@@ -104,7 +99,6 @@ pub trait Route {
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr>;
 
     // TODO：重构路由管理时移除此接口。
-    async fn list_proxy_cidrs_v6(&self) -> BTreeSet<Ipv6Cidr>;
 
     async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {
         BTreeSet::new()
@@ -211,9 +205,6 @@ impl Route for DisabledRoute {
     }
 
     // TODO：重构路由管理时移除此接口。
-    async fn list_proxy_cidrs_v6(&self) -> BTreeSet<Ipv6Cidr> {
-        unimplemented!()
-    }
 
     async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {
         unimplemented!()

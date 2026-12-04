@@ -24,7 +24,7 @@ use crate::{
     config::runtime::{CoreRuntimeConfig, CoreRuntimeConfigStore},
     config::{CoreConfig, NodeConfig, PeerId},
     foundation::{
-        stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
+        stats::{CounterHandle, LabelSet, LabelType, MetricName},
         task::reap_joinset_background,
         token_bucket::ArcByteLimiter,
     },
@@ -216,10 +216,6 @@ impl RouteInterface for ForeignNetworkRouteInterface {
             .collect()
     }
 
-    fn my_peer_id(&self) -> PeerId {
-        self.my_peer_id
-    }
-
     fn need_periodic_requery_peers(&self) -> bool {
         true
     }
@@ -379,17 +375,19 @@ struct ForeignNetworkEntry {
 }
 
 impl ForeignNetworkEntry {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         network: NetworkIdentity,
         my_peer_id: PeerId,
-        rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
-        parent_context: Arc<CorePeerContext>,
-        foreign_context_default_flags: Flags,
         relay_data: bool,
-        peer_session_store: Arc<PeerSessionStore>,
-        pm_packet_sender: PacketRecvChan,
+        resources: ForeignNetworkResources,
     ) -> Self {
+        let ForeignNetworkResources {
+            rpc_registrar,
+            parent_context,
+            foreign_context_default_flags,
+            peer_session_store,
+            packet_sender_to_mgr: pm_packet_sender,
+        } = resources;
         let parent_context_dyn: ArcPeerContext = parent_context.clone();
         let peer_context = build_foreign_peer_context(
             &network,
@@ -554,20 +552,7 @@ impl ForeignNetworkEntry {
     async fn start_packet_recv(&self) {
         let packet_recv = self.packet_recv.lock().await.take().unwrap();
         let pm_sender = self.pm_packet_sender.lock().await.take().unwrap();
-        let router = ForeignNetworkPacketRouter::new(
-            self.my_peer_id,
-            packet_recv,
-            self.rpc_sender.clone(),
-            self.peer_map.clone(),
-            self.relay_peer_map.clone(),
-            self.traffic_metrics.clone(),
-            self.parent_context.clone(),
-            self.relay_data,
-            pm_sender,
-            self.network.network_name.clone(),
-            self.bps_limiter.clone(),
-            self.peer_context.stats_manager(),
-        );
+        let router = ForeignNetworkPacketRouter::new(self, packet_recv, pm_sender);
 
         self.tasks.lock().await.spawn(router.run());
     }
@@ -828,18 +813,11 @@ impl ForeignNetworkManagerData {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn get_or_insert_entry(
         &self,
         network_identity: &NetworkIdentity,
         allow_create: bool,
-        my_peer_id: PeerId,
-        relay_data: bool,
-        rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
-        parent_context: Arc<CorePeerContext>,
-        foreign_context_default_flags: Flags,
-        peer_session_store: Arc<PeerSessionStore>,
-        pm_packet_sender: &PacketRecvChan,
+        create: impl FnOnce() -> ForeignNetworkEntry,
     ) -> Option<(Arc<ForeignNetworkEntry>, bool)> {
         let mut new_added = false;
 
@@ -856,16 +834,7 @@ impl ForeignNetworkManagerData {
             .entry(network_identity.network_name.clone())
             .or_insert_with(|| {
                 new_added = true;
-                Arc::new(ForeignNetworkEntry::new(
-                    network_identity.clone(),
-                    my_peer_id,
-                    rpc_registrar,
-                    parent_context,
-                    foreign_context_default_flags,
-                    relay_data,
-                    peer_session_store,
-                    pm_packet_sender.clone(),
-                ))
+                Arc::new(create())
             })
             .clone();
 
@@ -886,12 +855,17 @@ enum ForeignNetworkManagerState {
     Stopped,
 }
 
-pub(crate) struct ForeignNetworkManager {
+#[derive(Clone)]
+struct ForeignNetworkResources {
     rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
     parent_context: Arc<CorePeerContext>,
     foreign_context_default_flags: Flags,
     peer_session_store: Arc<PeerSessionStore>,
     packet_sender_to_mgr: PacketRecvChan,
+}
+
+pub(crate) struct ForeignNetworkManager {
+    resources: ForeignNetworkResources,
 
     data: Arc<ForeignNetworkManagerData>,
 
@@ -940,11 +914,13 @@ impl ForeignNetworkManager {
         ));
 
         Self {
-            rpc_registrar,
-            parent_context,
-            foreign_context_default_flags,
-            peer_session_store,
-            packet_sender_to_mgr,
+            resources: ForeignNetworkResources {
+                rpc_registrar,
+                parent_context,
+                foreign_context_default_flags,
+                peer_session_store,
+                packet_sender_to_mgr,
+            },
             data,
             tasks,
             task_reaper: Mutex::new(Some(task_reaper)),
@@ -1020,7 +996,7 @@ impl ForeignNetworkManager {
         let conn_id = peer_conn.get_conn_id();
         tracing::info!(peer_conn = ?conn_info, network = ?peer_network, "add new peer conn in foreign network manager");
 
-        let parent_flags = self.parent_context.flags();
+        let parent_flags = self.resources.parent_context.flags();
         let ret = check_network_in_relay_whitelist(
             &parent_flags.relay_network_whitelist,
             &peer_network.network_name,
@@ -1033,17 +1009,14 @@ impl ForeignNetworkManager {
             crate::config::digest_is_empty(peer_network.network_secret_digest.as_ref());
         let Some((entry, new_added)) = self
             .data
-            .get_or_insert_entry(
-                &peer_network,
-                !peer_digest_empty,
-                peer_conn.get_my_peer_id(),
-                ret.is_ok(),
-                self.rpc_registrar.clone(),
-                self.parent_context.clone(),
-                self.foreign_context_default_flags.clone(),
-                self.peer_session_store.clone(),
-                &self.packet_sender_to_mgr,
-            )
+            .get_or_insert_entry(&peer_network, !peer_digest_empty, || {
+                ForeignNetworkEntry::new(
+                    peer_network.clone(),
+                    peer_conn.get_my_peer_id(),
+                    ret.is_ok(),
+                    self.resources.clone(),
+                )
+            })
             .await
         else {
             return Err(anyhow::anyhow!(
@@ -1120,6 +1093,7 @@ impl ForeignNetworkManager {
         if !new_added && let Some(peer) = entry.peer_map.get_peer_by_id(dst_peer_id) {
             let direct_conns_len = peer.get_directly_connections().len();
             let max_count = self
+                .resources
                 .parent_context
                 .max_direct_conns_per_peer_in_foreign_network();
             if direct_conns_len >= max_count {
@@ -1217,6 +1191,7 @@ impl ForeignNetworkManager {
 
     /// 按包路由器相同的网关查找规则，判断外部网络能否将包送回目标节点。
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn has_gateway_for_peer(&self, network_name: &str, peer_id: PeerId) -> Option<bool> {
         let item = self
             .data
@@ -1393,21 +1368,13 @@ pub(crate) struct ForeignNetworkPacketRouter {
 }
 
 impl ForeignNetworkPacketRouter {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        my_node_id: PeerId,
+    fn new(
+        entry: &ForeignNetworkEntry,
         packet_recv: PacketRecvChanReceiver,
-        rpc_sender: UnboundedSender<ZCPacket>,
-        peer_map: Arc<PeerMap>,
-        relay_peer_map: Arc<RelayPeerMap>,
-        traffic_metrics: Arc<TrafficMetricRecorder>,
-        parent_context: ArcPeerContext,
-        relay_data: bool,
         pm_sender: PacketRecvChan,
-        network_name: String,
-        bps_limiter: Option<ArcByteLimiter>,
-        stats_mgr: Arc<StatsManager>,
     ) -> Self {
+        let network_name = entry.network.network_name.clone();
+        let stats_mgr = entry.peer_context.stats_manager();
         let label_set =
             LabelSet::new().with_label_type(LabelType::NetworkName(network_name.clone()));
         let counters = ForeignNetworkForwardCounters {
@@ -1426,17 +1393,17 @@ impl ForeignNetworkPacketRouter {
         };
 
         Self {
-            my_node_id,
+            my_node_id: entry.my_peer_id,
             packet_recv,
-            rpc_sender,
-            peer_map,
-            relay_peer_map,
-            traffic_metrics,
-            parent_context,
-            relay_data,
+            rpc_sender: entry.rpc_sender.clone(),
+            peer_map: entry.peer_map.clone(),
+            relay_peer_map: entry.relay_peer_map.clone(),
+            traffic_metrics: entry.traffic_metrics.clone(),
+            parent_context: entry.parent_context.clone(),
+            relay_data: entry.relay_data,
             pm_sender,
             network_name,
-            bps_limiter,
+            bps_limiter: entry.bps_limiter.clone(),
             counters,
         }
     }
@@ -1685,12 +1652,14 @@ mod tests {
         Arc::new(ForeignNetworkEntry::new(
             NetworkIdentity::new(network_name.to_owned(), "secret".to_owned()),
             1,
-            Arc::new(()),
-            parent,
-            Flags::default(),
             true,
-            Arc::new(PeerSessionStore::new()),
-            packet_sender,
+            super::ForeignNetworkResources {
+                rpc_registrar: Arc::new(()),
+                parent_context: parent,
+                foreign_context_default_flags: Flags::default(),
+                peer_session_store: Arc::new(PeerSessionStore::new()),
+                packet_sender_to_mgr: packet_sender,
+            },
         ))
     }
 

@@ -1,5 +1,5 @@
 #![cfg_attr(
-    not(any(feature = "management", test, target_os = "wasi")),
+    not(any(feature = "management-server", test, target_os = "wasi")),
     allow(dead_code)
 )]
 
@@ -13,8 +13,9 @@ use std::{
 use crate::{
     connectivity::{
         manual::{
-            ManualConnectorHost, ManualConnectorOptions, ManualTunnelConnector,
-            discovery::{CoreManualEndpointResolver, ManualEndpointDiscoveryConfig},
+            ManualConnectorHost, ManualConnectorOptions, ManualEndpointResolver,
+            ManualTunnelConnector,
+            discovery::{ManualEndpointDiscoveryConfig, default_endpoint_resolver},
         },
         protocol::ClientProtocolUpgrader,
     },
@@ -100,7 +101,7 @@ impl CoreProcessRuntime {
         Ok(self.ring_registry.connect(remote_id)?.into_tunnel())
     }
 
-    /// 获取手动连接使用的共享状态。
+    /// 创建使用内置端点发现策略和当前进程 Ring 命名空间的拨号器。
     pub fn manual_connector<H>(
         &self,
         host: Arc<H>,
@@ -113,14 +114,28 @@ impl CoreProcessRuntime {
     where
         H: ManualConnectorHost,
     {
-        let endpoint_resolver = Arc::new(CoreManualEndpointResolver::new(
-            host.clone(),
-            dns.clone(),
-            dns_records,
-            endpoint_discovery,
-        ));
-        ManualTunnelConnector::new(host, dns, endpoint_resolver, protocol, options)
-            .with_ring_registry(self.ring_registry())
+        let endpoint_resolver =
+            default_endpoint_resolver(host.clone(), dns.clone(), dns_records, endpoint_discovery);
+        self.manual_connector_with_resolver(host, dns, endpoint_resolver, protocol, options)
+    }
+
+    /// 创建使用宿主端点解析器的拨号器。最终传输地址仍由 DNS 解析，Ring 连接使用当前进程的命名空间。
+    pub fn manual_connector_with_resolver<H: ManualConnectorHost>(
+        &self,
+        host: Arc<H>,
+        dns: Arc<dyn DnsResolver>,
+        endpoint_resolver: Arc<dyn ManualEndpointResolver>,
+        protocol: Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>,
+        options: ManualConnectorOptions,
+    ) -> ManualTunnelConnector<H> {
+        ManualTunnelConnector::new(
+            host,
+            dns,
+            endpoint_resolver,
+            protocol,
+            options,
+            self.ring_registry(),
+        )
     }
 }
 

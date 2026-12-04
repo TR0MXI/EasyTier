@@ -6,7 +6,7 @@ pub mod environment;
 /// WASI 实例事件交付。
 pub mod event;
 /// WASI 宿主管理调用。
-#[cfg(feature = "management")]
+#[cfg(feature = "management-server")]
 pub mod management;
 /// WASI 宿主数据包写入。
 pub mod packet;
