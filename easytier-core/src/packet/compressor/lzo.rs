@@ -5,12 +5,17 @@ use super::CompressorAlgo;
 
 #[cfg(feature = "lzo")]
 pub(super) fn compress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
-    lzokay_native::compress(data).with_context(|| {
-        format!(
-            "Failed to compress data with algorithm: {:?}",
-            compress_algo
-        )
-    })
+    thread_local! {
+        static DICT: std::cell::RefCell<lzokay_native::Dict> =
+            std::cell::RefCell::new(lzokay_native::Dict::new());
+    }
+    DICT.with_borrow_mut(|dict| lzokay_native::compress_with_dict(data, dict))
+        .with_context(|| {
+            format!(
+                "Failed to compress data with algorithm: {:?}",
+                compress_algo
+            )
+        })
 }
 
 #[cfg(not(feature = "lzo"))]
@@ -20,8 +25,7 @@ pub(super) fn compress(_data: &[u8], compress_algo: CompressorAlgo) -> anyhow::R
 
 #[cfg(feature = "lzo")]
 pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
-    // Match the maximum output size allowed by the Zstd path.
-    let max_size = data.len().saturating_mul(32).max(64 * 1024);
+    let max_size = super::decompressed_size_limit(data.len());
     lzokay_native::decompress_all_bounded(data, max_size).with_context(|| {
         format!(
             "Failed to decompress data with algorithm: {:?}",

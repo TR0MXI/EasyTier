@@ -43,16 +43,30 @@ pub(super) fn compress(_data: &[u8], compress_algo: CompressorAlgo) -> anyhow::R
 }
 
 #[cfg(feature = "zstd")]
-pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decompress(
+    data: &[u8],
+    compress_algo: CompressorAlgo,
+    expected_len: Option<usize>,
+) -> anyhow::Result<Vec<u8>> {
     DCTX_MAP.with(|map_cell| {
         let map = map_cell.borrow();
         let mut ctx_entry = map.entry(compress_algo).or_default();
-        for i in 1..=5 {
-            let mut len = data.len() * 2usize.pow(i);
-            if i == 5 && len < 64 * 1024 {
-                len = 64 * 1024;
-            }
-            match ctx_entry.decompress(data, len) {
+        let limit = super::decompressed_size_limit(data.len());
+        if let Some(len) = expected_len {
+            anyhow::ensure!(
+                len <= limit,
+                "Declared decompressed length {len} exceeds limit {limit}"
+            );
+            return Ok(ctx_entry.decompress(data, len)?);
+        }
+
+        // Raw RPC payloads carry no peer header with the original length.
+        for capacity in [2, 4, 8, 16]
+            .map(|factor| data.len().saturating_mul(factor))
+            .into_iter()
+            .chain([limit])
+        {
+            match ctx_entry.decompress(data, capacity) {
                 Ok(buf) => return Ok(buf),
                 Err(error) if error.to_string().contains("buffer is too small") => continue,
                 Err(error) => return Err(error.into()),
@@ -66,7 +80,11 @@ pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(super) fn decompress(_data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decompress(
+    _data: &[u8],
+    compress_algo: CompressorAlgo,
+    _expected_len: Option<usize>,
+) -> anyhow::Result<Vec<u8>> {
     unavailable(compress_algo)
 }
 

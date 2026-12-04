@@ -7,6 +7,11 @@ mod zstd;
 
 type Error = anyhow::Error;
 
+#[cfg(any(feature = "zstd", feature = "lzo"))]
+fn decompressed_size_limit(compressed_len: usize) -> usize {
+    compressed_len.saturating_mul(32).max(64 * 1024)
+}
+
 #[async_trait::async_trait]
 pub trait Compressor {
     async fn compress(
@@ -47,11 +52,19 @@ impl DefaultCompressor {
         data: &[u8],
         compress_algo: CompressorAlgo,
     ) -> Result<Vec<u8>, Error> {
-        match compress_algo {
-            CompressorAlgo::ZstdDefault => zstd::decompress(data, compress_algo),
-            CompressorAlgo::Lzo => lzo::decompress(data, compress_algo),
-            CompressorAlgo::None => Ok(data.to_vec()),
-        }
+        decompress_payload(data, compress_algo, None)
+    }
+}
+
+fn decompress_payload(
+    data: &[u8],
+    algo: CompressorAlgo,
+    expected_len: Option<usize>,
+) -> Result<Vec<u8>, Error> {
+    match algo {
+        CompressorAlgo::ZstdDefault => zstd::decompress(data, algo, expected_len),
+        CompressorAlgo::Lzo => lzo::decompress(data, algo),
+        CompressorAlgo::None => Ok(data.to_vec()),
     }
 }
 
@@ -116,15 +129,14 @@ impl Compressor for DefaultCompressor {
             .get_algo()
             .ok_or(anyhow::anyhow!("Unknown algo: {:?}", tail))?;
 
-        let buf = self
-            .decompress_raw(&zc_packet.payload()[..text_len], algo)
-            .await?;
+        let expected_len = pm_header.len.get() as usize;
+        let buf = decompress_payload(&zc_packet.payload()[..text_len], algo, Some(expected_len))?;
 
-        if buf.len() != pm_header.len.get() as usize {
+        if buf.len() != expected_len {
             anyhow::bail!(
                 "Decompressed length mismatch: decompressed len {} != pm header len {}",
                 buf.len(),
-                pm_header.len.get()
+                expected_len
             );
         }
 
@@ -209,6 +221,38 @@ pub mod tests {
     #[tokio::test]
     async fn test_zstd_short_text_compress() {
         test_short_text_compress_algo(CompressorAlgo::ZstdDefault).await;
+    }
+
+    #[cfg(feature = "zstd")]
+    #[tokio::test]
+    async fn zstd_packet_checks_declared_length_and_output_limit() {
+        let compressor = DefaultCompressor::new();
+        for (size, declared_len, valid) in [
+            (4096, 4095, false),
+            (4096, 4097, false),
+            (65536, 65536, true),
+            (65537, 65537, false),
+        ] {
+            let payload = vec![b'a'; size];
+            let mut packet = ZCPacket::new_with_payload(&payload);
+            packet.fill_peer_manager_hdr(1, 2, crate::packet::PacketType::Data as u8);
+            compressor
+                .compress(&mut packet, CompressorAlgo::ZstdDefault)
+                .await
+                .unwrap();
+            let header = packet.mut_peer_manager_header().unwrap();
+            assert!(header.is_compressed());
+            header.len.set(declared_len);
+
+            let result = compressor.decompress(&mut packet).await;
+            if valid {
+                result.unwrap();
+                assert_eq!(packet.payload(), payload);
+            } else {
+                assert!(result.is_err());
+                assert!(packet.peer_manager_header().unwrap().is_compressed());
+            }
+        }
     }
 
     #[cfg(feature = "lzo")]
