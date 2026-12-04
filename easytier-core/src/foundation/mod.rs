@@ -9,6 +9,7 @@ pub mod expiring_set;
 ))]
 pub(crate) mod operation_broker;
 pub(crate) mod shared_collector_map;
+pub use shared_collector_map::SharedArcMap;
 /// 运行指标的计数、标签和快照。
 pub mod stats;
 pub(crate) mod task;

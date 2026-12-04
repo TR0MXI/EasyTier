@@ -1,10 +1,10 @@
-use dashmap::DashMap;
 use easytier::proto::{
     rpc::standalone::{runtime_udp_tunnel_dialer, runtime_udp_tunnel_listener},
     web::{GetFeatureRequest, WebServerServiceClientFactory},
 };
 use easytier_core::{
-    connectivity::protocol::raw::TunnelDialer as _, tunnel::ring::create_ring_tunnel_pair,
+    connectivity::protocol::raw::TunnelDialer as _, foundation::SharedArcMap,
+    tunnel::ring::create_ring_tunnel_pair,
 };
 
 use super::*;
@@ -35,9 +35,9 @@ async fn connect_udp(
         loop {
             if let Some(session) = manager
                 .client_sessions
-                .iter()
-                .find(|entry| entry.key().port() == local_url.port())
-                .map(|entry| entry.value().clone())
+                .snapshot()
+                .into_iter()
+                .find_map(|(url, session)| (url.port() == local_url.port()).then_some(session))
             {
                 return session;
             }
@@ -177,7 +177,7 @@ async fn pruning_remembers_disconnected_takeovers_and_isolates_identities() {
     bind_session(&storage, &other_user, 2, machine_id).await;
     bind_session(&storage, &other_machine, 1, uuid::Uuid::new_v4()).await;
     let newest_token = bind_session(&storage, &newest, 1, machine_id).await;
-    let sessions = DashMap::new();
+    let sessions = SharedArcMap::default();
     for session in [&old, &other_user, &other_machine, &newest] {
         sessions.insert(
             session.data.read().await.client_url.clone(),
@@ -208,7 +208,7 @@ async fn pruning_keeps_same_url_replacement_and_cancels_retained_session_workers
     let (newest, _new_peer) = ring_session(&storage, 1001, 2).await;
     let token = bind_session(&storage, &old, 1, machine_id).await;
     bind_session(&storage, &newest, 1, machine_id).await;
-    let sessions = DashMap::new();
+    let sessions = SharedArcMap::default();
     sessions.insert(token.client_url.clone(), old.clone());
     assert!(!old.webhook_validation_task.as_ref().unwrap().is_finished());
     assert!(!old.config_reconcile_task.as_ref().unwrap().is_finished());
@@ -226,7 +226,7 @@ async fn pruning_keeps_same_url_replacement_and_cancels_retained_session_workers
     drop(state);
     pruning.await;
     assert!(Arc::ptr_eq(
-        sessions.get(&token.client_url).unwrap().value(),
+        &sessions.get(&token.client_url).unwrap(),
         &newest
     ));
     assert!(newest.is_running());

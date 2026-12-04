@@ -14,7 +14,6 @@ use std::{
     },
 };
 
-use dashmap::DashMap;
 use easytier::proto::{
     api::{
         config::ConfigRpc,
@@ -25,6 +24,7 @@ use easytier::proto::{
 };
 use easytier_core::{
     config::toml::ConfigSource,
+    foundation::SharedArcMap,
     management::{
         config_source_from_rpc,
         remote_client::{
@@ -140,7 +140,7 @@ pub struct ClientManager {
     listeners_cnt: Arc<AtomicU32>,
     next_session_epoch: Arc<AtomicU64>,
 
-    client_sessions: Arc<DashMap<url::Url, Arc<Session>>>,
+    client_sessions: Arc<SharedArcMap<url::Url, Session>>,
     storage: Storage,
 
     feature_flags: Arc<FeatureFlags>,
@@ -158,8 +158,8 @@ impl ClientManager {
         feature_flags: Arc<FeatureFlags>,
         webhook_config: SharedWebhookConfig,
     ) -> Self {
-        let client_sessions = Arc::new(DashMap::new());
-        let sessions: Arc<DashMap<url::Url, Arc<Session>>> = client_sessions.clone();
+        let client_sessions = Arc::new(SharedArcMap::default());
+        let sessions = client_sessions.clone();
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             loop {
@@ -183,18 +183,13 @@ impl ClientManager {
         }
     }
 
-    async fn prune_sessions(sessions: &DashMap<url::Url, Arc<Session>>) {
-        // Release the map guards before reading session state or stopping RPC tasks.
-        let snapshot = sessions
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect::<Vec<_>>();
-        for (client_url, session) in snapshot {
+    async fn prune_sessions(sessions: &SharedArcMap<url::Url, Session>) {
+        for (client_url, session) in sessions.snapshot() {
             if session.is_running() && !session.is_superseded().await {
                 continue;
             }
             // A reconnect may have reused the URL since the snapshot was taken.
-            sessions.remove_if(&client_url, |_, current| Arc::ptr_eq(current, &session));
+            sessions.remove_if_same(&client_url, &session);
             session.stop().await;
         }
     }
@@ -297,7 +292,7 @@ impl ClientManager {
             .get_client_url_by_machine_id(user_id, machine_id)?;
         self.client_sessions
             .get(&c_url)
-            .and_then(|item| item.is_running().then(|| item.value().clone()))
+            .filter(|session| session.is_running())
     }
 
     pub async fn disconnect_session_by_machine_id(
@@ -311,7 +306,7 @@ impl ClientManager {
         else {
             return false;
         };
-        let Some((_, session)) = self.client_sessions.remove(&client_url) else {
+        let Some(session) = self.client_sessions.remove(&client_url) else {
             return false;
         };
         session.stop().await;
@@ -438,12 +433,12 @@ impl ClientManager {
     }
 
     pub async fn get_heartbeat_requests(&self, client_url: &url::Url) -> Option<HeartbeatRequest> {
-        let s = self.client_sessions.get(client_url)?.clone();
+        let s = self.client_sessions.get(client_url)?;
         s.data().read().await.req()
     }
 
     pub async fn get_machine_location(&self, client_url: &url::Url) -> Option<Location> {
-        let s = self.client_sessions.get(client_url)?.clone();
+        let s = self.client_sessions.get(client_url)?;
         s.data().read().await.location().cloned()
     }
 
@@ -993,8 +988,9 @@ mod tests {
             loop {
                 let urls = mgr
                     .client_sessions
-                    .iter()
-                    .map(|entry| entry.key().clone())
+                    .snapshot()
+                    .into_iter()
+                    .map(|(url, _)| url)
                     .collect::<Vec<_>>();
                 if !urls.is_empty() {
                     break urls;
@@ -1318,17 +1314,13 @@ mod tests {
 
         let req = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
-                let sessions = mgr
-                    .client_sessions
-                    .iter()
-                    .map(|item| item.value().clone())
-                    .collect::<Vec<_>>();
+                let sessions = mgr.client_sessions.snapshot();
                 if sessions.is_empty() {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
                 let mut found_req = None;
-                for session in sessions {
+                for (_, session) in sessions {
                     if let Some(req) = session.data().read().await.req() {
                         found_req = Some(req);
                         break;
@@ -2235,8 +2227,9 @@ mod tests {
             loop {
                 let reconnected = mgr
                     .client_sessions
-                    .iter()
-                    .any(|entry| !first_session_urls.iter().any(|url| url == entry.key()));
+                    .snapshot()
+                    .into_iter()
+                    .any(|(url, _)| !first_session_urls.contains(&url));
                 if reconnected {
                     break;
                 }

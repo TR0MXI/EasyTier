@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use dashmap::DashMap;
-
-use crate::foundation::small_map_shard_amount;
+use crate::foundation::SharedArcMap;
 use crate::proto::common::RpcDescriptor;
 use crate::proto::rpc_types;
 #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
@@ -33,11 +31,10 @@ impl From<&RpcDescriptor> for ServiceKey {
     }
 }
 
-#[derive(Clone)]
 struct ServiceEntry {
-    service: Arc<Box<dyn HandlerExt<Controller = RpcController>>>,
+    service: Box<dyn HandlerExt<Controller = RpcController>>,
     #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
-    methods: Arc<[(String, u8)]>,
+    methods: Vec<(String, u8)>,
 }
 
 impl ServiceEntry {
@@ -59,10 +56,9 @@ impl ServiceEntry {
                     method.index(),
                 )
             })
-            .collect::<Vec<_>>()
-            .into();
+            .collect();
         Self {
-            service: Arc::new(Box::new(h)),
+            service: Box::new(h),
             #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
             methods,
         }
@@ -80,7 +76,7 @@ impl ServiceEntry {
 
 /// 按域和服务名分派 RPC 的注册表。
 pub struct ServiceRegistry {
-    table: DashMap<ServiceKey, ServiceEntry>,
+    table: SharedArcMap<ServiceKey, ServiceEntry>,
 }
 
 impl Default for ServiceRegistry {
@@ -93,16 +89,15 @@ impl ServiceRegistry {
     /// 创建空服务注册表。
     pub fn new() -> Self {
         Self {
-            table: DashMap::with_shard_amount(small_map_shard_amount()),
+            table: SharedArcMap::default(),
         }
     }
 
     /// 使用另一注册表的服务替换现有注册。
     pub fn replace_registry(&self, registry: &ServiceRegistry) {
-        self.table.clear();
-        for item in registry.table.iter() {
-            let (k, v) = item.pair();
-            self.table.insert(k.clone(), v.clone());
+        self.unregister_all();
+        for (key, entry) in registry.table.snapshot() {
+            self.table.insert(key, entry);
         }
     }
 
@@ -115,7 +110,7 @@ impl ServiceRegistry {
             proto_name: desc.proto_name().to_string(),
         };
         let entry = ServiceEntry::new(h);
-        self.table.insert(key, entry);
+        self.table.insert(key, Arc::new(entry));
     }
 
     /// 查询指定方法编号对应的名称。
@@ -133,19 +128,18 @@ impl ServiceRegistry {
         domain_name: &str,
         full_method_name: &str,
     ) -> Option<RpcDescriptor> {
-        self.table.iter().find_map(|entry| {
-            if entry.key().domain_name != domain_name {
+        self.table.find_map(|key, entry| {
+            if key.domain_name != domain_name {
                 return None;
             }
             let method_index = entry
-                .value()
                 .methods
                 .iter()
                 .find_map(|(name, index)| (name == full_method_name).then_some(*index))?;
             Some(RpcDescriptor {
                 domain_name: domain_name.to_owned(),
-                proto_name: entry.key().proto_name.clone(),
-                service_name: entry.key().service_name.clone(),
+                proto_name: key.proto_name.clone(),
+                service_name: key.service_name.clone(),
                 method_index: method_index.into(),
             })
         })
@@ -168,12 +162,12 @@ impl ServiceRegistry {
 
     /// 移除指定业务域的服务。
     pub fn unregister_by_domain(&self, domain_name: &str) {
-        self.table.retain(|k, _| k.domain_name != domain_name);
+        self.table.remove_keys(|key| key.domain_name == domain_name);
     }
 
     /// 移除全部服务注册。
     pub fn unregister_all(&self) {
-        self.table.clear();
+        self.table.remove_keys(|_| true);
     }
 
     /// 查找并调用请求指定的方法。
@@ -185,14 +179,13 @@ impl ServiceRegistry {
     ) -> rpc_types::error::Result<bytes::Bytes> {
         let service_key = ServiceKey::from(&rpc_desc);
         let method_index = rpc_desc.method_index as u8;
-        let entry = self
-            .table
-            .get(&service_key)
-            .ok_or(rpc_types::error::Error::InvalidServiceKey(
-                service_key.service_name.clone(),
-                service_key.proto_name.clone(),
-            ))?
-            .clone();
+        let entry =
+            self.table
+                .get(&service_key)
+                .ok_or(rpc_types::error::Error::InvalidServiceKey(
+                    service_key.service_name.clone(),
+                    service_key.proto_name.clone(),
+                ))?;
         entry.call_method(ctrl, method_index, input).await
     }
 }
