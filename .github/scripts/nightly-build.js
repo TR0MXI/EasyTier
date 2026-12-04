@@ -2,6 +2,10 @@ const { setTimeout } = require('node:timers/promises');
 
 module.exports = async ({ github, context, core, sleep = setTimeout }) => {
   const repository = context.repo;
+  const workflowInputs = {
+    'core.yml': { sign_windows: false },
+    'gui.yml': { macos_ad_hoc: true },
+  };
   const branches = await github.paginate(github.rest.repos.listBranches, {
     ...repository,
     per_page: 100,
@@ -29,7 +33,7 @@ module.exports = async ({ github, context, core, sleep = setTimeout }) => {
         ref: branch.name,
         // This API version returns the dispatched run ID.
         headers: { 'X-GitHub-Api-Version': '2026-03-10' },
-        ...(workflow === 'core.yml' ? { inputs: { sign_windows: false } } : {}),
+        ...(workflowInputs[workflow] && { inputs: workflowInputs[workflow] }),
       });
       pending.set(workflow, { id: run.workflow_run_id, attempt: 1 });
       core.info(`${workflow}: dispatched ${run.html_url} for ${branch.name}.`);

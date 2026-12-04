@@ -53,7 +53,8 @@ test('first nightly builds every workflow on an existing main branch', async () 
   assert.deepEqual(f.dispatched.map(run => run.workflow_id), workflows);
   assert.ok(f.dispatched.every(run => run.ref === 'main'));
   assert.deepEqual(f.dispatched[0].inputs, { sign_windows: false });
-  assert.ok(f.dispatched.slice(1).every(run => !run.inputs));
+  assert.deepEqual(f.dispatched[1].inputs, { macos_ad_hoc: true });
+  assert.ok(f.dispatched.slice(2).every(run => !run.inputs));
   assert.deepEqual(f.inspected.map(run => run.workflow), workflows);
   assert.ok(f.inspected.every(run => run.dispatched === 4));
 });
