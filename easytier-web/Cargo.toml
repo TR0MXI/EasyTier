@@ -61,6 +61,7 @@ ab_glyph = "0.2.32"
 base64.workspace = true
 cidr.workspace = true
 easytier-proto.workspace = true
+easytier-utils.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 imageproc = { version = "0.27.0", default-features = false, features = ["text"] }
 rand.workspace = true

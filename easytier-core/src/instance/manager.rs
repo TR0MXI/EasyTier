@@ -4,7 +4,6 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     error::Error,
     fmt,
-    hash::RandomState,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -12,12 +11,12 @@ use std::{
     },
 };
 
+use easytier_utils::collections::SharedMap;
 use uuid::Uuid;
 
 #[cfg(any(test, feature = "web-client"))]
 use crate::config::toml::ConfigLoader as _;
 use crate::config::toml::TomlConfig;
-use crate::foundation::shared_collector_map::SharedCollectorMap;
 use crate::instance::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 use crate::process_runtime::CoreProcessRuntime;
 #[cfg(feature = "web-client")]
@@ -275,7 +274,7 @@ impl Drop for ActiveStopGuard {
 pub struct InstanceManager<F: InstanceFactory> {
     factory: F,
     instances: Mutex<HashMap<Uuid, Arc<F::Instance>>>,
-    config_controls: SharedCollectorMap<Uuid, ConfigFileControl, RandomState>,
+    config_controls: SharedMap<Uuid, ConfigFileControl>,
     notifier: Arc<tokio::sync::Notify>,
     config_dir: Option<PathBuf>,
     daemon_guard: Arc<()>,
@@ -291,7 +290,7 @@ impl<F: InstanceFactory> InstanceManager<F> {
         Self {
             factory,
             instances: Mutex::new(HashMap::new()),
-            config_controls: SharedCollectorMap::default(),
+            config_controls: SharedMap::default(),
             notifier: Arc::new(tokio::sync::Notify::new()),
             config_dir: None,
             daemon_guard: Arc::new(()),
@@ -356,7 +355,7 @@ impl<F: InstanceFactory> InstanceManager<F> {
 
     /// 读取配置文件控制信息。
     pub fn config_control(&self, instance_id: Uuid) -> Option<ConfigFileControl> {
-        self.config_controls.pin().get(&instance_id).cloned()
+        self.config_controls.with_value(&instance_id, Clone::clone)
     }
 
     /// 取得串行化配置修改的锁。
@@ -414,7 +413,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("tokio runtime not found, cannot start instance"))?;
         let instance = self.create(config, ()).map_err(anyhow::Error::new)?;
         let instance_id = instance.instance_id();
-        self.config_controls.pin().insert(instance_id, control);
+        self.config_controls.insert(instance_id, control);
         let notifier = self.notifier.clone();
         let instance_state_changes = self.instance_state_changes.clone();
         runtime.spawn(async move {
@@ -448,7 +447,7 @@ where
         };
         let mut removed = Vec::new();
         for instance_id in instance_ids {
-            self.config_controls.pin().remove(&instance_id);
+            self.config_controls.remove(&instance_id);
             if let Some(instance) = self.remove(instance_id) {
                 removed.push(instance);
             }

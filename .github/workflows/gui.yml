@@ -34,7 +34,7 @@ jobs:
       RELEVANT_PATHS: >-
         ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
         "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "easytier/**",
-        "easytier-core/**", "easytier-proto/**", "easytier-rpc-build/**",
+        "easytier-core/**", "easytier-proto/**", "easytier-utils/**", "easytier-rpc-build/**",
         "easytier-gui/**", "tauri-plugin-vpnservice/**",
         "easytier-web/frontend-lib/**", ".github/workflows/gui.yml",
         ".github/actions/**"]

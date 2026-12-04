@@ -24,7 +24,6 @@ use easytier::proto::{
 };
 use easytier_core::{
     config::toml::ConfigSource,
-    foundation::SharedArcMap,
     management::{
         config_source_from_rpc,
         remote_client::{
@@ -34,6 +33,7 @@ use easytier_core::{
     socket::SocketListener,
     tunnel::{Tunnel, web_security},
 };
+use easytier_utils::collections::SharedArcMap;
 use maxminddb::geoip2;
 use session::{Location, ManagedConfigPersistedChange, Session};
 use storage::{Storage, StorageToken};

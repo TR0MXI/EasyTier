@@ -188,7 +188,7 @@ mimalloc = ["dep:mimalloc"]
 openssl-crypto = ["easytier-core/openssl-crypto"]
 proxy-cidr-monitor = ["easytier-core/proxy-cidr-monitor"]
 public-ipv6-provider = ["easytier-core/public-ipv6-provider", "linux-netlink"]
-quic = ["dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:seahash", "easytier-core/proxy-packet", "easytier-proto/quic", "wrapped-transport"]
+quic = ["dep:easytier-utils", "dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:seahash", "easytier-core/proxy-packet", "easytier-proto/quic", "wrapped-transport"]
 ring-crypto = ["easytier-core/ring-crypto"]
 smoltcp = ["easytier-core/proxy-smoltcp-stack"]
 socks5 = ["smoltcp"]
@@ -242,6 +242,7 @@ name = "packet_bytes_extraction"
 [dependencies]
 easytier-core.workspace = true
 easytier-proto = { workspace = true, features = ["api", "core"] }
+easytier-utils = { workspace = true, optional = true }
 git-version = "0.3.9"
 
 arc-swap.workspace = true

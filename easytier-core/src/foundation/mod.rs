@@ -1,15 +1,16 @@
 //! 各层共用的基础设施。此模块独立于组网领域，可供任意上层使用。
 
 /// 按时间淘汰条目的集合。
-pub mod expiring_set;
+pub mod expiring_set {
+    pub use easytier_utils::collections::ExpiringSet;
+}
 #[cfg(any(
     feature = "proxy-smoltcp-stack",
     test,
     all(feature = "management-rpc", target_os = "wasi")
 ))]
 pub(crate) mod operation_broker;
-pub(crate) mod shared_collector_map;
-pub use shared_collector_map::SharedArcMap;
+pub use easytier_utils::collections::SharedArcMap;
 /// 运行指标的计数、标签和快照。
 pub mod stats;
 pub(crate) mod task;

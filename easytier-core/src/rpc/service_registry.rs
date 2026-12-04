@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use crate::foundation::SharedArcMap;
+use easytier_utils::collections::SharedArcMap;
+
 use crate::proto::common::RpcDescriptor;
 use crate::proto::rpc_types;
 #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]

@@ -3,9 +3,9 @@ use easytier::proto::{
     web::{GetFeatureRequest, WebServerServiceClientFactory},
 };
 use easytier_core::{
-    connectivity::protocol::raw::TunnelDialer as _, foundation::SharedArcMap,
-    tunnel::ring::create_ring_tunnel_pair,
+    connectivity::protocol::raw::TunnelDialer as _, tunnel::ring::create_ring_tunnel_pair,
 };
+use easytier_utils::collections::SharedArcMap;
 
 use super::*;
 use crate::{client_manager::ClientManager, db::Db, webhook::WebhookConfig};

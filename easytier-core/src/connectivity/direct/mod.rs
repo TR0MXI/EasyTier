@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Context;
 use async_trait::async_trait;
+use easytier_utils::collections::ExpiringSet;
 use quanta::Instant;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,6 @@ use crate::{
         },
         transport::{self, ConnectedTransport, UdpSessionMode},
     },
-    foundation::expiring_set::ExpiringSet,
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
     peers::{

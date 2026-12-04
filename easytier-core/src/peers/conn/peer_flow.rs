@@ -8,8 +8,10 @@ use std::{
 };
 
 use atomic_shim::AtomicU64;
+use easytier_utils::collections::SharedMap;
+use rapidhash::fast::RandomState as RapidRandomState;
 
-use crate::{foundation::shared_collector_map::SharedCollectorMap, packet::FlowKey};
+use crate::packet::FlowKey;
 
 use super::peer_conn::PeerConnId;
 
@@ -64,7 +66,7 @@ impl FlowBinding {
 pub(super) struct FlowBindings {
     hash: RandomState,
     // 仅在对端发送带流键的流量时才建立映射表。
-    buckets: OnceLock<Box<SharedCollectorMap<usize, FlowBinding>>>,
+    buckets: OnceLock<Box<SharedMap<usize, FlowBinding, RapidRandomState>>>,
 }
 
 impl FlowBindings {
@@ -77,21 +79,20 @@ impl FlowBindings {
     }
 
     pub fn active_conn(&self, bucket: usize) -> Option<PeerConnId> {
-        let buckets = self.buckets.get()?.pin();
-        let binding = buckets.get(&bucket)?;
-        binding.renew(Instant::now()).then_some(binding.conn_id)
+        self.buckets.get()?.with_value(&bucket, |binding| {
+            binding.renew(Instant::now()).then_some(binding.conn_id)
+        })?
     }
 
     pub fn bind(&self, bucket: usize, conn_id: PeerConnId, now: Instant) {
         self.buckets
             .get_or_init(Box::default)
-            .pin()
             .insert(bucket, FlowBinding::new(conn_id, now));
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.buckets.get().map_or(0, |buckets| buckets.pin().len())
+        self.buckets.get().map_or(0, |buckets| buckets.len())
     }
 }
 
