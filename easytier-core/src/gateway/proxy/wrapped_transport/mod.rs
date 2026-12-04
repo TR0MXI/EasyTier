@@ -9,8 +9,10 @@ use crate::{
     packet::{PacketType, ZCPacket, ZCPacketType},
     peers::{
         PeerPacketFilter, PeerPacketFilterResult,
+        error::Error,
         peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
     },
+    tunnel::TunnelError,
 };
 
 #[cfg(all(feature = "proxy-packet", any(feature = "proxy-smoltcp-stack", test)))]
@@ -248,7 +250,10 @@ impl WrappedTransportProxyModule {
                 let transport = datagram.transport;
                 let role = datagram.role;
                 let packet = datagram.into_packet(packets.my_peer_id());
-                if let Err(error) = packets.send_msg_for_proxy(packet, peer_id).await {
+                // 连接层已通过 peer_send_queue_full 统计队列满导致的丢包。
+                if let Err(error) = packets.send_msg_for_proxy(packet, peer_id).await
+                    && !matches!(error, Error::Tunnel(TunnelError::BufferFull))
+                {
                     tracing::error!(
                         ?error,
                         ?transport,

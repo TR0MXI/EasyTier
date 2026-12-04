@@ -237,6 +237,9 @@ pub enum MetricName {
 
     /// TCP 代理连接事件。
     TcpProxyConnect,
+
+    /// Sends rejected because a peer connection's ordinary send queue was full
+    PeerSendQueueFull,
 }
 
 impl fmt::Display for MetricName {
@@ -347,6 +350,8 @@ impl fmt::Display for MetricName {
             MetricName::CompressionBytesTxAfter => write!(f, "compression_bytes_tx_after"),
 
             MetricName::TcpProxyConnect => write!(f, "tcp_proxy_connect"),
+
+            MetricName::PeerSendQueueFull => write!(f, "peer_send_queue_full"),
         }
     }
 }
