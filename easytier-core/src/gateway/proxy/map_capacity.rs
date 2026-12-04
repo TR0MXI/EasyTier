@@ -5,7 +5,7 @@ use std::{
 
 use dashmap::DashMap;
 
-/// Samples one proxy index once per cleanup tick. Retain spare capacity across short bursts.
+/// 每轮清理对代理索引采样一次，并为短时突发保留容量。
 #[derive(Debug, Default)]
 pub(super) struct MapCapacity {
     previously_sparse: AtomicBool,

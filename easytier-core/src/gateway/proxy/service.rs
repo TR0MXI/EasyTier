@@ -244,10 +244,7 @@ type CoreUdpProxyRuntime<H> = UdpSocketProxyRuntime<H, CoreProxyRuntime<H>>;
 type CoreUdpProxy<H> = UdpProxyService<CoreUdpProxyRuntime<H>>;
 type CoreIcmpProxy<H> = IcmpProxyService<CoreIcmpProxyRuntime<H>>;
 
-/// Deep portable proxy Module owned by one `CoreInstance`.
-///
-/// The Host supplies socket creation and an optional raw-ICMP capability. Core
-/// owns policy, CIDR authority, packet pipelines, NAT entries, and lifecycle.
+/// 实例持有的可移植代理服务。宿主提供套接字和可选的原始 ICMP 能力，核心维护代理策略、网段、包过滤链、NAT 映射和服务生命周期。
 pub(crate) struct CoreProxyModule<H>
 where
     H: DirectConnectorHost + TcpHolePunchHost,
@@ -364,8 +361,7 @@ where
             return Ok(());
         }
 
-        // Runtime updates can be cancelled while a host operation is pending.
-        // Roll back the startup flags and resources so a later update can retry.
+        // 等待宿主操作期间运行配置可能被取消。回滚启动标志及资源，使后续更新可以重试。
         let rollback = guarden::guard! { self.stop_started(); };
         self.runtime.latch_smoltcp();
         self.tcp_started.store(true, Ordering::Release);
@@ -398,8 +394,7 @@ where
     pub(crate) async fn stop(&self) {
         let _operation = self.operation.lock().await;
         self.stop_started();
-        // Rollback only requests cancellation; normal shutdown must also wait
-        // for TCP tasks to release their listeners and streams.
+        // 回滚只请求取消，正常关闭还需等待 TCP 任务释放监听器和字节流。
         self.tcp.stop_and_wait().await;
     }
 }

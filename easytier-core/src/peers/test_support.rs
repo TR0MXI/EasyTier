@@ -1,7 +1,4 @@
-//! Test-only peer-context fakes shared by peer-domain unit tests
-//! (`peers::tests`, `peers::route::peer_ospf_route::tests`, and
-//! `context::tests`). Kept out of `context.rs` so the context unit tests and
-//! their consumers share one definition.
+//! 节点上下文、节点管理与 OSPF 测试共用的测试替身。
 
 use easytier_proto::common::{Flags, SecureModeConfig};
 use hmac::Hmac;

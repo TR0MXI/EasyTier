@@ -1,9 +1,4 @@
-//! Shared virtual-socket and DNS fakes for core unit tests.
-//!
-//! `gateway` and `instance` tests drive the same portable host seams; both use
-//! this kit instead of keeping parallel copies. The fakes are inert by
-//! default: TCP connects only succeed for proxy-NAT purposes, listeners never
-//! accept, UDP sockets never receive, and DNS answers only literal IP hosts.
+//! 网关和实例单元测试共用的虚拟宿主。默认仅允许代理 NAT 用途的 TCP 拨号，监听器和 UDP 套接字持续等待输入，DNS 只解析 IP 字面量。
 
 use std::{
     collections::HashMap,
@@ -196,9 +191,7 @@ impl VirtualTcpListenerFactory for TestHost {
             .bind
             .local_addr
             .unwrap_or_else(|| "127.0.0.1:20000".parse().unwrap());
-        // Ephemeral binds still report a fixed nonzero port: the gateway
-        // smoltcp connector feeds `local_addr().port()` into the virtual
-        // stack, which rejects source port 0 as unaddressable.
+        // 临时绑定也应返回非零端口。网关将 local_addr().port() 交给 smoltcp，而它会拒绝源端口零。
         let address = if address.port() == 0 {
             SocketAddr::new(address.ip(), 20000)
         } else {

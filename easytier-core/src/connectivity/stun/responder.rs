@@ -1,4 +1,4 @@
-//! STUN binding-response support over UDP sockets.
+//! 在 UDP 套接字上响应 STUN 绑定请求。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ pub fn build_stun_response(addr: SocketAddr, req_buf: &[u8]) -> anyhow::Result<S
         .map_err(|e| anyhow::anyhow!("stun decode broken message error: {:?}", e))?;
 
     let tid = req_msg.transaction_id();
-    // we only respond easytier stun req, whose tid has 0xdeadbeef prefix
+    // 仅响应事务标识以 0xdeadbeef 开头的 EasyTier STUN 请求。
     if tid.as_bytes()[0..4] != [0xde, 0xad, 0xbe, 0xef] {
         anyhow::bail!("stun req tid not from easytier");
     }
@@ -40,7 +40,7 @@ pub fn build_stun_response(addr: SocketAddr, req_buf: &[u8]) -> anyhow::Result<S
     let mut resp_msg = Message::<Attribute>::new(
         MessageClass::SuccessResponse,
         BINDING,
-        // we discard the prefix, make sure our implementation is not compatible with other stun client
+        // 去掉该前缀，使普通 STUN 客户端无法将回复识别为自身请求的响应。
         u32_to_tid(tid_to_u32(&tid)),
     );
     resp_msg.add_attribute(Attribute::XorMappedAddress(XorMappedAddress::new(addr)));

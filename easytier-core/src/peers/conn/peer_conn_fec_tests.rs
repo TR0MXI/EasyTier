@@ -45,8 +45,7 @@ impl TunnelFilter for DropFirstSource {
 
     fn before_send(&self, packet: SinkItem) -> Option<SinkItem> {
         assert_eq!(packet.batch_len(), 1, "batch reached the transport sink");
-        // Observe the independent envelope directly, without asking the
-        // production parser to decide what the test should drop or count.
+        // 直接观察独立帧格式，使测试丢包和计数独立于生产解析器。
         match packet.tunnel_payload().get(8).copied() {
             Some(0x40) => {
                 self.sources.fetch_add(1, Ordering::Relaxed);
@@ -82,6 +81,10 @@ impl TunnelFilter for DropFirstSource {
     }
 
     fn filter_output(&self) {}
+}
+
+fn aes_available() -> bool {
+    crate::tunnel::encrypt::algorithm_is_available(crate::config::EncryptionAlgorithm::AesGcm)
 }
 
 fn flags(enabled: bool) -> Flags {
@@ -129,8 +132,7 @@ fn create_connections(
         tunnel_type: tunnel_type.to_owned(),
         ..Default::default()
     };
-    // The ring keeps this test local; its advertised type exercises PeerConn's
-    // transport gate. UDP socket I/O is covered separately.
+    // 环形传输让测试留在进程内，声明的类型用于验证 PeerConn 的传输条件；UDP 套接字读写另有测试。
     let client_tunnel = RingTunnel::new(client_socket, Some(info.clone()));
     let server_tunnel = RingTunnel::new(server_socket, Some(info));
     let filters = [
@@ -278,13 +280,17 @@ async fn assert_recovery(noise: bool) {
     }
 }
 
-// These in-memory recovery tests use virtual time so host scheduling delays
-// cannot expire FEC state before the writer gets to send a repair.
+// 使用虚拟时间，避免宿主调度延迟使 FEC 状态在发送修复帧前过期。
 #[tokio::test(start_paused = true)]
 async fn legacy_handshake_enables_bidirectional_udp_recovery() {
     assert_recovery(false).await;
 }
 
+#[cfg(any(
+    feature = "aes-gcm",
+    feature = "openssl-crypto",
+    feature = "ring-crypto"
+))]
 #[tokio::test(start_paused = true)]
 async fn noise_handshake_recovers_and_decrypts_original_payload() {
     assert_recovery(true).await;
@@ -300,6 +306,9 @@ async fn batched_packets_are_filtered_and_delivered_as_individual_frames() {
         })
         .collect();
     for (noise, relay) in [(false, false), (true, false), (false, true), (true, true)] {
+        if (noise || relay) && !aes_available() {
+            continue;
+        }
         for (enabled, tunnel_type) in [(false, "udp"), (true, "udp"), (false, "tcp")] {
             let (client, server, filters) = connect([enabled; 2], tunnel_type, noise).await;
             let session = Arc::new(PeerSession::new(
@@ -393,11 +402,14 @@ async fn batched_packets_are_filtered_and_delivered_as_individual_frames() {
     }
 }
 
+#[cfg(any(
+    feature = "aes-gcm",
+    feature = "openssl-crypto",
+    feature = "ring-crypto"
+))]
 #[tokio::test(start_paused = true)]
 async fn noise_full_mtu_sources_are_encoded_and_recovered() {
-    // Only the requesting endpoint reserves 16 bytes for FEC. Both endpoints
-    // reserve the 28-byte AEAD tail. Exercise each full TUN size through the
-    // real session filter, including the larger passive endpoint's packets.
+    // 只有请求端为 FEC 预留 16 字节，双方均为 AEAD 包尾预留 28 字节。分别通过会话过滤器发送各自的满 MTU 包，包括被动端较大的包。
     for enabled in [[true, false], [false, true]] {
         let flags = enabled.map(|enabled| Flags {
             mtu: 1380,
@@ -426,10 +438,15 @@ async fn noise_full_mtu_sources_are_encoded_and_recovered() {
     }
 }
 
+#[cfg(any(
+    feature = "aes-gcm",
+    feature = "openssl-crypto",
+    feature = "ring-crypto"
+))]
 #[tokio::test(start_paused = true)]
 async fn packets_larger_than_the_local_mtu_remain_protected() {
     let (client, server, filters) = connect([true, false], "udp", true).await;
-    // Forwarded input need not obey this endpoint's 1300-byte TUN setting.
+    // 转发数据包可超过本端设置的 1300 字节 TUN MTU。
     let first = vec![7; 1500];
     let second = vec![9; 1500];
     tokio::join!(
@@ -476,10 +493,12 @@ async fn disabled_and_non_udp_connections_keep_plain_path() {
 #[tokio::test]
 async fn an_endpoint_without_fec_capability_keeps_both_directions_plain() {
     for noise in [false, true] {
+        if noise && !aes_available() {
+            continue;
+        }
         let (mut client, mut server, filters) =
             create_connections([flags(false), flags(true)], "udp", noise);
-        // Simulate an endpoint that does not implement FEC negotiation. Its
-        // adapter stays waiting and cannot start encoding either direction.
+        // 模拟无法协商 FEC 的旧端点，其适配器维持等待状态，双方均不进入编码阶段。
         client.fec = None;
         assert!(
             !client
@@ -517,7 +536,7 @@ async fn proxy_packet_types_require_an_explicit_flag_from_either_endpoint() {
             enable_udp_fec_quic: quic[side],
             ..flags(enabled && side == 0)
         });
-        let (client, server, filters) = connect_with_flags(flags, "udp", true).await;
+        let (client, server, filters) = connect_with_flags(flags, "udp", aes_available()).await;
         let mut sources = 0;
         let mut plain = 0;
         for (packet_type, protected) in [

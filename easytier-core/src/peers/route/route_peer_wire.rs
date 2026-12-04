@@ -1,9 +1,4 @@
-//! Minimal protobuf wire editing used by OSPF route reflection.
-//!
-//! Route calculation uses generated prost types. This module only keeps the
-//! original `RoutePeerInfo` bytes and replaces the two fields that credential
-//! filtering is allowed to change, leaving every other field byte-for-byte
-//! intact.
+//! 修改 OSPF 反射的 protobuf 原始消息。路由计算使用 prost 类型；转发时仅替换凭证过滤允许修改的两个字段，其余字段逐字节保留。
 
 use bytes::Bytes;
 use prost::{
@@ -204,8 +199,7 @@ pub(crate) fn patch_credential_route_peer_info(
         &proxy_cidr_fields,
     )?;
 
-    // Singular message fields merge when they occur more than once. Concatenating
-    // their payloads preserves that protobuf behavior before changing tag 8.
+    // 单值消息字段重复出现时，protobuf 会合并各次出现的内容。先拼接载荷再修改编号为 8 的字段，保留该语义。
     let feature_flag =
         merged_length_delimited_field(&route_info, ROUTE_PEER_INFO_FEATURE_FLAG_TAG)?;
     let mut credential_flag = Vec::new();
@@ -244,8 +238,7 @@ pub(crate) fn raw_credential_bytes(
         return Ok(None);
     }
 
-    // Multiple occurrences of a singular message field merge. Concatenation is
-    // the wire-equivalent merged message and keeps nested unknown fields intact.
+    // 拼接重复出现的单值消息字段，得到与合并消息等价的线格式，同时保留嵌套的未知字段。
     let total_len = credentials.iter().map(|value| value.len()).sum();
     let mut merged = Vec::with_capacity(total_len);
     for credential in credentials {

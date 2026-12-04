@@ -1,15 +1,6 @@
-//! Host-backed socket seams.
+//! 宿主套接字接口。核心负责调度、背压和协议状态。宿主实现 [`HostSocketIo`] 和 [`HostTcpIo`]，通过 [`HostSocketHandle`] 和 [`HostOperationId`] 关联资源与操作。
 //!
-//! This module holds the socket-flavoured Host capability seams. Core owns
-//! socket I/O scheduling, backpressure, and protocol state; the host Adapter
-//! behind these traits owns the mechanical endpoint operations (see
-//! CONTEXT.md, "Socket"). [`HostSocketIo`] and [`HostTcpIo`] are the base
-//! operation traits keyed by [`HostSocketHandle`] and [`HostOperationId`];
-//! [`HostSocketRuntime`] schedules host completions; [`HostTcpStream`]
-//! bridges host TCP I/O into core's socket traits. Socket creation lives in
-//! [`factory`], TCP listener bind/accept in [`listener`], and the UDP
-//! datagram bridge in [`udp`]. Concrete WASI adapters behind these seams live
-//! in [`crate::wasi`].
+//! [`HostSocketRuntime`] 分派完成通知，[`HostTcpStream`] 将宿主 TCP 流接入核心。套接字创建、TCP 监听及 UDP 收发分别位于 [`factory`]、[`listener`] 和 [`udp`]。
 
 use std::{
     collections::HashMap,
@@ -26,33 +17,35 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::socket::tcp::VirtualTcpSocket;
 
+/// 宿主套接字工厂与连接结果。
 pub mod factory;
+/// 宿主 TCP 监听器适配。
 pub mod listener;
+/// 宿主 UDP 数据报适配。
 pub mod udp;
 
 static NEXT_HOST_OPERATION: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(1));
 
+/// 由宿主分配的套接字标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HostSocketHandle(pub u64);
 
+/// 跨宿主边界关联提交和完成的操作标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HostOperationId(pub u64);
 
-/// Mechanical host I/O below core's socket scheduling seam.
+/// 宿主执行的底层套接字操作。
 pub trait HostSocketIo: Send + Sync + 'static {
+    /// 取消并清理指定的宿主操作。
     fn cancel_operation(&self, operation: HostOperationId) -> io::Result<()>;
 
-    /// Close must be idempotent.
+    /// 关闭同一句柄可重复调用。
     fn close(&self, handle: HostSocketHandle) -> io::Result<()>;
 }
 
-/// Mechanical host TCP I/O below core's socket scheduling seam.
-///
-/// Submit methods must return without waiting for I/O. `submit_write` must take
-/// ownership of the complete source before returning and complete only after
-/// all accepted bytes are written or an error occurs. Completion methods return
-/// host-owned results; they never retain guest-memory borrows.
+/// 宿主执行的异步 TCP 流操作。提交后立即返回。`submit_write` 在返回前接管全部输入，所有字节写完或出现错误时才完成操作。完成结果由宿主持有，不得保留借用的来宾内存。
 pub trait HostTcpIo: HostSocketIo {
+    /// 提交异步流读取。
     fn submit_read(
         &self,
         handle: HostSocketHandle,
@@ -60,8 +53,10 @@ pub trait HostTcpIo: HostSocketIo {
         capacity: usize,
     ) -> io::Result<()>;
 
+    /// 轮询并取回读取结果。
     fn take_read(&self, operation: HostOperationId) -> Poll<io::Result<Vec<u8>>>;
 
+    /// 提交异步流写入。
     fn submit_write(
         &self,
         handle: HostSocketHandle,
@@ -69,6 +64,7 @@ pub trait HostTcpIo: HostSocketIo {
         source: &[u8],
     ) -> io::Result<()>;
 
+    /// 轮询并取回写入结果。
     fn take_write(&self, operation: HostOperationId) -> Poll<io::Result<()>>;
 }
 
@@ -112,6 +108,7 @@ pub(in crate::host) struct HostSocketRuntimeInner {
     pub(in crate::host) wakers: WakerRegistry,
 }
 
+/// 将宿主完成通知转换为任务唤醒的运行时。
 #[derive(Clone)]
 pub struct HostSocketRuntime {
     pub(in crate::host) inner: Arc<HostSocketRuntimeInner>,
@@ -124,6 +121,7 @@ impl Default for HostSocketRuntime {
 }
 
 impl HostSocketRuntime {
+    /// 初始化宿主套接字运行时。
     pub fn new() -> Self {
         Self {
             inner: Arc::new(HostSocketRuntimeInner {
@@ -133,6 +131,7 @@ impl HostSocketRuntime {
         }
     }
 
+    /// 将已连接的宿主句柄包装为异步 TCP 流。
     pub fn tcp_stream(
         &self,
         io: Arc<dyn HostTcpIo>,
@@ -156,7 +155,7 @@ impl HostSocketRuntime {
         }
     }
 
-    /// Wake socket tasks after the host reports one or more completions.
+    /// 在宿主报告完成事件后唤醒等待套接字的任务。
     pub fn notify_completions(&self) {
         self.inner.completion_epoch.fetch_add(1, Ordering::SeqCst);
         self.inner.wakers.wake_all();
@@ -283,6 +282,7 @@ struct ReadBuffer {
     offset: usize,
 }
 
+/// 由宿主句柄驱动的异步 TCP 流。
 pub struct HostTcpStream {
     runtime: HostSocketRuntime,
     io: Arc<dyn HostTcpIo>,

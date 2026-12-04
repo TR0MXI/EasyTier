@@ -8,16 +8,12 @@ impl<H> CoreInstance<H>
 where
     H: CoreInstanceHost,
 {
+    /// 读取 VPN 入口及其客户端状态。
     pub async fn vpn_portal_info(&self) -> PortalInfoSnapshot {
         self.vpn_portal.info_snapshot().await
     }
 
-    /// Replaces the VPN portal client set at runtime without restarting the
-    /// instance. Untouched clients keep their established sessions.
-    ///
-    /// The caller supplies the runtime snapshot the new set is validated
-    /// against, so a combined configuration patch is judged by its final
-    /// state rather than the currently running one.
+    /// 热替换入口客户端集合，保留未修改客户端的会话。合并配置补丁时，使用调用方提供的最终运行快照校验。
     #[cfg(feature = "vpn-portal")]
     pub(crate) async fn update_vpn_portal_clients(
         &self,

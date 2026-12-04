@@ -1,13 +1,13 @@
-//! Retry runtime listener failures until the owning task is cancelled.
+//! 监听器运行中失败后的重试，随所属任务取消而结束。
 
 use super::SocketListener;
 
+/// 等待监听器两次重试之间的退避时间。
 pub async fn wait() {
     crate::foundation::time::sleep(std::time::Duration::from_millis(100)).await;
 }
 
-/// For owners whose listener can be restarted in place after an accept error.
-/// The first listen remains fallible so startup errors reach the caller.
+/// 接受连接失败时，在原监听器上重新绑定。首次启动的错误由调用方处理。
 pub async fn accept_with_rebind<L: SocketListener + ?Sized>(listener: &mut L) -> L::Accepted {
     loop {
         match listener.accept().await {

@@ -402,7 +402,7 @@ async fn no_interface_candidate_keeps_concurrent_dialing() {
         let (data, protocol, mut attempts) = connector(DialResult::Pending, DialResult::Pending);
         let mut list = ip_list();
         list.listeners = if advertise_interface {
-            // An explicit listener must not expand to other interface addresses.
+            // 显式指定监听地址时，只使用该接口地址。
             [11010, 11011]
                 .into_iter()
                 .map(|port| {

@@ -1,9 +1,4 @@
-//! Data-plane access built on top of the core gateway smoltcp stack.
-//!
-//! This module exposes TCP streams and UDP sockets (mainly for FFI callers that
-//! send traffic through EasyTier without creating OS-level proxy listeners).
-//!
-//! Typical usage:
+//! 在核心的 smoltcp 协议栈上提供 TCP 流和 UDP 套接字，供 FFI 等调用方直接通过组网收发流量。
 //!
 //! ```ignore
 //! let instance = CoreInstance::new(...);
@@ -166,8 +161,7 @@ pub(super) enum FlowData {
     Tcp {
         _reservation: Arc<dyn Any + Send + Sync>,
     },
-    // a data-plane routing entry that owns no resource. the entry_type in the
-    // key distinguishes a listen route from an actively outbound route.
+    // 仅记录路由，不持有资源。键中的 entry_type 区分监听路由和主动出站路由。
     DataPlaneRoute,
     Udp,
 }
@@ -212,7 +206,7 @@ where
     udp_fragments: Arc<std::sync::Mutex<UdpFragments>>,
 
     data_plane_consumers: Arc<DataPlaneConsumers>,
-    // Tracks whether the smoltcp `net` is ready for data-plane callers.
+    // 标记 smoltcp 网络栈是否已可供数据面调用。
     data_plane_net_ready: tokio::sync::watch::Sender<bool>,
     pipeline_guard: Mutex<Option<PipelineRegistrationGuard>>,
 }
@@ -391,7 +385,7 @@ where
             let mut fragment_gc = tokio::time::interval(Duration::from_secs(1));
             let mut peer_changes = runtime_config.subscribe_peer_runtime_changes();
             loop {
-                // Run housekeeping regardless of which select branch woke us.
+                // 无论 select 的哪个分支唤醒任务，都执行维护操作。
                 let cur_ipv4 = Self::runtime_ipv4(&runtime_config);
                 {
                     let mut fragments = udp_fragments.lock().unwrap();
@@ -403,10 +397,7 @@ where
                 if !data_plane_active {
                     let old_net = {
                         let mut net_guard = net.lock().await;
-                        // New leases and the zero-consumer teardown decision
-                        // are serialized while this net slot is held. A bind
-                        // can retain this generation or wait for its
-                        // replacement, but cannot receive a stale generation.
+                        // 持有网络槽位锁时串行处理新租约和无消费者时的销毁。绑定方可以保留本代或等待下一代，避免取得过期网络栈。
                         if data_plane_consumers.has_consumers() {
                             continue;
                         }
@@ -473,8 +464,7 @@ where
                             entries_len = entries.len(),
                             "data plane installed smoltcp net"
                         );
-                        // Wake any data-plane callers waiting in
-                        // `wait_data_plane_net` for the smoltcp net to appear.
+                        // 唤醒在 wait_data_plane_net 中等待网络栈就绪的调用方。
                         let _ = data_plane_net_ready.send_replace(true);
                     } else {
                         tracing::trace!(
@@ -946,8 +936,7 @@ where
         let data_plane_ref = self.acquire_data_plane_ref()?;
         let (ipv4_addr, smoltcp_net, generation) = self.wait_data_plane_net(deadline).await?;
 
-        // The bound endpoint is also the port lease. Reserve it before creating
-        // the smoltcp socket, which does not check other sockets for duplicates.
+        // 绑定端点同时代表端口租约。smoltcp 不会跨套接字检查重复，须先预留端点。
         let try_register = |port| {
             let local_addr = SocketAddr::new(ipv4_addr.address().into(), port);
             FlowLease::try_register(

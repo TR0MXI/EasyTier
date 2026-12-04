@@ -1,4 +1,4 @@
-//! Protocol-neutral portal runtime and host adapter seam.
+//! 独立于接入协议的 VPN 入口运行时与宿主扩展接口。
 
 mod runtime;
 

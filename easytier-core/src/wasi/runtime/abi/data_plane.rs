@@ -1,4 +1,4 @@
-//! Public data-plane guest exports backed by the instance operation broker.
+//! 通过实例的操作管理器提供数据面来宾导出函数。
 
 use std::{net::SocketAddr, time::Duration};
 

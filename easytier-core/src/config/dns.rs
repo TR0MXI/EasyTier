@@ -1,4 +1,4 @@
-//! Shared compilation of file and management DNS input into validated RRsets.
+//! 将文件和管理接口传入的 DNS 配置编译成经过校验的资源记录集。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,12 +15,16 @@ use hickory_proto::{
     },
 };
 
+/// 编译后的权威 DNS 区域。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsZone {
+    /// 区域的规范域名。
     pub origin: LowerName,
+    /// 按名称和记录类型索引的资源记录集。
     pub records: BTreeMap<RrKey, RecordSet>,
 }
 
+/// 将区域名称解析为小写 DNS 名称。
 pub fn parse_origin(origin: &str) -> anyhow::Result<LowerName> {
     ensure!(
         !origin.trim().is_empty(),
@@ -32,8 +36,7 @@ pub fn parse_origin(origin: &str) -> anyhow::Result<LowerName> {
     Ok(LowerName::new(&name))
 }
 
-/// Compile without rewriting the input: relative names and TTL presence remain
-/// user intent, while the returned zones compare independently of record order.
+/// 编译区域并保留原始配置中的相对名称和 TTL 缺省状态；记录顺序不影响编译结果的比较。
 pub fn compile_dns(config: &DnsConfigRaw) -> anyhow::Result<BTreeMap<LowerName, DnsZone>> {
     if let Some(domain) = &config.domain {
         parse_origin(domain).map_err(|error| anyhow::anyhow!("dns.domain: {error:#}"))?;
@@ -57,6 +60,7 @@ pub fn compile_dns(config: &DnsConfigRaw) -> anyhow::Result<BTreeMap<LowerName, 
     Ok(zones)
 }
 
+/// 解析区域配置并按 DNS 记录键归集记录。
 pub fn compile_zone(input: &DnsZoneConfigRaw) -> anyhow::Result<DnsZone> {
     let origin = parse_origin(&input.origin).context("origin")?;
     let origin_name = Name::from(&origin);
@@ -194,8 +198,7 @@ fn parse_value(kind: RecordType, value: &str, origin: &Name) -> anyhow::Result<R
     let mut tokens = tokens.iter().map(String::as_str);
     let mut data = RData::parse(kind, &mut tokens, Some(origin))?;
     ensure!(tokens.next().is_none(), "unexpected trailing RDATA tokens");
-    // Hickory 0.25's SVCB parser does not accept an origin. Complete only its
-    // DNS target, leaving parameter strings and opaque values untouched.
+    // Hickory 0.25 的 SVCB 解析器不接收区域原点。仅补全 DNS 目标名称，保留参数和不透明值。
     let complete = |data: &SVCB| -> anyhow::Result<SVCB> {
         let target = if data.target_name().is_fqdn() {
             data.target_name().clone()
@@ -216,8 +219,7 @@ fn parse_value(kind: RecordType, value: &str, origin: &Name) -> anyhow::Result<R
     Ok(data)
 }
 
-// Hickory 0.25.2 slices quoted values and expects ALPN decoding to be infallible.
-// Reject malformed quotes and list members before entering those parser paths.
+// Hickory 0.25.2 对引号内的值切片，并假定 ALPN 解码总会成功，因此先校验引号和列表成员。
 fn validate_svcb_params(tokens: &[String]) -> anyhow::Result<()> {
     for token in tokens.iter().skip(2) {
         let Some((key, value)) = token.split_once('=') else {
@@ -262,8 +264,7 @@ fn validate_svcb_params(tokens: &[String]) -> anyhow::Result<()> {
 }
 
 fn validate_alpn_member(value: &str) -> anyhow::Result<()> {
-    // The library expects its first lexer token to be character data, rather
-    // than a leading blank, @, or parenthesized list.
+    // 解析器要求首个词法单元为字符数据，不接受前导空白、@ 或括号列表。
     ensure!(
         value
             .chars()
@@ -275,9 +276,7 @@ fn validate_alpn_member(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Tokenize one RDATA, retaining the iterator for strict consumption checks.
-/// Hickory's lexer is private; its TXT parser decodes non-TXT quoted strings
-/// using the same escaping rules as the previous zone-file input.
+/// 解析一条 RDATA 并保留迭代器，以检查输入是否完全消耗。借助 Hickory 的 TXT 解析器处理引号和转义，沿用区域文件的转义规则。
 fn rdata_tokens(value: &str, decode_txt: bool) -> anyhow::Result<Vec<String>> {
     let mut chars = value.char_indices().peekable();
     let mut tokens = Vec::new();
@@ -320,15 +319,13 @@ fn rdata_tokens(value: &str, decode_txt: bool) -> anyhow::Result<Vec<String>> {
                 }
                 let end = end.context("unclosed RDATA quoted string")?;
                 let token = &value[start..end];
-                // The dependency's lexer asserts after 4096 steps per token.
-                // Values that exceed that bound must fail rather than panic.
+                // 依赖库会在单个词法单元超过 4096 步时触发断言，先拒绝超长输入。
                 ensure!(steps <= 4093, "RDATA token exceeds parser limit");
                 if decode_txt {
                     tokens.push(decode_txt_string(&token[1..token.len() - 1])?);
                     continue;
                 }
-                // A leading blank enters the same lexer state as RDATA after
-                // a zone-file header, including its maximum token length.
+                // 前导空白会进入区域文件首部之后的 RDATA 词法状态，沿用该状态的长度上限。
                 let RData::TXT(decoded) =
                     RData::try_from_str(RecordType::TXT, &format!(" {token}"))?
                 else {
@@ -343,7 +340,7 @@ fn rdata_tokens(value: &str, decode_txt: bool) -> anyhow::Result<Vec<String>> {
                 let mut end = start + ch.len_utf8();
                 let mut escaped = decode_txt && ch == '\\';
                 while let Some(&(index, ch)) = chars.peek() {
-                    // Escaped TXT delimiters belong to the character-string.
+                    // 转义后的 TXT 分隔符属于字符串内容。
                     if !escaped && (ch.is_whitespace() || matches!(ch, ')' | ';')) {
                         break;
                     }
@@ -369,7 +366,7 @@ fn rdata_tokens(value: &str, decode_txt: bool) -> anyhow::Result<Vec<String>> {
     Ok(tokens)
 }
 
-// Hickory 0.25.2 decodes decimal escapes as shifted Unicode digits, not octets.
+// Hickory 0.25.2 按移位的 Unicode 数字处理十进制转义，与逐字节解码不同。
 fn decode_txt_string(value: &str) -> anyhow::Result<String> {
     let mut chars = value.chars();
     let mut bytes = Vec::new();

@@ -94,15 +94,19 @@ pub(crate) struct ListenerPlanRequest {
     pub enable_ipv6: bool,
 }
 
-/// Normalized listener inputs owned and planned by one core instance.
+/// 归一化单个实例的监听输入并生成启动计划。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerRuntimeConfig {
+    /// 配置的监听地址。
     pub urls: Vec<Url>,
+    /// 允许创建 IPv6 监听端点。
     pub enable_ipv6: bool,
+    /// 监听套接字使用的网络上下文。
     pub socket_context: SocketContext,
 }
 
 impl ListenerRuntimeConfig {
+    /// 根据监听配置构建计划。
     pub fn new(urls: Vec<Url>, enable_ipv6: bool, socket_context: SocketContext) -> Self {
         Self {
             urls,

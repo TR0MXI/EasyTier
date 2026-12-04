@@ -19,6 +19,7 @@ use crate::{
 
 const MAX_DNS_RESULT_LEN: usize = 1024 * 1024;
 
+/// 使用 WASI 宿主导入执行 DNS 查询的适配器。
 #[derive(Default)]
 pub struct WasiHostDnsIo;
 
@@ -106,9 +107,7 @@ fn take_result<T>(
 }
 
 fn cancel_probed_result(operation: HostOperationId) {
-    // The size probe does not consume host state. A second take may have
-    // consumed it before returning a malformed status, so this best-effort
-    // ownership cleanup must not hide the original protocol error.
+    // 探测大小不会消耗宿主状态。第二次取结果可能在返回非法状态前已经消费资源；尽力回收所有权时仍须保留原始协议错误。
     let _ = unsafe { cancel_operation(operation.0) };
 }
 

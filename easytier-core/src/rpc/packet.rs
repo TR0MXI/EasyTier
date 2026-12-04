@@ -21,6 +21,7 @@ pub(crate) fn accepted_compression_algo() -> CompressionAlgoPb {
     }
 }
 
+/// 根据协商的压缩能力压缩 RPC 内容。
 pub async fn compress_packet(
     accepted_compression_algo: CompressionAlgoPb,
     content: &[u8],
@@ -43,6 +44,7 @@ pub async fn compress_packet(
     }
 }
 
+/// 解压收到的 RPC 内容。
 pub async fn decompress_packet(
     compression_algo: CompressionAlgoPb,
     content: &[u8],
@@ -149,14 +151,23 @@ impl PacketMerger {
     }
 }
 
+/// 构造一组 RPC 传输包需要的元数据。
 pub struct BuildRpcPacketArgs<'a> {
+    /// 发送方节点标识。
     pub from_peer: PeerId,
+    /// 接收方节点标识。
     pub to_peer: PeerId,
+    /// 请求的服务及方法描述。
     pub rpc_desc: RpcDescriptor,
+    /// 关联请求和响应的事务编号。
     pub transaction_id: RpcTransactId,
+    /// 指示消息是否为请求。
     pub is_req: bool,
+    /// 待封装的 RPC 内容。
     pub content: &'a [u8],
+    /// 用于追踪调用的标识。
     pub trace_id: i32,
+    /// 协商出的压缩信息。
     pub compression_info: RpcCompressionInfo,
 }
 
@@ -249,6 +260,7 @@ fn split_rpc_content_for_udp_budget(args: &BuildRpcPacketArgs<'_>) -> Vec<(usize
     pieces
 }
 
+/// 根据报文大小和元数据封装 RPC 传输包。
 pub fn build_rpc_packet(args: BuildRpcPacketArgs<'_>) -> Vec<ZCPacket> {
     let mut ret = Vec::new();
     let pieces = split_rpc_content_for_udp_budget(&args);

@@ -10,7 +10,7 @@ use super::codec::WINDOW;
 const KIND_OFFSET: usize = 8;
 pub(super) const SOURCE_HEADER_SIZE: usize = 9;
 pub(super) const REPAIR_HEADER_SIZE: usize = 14;
-// Keep native TUN reservation tied to the largest expansion of a peer packet.
+// 原生 TUN 的预留空间取决于节点包的最大额外开销。
 const _: () = assert!(REPAIR_HEADER_SIZE + 2 == crate::packet::FEC_MAX_OVERHEAD);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,16 +21,9 @@ pub(super) enum FrameKind {
     Invalid,
 }
 
-/// Both plain peer packets and independent FEC frames put their discriminator
-/// at byte 8 of the tunnel payload. For plain packets this is packet_type:
-/// values 0..63 are reserved for that namespace. FEC uses the high two bits,
-/// without adding a second peer header or changing the UDP transport header.
+/// 普通节点包与独立 FEC 帧均以隧道载荷偏移 8 的字节区分类型。普通包占用 0 至 63，FEC 使用高两位，并沿用 UDP 首部。
 ///
-/// This offset is intentional. The first eight bytes of a plain packet are
-/// arbitrary peer IDs, so a type in an eight-byte prefix would be ambiguous.
-/// A nine-byte source prefix puts its type in the shared discriminator slot.
-/// Classification must not switch with negotiation state: a FEC frame can
-/// overtake the final handshake, and a plain packet can arrive after activation.
+/// 前八字节是任意节点标识，因此源帧需要九字节前缀以共用判别位。识别依据是线上字节：FEC 帧可能先于最终握手到达，普通包也可能在启用 FEC 后到达。
 pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
     let Some(&kind) = packet.tunnel_payload().get(KIND_OFFSET) else {
         return FrameKind::Invalid;
@@ -44,10 +37,8 @@ pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
 }
 
 pub(super) fn eligible_peer(peer: &[u8]) -> bool {
-    // The original peer length describes the uncompressed payload, and is not
-    // necessarily its wire length after compression or encryption.
-    // This is the receive format's capability, not the local send policy.
-    // KCP and QUIC participation is selected separately during negotiation.
+    // 节点首部保存的是未压缩载荷长度，压缩或加密后线上长度可能不同。
+    // 这里描述接收格式的能力，KCP 和 QUIC 是否参与 FEC 在协商时分别决定。
     (PEER_MANAGER_HEADER_SIZE..=u16::MAX as usize).contains(&peer.len())
         && [
             PacketType::Data as u8,
@@ -95,8 +86,7 @@ pub(super) fn parse_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(
         .then_some((id, peer))
 }
 
-/// Deliver a validated source in its receive buffer, reusing the end of the
-/// FEC prefix as the zeroed UDP header reservation before the peer bytes.
+/// 在原接收缓冲区交付已验证的源帧，将 FEC 前缀末尾清零，用作节点包前的 UDP 首部预留空间。
 pub(super) fn into_source_peer(frame: ZCPacket) -> ZCPacket {
     let mut bytes = frame.tunnel_payload_bytes();
     bytes.advance(SOURCE_HEADER_SIZE - UDP_TUNNEL_HEADER_SIZE);
@@ -204,8 +194,7 @@ mod tests {
             std::mem::offset_of!(crate::packet::PeerManagerHeader, packet_type),
             KIND_OFFSET
         );
-        // The exhaustive match makes adding an enum variant a deliberate
-        // update to this namespace check rather than silently omitting it.
+        // 穷尽匹配可使新增枚举变体时必须重新检查编号空间。
         let check = |kind: PacketType| match kind {
             PacketType::Invalid
             | PacketType::Data
@@ -265,7 +254,7 @@ mod tests {
             packet.mut_peer_manager_header().unwrap().packet_type = kind;
             assert_eq!(classify(&packet), FrameKind::Plain);
         }
-        // First-byte/first-word sniffing would misclassify some of these IDs.
+        // 仅依据首字节或首字的值会误判部分标识。
         for id in [0, 1, u32::MAX as u64, u64::MAX - 1] {
             assert_eq!(classify(&wrap_source(id, &source())), FrameKind::Source);
         }
@@ -275,9 +264,7 @@ mod tests {
     fn framing_rejects_truncation_invalid_span_and_oversized_symbols() {
         let source = source();
         let frame = wrap_source(17, &source);
-        // The original header's length may describe uncompressed plaintext,
-        // so framing can reject an incomplete header, not a shorter payload.
-        // Ciphertext integrity is checked by the existing session filter.
+        // 首部可能记录的是未压缩明文长度，因此只按帧格式拒绝不完整首部。载荷变短不代表无效，密文完整性由会话过滤器校验。
         for len in 0..SOURCE_HEADER_SIZE + PEER_MANAGER_HEADER_SIZE {
             let packet = ZCPacket::new_from_buf(
                 BytesMut::from(&frame.tunnel_payload()[..len]),

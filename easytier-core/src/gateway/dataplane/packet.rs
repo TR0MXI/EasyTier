@@ -1,4 +1,4 @@
-//! Peer-packet classification for registered data-plane flows.
+//! 根据已注册的流对来自节点的数据包进行分类。
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

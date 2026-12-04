@@ -1,12 +1,8 @@
-//! WASI TCP adapter behind the portable host socket seams.
-//!
-//! [`WasiHostTcpIo`] implements the TCP half of the host socket I/O traits on
-//! top of the `easytier_host` import module, and
-//! [`backend::WasiHostSocketBackend`] composes the TCP, UDP, factory, and
-//! listener imports into one host socket backend. Shared status mapping and
-//! wire codecs live in [`crate::wasi::wire`].
+//! WASI 宿主套接字适配。[`WasiHostTcpIo`] 基于 `easytier_host` 执行流读写，[`backend::WasiHostSocketBackend`] 将 TCP、UDP、创建和监听操作组合为套接字后端。
 
+/// WASI 套接字工厂后端。
 pub mod backend;
+/// WASI 宿主 UDP 数据报操作。
 pub mod udp;
 
 use std::{collections::HashMap, io, sync::Mutex, task::Poll};
@@ -21,6 +17,7 @@ use crate::{
     },
 };
 
+/// 将 TCP 字节流读写转换为 WASI 宿主操作的适配器。
 #[derive(Debug, Default)]
 pub struct WasiHostTcpIo {
     read_buffers: Mutex<HashMap<HostOperationId, Vec<u8>>>,

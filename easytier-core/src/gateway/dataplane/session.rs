@@ -1,4 +1,4 @@
-//! Instance-scoped data-plane resources, operations, and completion delivery.
+//! 按实例管理数据面资源、异步操作和完成通知。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -40,11 +40,16 @@ const DEFAULT_MAX_OPERATIONS: usize = 4_096;
 const DEFAULT_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_READ_SIZE: usize = 1024 * 1024;
 
+/// 单个数据面会话的资源配额。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DataPlaneSessionLimits {
+    /// 同时保留的资源数上限。
     pub max_resources: usize,
+    /// 同时保留的操作数上限。
     pub max_operations: usize,
+    /// 结果缓冲区可占用的总字节数。
     pub max_result_bytes: usize,
+    /// 单次读取允许的最大长度。
     pub max_read_size: usize,
 }
 
@@ -178,6 +183,7 @@ enum PendingOperationResult {
     UdpSent(usize),
 }
 
+/// 管理调用方的异步网络操作和资源句柄。
 pub struct DataPlaneSession<H>
 where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
@@ -263,6 +269,7 @@ where
         }
     }
 
+    /// 返回会话生效的配额。
     pub fn limits(&self) -> DataPlaneSessionLimits {
         self.limits
     }
@@ -468,6 +475,7 @@ where
         });
     }
 
+    /// 提交连接远端 TCP 地址的操作。
     pub fn submit_tcp_connect(
         self: &Arc<Self>,
         peer_addr: SocketAddr,
@@ -496,6 +504,7 @@ where
         Ok(operation_id)
     }
 
+    /// 提交绑定 TCP 监听器的操作。
     pub fn submit_tcp_bind(
         self: &Arc<Self>,
         local_port: u16,
@@ -520,6 +529,7 @@ where
         Ok(operation_id)
     }
 
+    /// 提交接受下一个 TCP 连接的操作。
     pub fn submit_tcp_accept(
         self: &Arc<Self>,
         listener_id: DataPlaneResourceId,
@@ -549,6 +559,7 @@ where
         Ok(operation_id)
     }
 
+    /// 提交流读取请求。
     pub fn submit_tcp_read(
         self: &Arc<Self>,
         stream_id: DataPlaneResourceId,
@@ -593,6 +604,7 @@ where
         Ok(operation_id)
     }
 
+    /// 提交流写入请求。
     pub fn submit_tcp_write(
         self: &Arc<Self>,
         stream_id: DataPlaneResourceId,
@@ -625,6 +637,7 @@ where
         Ok(operation_id)
     }
 
+    /// 提交关闭流写方向的请求。
     pub fn submit_tcp_shutdown_write(
         self: &Arc<Self>,
         stream_id: DataPlaneResourceId,
@@ -655,6 +668,7 @@ where
         Ok(operation_id)
     }
 
+    /// 提交 UDP 绑定操作。
     pub fn submit_udp_bind(
         self: &Arc<Self>,
         local_port: u16,
@@ -679,6 +693,7 @@ where
         Ok(operation_id)
     }
 
+    /// 提交数据报接收请求。
     pub fn submit_udp_receive(
         self: &Arc<Self>,
         socket_id: DataPlaneResourceId,
@@ -715,6 +730,7 @@ where
         Ok(operation_id)
     }
 
+    /// 提交数据报发送请求。
     pub fn submit_udp_send(
         self: &Arc<Self>,
         socket_id: DataPlaneResourceId,
@@ -747,6 +763,7 @@ where
         Ok(operation_id)
     }
 
+    /// 设置指定资源读写操作的超时。
     pub fn set_resource_deadline(
         &self,
         resource_id: DataPlaneResourceId,
@@ -1040,6 +1057,7 @@ where
         self.completion_notify.notify_one();
     }
 
+    /// 请求取消指定操作。
     pub fn cancel_operation(&self, operation_id: DataPlaneOperationId) {
         let mut state = self.lock_state();
         let broker_id = operation_id.broker_id();
@@ -1056,6 +1074,7 @@ where
         }
     }
 
+    /// 丢弃指定操作及其保留结果。
     pub fn free_operation(&self, operation_id: DataPlaneOperationId) {
         let mut state = self.lock_state();
         let Some(mut released) = state.broker.free(operation_id.broker_id()) else {
@@ -1076,6 +1095,7 @@ where
         }
     }
 
+    /// 关闭句柄对应的网络资源。
     pub fn close_resource(&self, resource_id: DataPlaneResourceId) {
         let mut state = self.lock_state();
         let notify =
@@ -1086,6 +1106,7 @@ where
         }
     }
 
+    /// 按数量上限取出完成通知。
     pub fn drain_completions(&self, max_count: usize) -> Vec<DataPlaneCompletionDescriptor> {
         let mut state = self.lock_state();
         state
@@ -1103,10 +1124,12 @@ where
             .collect()
     }
 
+    /// 判断队列是否有未取的完成通知。
     pub fn has_completions(&self) -> bool {
         self.lock_state().broker.has_completions()
     }
 
+    /// 等待完成通知或超时。
     pub fn completion_wait(&self, timeout: Option<Duration>) -> bool {
         self.completion_wait_after_ready(timeout, || {})
     }
@@ -1145,6 +1168,7 @@ where
         state.broker.has_completions()
     }
 
+    /// 释放会话持有的操作和资源。
     pub fn discard_all(&self) {
         let mut state = self.lock_state();
         state.broker.discard_all();
@@ -1156,6 +1180,7 @@ where
         self.completion_notify.notify_one();
     }
 
+    /// 异步等待完成队列的通知。
     pub async fn completion_notified(&self) {
         loop {
             if self.has_completions() {
@@ -1171,6 +1196,7 @@ where
         }
     }
 
+    /// 查询操作结果占用的缓冲区容量。
     pub fn result_retained_bytes(
         &self,
         operation_id: DataPlaneOperationId,
@@ -1184,6 +1210,7 @@ where
             .map_err(Self::operation_access_error)
     }
 
+    /// 查询结果中的有效载荷长度。
     pub fn result_payload_bytes(
         &self,
         operation_id: DataPlaneOperationId,
@@ -1198,6 +1225,7 @@ where
             .map_err(Self::operation_access_error)
     }
 
+    /// 查询操作的类型。
     pub fn operation_kind(
         &self,
         operation_id: DataPlaneOperationId,
@@ -1209,6 +1237,7 @@ where
             .map_err(Self::operation_access_error)
     }
 
+    /// 通过回调读取指定操作的最终结果。
     pub fn take_result_with<R>(
         &self,
         operation_id: DataPlaneOperationId,

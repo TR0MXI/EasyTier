@@ -3,7 +3,7 @@
     allow(dead_code)
 )]
 
-//! Host-domain portable resources shared by core instances.
+//! 同一宿主内多个核心实例共享的运行资源。
 
 use std::{
     collections::HashMap,
@@ -24,12 +24,7 @@ use crate::{
     tunnel::{Tunnel, ring::RingTunnelRegistry},
 };
 
-/// Owns portable resources whose identity is shared across core instances in
-/// one native process or one instantiated WASI module.
-///
-/// Native composition roots pass this handle around. The WASI lifecycle keeps
-/// it module-local and never exposes it through the Go ABI. Neither host can
-/// receive the internal managers it owns.
+/// 同一原生进程或同一 WASI 模块内各实例共享的资源。原生宿主传递此句柄，WASI 将其保存在模块内。Go ABI 仅暴露操作接口。
 #[derive(Default)]
 pub struct CoreProcessRuntime {
     ring_registry: Arc<RingTunnelRegistry>,
@@ -75,6 +70,7 @@ impl Drop for ProtectedTcpPortLease {
 }
 
 impl CoreProcessRuntime {
+    /// 创建进程共享的核心运行资源。
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -91,8 +87,7 @@ impl CoreProcessRuntime {
         self.protected_tcp_ports.protect(port)
     }
 
-    /// Binds an application-level Ring listener without exposing the registry
-    /// that owns its process namespace.
+    /// 在进程命名空间中绑定应用层 Ring 监听器。
     pub fn bind_ring_tunnel(
         &self,
         local_id: RingSocketId,
@@ -100,11 +95,12 @@ impl CoreProcessRuntime {
         Ok(Box::new(self.ring_registry.bind(local_id)?))
     }
 
-    /// Connects an application-level Ring tunnel in this runtime's namespace.
+    /// 在当前运行时的命名空间中建立应用层 Ring 隧道。
     pub fn connect_ring_tunnel(&self, remote_id: RingSocketId) -> anyhow::Result<Box<dyn Tunnel>> {
         Ok(self.ring_registry.connect(remote_id)?.into_tunnel())
     }
 
+    /// 获取手动连接使用的共享状态。
     pub fn manual_connector<H>(
         &self,
         host: Arc<H>,

@@ -40,8 +40,7 @@ use crate::{
 use super::InstanceManagementRpc;
 use crate::management::{full::packet_proxy, resolve_instance};
 
-/// Dispatches the JSON form of an Instance-targeted management RPC without
-/// introducing a second, Host-owned set of service implementations.
+/// 将面向实例的 JSON RPC 请求分派给现有管理服务实现。
 pub async fn call_instance_json_rpc<F, H>(
     manager: &Arc<InstanceManager<F>>,
     service_name: &str,

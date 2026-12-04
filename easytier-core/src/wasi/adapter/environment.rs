@@ -1,4 +1,4 @@
-//! WASI imports for connector environment operations.
+//! 用于连接环境查询的 WASI 导入适配。
 
 use std::{io, net::SocketAddr, task::Poll};
 
@@ -17,6 +17,7 @@ use crate::{
     },
 };
 
+/// 使用 WASI 宿主导入查询连接环境的适配器。
 #[derive(Default)]
 pub struct WasiHostConnectorEnvironmentIo;
 

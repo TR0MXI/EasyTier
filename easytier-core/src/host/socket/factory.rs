@@ -11,54 +11,62 @@ use super::{
     udp::{HostUdpIo, HostUdpSocket},
 };
 
+/// 宿主完成 TCP 连接后返回的信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostTcpConnectResult {
+    /// 已创建套接字的宿主句柄。
     pub handle: HostSocketHandle,
+    /// 实际使用的本地地址。
     pub local_addr: SocketAddr,
+    /// 已连接的远端地址。
     pub peer_addr: SocketAddr,
+    /// 宿主标注的传输名称。
     pub transport_label: Option<String>,
 }
 
+/// 宿主完成 UDP 绑定后返回的信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostUdpBindResult {
+    /// 已创建套接字的宿主句柄。
     pub handle: HostSocketHandle,
+    /// 实际使用的本地地址。
     pub local_addr: SocketAddr,
 }
 
-/// Mechanical creation of host-owned socket resources.
+/// 异步创建宿主持有的套接字。提交立即返回，完成结果拥有句柄和地址。取消须原子地停止创建，或关闭已创建但尚未取回的资源。
 ///
-/// Submit methods start work without blocking the guest. Completion results own
-/// their handles and address metadata. Canceling an operation must atomically
-/// stop pending creation or close and discard a resource that completed before
-/// core observed it, so dropping a factory future cannot leak a host socket.
-/// When bind options request socket protection, the host must complete and
-/// acknowledge protection before connect, datagram I/O, or successful creation
-/// completion. A protection error fails the creation operation.
+/// 如绑定选项要求绕过 VPN，须在连接、收发数据报和报告创建成功之前确认套接字已受保护；保护失败时返回创建错误。
 pub trait HostSocketFactoryIo: HostSocketIo {
+    /// 提交 TCP 连接请求。
     fn submit_tcp_connect(
         &self,
         operation: HostOperationId,
         options: &TcpConnectOptions,
     ) -> io::Result<()>;
 
+    /// 轮询并取回已连接的 TCP 端点。
     fn take_tcp_connect(
         &self,
         operation: HostOperationId,
     ) -> Poll<io::Result<HostTcpConnectResult>>;
 
+    /// 提交 UDP 套接字绑定请求。
     fn submit_udp_bind(
         &self,
         operation: HostOperationId,
         options: &UdpBindOptions,
     ) -> io::Result<()>;
 
+    /// 轮询并取回已绑定的 UDP 端点。
     fn take_udp_bind(&self, operation: HostOperationId) -> Poll<io::Result<HostUdpBindResult>>;
 }
 
+/// 提供宿主 TCP 与 UDP 操作的后端。
 pub trait HostSocketBackend: HostSocketFactoryIo + HostTcpIo + HostUdpIo {}
 
 impl<T> HostSocketBackend for T where T: HostSocketFactoryIo + HostTcpIo + HostUdpIo {}
 
+/// 使用宿主操作创建核心套接字的工厂。
 pub struct HostSocketFactory<B>
 where
     B: HostSocketBackend,
@@ -83,6 +91,7 @@ impl<B> HostSocketFactory<B>
 where
     B: HostSocketBackend,
 {
+    /// 将指定后端接入宿主套接字运行时。
     pub fn new(runtime: HostSocketRuntime, backend: Arc<B>) -> Self {
         Self { runtime, backend }
     }

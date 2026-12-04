@@ -16,6 +16,7 @@ use crate::{
 
 const MAX_HOST_PACKET_LEN: usize = 1024 * 1024;
 
+/// 通过宿主导入写入原始 IP 包的适配器。
 #[derive(Default)]
 pub struct WasiHostPacketIo;
 

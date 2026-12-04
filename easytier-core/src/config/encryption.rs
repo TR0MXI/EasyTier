@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-/// Stable configuration vocabulary for every known encryption algorithm.
+/// 所有构建配置均可识别的加密算法名称。
 #[derive(
     Debug,
     Default,
@@ -19,6 +19,7 @@ use strum::VariantArray;
 )]
 #[strum(ascii_case_insensitive)]
 pub enum EncryptionAlgorithm {
+    /// 使用 XOR 混淆载荷。
     #[strum(to_string = "xor", serialize = "xor")]
     #[serde(rename = "xor")]
     Xor,
@@ -29,6 +30,7 @@ pub enum EncryptionAlgorithm {
         serialize = "aes-gcm",
         serialize = "openssl-aes-gcm"
     )]
+    /// 使用 AES-128-GCM 加密。
     #[serde(rename = "aes-gcm", alias = "openssl-aes-gcm")]
     AesGcm,
 
@@ -37,6 +39,7 @@ pub enum EncryptionAlgorithm {
         serialize = "aes-256-gcm",
         serialize = "openssl-aes-256-gcm"
     )]
+    /// 使用 AES-256-GCM 加密。
     #[serde(rename = "aes-256-gcm", alias = "openssl-aes-256-gcm")]
     Aes256Gcm,
 
@@ -51,6 +54,7 @@ pub enum EncryptionAlgorithm {
         alias = "chacha20-poly1305",
         alias = "openssl-chacha20"
     )]
+    /// 使用 ChaCha20-Poly1305 加密。
     ChaCha20,
 }
 

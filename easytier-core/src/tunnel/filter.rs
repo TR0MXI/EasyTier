@@ -14,14 +14,18 @@ use crate::{
     },
 };
 
+/// 对隧道发送和接收执行处理的接口。
 #[auto_impl(Arc, Box)]
 pub trait TunnelFilter: Send + Sync {
+    /// 过滤器对外提供的状态类型。
     type FilterOutput;
 
+    /// 在发送前处理包，返回空值可丢弃它。
     fn before_send(&self, data: SinkItem) -> Option<SinkItem> {
         Some(data)
     }
 
+    /// 在接收后处理包或错误。
     fn after_received(&self, data: StreamItem) -> Option<StreamItem> {
         match data {
             Ok(v) => Some(Ok(v)),
@@ -29,9 +33,11 @@ pub trait TunnelFilter: Send + Sync {
         }
     }
 
+    /// 获取过滤器维护的状态。
     fn filter_output(&self) -> Self::FilterOutput;
 }
 
+/// 按顺序组合两个隧道过滤器。
 pub struct TunnelFilterChain<A, B> {
     a: A,
     b: B,
@@ -60,15 +66,18 @@ where
 }
 
 impl<A, B> TunnelFilterChain<A, B> {
+    /// 将两个过滤器组合成一个过滤器。
     pub fn new(a: A, b: B) -> Self {
         Self { a, b }
     }
 
+    /// 将下一过滤器接到链上。
     pub fn chain<T: TunnelFilter>(self, c: T) -> TunnelFilterChain<Self, T> {
         TunnelFilterChain::new(self, c)
     }
 }
 
+/// 原样传递收发数据的过滤器。
 pub struct EmptyFilter;
 
 impl TunnelFilter for EmptyFilter {
@@ -77,7 +86,9 @@ impl TunnelFilter for EmptyFilter {
     fn filter_output(&self) {}
 }
 
+/// 将单个过滤器转换为过滤链的接口。
 pub trait ToTunnelChain {
+    /// 以当前过滤器创建过滤链。
     fn to_chain(self) -> TunnelFilterChain<EmptyFilter, Self>
     where
         Self: Sized,
@@ -88,6 +99,7 @@ pub trait ToTunnelChain {
 
 impl<O, T: TunnelFilter<FilterOutput = O>> ToTunnelChain for T {}
 
+/// 在收发时应用过滤器的隧道。
 pub struct TunnelWithFilter<T, F> {
     inner: T,
     filter: Arc<F>,
@@ -98,6 +110,7 @@ where
     T: Tunnel + Send + 'static,
     F: TunnelFilter + Send + 'static,
 {
+    /// 在现有隧道上安装过滤器。
     pub fn new(inner: T, filter: F) -> Self {
         Self {
             inner,
@@ -221,8 +234,11 @@ where
     }
 }
 
+/// 保存收发包副本的记录器。
 pub struct PacketRecorderTunnelFilter {
+    /// 已接收的数据包集合。
     pub received: Arc<std::sync::Mutex<Vec<ZCPacket>>>,
+    /// 已发送的数据包集合。
     pub sent: Arc<std::sync::Mutex<Vec<ZCPacket>>>,
 }
 
@@ -259,6 +275,7 @@ impl Default for PacketRecorderTunnelFilter {
 }
 
 impl PacketRecorderTunnelFilter {
+    /// 创建记录收发数据包的过滤器。
     pub fn new() -> Self {
         Self {
             received: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -267,6 +284,7 @@ impl PacketRecorderTunnelFilter {
     }
 }
 
+/// 统计隧道吞吐量的过滤器。
 pub struct StatsRecorderTunnelFilter {
     throughput: Arc<Throughput>,
 }
@@ -301,12 +319,14 @@ impl Default for StatsRecorderTunnelFilter {
 }
 
 impl StatsRecorderTunnelFilter {
+    /// 创建记录隧道流量统计的过滤器。
     pub fn new() -> Self {
         Self {
             throughput: Arc::new(Throughput::new()),
         }
     }
 
+    /// 取得共享的吞吐统计。
     pub fn get_throughput(&self) -> Arc<Throughput> {
         self.throughput.clone()
     }

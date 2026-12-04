@@ -1,5 +1,4 @@
-//! Domain-neutral lifecycle and completion storage for externally submitted
-//! asynchronous operations.
+//! 管理外部提交的异步操作的生命周期，保存结果并交付完成通知。
 
 use std::{
     collections::{HashMap, VecDeque},

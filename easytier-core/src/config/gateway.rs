@@ -4,18 +4,23 @@ use serde::{Deserialize, Serialize};
 
 use easytier_proto::common::{PortForwardConfigPb, SocketType};
 
-/// Runtime configuration for the core-owned SOCKS and port-forward gateway.
+/// 核心 SOCKS 服务与端口转发网关的运行配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayRuntimeConfig {
+    /// SOCKS5 服务的可选监听地址。
     pub socks5_bind: Option<SocketAddr>,
+    /// 实例需要安装的端口转发规则。
     pub port_forwards: Vec<PortForwardConfig>,
 }
 
-/// One TCP or UDP port-forward rule.
+/// 一条 TCP 或 UDP 端口转发规则。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PortForwardConfig {
+    /// 转发服务监听的本地地址。
     pub bind_addr: SocketAddr,
+    /// 接收流量的目标地址。
     pub dst_addr: SocketAddr,
+    /// 转发使用的传输协议。
     pub proto: String,
 }
 
@@ -47,17 +52,25 @@ impl From<PortForwardConfig> for PortForwardConfigPb {
     }
 }
 
+/// 决定代理服务启动条件及转发方式的配置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyRuntimeConfig {
+    /// 允许本节点作为出口节点。
     pub enable_exit_node: bool,
+    /// 以无 TUN 设备模式运行。
     pub no_tun: bool,
+    /// 将流量转发交给操作系统。
     pub forward_by_system: bool,
+    /// 强制使用 smoltcp 协议栈。
     pub force_smoltcp: bool,
+    /// ICMP 初始化失败时终止代理启动。
     pub icmp_failure_is_fatal: bool,
+    /// 构造 UDP 响应时使用的 IPv4 MTU。
     pub udp_response_ipv4_mtu: usize,
 }
 
 impl ProxyRuntimeConfig {
+    /// 根据代理网段及当前运行模式判断是否启动代理。
     pub fn should_start(self, has_proxy_networks: bool) -> bool {
         if !has_proxy_networks && !self.enable_exit_node && !self.no_tun {
             return false;

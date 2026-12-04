@@ -1,32 +1,32 @@
-//! Portable connection orchestration.
+//! 组网实例的端点发现、拨号与协议升级。
 
 use std::fmt::Debug;
 
 use url::Url;
 
 pub mod composite;
+/// 基于候选地址的节点直连。
 pub mod direct;
+/// NAT 打洞与网关端口映射。
 pub mod hole_punch;
-// Kept public: the host-driven adapter chain is WASI-only production code
-// (cfg(target_os = "wasi")), so crate-private visibility would surface
-// dead-code warnings on host builds for code that is live on WASI.
+// 宿主驱动的适配器链用于 WASI。在原生目标也保留公开入口，以反映该接口在 WASI 构建中的用途。
 pub mod connector_host;
+/// 手动端点的拨号和重连。
 pub mod manual;
+/// 将已连接的传输升级为隧道。
 pub mod protocol;
+/// STUN 地址探测与 NAT 信息收集。
 pub mod stun;
+/// 建立协议升级所需的底层传输。
 pub mod transport;
 
-/// Supplies the URLs of the instance's currently running listeners.
-///
-/// The listener layer's running-listener registry implements this seam.
-/// Connectors use it to avoid dialing addresses that would hairpin back
-/// into one of their own listeners, so connectivity depends on this narrow
-/// query rather than on the listener module's concrete registry type.
+/// 查询实例当前运行的监听地址。监听层的注册表实现此接口，连接器据此避开会回到本实例的拨号地址。
 pub trait LocalListenerUrls: Debug + Send + Sync + 'static {
+    /// 列出实例当前已启动的监听地址。
     fn local_listener_urls(&self) -> Vec<Url>;
 }
 
-/// Empty [`LocalListenerUrls`] for connectors that track no listeners.
+/// 返回空监听列表的 [`LocalListenerUrls`] 实现。
 #[derive(Debug, Default)]
 pub struct NoLocalListeners;
 

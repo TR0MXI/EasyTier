@@ -157,6 +157,7 @@ fn decode_noise_payload(payload: &[u8]) -> Option<&[u8]> {
     payload.strip_prefix(NOISE_MAGIC)
 }
 
+/// 判断当前构建能否建立 Web 安全隧道。
 pub fn web_secure_tunnel_supported() -> bool {
     crate::tunnel::encrypt::algorithm_is_available(crate::config::EncryptionAlgorithm::AesGcm)
 }
@@ -195,6 +196,7 @@ fn wrap_secure_tunnel(
     ))
 }
 
+/// 为客户端隧道协商安全封装。
 pub async fn upgrade_client_tunnel(
     tunnel: Box<dyn Tunnel>,
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
@@ -248,6 +250,7 @@ pub async fn upgrade_client_tunnel(
     ))
 }
 
+/// 接受服务端隧道并按协议选择安全升级。
 pub async fn accept_or_upgrade_server_tunnel(
     tunnel: Box<dyn Tunnel>,
 ) -> Result<(Box<dyn Tunnel>, bool), TunnelError> {

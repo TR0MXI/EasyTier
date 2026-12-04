@@ -1,4 +1,4 @@
-//! Lifecycle owner for the portable EasyTier runtime.
+//! 可移植 EasyTier 实例的构建、启动、停止和资源管理。
 
 mod build_capabilities;
 mod config;
@@ -118,18 +118,24 @@ pub use packet_io::PacketEgressHost;
 use packet_io::PacketSinkEgress;
 pub use packet_plane::CorePacketPlane;
 
-/// Complete Host capability set required by one portable core instance.
+/// 一个可移植实例所需的宿主连接能力。
 pub trait CoreInstanceHost: DirectConnectorHost + TcpHolePunchHost {}
 
 impl<T> CoreInstanceHost for T where T: DirectConnectorHost + TcpHolePunchHost {}
 
+/// 核心实例的生命周期阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CoreInstanceState {
+    /// 实例已创建。
     Created,
+    /// 正在启动服务。
     Starting,
+    /// 实例正在运行。
     Running,
+    /// 正在停止并回收服务。
     Stopping,
+    /// 实例已停止。
     Stopped,
 }
 
@@ -150,12 +156,16 @@ fn default_true() -> bool {
     true
 }
 
+/// 指定实例启动时启用的服务和连接模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreInstanceStartupPlan {
+    /// 启动网关服务。
     #[serde(default = "default_true")]
     pub gateway: bool,
+    /// 启动数据包代理。
     #[serde(default = "default_true")]
     pub packet_proxy: bool,
+    /// 实例使用的连接策略。
     #[serde(default)]
     pub connectivity: CoreConnectivityMode,
 }
@@ -176,39 +186,55 @@ impl Default for CoreInstanceStartupPlan {
     }
 }
 
-/// Selects which portable connectivity Modules participate in one instance.
+/// 指定实例启用哪些连接服务。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreConnectivityMode {
+    /// 启用完整的连接管理。
     #[default]
     Full,
-    /// Dial configured peers without listeners, discovery, or direct connectivity.
+    /// 只向配置的节点拨号，跳过监听、发现和节点直连。
     OutboundOnly,
-    /// Accept Host-registered listeners without constructing outbound socket Modules.
+    /// 接受宿主注册的入站连接，省去出站套接字服务。
     InboundOnly,
 }
 
+/// 监听、发现和拨号所需的连接配置。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CoreConnectivityConfig {
+    /// 启动时需要连接的端点。
     pub initial_peers: Vec<Url>,
+    /// 需要启动的监听端点。
     pub listeners: Option<ListenerRuntimeConfig>,
+    /// 连接运行参数。
     pub runtime: CoreRuntimeConfig,
+    /// 实例的启动计划。
     #[serde(default, skip_serializing_if = "CoreInstanceStartupPlan::is_default")]
     pub startup_plan: CoreInstanceStartupPlan,
+    /// STUN 探测服务器配置。
     pub stun: StunServerConfig,
+    /// 手动端点发现参数。
     pub endpoint_discovery: ManualEndpointDiscoveryConfig,
+    /// 手动拨号及重试参数。
     pub manual: ManualConnectorOptions,
+    /// 节点直连策略。
     pub direct: DirectConnectorOptions,
 }
 
+/// 构建一个核心实例所需的完整配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreInstanceConfig {
+    /// 管理接口显示的实例名。
     #[serde(default = "crate::config::toml::default_instance_name")]
     pub instance_name: String,
+    /// 节点管理和路由配置。
     pub peer: PortablePeerManagerConfig,
+    /// 实例使用的连接策略。
     pub connectivity: CoreConnectivityConfig,
+    /// 可选的 VPN 入口配置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn_portal: Option<PortalRuntimeConfig>,
+    /// 实例加载的受管凭证。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_credentials: Vec<crate::config::toml::ManagedCredentialConfig>,
 }
@@ -225,36 +251,32 @@ fn proxy_cidr_snapshot(config: &CoreInstanceRuntimeConfig) -> ProxyCidrSnapshot 
     ProxyCidrSnapshot::from_proxy_networks(&config.peer.runtime.core.routes.proxy_networks)
 }
 
-/// Host-owned resources that must be prepared for the complete Instance
-/// lifetime, such as a native packet interface.
+/// 宿主在实例整个生命周期内维护的资源，例如原生虚拟网卡。
 #[async_trait::async_trait]
 pub trait InstanceRuntimeHost: std::any::Any + Send + Sync + 'static {
-    /// Optional Host-owned executor used for construction, lifecycle, and data-plane tasks.
-    /// Hosts without a dedicated executor continue to use the caller's runtime.
+    /// 返回构建、生命周期和数据面任务使用的宿主执行器。未单独提供时沿用调用方的运行时。
     fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         None
     }
 
+    /// 为实例生命周期准备宿主资源。
     async fn prepare(
         &self,
         packet_plane: Arc<CorePacketPlane>,
     ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>>;
 
+    /// 释放该实例占用的宿主资源。
     async fn shutdown(&self);
 
-    /// Requests prompt Host cleanup when the canonical instance owner is
-    /// dropped without an opportunity to await [`Self::shutdown`].
+    /// 实例所有者释放而无法等待 [`Self::shutdown`] 时，要求宿主尽快清理资源。
     fn request_shutdown(&self) {}
 
-    /// Returns the bounded, serialized event journal exposed by process
-    /// management. Hosts that do not produce events keep the default empty
-    /// journal.
+    /// 返回进程管理接口可读取的有界序列化事件记录。宿主默认提供空记录。
     fn management_events(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// Applies Host-side cached views of fields already committed to the
-    /// shared TOML model.
+    /// 将已提交到共享 TOML 的字段同步到宿主缓存。
     #[cfg(feature = "web-client")]
     fn synchronize_config(
         &self,
@@ -263,9 +285,11 @@ pub trait InstanceRuntimeHost: std::any::Any + Send + Sync + 'static {
     ) {
     }
 
+    /// 向宿主发布配置变更。
     #[cfg(feature = "web-client")]
     fn publish_config_patch(&self, _patch: crate::proto::api::config::InstanceConfigPatch) {}
 
+    /// 关联宿主传入的 TUN 文件描述符。
     fn attach_tun_fd(&self, _fd: i32) -> anyhow::Result<()> {
         anyhow::bail!("external TUN attachment is not supported by this Host")
     }
@@ -283,46 +307,54 @@ impl InstanceRuntimeHost for () {
     async fn shutdown(&self) {}
 }
 
-/// Host Adapters and optional native capabilities for one core instance.
-///
-/// Callers provide this bundle and one normalized [`CoreInstanceConfig`] to
-/// [`CoreInstance::new`]. Core constructs and owns every portable runtime
-/// Module behind that seam.
+/// 创建实例时连同归一化的 [`CoreInstanceConfig`] 传给 [`CoreInstance::new`] 的宿主适配器及可选能力。核心据此构建并管理可移植服务。
 pub struct CoreHostAdapters<H>
 where
     H: CoreInstanceHost,
 {
     host: Arc<H>,
-    /// Host OS policy and build capabilities used during configuration
-    /// normalization. It contains no portable TOML-derived state.
+    /// 归一化配置时所需的宿主策略和构建能力，独立于 TOML 输入。
     pub config: CoreInstanceHostConfig,
     #[cfg(any(test, feature = "test-utils"))]
-    /// Optional construction-time STUN provider used by deterministic tests.
+    /// 构建时注入的可选 STUN 信息源，可用于确定性测试。
     stun_override: Option<Arc<dyn StunSocketMapper<<H as VirtualUdpSocketFactory>::Socket>>>,
     dns: Arc<dyn StunDnsRuntime>,
     process_runtime: Arc<CoreProcessRuntime>,
+    /// 向宿主发送数据包的接口。
     pub packet_egress: Arc<dyn PacketEgressHost>,
+    /// 管理宿主资源生命周期的适配器。
     pub instance_runtime: Arc<dyn InstanceRuntimeHost>,
+    /// 接收实例事件的接口。
     pub events: Arc<dyn CoreEventSink>,
+    /// 保存和加载凭证的宿主接口。
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
+    /// 实例使用的封装传输引擎。
     #[cfg(feature = "wrapped-transport")]
     pub wrapped_transports: WrappedTransportEngines,
+    /// 出站协议升级器。
     pub protocol: Option<Arc<dyn ClientProtocolUpgrader<<H as VirtualTcpSocketFactory>::Socket>>>,
+    /// 创建外部协议监听器的工厂。
     pub external_listener_factory:
         Option<Arc<dyn ExternalListenerFactory<AcceptedTransport<HostAcceptedTcpSocket<H>>>>>,
+    /// 由宿主提供的监听端点注册。
     pub host_listener_registrations: Vec<HostListenerRegistration>,
+    /// 入站协议升级器。
     pub server_protocol: Option<Arc<dyn ServerProtocolUpgrader<HostAcceptedTcpSocket<H>>>>,
-    /// Optional OS port-mapping adapter. STUN-only hole punching remains
-    /// available when the host does not provide one.
+    /// 可选的宿主端口映射适配器。缺省时仍可使用 STUN 打洞。
     pub udp_hole_punch_platform: Option<Arc<dyn UdpPortMappingPlatform>>,
+    /// 提供 ICMP 代理套接字的宿主。
     #[cfg(feature = "proxy-packet")]
     pub icmp_proxy_host: Option<Arc<dyn IcmpProxyHost>>,
+    /// 启用代理网段变化监视。
     #[cfg(feature = "proxy-cidr-monitor")]
     pub proxy_cidr_monitor_enabled: bool,
+    /// 应用公网 IPv6 地址的宿主。
     #[cfg(feature = "public-ipv6-provider")]
     pub public_ipv6_host: Option<Arc<dyn PublicIpv6Host>>,
+    /// 公网 IPv6 前缀提供方。
     #[cfg(feature = "public-ipv6-provider")]
     pub public_ipv6_provider: Option<Arc<dyn PublicIpv6ProviderPlatform>>,
+    /// 可选的 VPN 入口配置。
     #[cfg(feature = "vpn-portal")]
     pub vpn_portal: Option<Arc<dyn PortalHost>>,
 }
@@ -331,8 +363,7 @@ impl<H> CoreHostAdapters<H>
 where
     H: CoreInstanceHost,
 {
-    /// Creates the minimal host bundle. Optional native capabilities can be
-    /// installed on the returned value before constructing the instance.
+    /// 创建最小宿主能力集合。构建实例前可按需安装额外适配器。
     pub fn new(
         host: Arc<H>,
         dns: Arc<dyn StunDnsRuntime>,
@@ -347,8 +378,7 @@ where
         )
     }
 
-    /// Creates a host bundle whose packet runtime owns the core's single
-    /// bounded egress receiver directly.
+    /// 创建由宿主直接持有唯一有界出站接收端的适配器集合。
     pub fn new_with_packet_egress(
         host: Arc<H>,
         dns: Arc<dyn StunDnsRuntime>,
@@ -395,10 +425,7 @@ impl PeerStunInfoSource for CoreStunPeerInfoSource {
     }
 }
 
-/// Owns the portable peer and connectivity runtime for one EasyTier instance.
-///
-/// An instance is intentionally one-shot: after it is stopped, construct a new
-/// instance rather than trying to rebuild partially consumed peer-manager state.
+/// 持有一个实例的节点与连接运行时。每个实例只启动一次，停止后应创建新实例以重新组网。
 pub struct CoreInstance<H>
 where
     H: CoreInstanceHost,
@@ -472,11 +499,7 @@ where
         ))
     }
 
-    /// Constructs the complete portable runtime for one EasyTier instance.
-    ///
-    /// This is the only instance construction entry. The normalized config is
-    /// authoritative after creation; all platform behavior enters through the
-    /// supplied Host Adapters.
+    /// 使用归一化配置及宿主适配器构建实例的全部运行服务。创建后以该配置作为实例状态的依据。
     pub fn new(
         config: CoreInstanceConfig,
         adapters: CoreHostAdapters<H>,
@@ -485,8 +508,7 @@ where
         Self::new_inner(config, None, host_config, adapters)
     }
 
-    /// Constructs an instance from the shared TOML model and retains that
-    /// model as the authoritative management configuration.
+    /// 从共享 TOML 模型创建实例，并将该模型作为管理操作的配置来源。
     pub fn from_toml(
         toml_config: TomlConfig,
         adapters: CoreHostAdapters<H>,
@@ -744,7 +766,7 @@ where
             proxy_cidr_table.clone(),
             tcp_proxy_socket_context.clone(),
             direct_options.udp_bind.context.clone(),
-            // Raw ICMP shares the datagram/network-layer routing context.
+            // 原始 ICMP 使用数据报的网络层路由上下文。
             direct_options.udp_bind.context.clone(),
             icmp_proxy_host,
         );
@@ -900,12 +922,12 @@ where
         }))
     }
 
+    /// 读取当前实例的生命周期状态。
     pub fn state(&self) -> CoreInstanceState {
         CoreInstanceState::from_u8(self.state.load(Ordering::Acquire))
     }
 
-    /// Returns the peer manager for tunnels accepted outside this instance's
-    /// regular listener path, such as the shared Web listener.
+    /// 为常规监听器以外接受的隧道取得节点管理器，例如共享 Web 监听器接入的连接。
     pub fn peer_manager(&self) -> &Arc<PeerManagerCore> {
         &self.peer_manager
     }
@@ -914,8 +936,7 @@ where
         self.state.store(state as u8, Ordering::Release);
     }
 
-    /// Publishes one complete instance configuration version. Host changes have
-    /// no effect until submitted through this method.
+    /// 提交完整实例配置的新版本。宿主修改在提交后才对实例生效。
     pub async fn update_runtime_config(
         &self,
         config: CoreInstanceRuntimeConfig,
@@ -988,8 +1009,7 @@ where
         }
         #[cfg(feature = "proxy-packet")]
         if self.state() == CoreInstanceState::Running && self.startup_plan.packet_proxy {
-            // A running instance may gain its first proxy network here. Start
-            // from the published configuration, just as during initial startup.
+            // 运行中的实例可能在此获得首个代理网段。与初次启动一样，从已发布配置创建资源。
             self.start_packet_proxy().await?;
         }
         Ok(())
@@ -1005,6 +1025,7 @@ where
         Ok(())
     }
 
+    /// 等待实例任务结束。
     pub async fn wait(&self) {
         self.peer_manager.wait().await;
     }

@@ -18,6 +18,7 @@ use crate::{
 
 use super::{client::Client, server::Server, service_registry::ServiceRegistry};
 
+/// 在同一传输上运行客户端与服务端的 RPC 管理器。
 pub struct BidirectRpcManager {
     rpc_client: Client,
     rpc_server: Server,
@@ -37,6 +38,7 @@ impl Default for BidirectRpcManager {
 }
 
 impl BidirectRpcManager {
+    /// 使用默认选项创建双向 RPC 管理器。
     pub fn new() -> Self {
         Self {
             rpc_client: Client::new(),
@@ -51,6 +53,7 @@ impl BidirectRpcManager {
         }
     }
 
+    /// 使用实例统计管理器记录双向 RPC 指标。
     pub fn new_with_stats_manager<T>(stats_manager: T) -> Self
     where
         T: Clone + RpcMetricsProvider,
@@ -71,6 +74,7 @@ impl BidirectRpcManager {
         }
     }
 
+    /// 使用指定的指标接收器创建管理器。
     pub fn new_with_metrics(metrics: ArcRpcMetrics) -> Self {
         Self {
             rpc_client: Client::new_with_metrics(metrics.clone()),
@@ -88,11 +92,13 @@ impl BidirectRpcManager {
         }
     }
 
+    /// 设置接收 RPC 数据的超时。
     pub fn set_rx_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.rx_timeout = timeout;
         self
     }
 
+    /// 启动管理器并返回对应的通信隧道。
     pub fn run_and_create_tunnel(&self) -> Box<dyn Tunnel> {
         let (ret, inner) = create_ring_tunnel_pair();
         let info = inner.info();
@@ -100,6 +106,7 @@ impl BidirectRpcManager {
         ret
     }
 
+    /// 在已有隧道上运行双向 RPC。
     pub fn run_with_tunnel(&self, inner: Box<dyn Tunnel>) {
         let tunnel_info = inner.info();
         self.run_with_tunnel_info(inner, tunnel_info);
@@ -156,8 +163,7 @@ impl BidirectRpcManager {
                     }
                 };
 
-                // A real standalone transport serializes one wire fragment at a
-                // time; only the local PeerRpcManager ring carries batches.
+                // 独立传输一次序列化一个分片，只有本地 PeerRpcManager 的环形队列传递批次。
                 let remaining = if keep_batch {
                     Vec::new().into_iter()
                 } else {
@@ -240,14 +246,17 @@ impl BidirectRpcManager {
         self.tasks.lock().unwrap().replace(tasks);
     }
 
+    /// 取得本端 RPC 客户端。
     pub fn rpc_client(&self) -> &Client {
         &self.rpc_client
     }
 
+    /// 取得本端 RPC 服务端。
     pub fn rpc_server(&self) -> &Server {
         &self.rpc_server
     }
 
+    /// 停止双向收发任务。
     pub async fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
         self.tunnel.lock().unwrap().take();
@@ -260,10 +269,12 @@ impl BidirectRpcManager {
         while tasks.join_next().await.is_some() {}
     }
 
+    /// 取出最近的运行错误。
     pub fn take_error(&self) -> Option<Error> {
         self.error.lock().unwrap().take()
     }
 
+    /// 等待双向 RPC 任务结束。
     pub async fn wait(&self) {
         let Some(mut tasks) = self.tasks.lock().unwrap().take() else {
             return;
@@ -277,6 +288,7 @@ impl BidirectRpcManager {
         self.rpc_server.stop().await;
     }
 
+    /// 判断收发任务是否仍在运行。
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
     }

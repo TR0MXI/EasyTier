@@ -46,6 +46,7 @@ struct PacketMergerKey {
     transaction_id: i64,
 }
 
+/// 分派节点 RPC 请求并发送响应的服务端。
 pub struct Server {
     registry: Arc<ServiceRegistry>,
     mpsc: Mutex<Option<MpscTunnel<Box<dyn Tunnel>>>>,
@@ -64,10 +65,12 @@ impl Default for Server {
 }
 
 impl Server {
+    /// 使用默认注册表创建服务端。
     pub fn new() -> Self {
         Server::new_with_registry(Arc::new(ServiceRegistry::new()))
     }
 
+    /// 使用给定注册表创建服务端。
     pub fn new_with_registry(registry: Arc<ServiceRegistry>) -> Self {
         let (ring_a, ring_b) = create_ring_tunnel_pair();
 
@@ -83,6 +86,7 @@ impl Server {
         }
     }
 
+    /// 关联服务注册表和实例统计管理器。
     pub fn new_with_registry_and_stats_manager<T>(
         registry: Arc<ServiceRegistry>,
         stats_manager: T,
@@ -95,6 +99,7 @@ impl Server {
         server
     }
 
+    /// 关联服务注册表和自定义指标接收器。
     pub fn new_with_registry_and_metrics(
         registry: Arc<ServiceRegistry>,
         metrics: ArcRpcMetrics,
@@ -104,18 +109,22 @@ impl Server {
         server
     }
 
+    /// 取得服务方法注册表。
     pub fn registry(&self) -> &ServiceRegistry {
         &self.registry
     }
 
+    /// 取得接收传输包的入口。
     pub fn get_transport_sink(&self) -> MpscTunnelSender {
         self.transport.lock().unwrap().get_sink()
     }
 
+    /// 取得服务端待发送的响应包流。
     pub fn get_transport_stream(&self) -> Pin<Box<dyn ZCPacketStream>> {
         self.transport.lock().unwrap().get_stream()
     }
 
+    /// 启动服务端的请求处理循环。
     pub fn run(&self) {
         self.run_with_tunnel_info(None);
     }
@@ -313,10 +322,12 @@ impl Server {
         }
     }
 
+    /// 关闭服务端传输。
     pub fn close(&self) {
         self.transport.lock().unwrap().close();
     }
 
+    /// 停止服务端后台任务。
     pub async fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.close();

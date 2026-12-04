@@ -20,32 +20,40 @@ use tokio::{sync::Semaphore, task::JoinSet};
 const MAX_CONCURRENT_FORWARDS: usize = 64;
 const MAX_CONCURRENT_QUERIES: usize = 2 * MAX_CONCURRENT_FORWARDS;
 
+/// 从组网数据包提取的 DNS 查询。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MagicDnsQuery {
+    /// 请求的来源地址。
     pub source: std::net::SocketAddr,
+    /// DNS 查询报文。
     pub payload: Vec<u8>,
 }
 
+/// 处理 Magic DNS 查询的解析接口。
 #[async_trait]
 pub trait MagicDnsQueryResolver: Send + Sync + 'static {
-    /// Select the authority once. Local answers finish here; upstream I/O is
-    /// deferred until the query has a forwarding permit.
+    /// 为查询选择一次权威数据源。本地命中时直接应答，需要转发时先取得许可再访问上游。
     async fn resolve(&self, query: MagicDnsQuery) -> MagicDnsQueryResult;
 
-    /// Answer an unadmitted query without consulting an authority.
+    /// 为未获准的查询直接构造响应，跳过权威数据源。
     fn overload_response(&self, query: &MagicDnsQuery) -> Option<Vec<u8>>;
 }
 
+/// 一次 Magic DNS 查询的处理决定。
 pub enum MagicDnsQueryResult {
+    /// 本地处理已完成，若有响应报文则直接发回。
     Response(Option<Vec<u8>>),
+    /// 等待转发许可后查询上游。
     Forward {
+        /// 取得许可后执行的上游查询。
         response: BoxFuture<'static, Option<Vec<u8>>>,
+        /// 未取得转发许可时直接发回的响应报文。
         overload_response: Vec<u8>,
     },
 }
 
 pub(crate) struct MagicDnsResolverState {
-    // None closes both admission and reply delivery under the same lock.
+    // 设为 None 时，在同一把锁下停止接纳请求和交付响应。
     tasks: Mutex<Option<JoinSet<()>>>,
     forwards: Semaphore,
     replies: PacketRecvChan,
@@ -74,8 +82,7 @@ impl MagicDnsResolverState {
             return;
         }
         if info.apply_response(&mut packet, self.my_peer_id, response) {
-            // Keep the original peer receive pipeline (including ACL) without
-            // awaiting capacity or creating detached delivery tasks.
+            // 继续使用包含 ACL 的节点收包链，不等待队列容量，也不创建独立的投递任务。
             self.replies.try_send(packet);
         }
     }
@@ -115,10 +122,7 @@ impl MagicDnsResolverState {
     }
 }
 
-/// Owns one Magic DNS resolver installed in the core NIC pipeline.
-///
-/// `close` unregisters the filter, stops admission and delivery, then cancels
-/// and drains its DNS queries. Already queued replies remain queued.
+/// 持有安装在网卡过滤链中的 Magic DNS 解析器。关闭时注销过滤器，停止接收查询和交付新响应，然后取消并等待已提交的查询。已排队的响应继续保留。
 pub struct MagicDnsResolverRegistration {
     pipeline: crate::peers::peer_manager::PipelineRegistrationGuard,
     state: Arc<MagicDnsResolverState>,
@@ -132,6 +136,7 @@ impl MagicDnsResolverRegistration {
         Self { pipeline, state }
     }
 
+    /// 停止拦截新的 DNS 查询。
     pub async fn close(self) {
         self.pipeline.close();
         let mut tasks = self.state.stop();

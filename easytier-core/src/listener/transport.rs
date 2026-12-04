@@ -29,37 +29,51 @@ use crate::{
     tunnel::{Tunnel, ring::RingTunnelRegistry},
 };
 
+/// 宿主交付的已连接 TCP 套接字。
 pub type HostAcceptedTcpSocket<H> =
     <<H as VirtualTcpListenerFactory>::Listener as VirtualTcpListener>::Socket;
 
-/// The transport boundary of a core listener.
-///
-/// Socket creation and binding belong to the host factory. Protocol handling
-/// consumes this value and may turn it into one or more EasyTier tunnels.
+/// 监听器接受的底层传输。宿主负责创建和绑定套接字，协议层可从一次接收中产生一个或多个 EasyTier 隧道。
 #[allow(clippy::large_enum_variant)]
 pub enum AcceptedTransport<TcpSocket> {
+    /// 已完成协议升级的隧道。
     Tunnel {
+        /// 可直接交给节点层的隧道。
         tunnel: Box<dyn Tunnel>,
+        /// 本地监听端点。
         local_url: Url,
     },
+    /// 等待协议升级的 TCP 连接。
     Tcp {
+        /// 底层已连接的套接字。
         socket: TcpSocket,
+        /// 本地监听端点。
         local_url: Url,
+        /// 限制并发协议升级的许可。
         upgrade_permit: Option<OwnedSemaphorePermit>,
     },
+    /// 已接收的 UDP 会话。
     Udp {
+        /// 等待升级的 UDP 会话。
         session: UdpSession,
+        /// 本地监听端点。
         local_url: Url,
+        /// 可选的协议准入资源。
         admission: Option<crate::connectivity::protocol::ServerProtocolAdmission>,
     },
+    /// 宿主提供的入站字节流。
     ByteStream {
+        /// 底层已连接的套接字。
         socket: TcpSocket,
+        /// 本地监听端点。
         local_url: Url,
+        /// 对端的地址元数据。
         remote_url: Option<Url>,
     },
 }
 
 impl<TcpSocket> AcceptedTransport<TcpSocket> {
+    /// 本地监听端点。
     pub fn local_url(&self) -> &Url {
         match self {
             Self::Tunnel { local_url, .. }
@@ -70,18 +84,21 @@ impl<TcpSocket> AcceptedTransport<TcpSocket> {
     }
 }
 
+/// 将升级后的隧道交给节点层的接口。
 #[async_trait]
 pub trait AcceptedTunnelHandler: Send + Sync + 'static {
+    /// 接收一条已升级的隧道。
     async fn handle_tunnel(&self, tunnel: Box<dyn crate::tunnel::Tunnel>) -> anyhow::Result<()>;
 }
 
-/// Upgrades accepted sockets or sessions in core before peer admission.
+/// 在节点接入前将已接受的套接字或会话升级为隧道。
 pub struct ProtocolAcceptedTransportHandler<TcpSocket, H> {
     tunnel_handler: Arc<H>,
     protocol: Arc<dyn ServerProtocolUpgrader<TcpSocket>>,
 }
 
 impl<TcpSocket, H> ProtocolAcceptedTransportHandler<TcpSocket, H> {
+    /// 使用指定依赖构造入站传输处理器。
     pub fn new(
         tunnel_handler: &Arc<H>,
         protocol: Arc<dyn ServerProtocolUpgrader<TcpSocket>>,
@@ -575,7 +592,7 @@ type HostTransportListenerManager<H> = ListenerManager<
     dyn AcceptedSocketHandler<AcceptedTransport<HostAcceptedTcpSocket<H>>>,
 >;
 
-/// Owns all listeners planned by core, including host-backed external sockets.
+/// 管理实例计划启动的所有监听器，包括宿主提供的外部套接字。
 pub(crate) struct CoreListenerRuntime<H>
 where
     H: VirtualTcpListenerFactory + VirtualUdpSocketFactory,

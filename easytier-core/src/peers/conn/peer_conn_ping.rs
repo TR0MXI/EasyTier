@@ -141,7 +141,7 @@ impl PingIntervalController {
         if self.loss_counter.load(Ordering::Relaxed) > 0 {
             self.backoff_idx = 0;
         } else if self.tx_increase() && !self.rx_increase() {
-            // if tx increase but rx not increase, we should do pingpong more frequently
+            // 只有发送计数增长时，提高探测频率。
             self.backoff_idx = 0;
         }
 
@@ -154,7 +154,7 @@ impl PingIntervalController {
 
         self.backoff_idx = std::cmp::min(self.backoff_idx + 1, self.max_backoff_idx);
 
-        // use this makes two peers not pingpong at the same time
+        // 错开两端的保活探测时间。
         if self.backoff_idx > self.max_backoff_idx - 2 && rng().random_bool(0.2) {
             self.backoff_idx -= 1;
         }
@@ -232,7 +232,7 @@ impl PeerConnPinger {
         liveness_token: Option<u8>,
     ) -> Result<PingResponse, Error> {
         let now = Instant::now();
-        // should add seq here. so latency can be calculated more accurately
+        // 探测附带序号，以便更准确地计算延迟。
         let req = Self::new_ping_packet(self.my_peer_id, self.peer_id, seq);
         let req_len = req.buf_len() as u64;
         self.sink.send(req).await?;
@@ -290,9 +290,9 @@ impl PeerConnPinger {
     pub async fn pingpong(&mut self) {
         let my_node_id = self.my_peer_id;
 
-        // one with 1% precision
+        // 精度为 1%。
         let loss_rate_stats_1 = WindowLatency::new(100);
-        // disconnect the connection if lost 5 pingpong consecutively
+        // 连续丢失五次探测响应时断开连接。
         let loss_counter = Arc::new(AtomicU32::new(0));
 
         let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
@@ -340,8 +340,7 @@ impl PeerConnPinger {
             req_seq = req_seq.wrapping_add(1);
 
             if let Ok(response) = &ret {
-                // A liveness echo proves reachability, not prompt delivery of a
-                // queued packet. Only a matching Pong supplies an RTT sample.
+                // 保活回应只能证明对端可达。只有与请求匹配的 Pong 才能用于计算 RTT。
                 if let PingResponse::Pong(lat) = response {
                     let rtt_us = *lat as u32;
                     self.latency_stats.record_latency(rtt_us);
@@ -429,7 +428,7 @@ mod tests {
         let remote = RingTunnel::new(right, None);
         let (mut stream, _sink) = remote.split();
         let sender = tunnel.get_sink();
-        // Fill both the underlying ring and the MPSC queue without draining.
+        // 保持接收端不读取，填满底层环和 MPSC 队列。
         assert!(
             timeout(Duration::from_millis(10), async {
                 loop {

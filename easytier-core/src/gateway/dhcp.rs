@@ -10,20 +10,26 @@ use crate::{config::runtime::CoreRuntimeConfigStore, peers::peer_manager::PeerMa
 #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
 use tokio::sync::Mutex;
 
+/// 根据路由占用情况得到的地址分配决定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DhcpDecision<I = Ipv4Inet> {
+    /// 等待其他节点通告地址。
     WaitForPeers,
+    /// 继续使用当前地址。
     Unchanged,
+    /// 需要更新接口地址。
     Change {
+        /// 变更前的地址。
         previous: Option<I>,
+        /// 计划应用的新地址。
         next: Option<I>,
     },
 }
 
-// Give an already-addressed peer time to announce its subnet before a fresh
-// network's first node falls back to the bootstrap subnet.
+// 已分配地址的节点需要时间宣告子网；新网络的首个节点在此之后才回退到引导子网。
 const BOOTSTRAP_WAIT_ROUNDS: u32 = 2;
 
+/// 跟踪已分配地址并计算下次分配的分配器。
 #[derive(Debug)]
 pub struct DhcpAllocator<I: Inet> {
     default_subnet: Option<I>,
@@ -42,6 +48,7 @@ impl<I: Inet> Default for DhcpAllocator<I> {
 }
 
 impl<I: Inet> DhcpAllocator<I> {
+    /// 创建使用指定默认子网的地址分配器。
     pub fn new(default_subnet: I) -> Self {
         Self {
             default_subnet: Some(default_subnet),
@@ -50,15 +57,18 @@ impl<I: Inet> DhcpAllocator<I> {
         }
     }
 
+    /// 返回当前已提交的地址。
     pub fn current(&self) -> Option<I> {
         self.current
     }
 
+    /// 清除已有分配状态。
     pub fn reset(&mut self) {
         self.current = None;
         self.no_address_rounds = 0;
     }
 
+    /// 记录实际生效的地址。
     pub fn commit(&mut self, next: Option<I>) {
         self.current = next;
     }
@@ -120,6 +130,7 @@ impl<I: Inet> DhcpAllocator<I> {
 }
 
 impl DhcpAllocator<Ipv4Inet> {
+    /// 根据路由快照选择下一步操作。
     pub fn evaluate(
         &mut self,
         has_routes: bool,
@@ -141,8 +152,7 @@ impl DhcpAllocator<Ipv4Inet> {
             |subnet, retry| {
                 let first = u32::from(subnet.first_address());
                 let span = u32::from(subnet.last_address()) - first;
-                // Spread simultaneous bootstrap allocations and conflict retries across
-                // the subnet. Existing route announcements still detect collisions.
+                // 将同时启动的分配和冲突重试分散到子网内，仍通过路由通告发现地址冲突。
                 let offset = if span > 1 && (used.is_empty() || retry) {
                     rng.random_range(1..span)
                 } else {
@@ -159,6 +169,7 @@ impl DhcpAllocator<Ipv4Inet> {
 }
 
 impl DhcpAllocator<Ipv6Inet> {
+    /// 根据路由快照选择下一步操作。
     pub fn evaluate(
         &mut self,
         has_routes: bool,
@@ -187,11 +198,9 @@ impl DhcpAllocator<Ipv6Inet> {
                 if span <= 1 {
                     return None;
                 }
-                // Reserve the subnet endpoints. In particular, older EasyTier peers
-                // flood packets addressed to the last address of an IPv6 subnet.
+                // 保留子网首尾地址；旧版 EasyTier 会泛洪发往 IPv6 子网末地址的包。
                 let mut offset = rng.random_range(1..span);
-                // There can be at most used_ips.len() occupied candidates. This
-                // bound avoids ever walking an entire IPv6 subnet.
+                // 已占用的候选数最多为 used_ips.len()，据此限制查找次数，避免遍历整个 IPv6 子网。
                 for _ in 0..(used_ips.len() as u128 + 1).min(span - 1) {
                     let candidate =
                         Ipv6Inet::new((first + offset).into(), subnet.network_length()).ok()?;
@@ -206,21 +215,30 @@ impl DhcpAllocator<Ipv6Inet> {
     }
 }
 
+/// 一次接口配置涉及的两个地址族。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhcpAddresses {
+    /// 分配的 IPv4 地址及前缀。
     pub ipv4: Option<Ipv4Inet>,
+    /// 分配的 IPv6 地址及前缀。
     pub ipv6: Option<Ipv6Inet>,
 }
 
+/// 用于排除地址冲突的路由快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DhcpRouteSnapshot {
+    /// 是否已观察到节点路由。
     pub has_routes: bool,
+    /// 已被占用的 IPv4 地址。
     pub used_ipv4: HashSet<Ipv4Inet>,
+    /// 已被占用的 IPv6 地址。
     pub used_ipv6: HashSet<Ipv6Inet>,
 }
 
+/// 为地址分配提供当前路由信息。
 #[async_trait]
 pub trait DhcpRouteSource: Send + Sync + 'static {
+    /// 读取本轮分配使用的路由快照。
     async fn dhcp_route_snapshot(&self) -> DhcpRouteSnapshot;
 }
 
@@ -242,14 +260,16 @@ impl DhcpRouteSource for PeerManagerCore {
     }
 }
 
+/// 负责应用和发布地址的宿主接口。
 #[async_trait]
 pub trait DhcpHost: Send + Sync + 'static {
+    /// 取出并清除接口已关闭的标志。
     fn take_interface_closed(&self) -> bool;
 
-    /// Only enabled DHCP families are supplied. The Host merges static addresses
-    /// when configuring its interface, without publishing those static snapshots.
+    /// 仅传入启用 DHCP 的地址族。宿主配置网卡时合并静态地址，发布的 DHCP 快照仅含动态地址。
     async fn apply_dhcp(&self, next: DhcpAddresses) -> DhcpApplyOutcome;
 
+    /// 发布已生效的地址状态。
     fn publish_dhcp(&self, _previous: DhcpAddresses, _actual: DhcpAddresses) {}
 }
 
@@ -283,11 +303,13 @@ impl DhcpRuntime {
     }
 }
 
+/// 维持地址变更操作有效性的许可。
 pub struct DhcpApplyPermit {
     _guard: Box<dyn Send>,
 }
 
 impl DhcpApplyPermit {
+    /// 让许可持有宿主资源，直至许可释放。
     pub fn new(guard: impl Send + 'static) -> Self {
         Self {
             _guard: Box::new(guard),
@@ -295,13 +317,17 @@ impl DhcpApplyPermit {
     }
 }
 
+/// 宿主应用地址后返回的结果。
 pub struct DhcpApplyOutcome {
+    /// 接口实际持有的地址。
     pub actual: DhcpAddresses,
+    /// 应用地址的成功或错误状态。
     pub result: anyhow::Result<()>,
     permit: Option<DhcpApplyPermit>,
 }
 
 impl DhcpApplyOutcome {
+    /// 记录成功应用后的地址。
     pub fn applied(actual: DhcpAddresses) -> Self {
         Self {
             actual,
@@ -310,6 +336,7 @@ impl DhcpApplyOutcome {
         }
     }
 
+    /// 记录应用失败及接口实际状态。
     pub fn failed(actual: DhcpAddresses, error: impl Into<anyhow::Error>) -> Self {
         Self {
             actual,
@@ -318,6 +345,7 @@ impl DhcpApplyOutcome {
         }
     }
 
+    /// 将地址更新许可附加到结果。
     pub fn with_permit(mut self, permit: DhcpApplyPermit) -> Self {
         self.permit = Some(permit);
         self
@@ -339,6 +367,7 @@ impl DhcpState {
     }
 }
 
+/// 协调地址选择和宿主接口配置的服务。
 pub struct DhcpService {
     operation: tokio::sync::Mutex<()>,
     state: std::sync::Mutex<DhcpState>,
@@ -348,6 +377,7 @@ pub struct DhcpService {
 }
 
 impl DhcpService {
+    /// 根据当前配置为已启用的地址族创建 DHCP 服务。
     pub fn new(
         route_source: Arc<dyn DhcpRouteSource>,
         runtime_config: CoreRuntimeConfigStore,
@@ -389,10 +419,12 @@ impl DhcpService {
         })
     }
 
+    /// 返回当前已提交的地址。
     pub fn current(&self) -> DhcpAddresses {
         self.state.lock().unwrap().current()
     }
 
+    /// 执行一轮地址选择和配置。
     pub async fn reconcile_once(&self) -> bool {
         let _operation = self.operation.lock().await;
         let interface_closed = self.host.take_interface_closed();
@@ -416,7 +448,7 @@ impl DhcpService {
             if previous == next && !state.needs_apply && !interface_closed {
                 return snapshot.has_routes;
             }
-            // Also retain the retry on cancellation while awaiting the Host.
+            // 等待宿主时被取消，也须保留重试。
             state.needs_apply = true;
             (previous, next, state.ipv4.is_some(), state.ipv6.is_some())
         };
@@ -454,6 +486,7 @@ impl DhcpService {
         snapshot.has_routes
     }
 
+    /// 启动后台地址协调任务。
     pub fn start(self: &Arc<Self>) -> AbortOnDropHandle<()> {
         let service = self.clone();
         AbortOnDropHandle::new(tokio::spawn(async move {
@@ -685,8 +718,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut rng = rand::rngs::StdRng::seed_from_u64(42);
         for round in 0..30 {
-            // All peers evaluate the same previous-round snapshot before any
-            // candidate is published, including simultaneous empty startup.
+            // 所有节点先根据上一轮的同一快照选择地址，再发布候选；同时空启动时也如此。
             let current = allocators
                 .iter()
                 .map(|allocator| allocator.current())
@@ -1023,7 +1055,7 @@ mod tests {
             "fd6b:8c2d:91e4::/64".parse().unwrap()
         );
         let changes = host.changes.lock().unwrap();
-        assert_eq!(changes.len(), 2); // First installation, then both leases.
+        assert_eq!(changes.len(), 2); // 先安装服务，再取得两份租约。
         assert_eq!(changes[1], addresses);
         let config = runtime.snapshot();
         assert_eq!(config.peer.runtime.core.routes.ipv4, addresses.ipv4);
@@ -1137,7 +1169,7 @@ mod tests {
         );
         let address = "fd12::7/64".parse().unwrap();
         *host.static_ipv6_patch.lock().unwrap() = Some(address);
-        service.reconcile_once().await; // Also applies while the allocator waits.
+        service.reconcile_once().await; // 分配器等待期间也适用。
         assert_eq!(host.changes.lock().unwrap().len(), 1);
         assert_eq!(
             runtime.snapshot().peer.runtime.core.routes.ipv6,

@@ -156,6 +156,7 @@ struct UdpTunnelParts {
     keep_alive: Option<Box<dyn Send + Sync>>,
 }
 
+/// 通过已连接 UDP 会话传输节点包的隧道。
 pub struct UdpTunnel {
     info: Option<TunnelInfo>,
     parts: StdMutex<Option<UdpTunnelParts>>,
@@ -228,12 +229,14 @@ impl Tunnel for UdpTunnel {
     }
 }
 
+/// 将 UDP 会话包装成节点隧道的升级器。
 pub struct UdpTunnelUpgrader {
     tunnel_info: TunnelInfo,
     keep_alive: Option<Box<dyn Send + Sync>>,
 }
 
 impl UdpTunnelUpgrader {
+    /// 创建 UDP 隧道升级器。
     pub fn new(tunnel_info: TunnelInfo) -> Self {
         Self {
             tunnel_info,
@@ -241,6 +244,7 @@ impl UdpTunnelUpgrader {
         }
     }
 
+    /// 配置会话保活策略。
     pub fn with_keep_alive<T>(tunnel_info: TunnelInfo, keep_alive: T) -> Self
     where
         T: Send + Sync + 'static,
@@ -251,6 +255,7 @@ impl UdpTunnelUpgrader {
         }
     }
 
+    /// 将已建立的 UDP 会话升级为隧道。
     pub fn upgrade(self, session: UdpSession) -> Result<Box<dyn Tunnel>, TunnelError> {
         let Self {
             tunnel_info,

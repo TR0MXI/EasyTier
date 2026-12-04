@@ -83,49 +83,69 @@ impl From<BytesMut> for UdpSessionDatagram {
     }
 }
 
+/// 接收 UDP 会话数据时的附加信息。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UdpSessionRecvMeta {
+    /// 接收数据报使用的本地目的 IP。
     pub dst_ip: Option<IpAddr>,
 }
 
+/// 标识 UDP 会话承载的协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpSessionKind {
+    /// 使用 EasyTier 的多路复用会话。
     EasyTierMux,
+    /// 承载 WireGuard 数据报。
     WireGuard,
+    /// 承载 QUIC 数据报。
     Quic,
 }
 
+/// 连接 UDP 会话时返回的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum UdpSessionConnectError {
+    /// 底层套接字操作失败。
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    /// 等待会话建立超时。
     #[error("timeout")]
     Timeout,
+    /// 响应数据包格式无效。
     #[error("invalid packet: {0}")]
     InvalidPacket(String),
 }
 
+/// 已连接 UDP 会话的收发接口。
 #[async_trait]
 pub trait UdpSessionSocket: Send + Sync + 'static {
+    /// 返回该会话承载的协议。
     fn kind(&self) -> UdpSessionKind;
 
+    /// 查询会话的本地地址。
     fn local_addr(&self) -> std::io::Result<SocketAddr>;
 
+    /// 查询会话的对端地址。
     fn peer_addr(&self) -> std::io::Result<SocketAddr>;
 
+    /// 发送一个会话数据报。
     async fn send(&self, data: &[u8]) -> std::io::Result<usize>;
 
+    /// 接收一个会话数据报。
     async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize>;
 
+    /// 接收一个数据报，并返回可用的目的地址等元数据。
     async fn recv_with_meta(&self, buf: &mut [u8]) -> std::io::Result<(usize, UdpSessionRecvMeta)> {
         let len = self.recv(buf).await?;
         Ok((len, UdpSessionRecvMeta::default()))
     }
 }
 
+/// 可按报文特征分类的 UDP 协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UdpSessionProtocol {
+    /// 承载 WireGuard 数据报。
     WireGuard,
+    /// 承载 QUIC 数据报。
     Quic,
 }
 
@@ -138,14 +158,19 @@ impl UdpSessionProtocol {
     }
 }
 
+/// 建立指定协议 UDP 会话的请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpSessionConnectRequest {
+    /// 远端套接字地址。
     pub remote_addr: SocketAddr,
+    /// 建立会话时使用的本地绑定选项。
     pub bind: UdpBindOptions,
+    /// 期望承载的 UDP 协议。
     pub protocol: UdpSessionProtocol,
 }
 
 impl UdpSessionConnectRequest {
+    /// 创建 WireGuard 会话的拨号请求。
     pub fn wireguard(remote_addr: SocketAddr) -> Self {
         Self {
             remote_addr,
@@ -154,39 +179,51 @@ impl UdpSessionConnectRequest {
         }
     }
 
+    /// 替换请求中的绑定选项。
     pub fn with_bind(mut self, bind: UdpBindOptions) -> Self {
         self.bind = bind;
         self
     }
 }
 
+/// 开始监听 UDP 会话的请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UdpSessionListenRequest {
+    /// 建立会话时使用的本地绑定选项。
     pub bind: UdpBindOptions,
 }
 
 impl UdpSessionListenRequest {
+    /// 使用指定绑定参数构造监听请求。
     pub fn new(bind: UdpBindOptions) -> Self {
         Self { bind }
     }
 }
 
+/// 建立出站 UDP 会话的接口。
 #[async_trait]
 pub trait UdpSessionConnector: Send {
+    /// 连接器或监听器交付的会话类型。
     type Session: UdpSessionSocket;
 
+    /// 根据请求建立出站会话。
     async fn connect(&mut self, request: UdpSessionConnectRequest)
     -> anyhow::Result<Self::Session>;
 }
 
+/// 接收入站 UDP 会话的接口。
 #[async_trait]
 pub trait UdpSessionListener: Send {
+    /// 连接器或监听器交付的会话类型。
     type Session: UdpSessionSocket;
 
+    /// 开始监听指定的本地端点。
     async fn listen(&mut self, request: UdpSessionListenRequest) -> anyhow::Result<()>;
 
+    /// 查询会话的本地地址。
     fn local_addr(&self) -> std::io::Result<SocketAddr>;
 
+    /// 等待一个新的 UDP 会话。
     async fn accept(&mut self) -> anyhow::Result<Self::Session>;
 }
 
@@ -213,12 +250,11 @@ pub(super) type UdpHolePunchObserverMap = DashMap<u32, UdpHolePunchObserverEntry
 #[derive(Debug)]
 pub(super) struct UdpHolePunchObserverEntry {
     pub(super) source: Arc<watch::Sender<Option<SocketAddr>>>,
-    // Only unclaimed listener-selection registrations expire here. Once an RPC
-    // takes the observer, its guard owns cleanup through completion/cancellation.
+    // 这里只清理尚未被认领的监听选择记录。观察器被 RPC 取走后，由其守卫在完成或取消时清理。
     expires_at: Option<Instant>,
 }
 
-/// Registers observers on an existing UDP session layer without another receive task.
+/// 在已有 UDP 会话层上注册观测器，复用同一接收任务。
 #[derive(Debug, Clone)]
 pub struct UdpHolePunchObserverRegistry {
     pub(super) observers: Arc<UdpHolePunchObserverMap>,
@@ -236,7 +272,7 @@ impl UdpHolePunchObserverRegistry {
         Ok(())
     }
 
-    /// Keep the first source even if the UDP packet arrives before the sending RPC.
+    /// 保留首次观测到的来源，即使 UDP 包先于发送方的 RPC 到达。
     pub fn prepare(&self, transaction_id: u32, timeout: Duration) -> io::Result<()> {
         self.ensure_running()?;
         match self.observers.entry(transaction_id) {
@@ -255,12 +291,14 @@ impl UdpHolePunchObserverRegistry {
         }
     }
 
+    /// 清理已过期的预备观测记录。
     pub fn expire_prepared(&self) {
         let now = Instant::now();
         self.observers
             .retain(|_, entry| entry.expires_at.is_none_or(|deadline| deadline > now));
     }
 
+    /// 注册指定事务编号的打洞观测器。
     pub fn observe(&self, transaction_id: u32) -> io::Result<UdpHolePunchObserver> {
         self.ensure_running()?;
         let sender = match self.observers.entry(transaction_id) {
@@ -281,7 +319,7 @@ impl UdpHolePunchObserverRegistry {
                 entry.get().source.clone()
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
-                // Older clients select a listener without preparing a transaction.
+                // 旧版客户端选择监听器时不会预先创建事务。
                 let (sender, _) = watch::channel(None);
                 let sender = Arc::new(sender);
                 entry.insert(UdpHolePunchObserverEntry {
@@ -300,8 +338,7 @@ impl UdpHolePunchObserverRegistry {
     }
 }
 
-/// Observes the first valid source for one active hole-punch transaction.
-/// Dropping the observer unregisters it from the socket's receive loop.
+/// 观察一次有效打洞事务的首个来源。释放观测器时从套接字接收循环注销。
 #[derive(Debug)]
 pub struct UdpHolePunchObserver {
     pub(super) transaction_id: u32,
@@ -311,10 +348,12 @@ pub struct UdpHolePunchObserver {
 }
 
 impl UdpHolePunchObserver {
+    /// 返回已经观测到的探测来源地址。
     pub fn source_addr(&self) -> Option<SocketAddr> {
         *self.source.borrow()
     }
 
+    /// 等待并返回探测来源地址。
     pub async fn wait_for_source_addr(&mut self) -> io::Result<SocketAddr> {
         loop {
             if let Some(addr) = self.source_addr() {
@@ -382,23 +421,35 @@ pub(super) enum UdpConnectControl {
     InvalidPacket(String),
 }
 
+/// 会话层分离出的控制数据报。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UdpSessionLayerControl {
+    /// 收到 STUN 请求。
     Stun {
+        /// 远端套接字地址。
         remote_addr: SocketAddr,
+        /// 完整的控制数据报。
         datagram: BytesMut,
     },
+    /// IPv4 打洞控制请求。
     V4HolePunch {
+        /// 远端套接字地址。
         remote_addr: SocketAddr,
+        /// 请求指定的打洞目标地址。
         dst_addr: SocketAddrV4,
     },
+    /// IPv6 打洞控制请求。
     V6HolePunch {
+        /// 远端套接字地址。
         remote_addr: SocketAddr,
+        /// 请求指定的打洞目标地址。
         dst_addr: SocketAddrV6,
+        /// 请求建议使用的 IPv6 源地址。
         preferred_src: Option<PreferredIpv6Source>,
     },
 }
 
+/// 向固定对端收发数据报的会话。
 #[derive(Debug)]
 pub struct UdpSession {
     local_addr: SocketAddr,
@@ -650,8 +701,7 @@ impl UdpSession {
         T: Send + Sync + 'static,
     {
         let mut guard = self._cleanup.layer_guard.lock().unwrap();
-        // Accept may finish after shutdown. Synchronize with cleanup so a
-        // closed session cannot retain a failed listener's socket.
+        // 接受会话可能在关闭之后才返回，须与清理同步，避免已关闭的会话继续持有失效监听器的套接字。
         if !*self.closed.borrow() {
             *guard = Some(Box::new(layer_guard));
         }
@@ -732,8 +782,7 @@ impl UdpSessionSocket for UdpSession {
             biased;
             ret = &mut sent => ret.map_err(|_| udp_session_closed_error())?,
             _ = closed.changed() => {
-                // A syscall racing with close can still submit a whole prefix. Let its
-                // writer publish those completions before reporting a closed session.
+                // 与关闭并发的系统调用仍可能成功提交一批数据的前缀，先让写入任务发布这些完成结果，再报告会话已关闭。
                 self.writer_stopped.cancelled().await;
                 sent.try_recv().map_err(|_| udp_session_closed_error())?
             },
@@ -809,7 +858,7 @@ pub(super) fn close_udp_session<K: Eq + std::hash::Hash>(
     key: &K,
     close: &watch::Sender<bool>,
 ) {
-    // A previous owner can finish cleanup after a new session has claimed this key.
+    // 旧会话的清理可能晚于新会话对同一键的登记。
     sessions.remove_if(key, |_, entry| entry.close.same_channel(close));
     let _ = close.send(true);
 }

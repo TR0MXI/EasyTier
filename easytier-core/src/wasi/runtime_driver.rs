@@ -1,4 +1,4 @@
-//! Bounded current-thread Tokio turns for externally driven runtimes.
+//! 外部驱动的当前线程 Tokio 运行时及每轮有界调度。
 
 use std::{
     future::{Future, poll_fn},
@@ -12,8 +12,7 @@ use std::{
 
 use tokio::runtime::Runtime;
 
-// A zero-duration timer can win before the executor's park hook observes
-// quiescence, especially when JSPI resumes the guest on a slower embedder.
+// 零时长定时器可能在执行器的挂起钩子观察到静止前触发，尤其是较慢宿主通过 JSPI 恢复客户机时。
 const DRIVE_BUDGET: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +46,7 @@ impl RuntimeDriver {
 
     pub(super) fn drive(&self, runtime: &Runtime, advance_timers: bool) -> RuntimeDriveOutcome {
         if advance_timers {
-            // Give the timer driver a turn before enabling the quiescence hook
-            // so an expired timer can wake its task.
+            // 启用静止检测钩子前先驱动一次定时器，使已到期的定时器有机会唤醒所属任务。
             runtime.block_on(async {
                 tokio::time::sleep(Duration::ZERO).await;
             });

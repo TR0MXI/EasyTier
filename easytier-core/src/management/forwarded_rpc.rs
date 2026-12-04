@@ -77,7 +77,7 @@ where
     }
 }
 
-/// Registers the instance-management services supported by the bound WASI RPC ABI.
+/// 注册当前 WASI RPC ABI 支持的实例管理服务。
 pub(crate) fn register_forwarded_instance_management_rpc<F>(
     forwarder: F,
     registry: &ServiceRegistry,

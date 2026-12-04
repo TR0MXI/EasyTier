@@ -35,13 +35,11 @@ use super::{
 };
 
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
-// Selection precedes local socket/STUN preparation. Match the listener's
-// selection lifetime so abandoned preparations expire without per-RPC tasks.
+// 先选候选，再准备本地套接字并运行 STUN。与监听器共用选择有效期，让被放弃的准备自然过期。
 const PREPARED_CONE_PUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct SelectedUdpPunchListener<S> {
-    /// Kept for listener-selection side effects and tests; production callers
-    /// only consume `mapped_addr`.
+    /// 选择监听器时保留该值产生的副作用；后续拨号使用 `mapped_addr`。
     #[allow(dead_code)]
     pub socket: Arc<S>,
     pub mapped_addr: SocketAddr,
@@ -1415,7 +1413,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Let the existing periodic cleanup run as the paused clock advances.
+        // 推进暂停的时钟，让现有的定时清理运行。
         crate::foundation::time::sleep(PREPARED_CONE_PUNCH_TIMEOUT + Duration::from_secs(5)).await;
         server
             .common

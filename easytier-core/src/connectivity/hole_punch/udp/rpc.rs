@@ -168,9 +168,7 @@ fn both_easy_symmetric_response_to_rpc(
     }
 }
 
-/// Narrow source of peer-scoped UDP hole-punch RPC stubs.
-///
-/// Implemented only by the sealed peer adapter in `super::peer_adapters`.
+/// 由节点适配器按目标节点提供 UDP 打洞 RPC 客户端。
 pub trait UdpHolePunchRpcSource: Send + Sync + 'static {
     fn local_peer_id(&self) -> PeerId;
 

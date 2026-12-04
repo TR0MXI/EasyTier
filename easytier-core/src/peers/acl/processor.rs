@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use easytier_proto::acl::*;
 use tokio::task::JoinSet;
 
-// Performance-optimized key for rate limiting to avoid string allocations
+// 限速键直接保存匹配字段，避免分配字符串。
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct RateLimitKey {
     pub chain_type: ChainType,
@@ -30,13 +30,13 @@ impl RateLimitKey {
     }
 }
 
-/// Value wrapper for rate limiters with last update timestamp
+/// 带最近更新时间的限速器记录。
 pub struct RateLimitValue {
     pub token_bucket: Arc<TokenBucket>,
     pub last_update: Instant,
 }
 
-// Performance-optimized rule identifier to avoid string allocations
+// 使用数值规则标识，避免分配字符串。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleId {
     Priority(u32),
@@ -45,7 +45,7 @@ pub enum RuleId {
 }
 
 impl RuleId {
-    /// Convert to string only when actually needed (lazy evaluation)
+    /// 按需构造文本形式的规则描述。
     pub fn to_string_cached(&self) -> String {
         match self {
             RuleId::Priority(p) => p.to_string(),
@@ -54,7 +54,7 @@ impl RuleId {
         }
     }
 
-    /// Get string representation for logging (optimized for hot path)
+    /// 获取用于热路径日志的字符串表示。
     pub fn as_str(&self) -> String {
         self.to_string_cached()
     }
@@ -84,7 +84,7 @@ impl RuleCounters {
     }
 }
 
-// Fast lookup structures for performance optimization
+// 加速规则匹配的索引。
 #[derive(Debug, Clone)]
 pub struct FastLookupRule {
     pub priority: u32,
@@ -103,7 +103,7 @@ pub struct FastLookupRule {
     rule_stats: Arc<RuleCounters>,
 }
 
-// Cache key combining packet info and chain type
+// 将包信息和链类型组合作为缓存键。
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct AclCacheKey {
     pub chain_type: ChainType,
@@ -131,19 +131,19 @@ impl AclCacheKey {
     }
 }
 
-// Cache entry with timestamp for LRU cleanup
+// 带访问时间戳的缓存项，供 LRU 清理。
 #[derive(Debug, Clone)]
 pub(crate) struct AclCacheEntry {
     pub matched_rule: RuleId,
     pub last_access: Instant,
-    // New fields to track rule characteristics for proper cache behavior
+    // 记录匹配规则是否需要重新执行有状态检查。
     pub conn_track_key: Option<String>,
     pub rate_limit_keys: Vec<RateLimitKey>,
     pub acl_result: Option<AclResult>,
     rule_stats: Arc<RuleCounters>,
 }
 
-// Packet info extracted for ACL processing
+// ACL 匹配所用的数据包信息。
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct PacketInfo {
     pub src_ip: IpAddr,
@@ -156,7 +156,7 @@ pub struct PacketInfo {
     pub dst_groups: Arc<Vec<String>>,
 }
 
-// ACL processing result
+// ACL 处理结果。
 #[derive(Debug, Clone)]
 pub struct AclResult {
     pub action: Action,
@@ -166,13 +166,13 @@ pub struct AclResult {
 }
 
 impl AclResult {
-    /// Get matched rule as string reference for logging (compatibility method)
+    /// 借用命中规则的文本表示以记录日志。
     pub fn matched_rule_str(&self) -> Option<String> {
         self.matched_rule.as_ref().map(|r| r.as_str())
     }
 }
 
-// Context for lazy log message construction
+// 延迟构造日志消息所需的上下文。
 #[derive(Debug, Clone)]
 pub enum AclLogContext {
     StatefulMatch {
@@ -217,9 +217,9 @@ pub type SharedState = (
     Arc<RapidDashMap<AclStatKey, u64>>,
 );
 
-// High-performance ACL processor - No more internal locks!
+// 根据规则和连接状态处理数据包。
 pub struct AclProcessor {
-    // Immutable rule vectors - no locks needed since they're never modified after creation
+    // 规则向量创建后保持只读，可直接并发访问。
     inbound_rules: Vec<FastLookupRule>,
     outbound_rules: Vec<FastLookupRule>,
     forward_rules: Vec<FastLookupRule>,
@@ -230,32 +230,30 @@ pub struct AclProcessor {
 
     default_rule_stats: Arc<RuleCounters>,
 
-    // Connection tracking table - shared across different processor instances if needed
+    // 多个处理器可共用连接跟踪表。
     conn_track: Arc<DashMap<String, ConnTrackEntry>>,
 
-    // Rate limiting buckets per rule using TokenBucket with optimized keys
+    // 按规则保存限速令牌桶。
     rate_limiters: Arc<RapidDashMap<RateLimitKey, RateLimitValue>>,
 
-    // Rule lookup cache with LRU cleanup
+    // 支持 LRU 清理的规则查找缓存。
     rule_cache: Arc<DashMap<AclCacheKey, AclCacheEntry>>,
     cache_max_size: usize,
     cache_cleanup_interval: Duration,
 
-    // Statistics
+    // 统计计数。
     stats: Arc<RapidDashMap<AclStatKey, u64>>,
 
     tasks: JoinSet<()>,
 }
 
 impl AclProcessor {
-    /// Create a new ACL processor with pre-built immutable rules
-    /// This is the main constructor that should be used
+    /// 使用预先构建的不可变规则创建 ACL 处理器。
     pub fn new(acl_config: Acl) -> Self {
         Self::new_with_shared_state(acl_config, None, None, None)
     }
 
-    /// Create a new ACL processor while preserving connection tracking and rate limiting state
-    /// This is useful for hot reloading where you want to preserve established connections
+    /// 创建复用现有连接跟踪和限速状态的处理器，用于热更新规则。
     pub fn new_with_shared_state(
         acl_config: Acl,
         conn_track: Option<Arc<DashMap<String, ConnTrackEntry>>>,
@@ -279,9 +277,9 @@ impl AclProcessor {
             default_rule_stats: Arc::default(),
             conn_track: conn_track.unwrap_or_else(|| Arc::new(DashMap::new())),
             rate_limiters: rate_limiters.unwrap_or_default(),
-            rule_cache: Arc::new(DashMap::new()), // Always start with fresh cache
-            cache_max_size: 1024,                 // Limit cache to 1k entries
-            cache_cleanup_interval: Duration::from_secs(20), // Cleanup every 5 minutes
+            rule_cache: Arc::new(DashMap::new()), // 新处理器使用空缓存。
+            cache_max_size: 1024,                 // 缓存上限为 1000 个条目。
+            cache_cleanup_interval: Duration::from_secs(20), // 每五分钟清理一次。
             stats: stats.unwrap_or_default(),
             tasks,
         };
@@ -331,7 +329,7 @@ impl AclProcessor {
         )
     }
 
-    /// Build all rule vectors from configuration
+    /// 根据配置构建用于查找的规则集合。
     fn build_rules(
         acl_config: &Acl,
     ) -> (
@@ -343,7 +341,6 @@ impl AclProcessor {
         let mut outbound_rules = Vec::new();
         let mut forward_rules = Vec::new();
 
-        // Build new rule vectors
         if let Some(ref acl_v1) = acl_config.acl_v1 {
             for chain in &acl_v1.chains {
                 if !chain.enabled {
@@ -357,7 +354,7 @@ impl AclProcessor {
                     .map(Self::convert_to_fast_lookup_rule)
                     .collect::<Vec<_>>();
 
-                // Sort by priority (higher priority first)
+                // 优先匹配高优先级规则。
                 rules.sort_by_key(|r| std::cmp::Reverse(r.priority));
 
                 match chain.chain_type() {
@@ -379,7 +376,7 @@ impl AclProcessor {
         (inbound_rules, outbound_rules, forward_rules)
     }
 
-    /// Start periodic cache cleanup task
+    /// 启动周期性缓存清理任务。
     fn start_cache_cleanup_task(&mut self) {
         let rate_limiters = self.rate_limiters.clone();
         let rule_cache = self.rule_cache.clone();
@@ -409,9 +406,9 @@ impl AclProcessor {
         });
     }
 
-    /// Clean up cache using LRU strategy
+    /// 按最近使用情况清理缓存。
     fn cleanup_cache(cache: &DashMap<AclCacheKey, AclCacheEntry>, max_size: usize) {
-        // remove cache not be used in last 15 second
+        // 移除最近 15 秒未访问的条目。
         let expired_timepoint = Instant::now()
             .checked_sub(Duration::from_secs(15))
             .unwrap_or(Instant::now());
@@ -422,16 +419,16 @@ impl AclProcessor {
             return;
         }
 
-        // Remove oldest entries (LRU cleanup)
+        // 淘汰最久未使用的条目。
         let mut entries: Vec<(AclCacheKey, Instant)> = cache
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().last_access))
             .collect();
 
-        // Sort by last_access (oldest first)
+        // 按最近访问时间从早到晚排序。
         entries.sort_by_key(|(_, last_access)| *last_access);
 
-        // Remove oldest 20% of entries
+        // 移除最旧的 20% 条目。
         let to_remove = current_size - max_size + (max_size / 5);
         for (key, _) in entries.into_iter().take(to_remove) {
             cache.remove(&key);
@@ -450,7 +447,7 @@ impl AclProcessor {
         cache_entry: &AclCacheEntry,
     ) -> AclResult {
         for rate_limit_key in cache_entry.rate_limit_keys.iter() {
-            // bucket should already be created, so rate and burst are not important
+            // 令牌桶已存在，速率和突发容量仅用于首次创建。
             if !self.check_rate_limit(rate_limit_key, 1, 1, false) {
                 return AclResult {
                     action: Action::Drop,
@@ -479,21 +476,19 @@ impl AclProcessor {
             .collect()
     }
 
-    /// Process a packet through ACL rules - Now lock-free!
+    /// 通过当前规则集检查数据包。
     pub fn process_packet(&self, packet_info: &PacketInfo, chain_type: ChainType) -> AclResult {
-        // Check cache first for performance
         let cache_key = AclCacheKey::from_packet_info(packet_info, chain_type);
 
-        // If cache hit and can skip checks, return cached result
+        // 命中缓存且允许跳过动态检查时，直接返回缓存结果。
         if let Some(mut cached) = self.rule_cache.get_mut(&cache_key) {
-            // Update last access time for LRU
+            // 刷新最近访问时间。
             cached.last_access = Instant::now();
 
             self.increment_stat(AclStatKey::CacheHits);
             return self.process_packet_with_cache_entry(packet_info, &cached);
         }
 
-        // Direct access to rules - no locks needed!
         let rules = match chain_type {
             ChainType::Inbound => &self.inbound_rules,
             ChainType::Outbound => &self.outbound_rules,
@@ -523,12 +518,12 @@ impl AclProcessor {
         };
 
         if let Some(rule) = matched_rule {
-            // Check rate limiting if configured
+            // 已配置限速时检查剩余令牌。
             if rule.rate_limit > 0 {
                 let rule_key = RateLimitKey::new(chain_type, rule.priority);
                 cache_entry.rate_limit_keys.push(rule_key.clone());
                 if !self.check_rate_limit(&rule_key, rule.rate_limit, rule.burst_limit, true) {
-                    // rate limited, drop packet
+                    // 超过速率上限，丢弃此包。
                     return AclResult {
                         action: Action::Drop,
                         matched_rule: Some(RuleId::Priority(rule.priority)),
@@ -538,7 +533,6 @@ impl AclProcessor {
                 }
             }
 
-            // Handle stateful connections if configured
             if rule.stateful && rule.action == Action::Allow {
                 let conn_track_key = self.conn_track_key(packet_info);
                 self.check_connection_state(&conn_track_key, packet_info);
@@ -554,7 +548,7 @@ impl AclProcessor {
                     }),
                 });
             } else {
-                // Rule matched, return action
+                // 规则匹配，返回该规则的动作。
                 cache_entry.matched_rule = RuleId::Priority(rule.priority);
                 cache_entry.acl_result = Some(AclResult {
                     action: rule.action,
@@ -568,7 +562,7 @@ impl AclProcessor {
                 });
             }
 
-            // Cache the result with rule info
+            // 缓存匹配结果及其对应规则。
             self.increment_stat(AclStatKey::RuleMatches);
             cache_entry.rule_stats.record(packet_info.packet_size);
             self.cache_result(&cache_key, cache_entry.clone());
@@ -582,7 +576,7 @@ impl AclProcessor {
             _ => Action::Allow,
         };
 
-        // No rule matched, return default drop
+        // 没有规则匹配，使用默认丢弃策略。
         if default_action == Action::Drop {
             self.increment_stat(AclStatKey::DefaultDrops);
         } else {
@@ -603,13 +597,13 @@ impl AclProcessor {
             log_context: Some(log_context),
         });
 
-        // Cache the default result (no rule info)
+        // 超出容量上限时触发清理。
         cache_entry.rule_stats.record(packet_info.packet_size);
         self.cache_result(&cache_key, cache_entry.clone());
         cache_entry.acl_result.clone().unwrap()
     }
 
-    /// Get shared state for preserving across hot reloads
+    /// 取得热更新时可复用的共享状态。
     pub fn get_shared_state(&self) -> SharedState {
         (
             self.conn_track.clone(),
@@ -618,11 +612,11 @@ impl AclProcessor {
         )
     }
 
-    /// Cache an ACL result
+    /// 缓存一次 ACL 判定结果。
     fn cache_result(&self, cache_key: &AclCacheKey, cache_entry: AclCacheEntry) {
         self.rule_cache.insert(cache_key.clone(), cache_entry);
 
-        // Trigger cleanup if cache is getting too large
+        // 检查协议。
         if self.rule_cache.len() > self.cache_max_size * 2 {
             let cache = self.rule_cache.clone();
             let max_size = self.cache_max_size;
@@ -630,14 +624,14 @@ impl AclProcessor {
         }
     }
 
-    /// Check if a rule matches the packet
+    /// 检查数据包是否满足规则的匹配条件。
     fn rule_matches(&self, rule: &FastLookupRule, packet_info: &PacketInfo) -> bool {
-        // Protocol check
+        // 检查源地址。
         if rule.protocol != Protocol::Any && rule.protocol as i32 != packet_info.protocol as i32 {
             return false;
         }
 
-        // Source IP check
+        // 检查目标地址。
         if !rule.src_ip_ranges.is_empty() {
             let matches = rule
                 .src_ip_ranges
@@ -652,7 +646,7 @@ impl AclProcessor {
             }
         }
 
-        // Destination IP check
+        // 检查来源组。
         if !rule.dst_ip_ranges.is_empty() {
             let matches = rule
                 .dst_ip_ranges
@@ -678,7 +672,7 @@ impl AclProcessor {
             return false;
         }
 
-        // Source group check
+        // 检查目标组。
         if !rule.source_groups.is_empty() {
             let matches = packet_info
                 .src_groups
@@ -689,7 +683,7 @@ impl AclProcessor {
             }
         }
 
-        // Destination group check
+        // 未设置限速。
         if !rule.destination_groups.is_empty() {
             let matches = packet_info
                 .dst_groups
@@ -713,7 +707,7 @@ impl AclProcessor {
         )
     }
 
-    /// Check connection state for stateful rules
+    /// 检查有状态规则需要的连接状态。
     fn check_connection_state(&self, conn_track_key: &str, packet_info: &PacketInfo) {
         self.conn_track
             .entry(conn_track_key.to_string())
@@ -748,7 +742,7 @@ impl AclProcessor {
             });
     }
 
-    /// Check rate limiting for a rule
+    /// 根据规则检查当前流量额度。
     fn check_rate_limit(
         &self,
         rule_key: &RateLimitKey,
@@ -757,7 +751,7 @@ impl AclProcessor {
         allow_create: bool,
     ) -> bool {
         if rate == 0 {
-            return true; // No rate limiting
+            return true; // 每个包消耗一个令牌。
         }
 
         let mut rate_limiter = self
@@ -773,12 +767,12 @@ impl AclProcessor {
                 }
             });
 
-        // Try to consume 1 token (1 packet)
+        // 使用枚举键记录缓存统计。
         rate_limiter.last_update = Instant::now();
         rate_limiter.token_bucket.try_consume(1)
     }
 
-    /// Convert proto Rule to FastLookupRule
+    /// 将协议规则编译为可快速查询的规则。
     fn convert_to_fast_lookup_rule(rule: &Rule) -> FastLookupRule {
         let src_ip_ranges = rule
             .source_ips
@@ -813,12 +807,12 @@ impl AclProcessor {
         }
     }
 
-    /// Convert IpInet to CIDR for fast lookup
+    /// 将带地址的前缀转换为用于网段查询的 CIDR。
     fn convert_ip_inet_to_cidr(input: &str) -> Option<cidr::IpCidr> {
         cidr::IpCidr::from_str(input).ok()
     }
 
-    /// Increment statistics counter
+    /// 增加访问控制统计计数。
     pub fn increment_stat(&self, key: AclStatKey) {
         self.stats
             .entry(key)
@@ -826,7 +820,7 @@ impl AclProcessor {
             .or_insert(1);
     }
 
-    /// Get statistics
+    /// 读取访问控制统计。
     pub fn get_stats(&self) -> HashMap<String, u64> {
         let mut stats = self
             .stats
@@ -834,7 +828,7 @@ impl AclProcessor {
             .map(|entry| (entry.key().as_str(), *entry.value()))
             .collect::<HashMap<_, _>>();
 
-        // Add cache statistics using enum keys
+        // 使用枚举键记录缓存统计。
         stats.insert(AclStatKey::CacheSize.as_str(), self.rule_cache.len() as u64);
         stats.insert(
             AclStatKey::CacheMaxSize.as_str(),
@@ -844,7 +838,7 @@ impl AclProcessor {
         stats
     }
 
-    /// Clean up expired connection tracking entries
+    /// 清除已过期的连接跟踪记录。
     pub fn cleanup_expired_connections(
         conn_track: Arc<DashMap<String, ConnTrackEntry>>,
         timeout_secs: u64,
@@ -880,15 +874,14 @@ fn compile_rule_ports(ports: &[String]) -> Option<Vec<AclPortRange>> {
             Err(AclPortRangeError::InvalidPort(_)) => {}
         }
     }
-    // Raw ACLs ignore malformed tokens. A reversed numeric range is an empty
-    // constraint, so a list containing only reversed ranges must match no port.
+    // 原始 ACL 忽略格式错误的条目。端点倒置的数字范围为空；仅包含这种范围的列表不能匹配任何端口。
     (has_reversed_range || !ranges.is_empty()).then_some(ranges)
 }
 
-// Statistics key enum for better performance
+// 统计项的枚举键。
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum AclStatKey {
-    // Cache statistics
+    // 缓存统计。
     CacheHits,
     CacheSize,
     CacheMaxSize,
@@ -896,13 +889,13 @@ pub enum AclStatKey {
     DefaultAllows,
     DefaultDrops,
 
-    // Global packet statistics
+    // 全局数据包统计。
     PacketsTotal,
     PacketsAllowed,
     PacketsDropped,
     PacketsNoop,
 
-    // Per-chain statistics
+    // 按链统计。
     InboundPacketsTotal,
     InboundPacketsAllowed,
     InboundPacketsDropped,
@@ -1056,7 +1049,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Rules
+        // 规则列表。
         chain.rules.push(Rule {
             name: "allow_admins_to_db".to_string(),
             priority: 100,
@@ -1101,41 +1094,41 @@ mod tests {
 
         let processor = AclProcessor::new(acl_config);
 
-        // Case 3.1: Source group match (devs from anywhere)
+        // 来源组匹配，开发组允许从任意地址访问。
         let mut packet_info = create_test_packet_info();
         packet_info.src_groups = Arc::new(vec!["dev".to_string()]);
         let result = processor.process_packet(&packet_info, ChainType::Inbound);
         assert_eq!(result.action, Action::Allow);
         assert_eq!(result.matched_rule, Some(RuleId::Priority(90)));
 
-        // Case 3.2: Source group no match
+        // 来源组不匹配。
         packet_info.src_groups = Arc::new(vec!["guest".to_string()]);
         let result = processor.process_packet(&packet_info, ChainType::Inbound);
-        assert_eq!(result.action, Action::Drop); // Default drop
+        assert_eq!(result.action, Action::Drop); // 默认丢弃。
         assert_eq!(result.matched_rule, Some(RuleId::Default));
 
-        // Case 3.3: Destination group match (deny guests to db)
+        // 目的组匹配，禁止访客访问数据库。
         packet_info.src_groups = Arc::new(vec!["guest".to_string()]);
         packet_info.dst_groups = Arc::new(vec!["db-server".to_string()]);
         let result = processor.process_packet(&packet_info, ChainType::Inbound);
         assert_eq!(result.action, Action::Drop);
         assert_eq!(result.matched_rule, Some(RuleId::Priority(80)));
 
-        // Case 3.4: Source and Destination groups match
+        // 来源组和目的组均匹配。
         packet_info.src_groups = Arc::new(vec!["admin".to_string()]);
         packet_info.dst_groups = Arc::new(vec!["db-server".to_string()]);
         let result = processor.process_packet(&packet_info, ChainType::Inbound);
         assert_eq!(result.action, Action::Allow);
         assert_eq!(result.matched_rule, Some(RuleId::Priority(100)));
 
-        // Case 3.5: Partial match (admin to web-server)
+        // 仅部分匹配，管理组访问网页服务器。
         packet_info.src_groups = Arc::new(vec!["admin".to_string()]);
         packet_info.dst_groups = Arc::new(vec!["web-server".to_string()]);
         let result = processor.process_packet(&packet_info, ChainType::Inbound);
-        assert_eq!(result.action, Action::Drop); // Default drop
+        assert_eq!(result.action, Action::Drop); // 默认丢弃。
         assert_eq!(result.matched_rule, Some(RuleId::Default));
 
-        // Case 3.6: Rule with no group definition
+        // 规则未指定组。
         packet_info.src_ip = "1.2.3.4".parse().unwrap();
         packet_info.src_groups = Arc::new(vec!["admin".to_string()]);
         packet_info.dst_groups = Arc::new(vec![]);
@@ -1188,7 +1181,6 @@ mod tests {
 
         let mut acl_v1 = AclV1::default();
 
-        // Create inbound chain
         let mut chain = Chain {
             name: "test_inbound".to_string(),
             chain_type: ChainType::Inbound as i32,
@@ -1196,7 +1188,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Allow all rule
         let rule = Rule {
             name: "allow_all".to_string(),
             priority: 100,
@@ -1252,7 +1243,6 @@ mod tests {
 
         assert_eq!(key1, key2);
 
-        // Test hash consistency
         use std::collections::hash_map::DefaultHasher;
         let mut hasher1 = DefaultHasher::new();
         let mut hasher2 = DefaultHasher::new();
@@ -1279,16 +1269,15 @@ mod tests {
         let processor = AclProcessor::new(acl_config);
         let packet_info = create_test_packet_info();
 
-        // First request - should be a cache miss
+        // 第一次请求尚无缓存。
         let result1 = processor.process_packet(&packet_info, ChainType::Inbound);
 
-        // Second request - should be a cache hit
+        // 第二次请求应命中缓存。
         let result2 = processor.process_packet(&packet_info, ChainType::Inbound);
 
         assert_eq!(result1.action, result2.action);
         assert_eq!(result1.matched_rule, result2.matched_rule);
 
-        // Check cache statistics
         let stats = processor.get_stats();
         assert_eq!(stats.get(&AclStatKey::CacheHits.as_str()).unwrap_or(&0), &1);
         assert!(processor.get_cache_hit_rate() > 0.0);
@@ -1385,7 +1374,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_performance_and_security_balance() {
-        // Create ACL config with different rule types
+        // 配置具有不同匹配条件的规则。
         let mut acl_config = Acl::default();
 
         let mut acl_v1 = AclV1::default();
@@ -1396,7 +1385,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. High-priority simple rule for UDP (can be cached efficiently)
+        // 高优先级 UDP 规则允许直接复用缓存结果。
         let simple_rule = Rule {
             name: "simple_udp".to_string(),
             priority: 300,
@@ -1405,10 +1394,10 @@ mod tests {
             protocol: Protocol::Udp as i32,
             ..Default::default()
         };
-        // No stateful or rate limit - can benefit from full cache optimization
+        // 无需跟踪连接状态或重新限速。
         chain.rules.push(simple_rule);
 
-        // 2. Medium-priority stateful + rate-limited rule for TCP (security critical)
+        // 中优先级 TCP 规则需要跟踪状态并执行限速。
         let security_rule = Rule {
             name: "security_tcp".to_string(),
             priority: 200,
@@ -1422,7 +1411,7 @@ mod tests {
         };
         chain.rules.push(security_rule);
 
-        // 3. Low-priority default allow rule for Any
+        // 低优先级规则默认放行其他协议。
         let default_rule = Rule {
             name: "default_allow".to_string(),
             priority: 100,
@@ -1438,44 +1427,42 @@ mod tests {
 
         let processor = AclProcessor::new(acl_config);
 
-        // Test simple UDP packet (should hit high-priority simple rule and be cached)
+        // UDP 包应匹配高优先级规则并缓存结果。
         let udp_packet = PacketInfo {
             src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
             dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             src_port: Some(12345),
-            dst_port: Some(53),      // DNS
-            protocol: Protocol::Udp, // UDP
+            dst_port: Some(53),      // DNS 端口。
+            protocol: Protocol::Udp, // UDP 协议号。
             packet_size: 512,
             src_groups: Arc::new(vec![]),
             dst_groups: Arc::new(vec![]),
         };
 
-        // Test TCP packet (should hit stateful+rate-limited rule)
+        // TCP 包命中需要跟踪状态和限速的规则。
         let tcp_packet = PacketInfo {
             src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
             dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             src_port: Some(12345),
-            dst_port: Some(80),      // HTTP
-            protocol: Protocol::Tcp, // TCP
+            dst_port: Some(80),      // HTTP 端口。
+            protocol: Protocol::Tcp, // TCP 协议号。
             packet_size: 1024,
             src_groups: Arc::new(vec![]),
             dst_groups: Arc::new(vec![]),
         };
 
-        // Process UDP packets multiple times
         println!("\n=== Performance Test Results ===");
         for i in 1..=5 {
             let result = processor.process_packet(&udp_packet, ChainType::Inbound);
             assert_eq!(result.action, Action::Allow);
-            // UDP packets should match the highest priority rule that applies
-            // Since all rules allow "Any" protocol, UDP will match the highest priority one
+            // 若多条规则均接受当前协议，UDP 包应命中优先级最高的匹配规则。
             println!(
                 "UDP packet {}: Allowed by rule (priority {:?})",
                 i, result.matched_rule
             );
         }
 
-        // Process TCP packets multiple times (stateful + rate limited)
+        // 对重复的 TCP 包仍需跟踪状态并执行限速。
         for i in 1..=3 {
             let result = processor.process_packet(&tcp_packet, ChainType::Inbound);
             println!(
@@ -1509,7 +1496,7 @@ mod tests {
 
     #[test]
     fn test_rate_limit_drop_log_context() {
-        // Test that RateLimitDrop log context is properly created
+        // 验证限速丢包时生成的日志上下文。
         let context = AclLogContext::RateLimitDrop;
         let message = context.to_message();
         assert_eq!(message, "Rate limit drop");
@@ -1519,7 +1506,6 @@ mod tests {
     async fn test_rate_limit_drop_behavior() {
         let mut acl_config = create_test_acl_config();
 
-        // Create a very restrictive rate-limited rule
         if let Some(ref mut acl_v1) = acl_config.acl_v1 {
             let rule = Rule {
                 name: "strict_rate_limit".to_string(),
@@ -1527,8 +1513,8 @@ mod tests {
                 enabled: true,
                 action: Action::Allow as i32,
                 protocol: Protocol::Any as i32,
-                rate_limit: 1,  // Allow only 1 packet per second
-                burst_limit: 2, // Burst of 2 packets
+                rate_limit: 1,  // 每秒放行一个包。
+                burst_limit: 2, // 突发容量为两个包。
                 ..Default::default()
             };
             acl_v1.chains[0].rules.push(rule);
@@ -1537,12 +1523,12 @@ mod tests {
         let processor = AclProcessor::new(acl_config);
         let packet_info = create_test_packet_info();
 
-        // First request should be allowed
+        // 首个请求应获准。
         let result1 = processor.process_packet(&packet_info, ChainType::Inbound);
         assert_eq!(result1.action, Action::Allow);
         assert_eq!(result1.matched_rule, Some(RuleId::Priority(200)));
 
-        // The cached rule admits the second packet from the burst.
+        // 缓存的规则允许发送突发窗口内的第二个包。
         assert_eq!(
             processor
                 .process_packet(&packet_info, ChainType::Inbound)
@@ -1550,7 +1536,7 @@ mod tests {
             Action::Allow
         );
 
-        // The next request is rate limited.
+        // 下一请求将触发限速。
         let result2 = processor.process_packet(&packet_info, ChainType::Inbound);
         assert_eq!(result2.action, Action::Drop);
         assert_eq!(result2.matched_rule, Some(RuleId::Priority(200)));
@@ -1561,7 +1547,6 @@ mod tests {
         assert_eq!(counts.packet_count, 2);
         assert_eq!(counts.byte_count, 2 * packet_info.packet_size as u64);
 
-        // Verify the specific log context
         assert!(matches!(
             result2.log_context,
             Some(AclLogContext::RateLimitDrop)

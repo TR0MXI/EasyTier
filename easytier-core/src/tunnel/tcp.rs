@@ -7,6 +7,7 @@ use crate::{
     tunnel::{SplitTunnel, Tunnel, TunnelError},
 };
 
+/// 使用带长度帧的 TCP 字节流隧道。
 pub struct TcpTunnel<S> {
     info: Option<TunnelInfo>,
     socket: StdMutex<Option<S>>,
@@ -46,12 +47,14 @@ where
     }
 }
 
+/// 将 TCP 连接包装成节点隧道的升级器。
 pub struct TcpTunnelUpgrader {
     tunnel_info: TunnelInfo,
     max_packet_size: usize,
 }
 
 impl TcpTunnelUpgrader {
+    /// 创建 TCP 隧道升级器。
     pub fn new(tunnel_info: TunnelInfo) -> Self {
         Self {
             tunnel_info,
@@ -64,6 +67,7 @@ impl TcpTunnelUpgrader {
         self
     }
 
+    /// 将已建立的 TCP 流升级为隧道。
     pub fn upgrade<S>(self, socket: S) -> Result<Box<dyn Tunnel>, TunnelError>
     where
         S: VirtualTcpSocket,

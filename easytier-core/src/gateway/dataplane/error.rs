@@ -1,26 +1,41 @@
-//! Stable errors returned by the public data-plane interface.
+//! 公共数据面接口返回的稳定错误类型。
 
 use std::{fmt, io};
 
+/// 数据面向调用方报告的错误类别。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 #[repr(u16)]
 pub enum DataPlaneErrorKind {
+    /// 操作已取消。
     Cancelled = 1,
+    /// 操作超过截止时间。
     DeadlineExceeded = 2,
+    /// 所属实例已停止。
     InstanceStopped = 3,
+    /// 资源句柄已关闭。
     HandleClosed = 4,
+    /// 覆盖网络中没有可用路由。
     NoOverlayRoute = 5,
+    /// 目标路径尚未就绪。
     PathNotReady = 6,
+    /// 当前地址族不受支持。
     AddressFamilyUnsupported = 7,
+    /// 本地地址已被占用。
     AddressInUse = 8,
+    /// 对端拒绝连接。
     ConnectionRefused = 9,
+    /// 操作期间网络配置已变更。
     NetworkChanged = 10,
+    /// 会话已达到资源或操作上限。
     ResourceLimit = 11,
+    /// 底层输入输出失败。
     Io = 12,
+    /// 接收结果的缓冲区过小。
     BufferTooSmall = 13,
 }
 
+/// 包含稳定错误类别和具体原因的数据面错误。
 #[derive(Clone, Debug)]
 pub struct DataPlaneError {
     kind: DataPlaneErrorKind,
@@ -42,10 +57,12 @@ impl DataPlaneError {
         )
     }
 
+    /// 返回错误类别。
     pub fn kind(&self) -> DataPlaneErrorKind {
         self.kind
     }
 
+    /// 获取描述此次失败的消息。
     pub fn message(&self) -> &str {
         &self.message
     }

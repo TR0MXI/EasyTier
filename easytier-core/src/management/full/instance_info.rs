@@ -8,7 +8,7 @@ use crate::{
     instance::{CoreInstance, CoreInstanceHost, CoreInstanceState},
 };
 
-/// Builds the process-level running snapshot directly from one core Instance.
+/// 根据核心实例的实时信息构建进程管理快照。
 #[allow(deprecated)]
 pub async fn network_instance_running_info<H>(
     instance: &CoreInstance<H>,
@@ -66,7 +66,7 @@ where
             ips: Some(node.ip_list),
             stun_info: Some(node.stun_info),
             listeners: node.listeners.into_iter().map(Into::into).collect(),
-            // Client private keys are returned only by the explicit portal RPC.
+            // 仅在显式查询入口配置的 RPC 中返回客户端私钥。
             vpn_portal_cfg: None,
             peer_id: node.peer_id,
         }),

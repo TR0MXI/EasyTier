@@ -1,4 +1,4 @@
-//! Shared lifetime and close guards held by data-plane resources.
+//! 维护数据面资源的生命周期及关闭守卫。
 
 use std::{
     future::Future,

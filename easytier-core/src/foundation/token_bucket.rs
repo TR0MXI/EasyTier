@@ -13,7 +13,7 @@ use crate::foundation::time;
 pub(crate) trait ByteLimiter: Send + Sync {
     fn try_consume(&self, bytes: u64) -> bool;
 
-    /// Bytes charged by this limiter, modulo 2^64.
+    /// 限速器已扣除的字节数，按 2 的 64 次方取模。
     fn metered_bytes(&self) -> u64 {
         0
     }
@@ -30,7 +30,7 @@ pub(crate) type ArcByteLimiter = Arc<dyn ByteLimiter>;
 const MIN_FILL_RATE: u64 = 8_196;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
-/// Token Bucket rate limiter with on-demand refill.
+/// 按需补充令牌的流量限速器。
 pub struct TokenBucket {
     state: Mutex<BucketState>,
     config: BucketConfig,
@@ -70,11 +70,7 @@ impl TokenBucket {
         Self::new_from_cfg(BucketConfig::new(capacity, bps))
     }
 
-    /// Creates a new Token Bucket rate limiter
-    ///
-    /// # Arguments
-    /// * `capacity` - Bucket capacity in bytes
-    /// * `bps` - Bandwidth limit in bytes per second
+    /// 创建令牌桶。`capacity` 为桶容量（字节），`bps` 为每秒补充的字节数。
     pub fn new_from_cfg(mut config: BucketConfig) -> Arc<Self> {
         config.capacity = config.capacity.max(1);
         config.fill_rate = config.fill_rate.max(1);
@@ -92,8 +88,7 @@ impl TokenBucket {
         })
     }
 
-    /// Refill tokens based on elapsed time since last refill.
-    /// Called while holding the bucket state lock.
+    /// 在持有状态锁时，根据上次补充以来的时长增加令牌。
     fn refill(&self, state: &mut BucketState, now: Instant) {
         let elapsed_nanos = now.saturating_duration_since(state.last_refill).as_nanos();
         if elapsed_nanos == 0 {
@@ -122,16 +117,7 @@ impl TokenBucket {
         }
     }
 
-    /// Attempt to consume tokens without blocking
-    ///
-    /// Requests larger than the bucket capacity are charged one full
-    /// bucket instead of being rejected, so oversized packets can still
-    /// pass whenever the bucket holds a full burst; traffic consisting
-    /// only of oversized packets can therefore sustain up to
-    /// packet-size/capacity times the nominal rate.
-    ///
-    /// # Returns
-    /// `true` if tokens were consumed, `false` if insufficient tokens
+    /// 尝试扣除令牌；成功返回真，令牌不足返回假。超过桶容量的单包按整桶扣费，桶满时仍可通过。因此连续超大包的有效速率最高可达标称速率乘以包长与桶容量之比。
     pub fn try_consume(&self, tokens: u64) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return true;
@@ -143,10 +129,7 @@ impl TokenBucket {
         self.try_consume_locked(&mut state, tokens, now)
     }
 
-    /// Consume from an already locked state at an explicit instant.
-    ///
-    /// Production takes the lock first and then reads the clock, so tests can
-    /// pass the same instant twice to observe the bucket without any refill.
+    /// 在给定时刻对已经加锁的状态扣费。正常路径在取得锁后读时钟，测试可重复使用同一时刻以观察未补充令牌的状态。
     fn try_consume_locked(&self, state: &mut BucketState, tokens: u64, now: Instant) -> bool {
         self.refill(state, now);
         if state.available_tokens < tokens {
@@ -158,12 +141,12 @@ impl TokenBucket {
         true
     }
 
-    /// Total bytes charged by this bucket, modulo 2^64.
+    /// 当前桶累计扣费的字节数，按 2 的 64 次方取模。
     pub fn metered_bytes(&self) -> u64 {
         self.state.lock().metered_bytes
     }
 
-    /// Consume tokens, sleeping until they become available.
+    /// 等待令牌可用并扣费。
     pub async fn consume(&self, tokens: u64) {
         let mut remaining = tokens;
         while remaining > 0 {
@@ -233,18 +216,18 @@ impl Default for TokenBucketManager {
 }
 
 impl TokenBucketManager {
-    /// Creates a new TokenBucketManager
+    /// 创建按键管理的令牌桶集合。
     pub fn new() -> Self {
         let buckets = Arc::new(DashMap::new());
 
         let buckets_clone = buckets.clone();
         let retain_task = tokio::spawn(async move {
             loop {
-                // Retain only buckets that are still in use
+                // 只保留仍在使用的令牌桶。
                 let old_len = buckets_clone.len();
                 buckets_clone.retain(|_, bucket| Arc::<TokenBucket>::strong_count(bucket) > 1);
                 buckets_clone.shrink_to_fit();
-                // Sleep for a while before next retention check
+                // 等待下次清理。
                 time::sleep(Duration::from_secs(5)).await;
                 tracing::info!(
                     "Retained buckets: {} ({} dropped)",
@@ -260,7 +243,7 @@ impl TokenBucketManager {
         }
     }
 
-    /// Get or create a token bucket for the given key
+    /// 取得指定键的令牌桶，首次访问时创建。
     pub fn get_or_create(&self, key: &str, cfg: BucketConfig) -> Arc<TokenBucket> {
         self.buckets
             .entry(key.to_string())
@@ -315,39 +298,35 @@ mod tests {
         assert_eq!(config.fill_rate, 100_000);
     }
 
-    /// Test initial state after creation
+    /// 验证新桶的初始状态。
     #[tokio::test]
     async fn test_initial_state() {
         let bucket = TokenBucket::new(1000, 1000);
-        // Refill is time based; reuse one instant so no token can appear
-        // between the two calls regardless of scheduling.
+        // 使用同一时刻执行两次扣减，避免任务调度期间补入新令牌。
         let now = Instant::now();
         let mut state = bucket.state.lock();
 
-        // Should have full capacity initially
         assert!(bucket.try_consume_locked(&mut state, 1000, now));
-        assert!(!bucket.try_consume_locked(&mut state, 1, now)); // Should be empty now
+        assert!(!bucket.try_consume_locked(&mut state, 1, now));
     }
 
-    /// Test token consumption behavior
+    /// 验证令牌扣除和余额不足时的行为。
     #[tokio::test]
     async fn test_consumption() {
         let bucket = TokenBucket::new(1500, 1000);
 
-        // Same instant for every call: no refill can happen between them.
+        // 固定各次调用的时间，确保中间不会补充令牌。
         let now = Instant::now();
         let mut state = bucket.state.lock();
         state.metered_bytes = u64::MAX - 999;
 
-        // First packet should succeed
         assert!(bucket.try_consume_locked(&mut state, 1000, now));
         assert_eq!(state.metered_bytes, 0);
 
-        // Second packet should fail (only 500 left)
+        // 只剩 500 个令牌，不足以接纳第二个包。
         assert!(!bucket.try_consume_locked(&mut state, 600, now));
         assert_eq!(state.metered_bytes, 0);
 
-        // Should be able to take remaining tokens
         assert!(bucket.try_consume_locked(&mut state, 500, now));
         assert_eq!(state.metered_bytes, 500);
     }
@@ -372,15 +351,14 @@ mod tests {
         assert!(bucket.try_consume(u64::MAX));
     }
 
-    /// Test lazy refill functionality
+    /// 验证按需补充令牌。
     #[tokio::test]
     async fn test_refill() {
         let bucket = TokenBucket::new(1_000_000, 10_000);
 
-        // Drain the bucket
         assert!(bucket.try_consume(1_000_000));
 
-        // Wait for time to pass (tokens accumulate lazily on next consume)
+        // 令牌会在下次扣减时按经过的时间惰性补充。
         sleep(Duration::from_millis(25)).await;
         let tokens = {
             let mut state = bucket.state.lock();
@@ -447,20 +425,20 @@ mod tests {
         assert_eq!(state.available_tokens, 0);
     }
 
-    /// Test capacity enforcement
+    /// 验证桶容量边界。
     #[tokio::test]
     async fn test_capacity_limit() {
         let bucket = TokenBucket::new(500, 1000);
 
-        // Wait longer than refill interval
+        // 等待时长超过补充周期。
         sleep(Duration::from_millis(50)).await;
 
-        // Should not exceed capacity despite time passed
+        // 即使经过多个补充周期，令牌数也不能超过容量。
         assert!(bucket.try_consume(500));
         assert!(!bucket.try_consume(1));
     }
 
-    /// Test high load with concurrent access
+    /// 验证高负载下的并发访问。
     #[cfg_attr(
         not(target_os = "wasi"),
         tokio::test(flavor = "multi_thread", worker_threads = 4)
@@ -470,7 +448,7 @@ mod tests {
         let bucket = TokenBucket::new(10_000, 1);
         let mut handles = vec![];
 
-        // Spawn 100 tasks to consume tokens concurrently
+        // 启动 100 个任务并发扣减。
         for _ in 0..100 {
             let bucket = bucket.clone();
             handles.push(tokio::spawn(async move {
@@ -484,7 +462,6 @@ mod tests {
             }));
         }
 
-        // Wait for all tasks to complete
         let mut consumed = 0;
         for handle in handles {
             consumed += handle.await.unwrap();
@@ -494,19 +471,17 @@ mod tests {
         assert_eq!(bucket.state.lock().available_tokens, 0);
     }
 
-    /// Test behavior when packet size exceeds capacity
+    /// 验证超过桶容量的单包扣费。
     #[tokio::test]
     async fn test_oversized_packet() {
-        // Fill rate of 1 token/s keeps the test independent of timing:
-        // even a long scheduling stall cannot refill a meaningful amount.
+        // 将补充速率设为每秒一个令牌，避免任务调度时间影响验证。
         let bucket = TokenBucket::new(1500, 1);
 
-        // Oversized packets are charged one full bucket instead of
-        // being rejected, so a full bucket always admits them.
+        // 超大包按一整桶令牌计费，因此满桶时也允许其通过。
         assert!(bucket.try_consume(1600));
         assert_eq!(bucket.state.lock().available_tokens, 0);
 
-        // A partially drained bucket still rejects them.
+        // 令牌不足一整桶时仍拒绝超大包。
         let bucket = TokenBucket::new(1500, 1);
         assert!(bucket.try_consume(1000));
         assert!(!bucket.try_consume(1600));
@@ -530,7 +505,7 @@ mod tests {
         assert_eq!(bucket.metered_bytes(), 15);
     }
 
-    /// Test refill precision after elapsed time.
+    /// 验证按经过时长补充令牌的精度。
     #[test]
     fn test_refill_precision() {
         let bucket = TokenBucket::new(10_000, 10_000);

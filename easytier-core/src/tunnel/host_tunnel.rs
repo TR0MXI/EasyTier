@@ -1,4 +1,4 @@
-//! EasyTier message tunnel over a host-owned transport.
+//! 基于宿主传输的 EasyTier 消息隧道。
 
 use std::{io, sync::Arc};
 
@@ -27,7 +27,7 @@ impl Drop for HostTunnelResource {
     }
 }
 
-/// Builds a message-preserving EasyTier tunnel around a host-owned transport.
+/// 在宿主传输上建立保留消息边界的 EasyTier 隧道。
 pub fn new_host_tunnel(
     runtime: HostSocketRuntime,
     io: Arc<dyn HostTunnelIo>,

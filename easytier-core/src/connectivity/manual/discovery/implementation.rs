@@ -189,9 +189,7 @@ where
 
     if request.url.scheme() == "https" {
         let server_name = tls_server_name(&request.url)?;
-        // A host application can enable another rustls backend through Cargo
-        // feature unification. Select ring explicitly instead of requiring a
-        // process-wide provider to have been initialized first (#2607).
+        // Cargo 特性合并可能使宿主同时启用多个 rustls 后端。显式选择 ring，避免依赖进程提前安装提供者（#2607）。
         let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -301,11 +299,8 @@ pub(crate) struct ResolvedHttpEndpoint {
     pub source: HttpEndpointSource,
 }
 
-// True when the raw string itself starts with an explicit "scheme://"
-// authority form. Url::parse alone cannot tell: special schemes normalize a
-// short connector-scheme hostname such as "ws:8443/next" (from
-// "https://ws:8443/next") into "ws://0.0.32.251/next", which would silently
-// change both the protocol and the target address.
+// 在原始字符串上检查显式的 scheme://。例如 ws:8443/next 可被归一化为 ws://0.0.32.251/next，
+// 若只检查 Url::parse 的结果，会改变协议和目标地址。
 fn has_explicit_scheme_prefix(url: &str) -> bool {
     let Some((scheme, _)) = url.split_once("://") else {
         return false;
@@ -316,9 +311,7 @@ fn has_explicit_scheme_prefix(url: &str) -> bool {
 }
 
 fn resolve_http_redirect(location: &str, base: &Url) -> anyhow::Result<ResolvedHttpEndpoint> {
-    // Resolve the Location against the request URL first, so relative
-    // locations ("/next", "//host/next") resolve like in a browser while
-    // absolute connector locations parse unchanged.
+    // 以请求 URL 为基准解析 Location，使相对路径和省略协议的地址遵循浏览器语义，并保留绝对连接地址。
     let url = base
         .join(location)
         .with_context(|| format!("parsing redirect URL failed. url: {location}"))?;
@@ -340,10 +333,7 @@ fn resolve_http_redirect(location: &str, base: &Url) -> anyhow::Result<ResolvedH
         });
     }
 
-    // The concatenated form is http(s)://<connector-url>, so the raw remainder
-    // must itself carry an explicit "scheme://" (checked before parsing, see
-    // has_explicit_scheme_prefix). Plain locations with an explicit port or a
-    // connector-scheme hostname fall through to RedirectFollow below.
+    // 拼接形式为 http(s)://<连接地址>，须先确认原始后缀含有 scheme://。普通主机名即使带端口或恰与协议同名，也按重定向处理。
     if let Some(url) = location
         .strip_prefix(&format!("{}://", url.scheme()))
         .filter(|rest| has_explicit_scheme_prefix(rest))
@@ -356,10 +346,7 @@ fn resolve_http_redirect(location: &str, base: &Url) -> anyhow::Result<ResolvedH
         });
     }
 
-    // A plain http(s) Location (e.g. a CDN domain alias returning a 308 to
-    // another site) carries no embedded connector URL. Return it as-is so the
-    // resolution loop in `resolve_manual_endpoint` can follow it; that loop
-    // already enforces cycle detection and a hop limit.
+    // 普通 HTTP(S) 重定向不携带嵌套的连接地址。将其交回 resolve_manual_endpoint，由该循环跟踪跳转、检测循环并限制跳数。
     tracing::debug!(%url, "http redirect location has no connector URL, following it");
     Ok(ResolvedHttpEndpoint {
         url,
@@ -445,8 +432,7 @@ fn srv_record_url(protocol: &str, record: DnsSrvRecord) -> anyhow::Result<(Url, 
         anyhow::bail!("SRV port must be non-zero");
     }
     let url = format!("{protocol}://{}:{}", record.target, record.port);
-    // Preserve the existing EasyTier selection rule, which treats SRV priority
-    // as the candidate weight.
+    // 沿用 EasyTier 的选择规则，以 SRV 优先级作为候选权重。
     Ok((Url::parse(&url)?, u64::from(record.priority)))
 }
 
@@ -708,8 +694,7 @@ mod tests {
 
     #[tokio::test]
     async fn https_fetch_reaches_tls_handshake_without_global_provider() {
-        // Also run with rustls/aws_lc_rs enabled: feature unification must not
-        // make HTTPS discovery panic before it can send a ClientHello (#2607).
+        // 同时启用 rustls/aws_lc_rs 时也应能发送 ClientHello，避免因特性合并而触发 panic（#2607）。
         let (client, mut server) = tokio::io::duplex(8192);
         let host = Arc::new(HttpTestHost {
             stream: Mutex::new(Some(client)),
@@ -722,8 +707,7 @@ mod tests {
             let mut record_header = [0; 5];
             server.read_exact(&mut record_header).await.unwrap();
             assert_eq!(record_header[0], 22, "expected a TLS handshake record");
-            // Close without replying; discovery should report a handshake
-            // error rather than panic while selecting a crypto provider.
+            // 直接关闭连接，使发现过程报告握手失败，以验证加密提供者选择过程可正常执行。
         });
 
         let error = fetch_http_discovery(
@@ -798,9 +782,7 @@ mod tests {
 
     #[test]
     fn http_discovery_reports_malformed_redirect_location() {
-        // Note: a space-containing location such as "not a URL" is a legal
-        // relative reference and now resolves against the base URL like a
-        // browser would; only unparseable locations still fail here.
+        // 含空格的文本可能是合法的相对引用，可按基准 URL 解析。此处仅拒绝无法解析的地址。
         let error = resolve_http_endpoint(
             HttpDiscoveryResponse {
                 status_code: 302,
@@ -834,9 +816,7 @@ mod tests {
             assert_eq!(endpoint.source, HttpEndpointSource::RedirectFollow);
         }
 
-        // An explicit port must not be mistaken for the concatenated
-        // connector form: stripping "https://" from
-        // "alias.example:8443/next" parses the host as a URL scheme.
+        // 带显式端口的普通地址不属于拼接形式。去掉 https:// 后，URL 解析器可能把 alias.example 当作协议。
         let endpoint = resolve_http_endpoint(
             HttpDiscoveryResponse {
                 status_code: 308,
@@ -854,10 +834,7 @@ mod tests {
     #[test]
     fn http_discovery_does_not_mistake_connector_named_hosts_for_connectors() {
         let base: Url = "https://discovery.example/".parse().unwrap();
-        // A redirect whose short hostname happens to match a connector scheme
-        // is a plain URL, not the concatenated connector form. Special schemes
-        // (ws/wss/http/https) additionally normalize "ws:8443/next" into
-        // "ws://0.0.32.251/next", so the check must run on the raw remainder.
+        // 短主机名即使与连接协议同名也应视为普通重定向；先检查原始后缀，避免 ws:8443/next 被改写为另一地址。
         for location in [
             "https://tcp:8443/next",
             "https://txt:8443/next",
@@ -879,8 +856,7 @@ mod tests {
             assert_eq!(endpoint.source, HttpEndpointSource::RedirectFollow);
         }
 
-        // The concatenated form still wins when the remainder carries an
-        // authority (scheme://host:port).
+        // 后缀显式包含 scheme://host:port 时，优先按拼接的连接地址处理。
         let concatenated = resolve_http_endpoint(
             HttpDiscoveryResponse {
                 status_code: 302,
@@ -1121,10 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolver_follows_plain_http_redirects_across_real_requests() {
-        // Hop 1: http://first.example answers 308 with a plain http Location.
-        // Hop 2: http://second.example answers 200 with connector URLs in the
-        // body. Both exchanges run over real HTTP through the resolution
-        // loop, like a CDN domain alias redirecting to the discovery service.
+        // 第一个服务器以 308 重定向到普通 HTTP 地址，第二个以 200 返回连接地址列表。两跳均通过真实 HTTP，模拟 CDN 别名。
         let (first_client, first_server) = tokio::io::duplex(8192);
         let (second_client, second_server) = tokio::io::duplex(8192);
         let host = Arc::new(SequentialTestHost {

@@ -50,7 +50,7 @@ pub trait ReadOnlyInstanceResolver: Clone + Send + Sync + 'static {
     ) -> rpc_types::error::Result<Arc<CoreInstance<Self::Host>>>;
 }
 
-/// Resolver used by the public process-level management RPC type.
+/// 为进程级管理 RPC 类型解析实例的接口。
 #[doc(hidden)]
 pub struct ManagerInstanceResolver<F>
 where
@@ -125,7 +125,7 @@ where
     }
 }
 
-/// Instance-targeted management RPC backed by a selector resolver.
+/// 根据选择器定位实例并执行管理 RPC。
 #[doc(hidden)]
 pub struct ResolvedInstanceManagementRpc<R> {
     resolver: R,
@@ -158,7 +158,7 @@ where
     }
 }
 
-/// One process-level implementation for Instance-targeted management RPC.
+/// 在进程范围内提供面向实例的管理 RPC。
 pub type InstanceManagementRpc<F> = ResolvedInstanceManagementRpc<ManagerInstanceResolver<F>>;
 
 impl<F, H> ResolvedInstanceManagementRpc<ManagerInstanceResolver<F>>

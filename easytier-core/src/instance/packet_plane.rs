@@ -22,7 +22,7 @@ use crate::gateway::udp_broadcast::UdpBroadcastRelayStats;
 
 use super::packet_io::parse_ip_packet;
 
-/// Stable packet- and route-plane projection for platform integrations.
+/// 为平台集成提供收发包和查询路由的接口。
 pub struct CorePacketPlane {
     peer_manager: Arc<PeerManagerCore>,
     runtime_config: CoreRuntimeConfigStore,
@@ -42,6 +42,7 @@ impl CorePacketPlane {
         }
     }
 
+    /// 通过实例发送一个 IP 包。
     pub async fn send_ip_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
         let meta = parse_ip_packet(packet.payload())?;
         let source_is_local = self.peer_manager.is_local_virtual_ip(&meta.source);
@@ -54,6 +55,7 @@ impl CorePacketPlane {
             .map_err(Into::into)
     }
 
+    /// 向实例注入本地产生的 IP 包。
     pub async fn send_local_ip_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
         let destination = parse_ip_packet(packet.payload())?.destination;
         self.peer_manager
@@ -62,6 +64,7 @@ impl CorePacketPlane {
             .map_err(Into::into)
     }
 
+    /// 读取代理网段的变化。
     pub async fn proxy_cidr_diff(
         &self,
         previous: &BTreeSet<cidr::Ipv4Cidr>,
@@ -75,14 +78,17 @@ impl CorePacketPlane {
         )
     }
 
+    /// 列出已知公网 IPv6 路由。
     pub async fn public_ipv6_routes(&self) -> BTreeSet<cidr::Ipv6Inet> {
         self.peer_manager.list_public_ipv6_routes().await
     }
 
+    /// 查询当前公网 IPv6 地址。
     pub async fn public_ipv6_addr(&self) -> Option<cidr::Ipv6Inet> {
         self.peer_manager.public_ipv6_addr().await
     }
 
+    /// 读取 UDP 广播转发统计。
     #[cfg(feature = "proxy-packet")]
     pub fn udp_broadcast_relay_stats(&self) -> UdpBroadcastRelayStats {
         let network_name = self
@@ -106,6 +112,7 @@ impl CorePacketPlane {
         )
     }
 
+    /// 安装处理 Magic DNS 查询的解析器。
     #[cfg(feature = "proxy-packet")]
     pub async fn register_magic_dns_resolver(
         &self,

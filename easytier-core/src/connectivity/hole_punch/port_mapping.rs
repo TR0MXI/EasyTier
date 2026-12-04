@@ -18,13 +18,17 @@ pub(crate) trait UdpPortMappingLease: Send + Sync + fmt::Debug {
     fn public_addr_resolved(&self, _mapped_addr: SocketAddr) {}
 }
 
+/// 网关端口映射使用的协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpPortMappingBackend {
+    /// 通过 UPnP IGD 管理映射。
     Igd,
+    /// 通过 NAT-PMP 管理映射。
     NatPmp,
 }
 
 impl UdpPortMappingBackend {
+    /// 返回用于事件及日志的协议名称。
     pub fn name(self) -> &'static str {
         match self {
             Self::Igd => "igd",
@@ -33,12 +37,16 @@ impl UdpPortMappingBackend {
     }
 }
 
+/// 端口映射尝试所处的阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpPortMappingAttemptPhase {
+    /// 查找可用网关。
     Discovery,
+    /// 向网关申请映射。
     Establishment,
 }
 
+/// 携带失败阶段的端口映射错误。
 #[derive(Debug)]
 pub struct UdpPortMappingAttemptError {
     phase: UdpPortMappingAttemptPhase,
@@ -46,6 +54,7 @@ pub struct UdpPortMappingAttemptError {
 }
 
 impl UdpPortMappingAttemptError {
+    /// 记录网关发现阶段的错误。
     pub fn discovery(source: impl Into<anyhow::Error>) -> Self {
         Self {
             phase: UdpPortMappingAttemptPhase::Discovery,
@@ -53,6 +62,7 @@ impl UdpPortMappingAttemptError {
         }
     }
 
+    /// 记录映射申请阶段的错误。
     pub fn establishment(source: impl Into<anyhow::Error>) -> Self {
         Self {
             phase: UdpPortMappingAttemptPhase::Establishment,
@@ -81,29 +91,39 @@ impl std::error::Error for UdpPortMappingAttemptError {
     }
 }
 
+/// 可以续约和释放的 UDP 端口映射。
 #[async_trait]
 pub trait ActiveUdpPortMapping: Send + Sync + fmt::Debug {
+    /// 建立此映射的后端。
     fn backend(&self) -> UdpPortMappingBackend;
 
+    /// 映射对应的本地套接字地址。
     fn local_addr(&self) -> SocketAddr;
 
+    /// 网关分配的外部端口。
     fn gateway_external_port(&self) -> u16;
 
+    /// 向网关刷新租约。
     async fn renew(&self) -> anyhow::Result<()>;
 
+    /// 释放当前端口映射。
     async fn remove(&self) -> anyhow::Result<()>;
 }
 
+/// 管理运行中的映射及其续约任务。
 pub type UdpPortMappingLifecycle = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
+/// 宿主提供的 UDP 端口映射接口。
 #[async_trait]
 pub trait UdpPortMappingPlatform: Send + Sync + 'static {
+    /// 为本地 UDP 监听端点申请网关映射。
     async fn establish_udp_port_mapping(
         &self,
         backend: UdpPortMappingBackend,
         local_listener: &url::Url,
     ) -> Result<Box<dyn ActiveUdpPortMapping>, UdpPortMappingAttemptError>;
 
+    /// 启动端口映射的维护任务。
     fn spawn_udp_port_mapping_lifecycle(
         &self,
         _local_listener: url::Url,

@@ -8,7 +8,7 @@ struct HostListenerQueueState<T> {
     pending: VecDeque<T>,
 }
 
-/// Bounded handoff from a synchronous Host callback to async listeners.
+/// 在同步宿主回调和异步监听器之间有界地移交资源。
 pub(crate) struct HostListenerQueue<T> {
     capacity: usize,
     state: Mutex<HostListenerQueueState<T>>,
@@ -52,7 +52,7 @@ impl<T> HostListenerQueue<T> {
         self.changed.notify_waiters();
     }
 
-    /// Constructs `T` only after the queue accepts Host-to-guest ownership.
+    /// 仅在队列接受所有权后构造 `T`。
     pub(crate) fn enqueue_with(&self, create: impl FnOnce() -> T) -> anyhow::Result<()> {
         {
             let mut state = self.state.lock().unwrap();

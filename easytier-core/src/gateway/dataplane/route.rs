@@ -1,4 +1,4 @@
-//! Pure route selection for TCP data-plane connections.
+//! 为数据面 TCP 连接选择路由。
 
 use super::{DataPlaneError, DataPlaneErrorKind, DataPlaneResult};
 

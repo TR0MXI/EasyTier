@@ -22,20 +22,28 @@ use crate::{
 const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CONFIG_RETRIES: usize = 3;
 
+/// 宿主安装 NDP 代理时使用的目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicIpv6NdpTarget {
+    /// 与公网连接的网络接口。
     pub wan_interface: String,
 }
 
+/// 一次宿主公网 IPv6 状态观测。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublicIpv6PlatformObservation {
+    /// 宿主发现的公网前缀。
     pub detected_prefix: Option<Ipv6Cidr>,
+    /// 用于 NDP 代理的目标接口。
     pub ndp_target: Option<PublicIpv6NdpTarget>,
 }
 
+/// 需要在宿主生效的 NDP 配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicIpv6NdpDesired {
+    /// 代理的 IPv6 前缀。
     pub prefix: Ipv6Cidr,
+    /// 承载代理的接口。
     pub target: PublicIpv6NdpTarget,
 }
 
@@ -82,28 +90,33 @@ impl PublicIpv6ProviderState {
     }
 }
 
+/// 公网 IPv6 平台操作错误。
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum PublicIpv6PlatformError {
+    /// 当前没有可用的平台能力。
     #[error("public IPv6 platform adapter is unavailable")]
     Unavailable,
+    /// 平台操作执行失败。
     #[error("{0}")]
     Failed(String),
 }
 
+/// 查询公网前缀和应用 NDP 设置的宿主接口。
 #[async_trait]
 pub trait PublicIpv6ProviderPlatform: Send + Sync + 'static {
+    /// 读取平台当前的 IPv6 状态。
     fn inspect(
         &self,
         config: PublicIpv6ProviderConfig,
     ) -> Result<PublicIpv6PlatformObservation, PublicIpv6PlatformError>;
 
+    /// 使平台的 NDP 设置与期望值一致。
     fn sync_ndp(
         &self,
         desired: Option<PublicIpv6NdpDesired>,
     ) -> Result<(), PublicIpv6PlatformError>;
 
-    /// Waits for a platform state change that requires an immediate retry.
-    /// Returns `false` when the event source has closed.
+    /// 等待需要立即重试的平台变更，事件源关闭时返回 `false`。
     async fn wait_for_change(&self) -> bool;
 }
 
@@ -112,6 +125,7 @@ struct PublicIpv6ProviderTask {
     handle: tokio::task::JoinHandle<()>,
 }
 
+/// 自动同步前缀和 NDP 配置的服务。
 pub struct PublicIpv6ProviderService {
     platform: Arc<dyn PublicIpv6ProviderPlatform>,
     runtime_config: CoreRuntimeConfigStore,
@@ -180,6 +194,7 @@ impl PublicIpv6ProviderRuntime {
 }
 
 impl PublicIpv6ProviderService {
+    /// 根据宿主平台和路由状态创建服务。
     pub fn new(
         platform: Arc<dyn PublicIpv6ProviderPlatform>,
         runtime_config: CoreRuntimeConfigStore,
@@ -211,6 +226,7 @@ impl PublicIpv6ProviderService {
         })
     }
 
+    /// 立即协调一次平台状态。
     pub async fn reconcile_now(&self) -> bool {
         let _reconcile = self.reconcile.lock().await;
         if self.closing.load(Ordering::Acquire) {
@@ -268,10 +284,12 @@ impl PublicIpv6ProviderService {
         true
     }
 
+    /// 应用新的提供方配置。
     pub async fn apply_config(&self) -> bool {
         self.reconcile_now().await
     }
 
+    /// 启动后台协调任务。
     pub async fn start(self: &Arc<Self>) {
         let mut task = self.task.lock().await;
         let config = self.runtime_config.snapshot().services.public_ipv6_provider;
@@ -290,6 +308,7 @@ impl PublicIpv6ProviderService {
         task.replace(PublicIpv6ProviderTask { cancel, handle });
     }
 
+    /// 停止协调任务并释放服务。
     pub async fn stop(&self) {
         self.closing.store(true, Ordering::Release);
         let task = self.task.lock().await.take();

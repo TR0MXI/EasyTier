@@ -6,20 +6,16 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::socket::{IpVersion, SocketContext, SocketListener};
 
+/// 已拆分的 TCP 流读取端。
 pub type VirtualTcpReadHalf = Box<dyn AsyncRead + Unpin + Send + 'static>;
+/// 已拆分的 TCP 流写入端。
 pub type VirtualTcpWriteHalf = Box<dyn AsyncWrite + Unpin + Send + 'static>;
+/// TCP 流拆分后的收发端。
 pub type VirtualTcpSplit = (VirtualTcpReadHalf, VirtualTcpWriteHalf);
 
-/// A core-visible TCP stream endpoint.
-///
-/// Implementations are runtime adapters over concrete TCP stream types. This
-/// trait deliberately stays below tunnel framing: it only exposes stream I/O and
-/// socket addresses.
+/// 可移植的 TCP 字节流端点。宿主适配器提供流读写及套接字地址，隧道层在此基础上分帧。
 pub trait VirtualTcpSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static {
-    /// Consumes the stream into independently owned read and write halves.
-    ///
-    /// Portable adapters may use the generic shared split. Native adapters
-    /// should override this when their runtime provides lock-free owned halves.
+    /// 将流拆分成独立持有的读写两端。默认实现共享底层流；原生运行时可使用其无锁拆分能力。
     fn into_split(self) -> VirtualTcpSplit
     where
         Self: Sized,
@@ -28,48 +24,64 @@ pub trait VirtualTcpSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         (Box::new(reader), Box::new(writer))
     }
 
+    /// 本地套接字地址。
     fn local_addr(&self) -> io::Result<SocketAddr>;
 
+    /// 远端套接字地址。
     fn peer_addr(&self) -> io::Result<SocketAddr>;
 
-    /// Optional host transport label retained in tunnel management metadata.
+    /// 宿主记录在隧道管理信息中的可选传输名称。
     fn transport_label(&self) -> Option<&str> {
         None
     }
 }
 
+/// 宿主创建 TCP 套接字的用途。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpSocketPurpose {
+    /// 节点直连拨号。
     DirectConnect,
+    /// FakeTCP 传输。
     FakeTcp,
+    /// TCP 打洞。
     HolePunch,
+    /// 手动端点拨号。
     ManualConnect,
+    /// TCP 代理的目标连接。
     ProxyNat,
+    /// TCP STUN 探测。
     StunProbe,
+    /// SOCKS5 代理连接。
     Socks5,
+    /// 端口转发。
     PortForward,
+    /// 用户数据面的 TCP 操作。
     DataPlane,
 }
 
+/// TCP 套接字的本地绑定策略。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TcpBindOptions {
+    /// 创建套接字所用的网络上下文。
     #[serde(default)]
     pub context: SocketContext,
-    /// Request host VPN bypass during creation, before bind/connect/listen.
-    /// Hosts with a protection service must await its acknowledgement; local
-    /// listeners opt out explicitly. Defaults to true, including when omitted
-    /// from serialized options. Accepted children inherit this requirement.
+    /// 在绑定、连接或监听前请求宿主保护套接字以绕过 VPN，并等待确认。默认为启用，序列化输入省略时亦如此。本地监听器显式关闭；接收到的子连接继承此要求。
     #[serde(default = "super::default_need_protect")]
     pub need_protect: bool,
+    /// 本地套接字地址。
     pub local_addr: Option<SocketAddr>,
+    /// 绑定的网络设备名。
     pub bind_device: Option<String>,
-    /// `None` delegates the platform default to the host socket adapter.
+    /// 为 `None` 时，由宿主套接字适配器决定平台默认值。
     pub reuse_addr: Option<bool>,
+    /// 允许复用监听端口。
     pub reuse_port: bool,
+    /// 将 IPv6 套接字限定为仅 IPv6。
     pub only_v6: bool,
 }
 
 impl TcpBindOptions {
+    /// 创建默认的 TCP 绑定选项，由宿主选择本地地址。
     pub fn new() -> Self {
         Self {
             context: SocketContext::default(),
@@ -82,46 +94,55 @@ impl TcpBindOptions {
         }
     }
 
+    /// 指定本地绑定地址。
     pub fn with_local_addr(mut self, local_addr: Option<SocketAddr>) -> Self {
         self.local_addr = local_addr;
         self
     }
 
+    /// 指定宿主路由标记。
     pub fn with_socket_mark(mut self, socket_mark: Option<u32>) -> Self {
         self.context.socket_mark = socket_mark;
         self
     }
 
+    /// 替换套接字的网络上下文。
     pub fn with_context(mut self, context: SocketContext) -> Self {
         self.context = context;
         self
     }
 
+    /// 设置是否要求宿主保护套接字以绕过 VPN。
     pub fn with_need_protect(mut self, need_protect: bool) -> Self {
         self.need_protect = need_protect;
         self
     }
 
+    /// 限定使用的 IP 版本。
     pub fn with_ip_version(mut self, ip_version: IpVersion) -> Self {
         self.context.ip_version = ip_version;
         self
     }
 
+    /// 指定绑定设备。
     pub fn with_bind_device(mut self, bind_device: Option<String>) -> Self {
         self.bind_device = bind_device;
         self
     }
 
+    /// 设置地址复用。
     pub fn with_reuse_addr(mut self, reuse_addr: bool) -> Self {
         self.reuse_addr = Some(reuse_addr);
         self
     }
 
+    /// 设置端口复用。
     pub fn with_reuse_port(mut self, reuse_port: bool) -> Self {
         self.reuse_port = reuse_port;
         self
     }
 
+    /// 设置是否仅使用 IPv6。
     pub fn with_only_v6(mut self, only_v6: bool) -> Self {
         self.only_v6 = only_v6;
         self
@@ -134,14 +155,19 @@ impl Default for TcpBindOptions {
     }
 }
 
+/// 发起 TCP 连接时需要的目标与绑定参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpConnectOptions {
+    /// 要连接的远端地址。
     pub remote_addr: SocketAddr,
+    /// 本地套接字绑定选项。
     pub bind: TcpBindOptions,
+    /// 宿主处理此套接字的用途。
     pub purpose: TcpSocketPurpose,
 }
 
 impl TcpConnectOptions {
+    /// 生成节点直连使用的选项。
     pub fn direct_connect(remote_addr: SocketAddr) -> Self {
         Self {
             remote_addr,
@@ -150,11 +176,13 @@ impl TcpConnectOptions {
         }
     }
 
+    /// 更新套接字用途。
     pub fn with_purpose(mut self, purpose: TcpSocketPurpose) -> Self {
         self.purpose = purpose;
         self
     }
 
+    /// 生成打洞使用的选项。
     pub fn hole_punch(remote_addr: SocketAddr, local_addr: Option<SocketAddr>) -> Self {
         Self {
             remote_addr,
@@ -163,6 +191,7 @@ impl TcpConnectOptions {
         }
     }
 
+    /// 生成手动拨号使用的选项。
     pub fn manual_connect(remote_addr: SocketAddr, local_addr: Option<SocketAddr>) -> Self {
         Self {
             remote_addr,
@@ -171,6 +200,7 @@ impl TcpConnectOptions {
         }
     }
 
+    /// 生成代理 NAT 使用的选项。
     pub fn proxy_nat(remote_addr: SocketAddr) -> Self {
         Self {
             remote_addr,
@@ -179,6 +209,7 @@ impl TcpConnectOptions {
         }
     }
 
+    /// 生成 STUN 探测使用的选项。
     pub fn stun_probe(remote_addr: SocketAddr, local_addr: SocketAddr) -> Self {
         Self {
             remote_addr,
@@ -187,58 +218,81 @@ impl TcpConnectOptions {
         }
     }
 
+    /// 生成 SOCKS5 使用的选项。
     pub fn socks5(remote_addr: SocketAddr) -> Self {
         Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::Socks5)
     }
 
+    /// 生成端口转发使用的选项。
     pub fn port_forward(remote_addr: SocketAddr) -> Self {
         Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::PortForward)
     }
 
+    /// 生成用户数据面使用的选项。
     pub fn data_plane(remote_addr: SocketAddr) -> Self {
         Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::DataPlane)
     }
 
+    /// 替换本地绑定参数。
     pub fn with_bind(mut self, bind: TcpBindOptions) -> Self {
         self.bind = bind;
         self
     }
 }
 
+/// 按请求建立宿主 TCP 连接的接口。
 #[async_trait]
 pub trait VirtualTcpSocketFactory: Send + Sync + 'static {
+    /// 工厂返回的已连接套接字类型。
     type Socket: VirtualTcpSocket;
 
+    /// 根据请求连接远端地址。
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket>;
 }
 
+/// 可移植的 TCP 监听接口。
 #[async_trait]
 pub trait VirtualTcpListener: Send + Sync + 'static {
+    /// 工厂返回的已连接套接字类型。
     type Socket: VirtualTcpSocket;
 
+    /// 本地套接字地址。
     fn local_addr(&self) -> io::Result<SocketAddr>;
 
+    /// 等待并接受一个 TCP 连接。
     async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)>;
 }
 
+/// 建立 TCP 监听端点的用途。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TcpListenPurpose {
+    /// 节点直连拨号。
     DirectConnect,
+    /// TCP 打洞。
     HolePunch,
+    /// 手动端点拨号。
     ManualConnect,
+    /// TCP 代理的目标连接。
     ProxyNat,
+    /// SOCKS5 代理连接。
     Socks5,
+    /// 端口转发。
     PortForward,
+    /// 通过绑定保留端口。
     PortLease,
 }
 
+/// 创建 TCP 监听器的绑定与用途参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TcpListenOptions {
+    /// 本地套接字绑定选项。
     pub bind: TcpBindOptions,
+    /// 宿主处理此套接字的用途。
     pub purpose: TcpListenPurpose,
 }
 
 impl TcpListenOptions {
+    /// 生成节点直连使用的选项。
     pub fn direct_connect(local_addr: SocketAddr) -> Self {
         Self {
             bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
@@ -246,6 +300,7 @@ impl TcpListenOptions {
         }
     }
 
+    /// 生成打洞使用的选项。
     pub fn hole_punch(local_addr: SocketAddr) -> Self {
         Self {
             bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
@@ -253,6 +308,7 @@ impl TcpListenOptions {
         }
     }
 
+    /// 生成手动拨号使用的选项。
     pub fn manual_connect(local_addr: SocketAddr) -> Self {
         Self {
             bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
@@ -260,6 +316,7 @@ impl TcpListenOptions {
         }
     }
 
+    /// 生成代理 NAT 使用的选项。
     pub fn proxy_nat(local_addr: SocketAddr) -> Self {
         Self {
             bind: TcpBindOptions::default()
@@ -269,6 +326,7 @@ impl TcpListenOptions {
         }
     }
 
+    /// 生成 SOCKS5 使用的选项。
     pub fn socks5(local_addr: SocketAddr) -> Self {
         Self {
             bind: TcpBindOptions::default()
@@ -278,6 +336,7 @@ impl TcpListenOptions {
         }
     }
 
+    /// 生成端口转发使用的选项。
     pub fn port_forward(local_addr: SocketAddr) -> Self {
         Self {
             bind: TcpBindOptions::default()
@@ -287,6 +346,7 @@ impl TcpListenOptions {
         }
     }
 
+    /// 生成保留端口的监听选项。
     pub fn port_lease(local_addr: SocketAddr) -> Self {
         Self {
             bind: TcpBindOptions::default()
@@ -296,22 +356,27 @@ impl TcpListenOptions {
         }
     }
 
+    /// 替换本地绑定参数。
     pub fn with_bind(mut self, bind: TcpBindOptions) -> Self {
         self.bind = bind;
         self
     }
 }
 
+/// 建立宿主 TCP 监听器的工厂。
 #[async_trait]
 pub trait VirtualTcpListenerFactory: Send + Sync + 'static {
+    /// 工厂返回的监听器类型。
     type Listener: VirtualTcpListener;
 
+    /// 在指定本地地址建立监听。
     async fn bind_tcp(&self, options: TcpListenOptions) -> anyhow::Result<Arc<Self::Listener>>;
 }
 
 type AcceptedTcpSocket<F> =
     <<F as VirtualTcpListenerFactory>::Listener as VirtualTcpListener>::Socket;
 
+/// 将 TCP 监听器适配为核心监听端点。
 pub struct TcpSocketListener<F>
 where
     F: VirtualTcpListenerFactory,
@@ -326,6 +391,7 @@ impl<F> TcpSocketListener<F>
 where
     F: VirtualTcpListenerFactory,
 {
+    /// 使用指定选项构建 TCP 监听端点。
     pub fn new_with_options(url: url::Url, options: TcpListenOptions, factory: Arc<F>) -> Self {
         Self {
             url,
@@ -363,7 +429,7 @@ where
     type Accepted = AcceptedTcpSocket<F>;
 
     async fn listen(&mut self) -> anyhow::Result<()> {
-        // Calling listen again replaces the old binding, including after an error.
+        // 再次监听会替换原来的绑定，即使前次操作已报错。
         self.listener = None;
         let listener = self.factory.bind_tcp(self.options.clone()).await?;
         let local_addr = listener.local_addr()?;

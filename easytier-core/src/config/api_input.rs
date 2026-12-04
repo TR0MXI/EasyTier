@@ -1,4 +1,4 @@
-//! Conversion between the management NetworkConfig schema and shared TOML.
+//! 管理接口的 NetworkConfig 与共享 TOML 模型之间的转换。
 
 use std::net::SocketAddr;
 
@@ -25,6 +25,7 @@ fn parse_mapped_listener_urls(mapped_listeners: &[String]) -> Result<Vec<url::Ur
         .parse_urls(mapped_listeners)
 }
 
+/// 将代理网段及其可选映射加入配置。
 pub fn add_proxy_network_to_config(
     proxy_network: &str,
     cfg: &TomlConfigLoader,
@@ -55,7 +56,9 @@ pub fn add_proxy_network_to_config(
     Ok(())
 }
 
+/// 创建网络时选用的连接方式。
 pub type NetworkingMethod = easytier_proto::api::manage::NetworkingMethod;
+/// 管理接口接收的网络配置。
 pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
 
 fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
@@ -173,8 +176,7 @@ pub(crate) fn merge_network_config_toml(
         .and_then(|value| value.try_into().ok())
         .unwrap_or_default();
 
-    // Normalize any camelCase aliases in original [flags] to their canonical field names
-    // so each field appears at most once in the merged table.
+    // 将原 [flags] 中的驼峰别名还原为规范字段名，使合并后的表中每个字段只出现一次。
     for field in Flags::flags() {
         if let (Some(name), Some(json_name)) = (field.name.as_deref(), field.json_name.as_deref()) {
             if name != json_name
@@ -185,8 +187,7 @@ pub(crate) fn merge_network_config_toml(
         }
     }
 
-    // The keys a config form owns are the flags it offers a control for, which
-    // the schema declares with `(easytier.flag)`.
+    // 表单管理的选项由模式中带有 (easytier.flag) 标记的字段决定。
     for key in Flags::form() {
         if let Some(value) = generated_flags.get(*key) {
             merged_flags.insert((*key).to_owned(), value.clone());
@@ -277,9 +278,7 @@ impl TryFrom<&NetworkConfig> for TomlConfig {
         }
         cfg.set_inst_name(config.network_name.clone().unwrap_or_default());
 
-        // The web UI does not expose credential inputs directly, but imported/saved
-        // NetworkConfig objects still need to preserve credential-mode instances via
-        // secure_mode.local_private_key + empty network_secret.
+        // 网页不直接编辑凭证。导入和保存 NetworkConfig 时仍需保留凭证模式使用的私钥和空网络密钥。
         let credential_secret = if config.network_secret.is_some() {
             None
         } else {
@@ -1081,10 +1080,7 @@ records = [
         }
     }
 
-    /// The management API's name for a flag is the schema's to state, and the
-    /// projection is what actually names the fields. Turning the flag the
-    /// annotation names must turn the field it points at, in the direction the
-    /// annotation declares.
+    /// 验证管理配置的标志映射。切换注解指定的选项时，对应字段应按注解声明的方向变化。
     #[test]
     fn declared_api_names_match_the_projection() {
         use prost_reflect::{DescriptorPool, Value};
@@ -1093,8 +1089,7 @@ records = [
         let flags = pool.get_message_by_name("common.Flags").unwrap();
         let extension = pool.get_extension_by_name("easytier.flag").unwrap();
 
-        // A patch states every field, so the values survive serialization:
-        // protobuf JSON omits a field holding its zero value.
+        // 补丁显式记录各字段，避免 protobuf 的 JSON 编码省略零值。
         let patch: FlagsPatch = Flags::defaults().downgrade();
         let defaults = serde_json::to_value(&patch).unwrap();
 
@@ -1132,7 +1127,7 @@ records = [
             let mut projected = NetworkConfig::default();
             set_network_flags(&mut projected, patch);
 
-            // Protobuf JSON omits a field holding its zero value.
+            // protobuf 的 JSON 编码省略零值字段。
             let projected = serde_json::to_value(&projected).unwrap();
             let value = projected[&api_field].as_bool().unwrap_or(false);
             assert_eq!(

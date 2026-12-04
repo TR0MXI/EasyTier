@@ -1,4 +1,4 @@
-//! Deadlines for data-plane control operations and persistent I/O resources.
+//! 数据面控制操作和长期 I/O 资源的截止时间。
 
 use std::{future::Future, sync::Mutex, time::Duration};
 

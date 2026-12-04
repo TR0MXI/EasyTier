@@ -63,12 +63,16 @@ fn parse_ipv6_packet(packet: &[u8]) -> anyhow::Result<IpPacketMeta> {
     })
 }
 
+/// 负责将实例出站包交给宿主的接口。
 #[async_trait::async_trait]
 pub trait PacketEgressHost: Send + Sync + 'static {
+    /// 启动出站包的交付。
     async fn start(&self, receiver: HostPacketReceiver) -> anyhow::Result<()>;
 
+    /// 停止出站包交付并等待任务结束。
     async fn stop(&self);
 
+    /// 发出停止交付的请求。
     fn request_stop(&self) {}
 }
 

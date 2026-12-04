@@ -92,8 +92,7 @@ async fn write_one(
     fec: &PeerConnFec,
     tx: &mut Tx,
 ) -> Result<(), TunnelError> {
-    // Preserve one send future across cache-maintenance wakeups. Retrying a
-    // partially accepted Sink::send would duplicate the packet.
+    // 缓存维护唤醒后继续轮询原发送操作；重试已被部分接受的 Sink::send 可能重复发包。
     let send = timeout(Duration::from_secs(7), sink.send(packet));
     tokio::pin!(send);
     loop {
@@ -205,9 +204,7 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
             }
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(packet))) => {
-                    // Classify before any peer filter, even while handshaking.
-                    // A framed datagram may overtake the last plain handshake;
-                    // changing the parser with activation would misread it.
+                    // 所有节点过滤器之前先识别帧类型，握手时也如此。封装帧可能早于最后的普通握手包到达。
                     let packet = if wire::classify(&packet) == wire::FrameKind::Plain {
                         Some(packet)
                     } else {

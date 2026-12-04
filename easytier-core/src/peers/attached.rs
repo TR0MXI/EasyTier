@@ -1,8 +1,4 @@
-//! Locally attached peers backed by their own portable peer runtime.
-//!
-//! An attached peer participates in routing, ACL identity, and peer lifecycle
-//! exactly like a remote EasyTier node. The only privileged part of the seam is
-//! the authenticated in-process connection to another peer manager.
+//! 在进程内连接到另一个节点管理器的附属节点。每个节点拥有独立运行时，按普通节点身份参与路由、ACL 和生命周期管理；进程内连接经过认证。
 
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -31,14 +27,13 @@ use crate::{
     tunnel::ring::create_ring_tunnel_pair,
 };
 
-/// Configuration for one locally attached peer.
+/// 一个本地附属节点的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachedPeerConfig {
     pub name: String,
     pub virtual_ip: cidr::Ipv4Inet,
     pub groups: Vec<String>,
-    /// Identity key supplied by the caller. It stays stable for one attached
-    /// runtime; replacing the runtime may deliberately rotate the identity.
+    /// 调用方提供的身份密钥。在一次运行时生命周期内保持稳定，替换运行时可以轮换身份。
     pub identity_private_key: [u8; 32],
 }
 
@@ -158,10 +153,7 @@ fn build_attached_services(
     services
 }
 
-/// One complete EasyTier peer connected to another manager in process.
-///
-/// The runtime owns the attached manager's lifecycle. Callers exchange only
-/// raw IPv4 packets through the Host packet seam.
+/// 在同一进程内与另一个管理器建立连接的完整节点。运行时持有附属管理器，调用方经宿主边界交换原始 IPv4 包。
 pub struct AttachedPeerRuntime {
     network_peer_manager: Arc<PeerManagerCore>,
     peer_manager: Arc<PeerManagerCore>,
@@ -175,7 +167,7 @@ pub struct AttachedPeerRuntime {
 }
 
 impl AttachedPeerRuntime {
-    /// Constructs, starts, and transactionally connects one peer manager.
+    /// 创建、启动并以事务方式接入节点管理器。
     pub async fn connect(
         network_peer_manager: Arc<PeerManagerCore>,
         network_runtime_config: CoreRuntimeConfigStore,
@@ -291,7 +283,7 @@ impl AttachedPeerRuntime {
             .and_then(|registration| registration.credential_id)
     }
 
-    /// Receives one packet addressed to the attached peer after routing and ACL.
+    /// 接收经过路由和 ACL 检查后交付给附属节点的包。
     pub async fn recv_packet(&self) -> Option<HostPacket> {
         let mut packet_receiver = self.packet_receiver.lock().await;
         tokio::select! {
@@ -301,7 +293,7 @@ impl AttachedPeerRuntime {
         }
     }
 
-    /// Injects one raw IPv4 packet as traffic originating from the attached peer.
+    /// 以附属节点为来源注入原始 IPv4 包。
     pub async fn send_packet(&self, payload: &[u8]) -> anyhow::Result<()> {
         if self.closed.is_cancelled() {
             anyhow::bail!("attached peer is closed");
@@ -353,7 +345,7 @@ impl AttachedPeerRuntime {
         });
     }
 
-    /// Idempotently tears down both connections and the attached manager.
+    /// 幂等地关闭两端连接及附属管理器。
     pub async fn close(&self) {
         self.start_cleanup();
         self.cleanup_done.cancelled().await;
@@ -568,7 +560,7 @@ mod tests {
             secure_mode,
             host_routing: HostRoutingPolicy::default(),
         };
-        let mut portable = PortablePeerManagerConfig::new(runtime);
+        let mut portable = PortablePeerManagerConfig::for_test(runtime);
         portable.snapshot.acl_group_declarations = vec![PeerGroupIdentity {
             group_name: "ops".to_owned(),
             group_secret: "ops-secret".to_owned(),
@@ -749,7 +741,7 @@ mod tests {
                 .await,
             (Vec::new(), false),
         );
-        // Explicit mesh routes must still win, even with an exit configured.
+        // 即使已设置出口节点，也应优先使用显式虚拟网络路由。
         network.update_exit_nodes(vec![second_ip.into()]).await;
         assert_eq!(
             attached
@@ -779,6 +771,12 @@ mod tests {
         check_attached_peer_exit_nodes(false).await;
     }
 
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto",
+        feature = "chacha20"
+    ))]
     #[tokio::test]
     async fn secure_attached_peer_inherits_exit_nodes_and_updates() {
         check_attached_peer_exit_nodes(true).await;
@@ -852,6 +850,12 @@ mod tests {
         .expect("attached peer manager did not apply updated ACL rules");
     }
 
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto",
+        feature = "chacha20"
+    ))]
     #[tokio::test]
     async fn secure_attached_peer_updates_groups_with_declarations() {
         let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
@@ -884,6 +888,12 @@ mod tests {
         network_peer_manager.clear_resources().await;
     }
 
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto",
+        feature = "chacha20"
+    ))]
     #[tokio::test]
     async fn ephemeral_credential_group_update_refreshes_route() {
         let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
@@ -1047,6 +1057,12 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto",
+        feature = "chacha20"
+    ))]
     #[tokio::test]
     async fn secure_attached_peer_uses_credential_identity_and_granted_groups() {
         let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
@@ -1355,6 +1371,12 @@ mod tests {
         network_peer_manager.clear_resources().await;
     }
 
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto",
+        feature = "chacha20"
+    ))]
     #[tokio::test]
     async fn dropping_secure_attached_peer_refreshes_route_trust_before_disconnect() {
         let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);

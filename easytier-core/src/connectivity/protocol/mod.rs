@@ -11,6 +11,7 @@ use crate::{
 
 use super::transport::{ConnectedTransport, UdpSessionMode};
 
+/// 无需额外协议协商的隧道拨号器。
 pub mod raw;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +40,7 @@ pub(crate) const fn protocol_uses_udp(scheme: &str) -> bool {
     matches!(protocol_transport(scheme), Some(ProtocolTransport::Udp(_)))
 }
 
-/// Returns the listener-port offset used when expanding a single base port
-/// into EasyTier's protocol-specific listener set.
+/// 返回从基础监听端口展开为指定协议端口时使用的偏移。
 pub const fn protocol_port_offset(scheme: &str) -> Option<u16> {
     match scheme.as_bytes() {
         b"tcp" | b"udp" => Some(0),
@@ -51,7 +51,7 @@ pub const fn protocol_port_offset(scheme: &str) -> Option<u16> {
     }
 }
 
-/// Returns the default port for a concrete EasyTier IP protocol.
+/// 查询指定 IP 传输协议的默认端口。
 pub const fn protocol_default_port(scheme: &str) -> Option<u16> {
     match scheme.as_bytes() {
         b"ws" => Some(80),
@@ -63,14 +63,18 @@ pub const fn protocol_default_port(scheme: &str) -> Option<u16> {
     }
 }
 
+/// 将出站传输升级成协议隧道的接口。
 #[async_trait]
 pub trait ClientProtocolUpgrader<TcpSocket>: Send + Sync + 'static {
+    /// 判断是否支持指定的 URL 协议。
     fn supports_scheme(&self, scheme: &str) -> bool;
 
+    /// 获取指定协议的连接超时。
     fn connect_timeout(&self, _scheme: &str) -> Option<Duration> {
         None
     }
 
+    /// 将已连接的传输升级为请求的隧道。
     async fn upgrade_client(
         &self,
         connected: ConnectedTransport<TcpSocket>,
@@ -78,33 +82,42 @@ pub trait ClientProtocolUpgrader<TcpSocket>: Send + Sync + 'static {
     ) -> anyhow::Result<Box<dyn Tunnel>>;
 }
 
+/// 从一次服务端升级中持续接收隧道。
 #[async_trait]
 pub trait ServerTunnelAcceptor: Send + 'static {
+    /// 等待下一条入站隧道。
     async fn accept(&mut self) -> anyhow::Result<Box<dyn Tunnel>>;
 }
 
+/// 服务端完成传输升级后交付的对象。
 pub enum ServerProtocolUpgrade {
+    /// 升级直接产生一条隧道。
     Tunnel(Box<dyn Tunnel>),
+    /// 由协议接收器交付后续隧道。
     Acceptor(Box<dyn ServerTunnelAcceptor>),
 }
 
+/// 已获准会话持有的资源和握手额度。
 pub struct ServerProtocolAdmission {
     active_session: OwnedSemaphorePermit,
     handshake_slots: Arc<Semaphore>,
 }
 
 impl ServerProtocolAdmission {
+    /// 取出会话许可证和共享握手信号量。
     pub fn into_parts(self) -> (OwnedSemaphorePermit, Arc<Semaphore>) {
         (self.active_session, self.handshake_slots)
     }
 }
 
+/// 限制服务端并发会话数和握手数。
 pub struct ServerProtocolAdmissionController {
     active_sessions: Arc<Semaphore>,
     handshake_slots: Arc<Semaphore>,
 }
 
 impl ServerProtocolAdmissionController {
+    /// 按会话上限和握手上限创建控制器。
     pub fn new(max_active_sessions: usize, max_in_flight_handshakes: usize) -> Self {
         Self {
             active_sessions: Arc::new(Semaphore::new(max_active_sessions)),
@@ -112,6 +125,7 @@ impl ServerProtocolAdmissionController {
         }
     }
 
+    /// 尝试立即占用一个会话名额。
     pub fn try_admit(&self) -> Option<ServerProtocolAdmission> {
         Some(ServerProtocolAdmission {
             active_session: self.active_sessions.clone().try_acquire_owned().ok()?,
@@ -119,25 +133,31 @@ impl ServerProtocolAdmissionController {
         })
     }
 
+    /// 使用 QUIC 会话的默认额度。
     pub fn quic() -> Self {
         Self::new(1024, 128)
     }
 }
 
+/// 将已接受的连接升级成隧道的接口。
 #[async_trait]
 pub trait ServerProtocolUpgrader<TcpSocket>: Send + Sync + 'static {
+    /// 判断是否支持指定的 URL 协议。
     fn supports_scheme(&self, scheme: &str) -> bool;
 
+    /// 指定协议允许等待升级的 TCP 连接数。
     fn max_pending_tcp_upgrades(&self, _scheme: &str) -> Option<NonZeroUsize> {
         None
     }
 
+    /// 升级已接受的 TCP 连接。
     async fn upgrade_tcp(
         &self,
         socket: TcpSocket,
         local_url: Url,
     ) -> anyhow::Result<ServerProtocolUpgrade>;
 
+    /// 升级 UDP 会话并传入准入资源。
     async fn upgrade_udp(
         &self,
         session: UdpSession,
@@ -145,6 +165,7 @@ pub trait ServerProtocolUpgrader<TcpSocket>: Send + Sync + 'static {
         admission: Option<ServerProtocolAdmission>,
     ) -> anyhow::Result<ServerProtocolUpgrade>;
 
+    /// 升级宿主提供的入站字节流。
     async fn upgrade_byte_stream(
         &self,
         socket: TcpSocket,
@@ -153,20 +174,23 @@ pub trait ServerProtocolUpgrader<TcpSocket>: Send + Sync + 'static {
     ) -> anyhow::Result<ServerProtocolUpgrade>;
 }
 
+/// 核心出站协议适配器的开关。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoreClientProtocolConfig {
+    /// 启用 Unix 字节流传输。
     pub unix: bool,
+    /// 启用 FakeTCP 传输。
     pub faketcp: bool,
 }
 
-/// Owns portable client protocol dispatch and delegates only protocol engines
-/// that are not yet available in core.
+/// 分派出站协议升级，将核心未实现的协议委托给外部引擎。
 pub struct CoreClientProtocolUpgrader<TcpSocket> {
     config: CoreClientProtocolConfig,
     external: Option<Arc<dyn ClientProtocolUpgrader<TcpSocket>>>,
 }
 
 impl<TcpSocket> CoreClientProtocolUpgrader<TcpSocket> {
+    /// 根据客户端协议配置创建出站连接升级器。
     pub fn new(config: CoreClientProtocolConfig) -> Self {
         Self {
             config,
@@ -174,6 +198,7 @@ impl<TcpSocket> CoreClientProtocolUpgrader<TcpSocket> {
         }
     }
 
+    /// 为内置协议安装扩展升级器。
     pub fn with_external(
         config: CoreClientProtocolConfig,
         external: Arc<dyn ClientProtocolUpgrader<TcpSocket>>,
@@ -272,14 +297,16 @@ where
     }
 }
 
+/// 核心入站协议适配器的开关。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CoreServerProtocolConfig {
+    /// 启用 Unix 字节流传输。
     pub unix: bool,
+    /// 启用 FakeTCP 传输。
     pub faketcp: bool,
 }
 
-/// Owns portable server protocol dispatch and delegates only protocol engines
-/// that are not available in core.
+/// 分派入站协议升级，将核心未实现的协议委托给外部引擎。
 pub struct CoreServerProtocolUpgrader<TcpSocket> {
     config: CoreServerProtocolConfig,
     external: Option<Arc<dyn ServerProtocolUpgrader<TcpSocket>>>,
@@ -287,6 +314,7 @@ pub struct CoreServerProtocolUpgrader<TcpSocket> {
 }
 
 impl<TcpSocket: 'static> CoreServerProtocolUpgrader<TcpSocket> {
+    /// 根据服务端协议配置创建入站连接升级器。
     pub fn new(config: CoreServerProtocolConfig) -> Self {
         Self {
             config,
@@ -295,6 +323,7 @@ impl<TcpSocket: 'static> CoreServerProtocolUpgrader<TcpSocket> {
         }
     }
 
+    /// 为内置协议安装扩展升级器。
     pub fn with_external(
         config: CoreServerProtocolConfig,
         external: Arc<dyn ServerProtocolUpgrader<TcpSocket>>,

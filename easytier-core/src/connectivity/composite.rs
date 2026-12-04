@@ -1,4 +1,4 @@
-//! Composes process-wide socket capabilities with instance-scoped network facts.
+//! 将进程共用的套接字操作与实例自己的网络环境组合为连接器。
 
 use std::{
     future::Future,
@@ -81,8 +81,7 @@ impl InterfaceAddrCache {
             }
         };
 
-        // Only collectors for the same socket context share this lock. A slow
-        // namespace observation cannot block fresh hits or refreshes elsewhere.
+        // 仅相同套接字上下文的采集器共用此锁，一个命名空间的慢查询不会阻塞其他上下文。
         let mut cached = value.lock().await;
         if let Some(cached) = cached
             .as_ref()
@@ -100,13 +99,15 @@ impl InterfaceAddrCache {
     }
 }
 
-/// Mechanical connector operations supplied by one process-wide runtime.
+/// 由进程运行时提供的底层连接操作。
 #[async_trait]
 pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
+    /// 判断宿主是否能建立给定协议的隧道。
     fn supports_external_tunnel(&self, _scheme: &str) -> bool {
         false
     }
 
+    /// 尝试交由宿主拨号，未接管该协议时返回 `None`。
     async fn connect_external_tunnel(
         &self,
         _url: &Url,
@@ -114,19 +115,23 @@ pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
         Ok(None)
     }
 
+    /// 通过宿主建立字节流连接。
     async fn connect_byte_stream(
         &self,
         url: &Url,
     ) -> anyhow::Result<ConnectedByteStream<Self::Socket>>;
 
+    /// 查询访问目标时使用的本地地址。
     async fn local_addr_for_remote(
         &self,
         remote_addr: SocketAddr,
         context: SocketContext,
     ) -> anyhow::Result<SocketAddr>;
 
+    /// 收集允许通告的本地和公网地址。
     async fn collect_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse;
 
+    /// 选择访问目标 IPv6 地址的首选源地址。
     async fn preferred_ipv6_source(
         &self,
         ip: Ipv6Addr,
@@ -134,18 +139,18 @@ pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
     ) -> Option<PreferredIpv6Source>;
 }
 
-/// Instance facts consumed by portable connector policy.
-///
-/// Socket creation, route probing and host interface I/O are deliberately
-/// absent; those belong to the process-wide [`ConnectorRuntime`].
+/// 实例提供的网络信息。创建套接字、探测底层路由和访问宿主接口由进程级 [`ConnectorRuntime`] 负责。
 pub trait ConnectorEnvironment: Send + Sync + 'static {
+    /// 返回连接时使用的套接字上下文。
     fn socket_context(&self) -> SocketContext;
 
+    /// 列出对外映射的监听地址。
     fn mapped_listeners(&self) -> Vec<Url>;
+    /// 判断地址是否属于本机。
     fn is_local_ip(&self, ip: &IpAddr) -> bool;
 }
 
-/// Deep adapter that combines one socket runtime with one instance environment.
+/// 组合一个套接字运行时和一个实例网络环境的适配器。
 pub struct ConnectorHostAdapter<S, E> {
     sockets: Arc<S>,
     environment: Arc<E>,
@@ -153,6 +158,7 @@ pub struct ConnectorHostAdapter<S, E> {
 }
 
 impl<S, E> ConnectorHostAdapter<S, E> {
+    /// 组合套接字工厂和网络环境。
     pub fn new(sockets: Arc<S>, environment: Arc<E>) -> Self {
         Self {
             sockets,

@@ -122,7 +122,7 @@ async fn both_easy_sym_hands_each_socket_and_queued_syn_to_its_listener() {
                 Some(tid)
             );
             if candidates.insert(addr) {
-                // A single SYN immediately follows the hit on the same receive queue.
+                // 命中之后，同一接收队列立即收到一个 SYN。
                 peer.send_to(&buf[..len], addr).await.unwrap();
                 let syn = new_syn_packet(addr.port().into(), 42).into_bytes();
                 peer.send_to(&syn, addr).await.unwrap();

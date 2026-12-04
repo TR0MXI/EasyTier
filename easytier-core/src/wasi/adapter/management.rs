@@ -10,6 +10,7 @@ use crate::{
 
 const MAX_MANAGEMENT_RESULT_LEN: usize = 16 * 1024 * 1024;
 
+/// 通过 WASI 导入提交管理 RPC 的适配器。
 #[derive(Clone, Default)]
 pub struct WasiHostManagementIo;
 

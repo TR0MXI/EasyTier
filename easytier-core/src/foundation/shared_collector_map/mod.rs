@@ -6,7 +6,7 @@ use seize::Collector;
 
 static COLLECTOR: LazyLock<Arc<Collector>> = LazyLock::new(Arc::default);
 
-/// A papaya map sharing one process-wide collector across key and value types.
+/// 让不同键值类型的 papaya 映射共用进程级内存回收器。
 pub(crate) struct SharedCollectorMap<K, V, S = RandomState>(HashMap<K, V, S>);
 
 impl<K: Send + 'static, V: Send + 'static, S: Default> Default for SharedCollectorMap<K, V, S> {

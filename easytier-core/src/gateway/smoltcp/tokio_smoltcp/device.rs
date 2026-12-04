@@ -6,17 +6,17 @@ use smoltcp::{
 };
 use std::{collections::VecDeque, io};
 
-/// Default value of `max_burst_size`.
+/// 设备默认的最大突发包数。
 pub const DEFAULT_MAX_BURST_SIZE: usize = 100;
 
-/// A packet used in `AsyncDevice`.
+/// 异步网络设备收发的数据包。
 pub type Packet = Vec<u8>;
 
-/// A device that send and receive packets asynchronously.
+/// 异步收发数据包的设备接口。
 pub trait AsyncDevice:
     Stream<Item = io::Result<Packet>> + Sink<Packet, Error = io::Error> + Send + Unpin
 {
-    /// Returns the device capabilities.
+    /// 查询设备支持的能力。
     fn capabilities(&self) -> &DeviceCapabilities;
 }
 
@@ -29,7 +29,7 @@ where
     }
 }
 
-/// A device that send and receive packets synchronously.
+/// 同步收发数据包的设备接口。
 pub struct BufferDevice {
     caps: DeviceCapabilities,
     max_burst_size: usize,
@@ -37,7 +37,7 @@ pub struct BufferDevice {
     send_queue: VecDeque<Packet>,
 }
 
-/// RxToken for `BufferDevice`.
+/// 缓冲设备提供的收包令牌。
 pub struct BufferRxToken(Packet);
 
 impl RxToken for BufferRxToken {
@@ -51,7 +51,7 @@ impl RxToken for BufferRxToken {
     }
 }
 
-/// TxToken for `BufferDevice`.
+/// 缓冲设备提供的发包令牌。
 pub struct BufferTxToken<'a>(&'a mut BufferDevice);
 
 impl<'d> TxToken for BufferTxToken<'d> {

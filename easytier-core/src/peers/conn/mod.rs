@@ -1,5 +1,4 @@
-//! Peer connection primitives: noise sessions, individual peer connections,
-//! and the peer map that multiplexes them.
+//! 节点连接及其复用，包括 Noise 会话、单条连接和节点表。
 
 pub(crate) mod fec;
 pub(crate) mod peer;

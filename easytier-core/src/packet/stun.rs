@@ -1,10 +1,4 @@
-//! STUN wire codec for the attributes EasyTier NAT traversal uses.
-//!
-//! EasyTier speaks STUN (RFC 5389/5780) for NAT mapping detection and port
-//! mapping. This module holds the wire-level attribute types, their codecs,
-//! and the EasyTier transaction-id convention (a `0xdeadbeef` prefix); it
-//! performs no I/O. The connectivity layer drives probing and responding on
-//! top of it.
+//! NAT 探测和端口映射使用的 STUN 属性编解码，遵循 RFC 5389 和 RFC 5780。事务标识使用 `0xdeadbeef` 前缀；探测和应答的网络操作由连接层执行。
 
 use std::net::SocketAddr;
 
@@ -80,17 +74,19 @@ macro_rules! impl_encode {
     };
 }
 
+/// STUN 响应中的备用服务器地址属性。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChangedAddress(SocketAddr);
 impl ChangedAddress {
-    /// The codepoint of the type of the attribute.
+    /// 该属性在线格式中的类型编号。
     pub const CODEPOINT: u16 = 0x0005;
 
+    /// 将套接字地址封装为 CHANGED-ADDRESS 属性。
     pub fn new(addr: SocketAddr) -> Self {
         ChangedAddress(addr)
     }
 
-    /// Returns the address of this instance.
+    /// 返回属性中的套接字地址。
     pub fn address(&self) -> SocketAddr {
         self.0
     }
@@ -120,9 +116,11 @@ impl stun_codec::Attribute for ChangedAddress {
     }
 }
 
+/// 备用地址属性的解码器。
 #[derive(Debug, Default)]
 pub struct ChangedAddressDecoder(SocketAddrDecoder);
 impl ChangedAddressDecoder {
+    /// 创建 CHANGED-ADDRESS 属性解码器。
     pub fn new() -> Self {
         Self::default()
     }
@@ -131,9 +129,11 @@ impl_decode!(ChangedAddressDecoder, ChangedAddress, |item| Ok(
     ChangedAddress(item)
 ));
 
+/// 备用地址属性的编码器。
 #[derive(Debug, Default)]
 pub struct ChangedAddressEncoder(SocketAddrEncoder);
 impl ChangedAddressEncoder {
+    /// 创建 CHANGED-ADDRESS 属性编码器。
     pub fn new() -> Self {
         Self::default()
     }
@@ -142,17 +142,19 @@ impl_encode!(ChangedAddressEncoder, ChangedAddress, |item: Self::Item| {
     item.0
 });
 
+/// STUN 响应的源地址属性。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceAddress(SocketAddr);
 impl SourceAddress {
-    /// The codepoint of the type of the attribute.
+    /// 该属性在线格式中的类型编号。
     pub const CODEPOINT: u16 = 0x0004;
 
+    /// 将套接字地址封装为 SOURCE-ADDRESS 属性。
     pub fn new(addr: SocketAddr) -> Self {
         SourceAddress(addr)
     }
 
-    /// Returns the address of this instance.
+    /// 返回属性中的套接字地址。
     pub fn address(&self) -> SocketAddr {
         self.0
     }
@@ -182,9 +184,11 @@ impl stun_codec::Attribute for SourceAddress {
     }
 }
 
+/// 源地址属性的解码器。
 #[derive(Debug, Default)]
 pub struct SourceAddressDecoder(SocketAddrDecoder);
 impl SourceAddressDecoder {
+    /// 创建 SOURCE-ADDRESS 属性解码器。
     pub fn new() -> Self {
         Self::default()
     }
@@ -193,9 +197,11 @@ impl_decode!(SourceAddressDecoder, SourceAddress, |item| Ok(
     SourceAddress(item)
 ));
 
+/// 源地址属性的编码器。
 #[derive(Debug, Default)]
 pub struct SourceAddressEncoder(SocketAddrEncoder);
 impl SourceAddressEncoder {
+    /// 创建 SOURCE-ADDRESS 属性编码器。
     pub fn new() -> Self {
         Self::default()
     }
@@ -204,31 +210,25 @@ impl_encode!(SourceAddressEncoder, SourceAddress, |item: Self::Item| {
     item.0
 });
 
-/// `CHANGE-REQUEST` attribute.
-///
-/// See [RFC 5780 -- 7.2. CHANGE-REQUEST] about this attribute.
-///
-/// [RFC 5780 -- 7.2. CHANGE-REQUEST]: https://tools.ietf.org/html/rfc5780#section-7.2
+/// [RFC 5780 第 7.2 节](https://datatracker.ietf.org/doc/html/rfc5780#section-7.2) 规定的 `CHANGE-REQUEST` 属性。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChangeRequest(bool, bool);
 
 impl ChangeRequest {
-    /// The codepoint of the type of the attribute.
+    /// 该属性在线格式中的类型编号。
     pub const CODEPOINT: u16 = 0x0003;
 
-    /// Makes a new `ChangeRequest` instance.
+    /// 创建指定更换地址和端口要求的属性。
     pub fn new(ip: bool, port: bool) -> Self {
         ChangeRequest(ip, port)
     }
 
-    /// Returns whether the client requested the server to send the Binding Response with a
-    /// different IP address than the one the Binding Request was received on
+    /// 判断客户端是否要求服务器从另一个 IP 地址发送绑定响应。
     pub fn ip(&self) -> bool {
         self.0
     }
 
-    /// Returns whether the client requested the server to send the Binding Response with a
-    /// different port than the one the Binding Request was received on
+    /// 判断客户端是否要求服务器从另一个端口发送绑定响应。
     pub fn port(&self) -> bool {
         self.1
     }
@@ -243,12 +243,12 @@ impl stun_codec::Attribute for ChangeRequest {
     }
 }
 
-/// [`ChangeRequest`] decoder.
+/// [`ChangeRequest`] 属性的解码器。
 #[derive(Debug, Default)]
 pub struct ChangeRequestDecoder(U32beDecoder);
 
 impl ChangeRequestDecoder {
-    /// Makes a new `ChangeRequestDecoder` instance.
+    /// 创建请求属性解码器。
     pub fn new() -> Self {
         Self::default()
     }
@@ -257,12 +257,12 @@ impl_decode!(ChangeRequestDecoder, ChangeRequest, |item| {
     Ok(ChangeRequest((item & 0x4) != 0, (item & 0x2) != 0))
 });
 
-/// [`ChangeRequest`] encoder.
+/// [`ChangeRequest`] 属性的编码器。
 #[derive(Debug, Default)]
 pub struct ChangeRequestEncoder(U32beEncoder);
 
 impl ChangeRequestEncoder {
-    /// Makes a new `ChangeRequestEncoder` instance.
+    /// 创建请求属性编码器。
     pub fn new() -> Self {
         Self::default()
     }
@@ -273,13 +273,15 @@ impl_encode!(ChangeRequestEncoder, ChangeRequest, |item: Self::Item| {
     ((ip << 1 | port) << 1) as u32
 });
 
+/// 从事务标识提取 32 位编号。
 pub fn tid_to_u32(tid: &TransactionId) -> u32 {
     let mut tid_buf = [0u8; 4];
-    // copy bytes from msg_tid to tid_buf
+    // 将消息中的事务标识复制到目标缓冲区。
     tid_buf[..].copy_from_slice(&tid.as_bytes()[8..12]);
     u32::from_le_bytes(tid_buf)
 }
 
+/// 将 32 位编号编码为 STUN 事务标识。
 pub fn u32_to_tid(tid: u32) -> TransactionId {
     let tid_buf = tid.to_le_bytes();
     let mut tid_arr = [0u8; 12];

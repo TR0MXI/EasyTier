@@ -541,8 +541,7 @@ async fn listener_and_accepted_stream_own_independent_flow_lifetimes() {
     drop(client);
     assert_eq!(a.gateway.entries.count(), 1);
     assert_eq!(server.read(&mut buf).await.unwrap(), 0);
-    // The closed application no longer reads, but TCP must keep draining
-    // incoming data so the peer's queued data and FIN can finish sending.
+    // 应用关闭后继续排空 TCP 接收队列，以便对端发完排队的数据和 FIN。
     tokio::time::timeout(timeout, async {
         server.write_all(&vec![0; 1024 * 1024]).await.unwrap();
         server.shutdown().await.unwrap();
@@ -591,7 +590,7 @@ async fn data_plane_udp_pingpong() {
         send_udp(sender, &receiver, b"ping").await;
         send_udp(&receiver, sender, b"pong").await;
     }
-    // Sending to different destinations must not create per-remote flows.
+    // 向不同目的地址发送数据时应共用流。
     assert_eq!(a.gateway.entries.count(), 2);
     assert_eq!(b.gateway.entries.count(), 1);
     assert_eq!(a.gateway.host.udp_binds.load(Ordering::Relaxed), 0);
@@ -712,7 +711,7 @@ async fn udp_ephemeral_bind_wraps_and_reports_exhaustion() {
     let gateway = &endpoint.gateway;
     let timeout = Duration::from_secs(10);
     let fixed = gateway.data_plane_udp_bind(60001, timeout).await.unwrap();
-    // Leave only the port reached after wrapping past the end of the range.
+    // 仅留下越过范围末尾、回绕后才能分配的端口。
     for port in 10001..60001 {
         let addr = SocketAddr::new(endpoint.ip.address().into(), port);
         gateway
@@ -1012,7 +1011,7 @@ async fn data_plane_routes_udp_fragments_together() {
             let mut downstream = Vec::new();
             let mut delivered = Vec::new();
             let mut expected = Vec::new();
-            // More than smoltcp's 16 slots, with every tail arriving before any first.
+            // 分片超过 smoltcp 的 16 个槽位，且所有尾片先于首片到达。
             for index in if reverse { [1, 0] } else { [0, 1] } {
                 for id in 0..32 {
                     let mut packet = build_udp_fragments().into_iter().nth(index).unwrap();
@@ -1099,7 +1098,7 @@ async fn data_plane_udp_receives_fragments_after_unbound_datagrams() {
         .data_plane_udp_bind(UDP_LOCAL.port(), timeout)
         .await
         .unwrap();
-    // Unrelated complete datagrams must never leave orphan tails in smoltcp.
+    // 处理无关的完整数据报后，smoltcp 中不应残留孤立尾片。
     for id in 0..32 {
         for mut packet in build_udp_fragments() {
             let mut ip = Ipv4Packet::new_unchecked(packet.mut_payload());
@@ -1130,7 +1129,7 @@ async fn data_plane_udp_receives_fragments_after_unbound_datagrams() {
         .unwrap();
     assert_eq!(&data[..len], b"fragmented-first");
     assert_eq!(from, UDP_REMOTE);
-    // A datagram larger than either MTU remains a set of original small packets.
+    // 即使原数据报超过两端 MTU，也应按原有小分片转发。
     for port in [UDP_LOCAL.port(), UDP_LOCAL.port() + 1] {
         let mut udp = vec![0; 8 + 4096];
         let mut udp_packet = UdpPacket::new_unchecked(&mut udp);

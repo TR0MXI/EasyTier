@@ -67,9 +67,7 @@ pub struct TcpPunchCandidate {
     pub has_recent_traffic: bool,
 }
 
-/// Narrow peer-graph view required by the TCP hole-punch engine.
-///
-/// Implemented only by the sealed peer adapter in `super::peer_adapters`.
+/// 供 TCP 打洞引擎查询邻接关系的节点视图，由同模块的节点适配器实现。
 #[async_trait]
 pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
     fn local_peer_id(&self) -> PeerId;
@@ -238,7 +236,7 @@ where
     Ok(port)
 }
 
-// TCP supports simultaneous connect, so both peers may dial from the mapped port.
+// TCP 支持同时打开连接，双方均可从映射端口拨号。
 pub async fn try_connect_to_remote<H, AcceptedSocket>(
     host: Arc<H>,
     transport_sink: Arc<

@@ -90,7 +90,7 @@ impl Compressor for DefaultCompressor {
             .await?;
 
         if buf.len() + COMPRESSOR_TAIL_SIZE > pm_header.len.get() as usize {
-            // Compressed data is larger than original data, don't compress
+            // 压缩后比原文更大，保留原始数据。
             return Ok(());
         }
 
@@ -199,7 +199,7 @@ pub mod tests {
 
         let compressor = DefaultCompressor {};
 
-        // short text can't be compressed
+        // 短文本的压缩结果没有体积优势。
         compressor
             .compress(&mut packet, compress_algo)
             .await

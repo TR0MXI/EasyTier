@@ -40,7 +40,7 @@ pub(super) struct TcpListenerId(u64);
 struct TcpListenerEntry {
     id: TcpListenerId,
     local_endpoint: IpEndpoint,
-    // Raw handles stay owned by the listener until accept transfers one to TcpStream.
+    // 原始句柄由监听器持有，直到 accept 将其移交给 TcpStream。
     pending: Vec<SmolSocketHandle>,
     accept_waker: Option<Waker>,
 }
@@ -157,13 +157,11 @@ fn prepare_tcp_listener_socket(
     if listener.pending.len() >= TCP_LISTENER_MAX_PENDING {
         return false;
     }
-    // Keep the global lookup off the rejected-SYN path. Once pending is full,
-    // retransmissions can still reach their exact socket without a new Listen socket.
+    // 拒绝的 SYN 无需全局查找。待接队列已满时，重传包仍可匹配已有套接字，无需新建监听套接字。
     if tcp_tuple_exists(sockets, remote_endpoint, local_endpoint) {
         return false;
     }
-    // The socket exists only for this packet. update_tcp_listeners removes it unless
-    // smoltcp binds it to the SYN's four-tuple.
+    // 此套接字仅用于当前包。若 smoltcp 未将其绑定到 SYN 的四元组，update_tcp_listeners 会将其移除。
     match socket_allocator.add_tcp_listener_socket(sockets, local_endpoint) {
         Ok(handle) => {
             listener.pending.push(handle);
@@ -239,8 +237,7 @@ async fn run(
         let packets = device.take_send_queue();
 
         async_iface.send_all(&mut iter(packets).map(Ok)).await?;
-        // Keep routing and stack leases until the last protocol output has
-        // left the device queue. Drop handles outside the socket-set lock.
+        // 保留路由及协议栈租约直到最后一个协议包离开设备队列。在套接字集合锁外释放句柄。
         closed.clear();
         while let Ok(socket) = closing_tcp.try_recv() {
             closing.push(socket);
@@ -292,8 +289,7 @@ async fn run(
         for packet in recv_buf.drain(..recv_count) {
             let listener_socket_added =
                 if let Some((remote_endpoint, local_endpoint)) = tcp_syn_endpoints(&packet) {
-                    // Advance timers, reclaim stale pending sockets, and preserve packet
-                    // order before exposing a generic Listen socket.
+                    // 提供通用监听套接字前推进计时器、回收过期待接套接字，并保持数据包顺序。
                     iface.poll(now, &mut device, &mut sockets);
                     listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
                     prepare_tcp_listener_socket(
@@ -308,8 +304,7 @@ async fn run(
                 };
             device.push_recv_queue(std::iter::once(packet));
             if listener_socket_added {
-                // Bind the generic Listen socket to this SYN before another packet
-                // can be dispatched to it.
+                // 在分派下一包前，将通用监听套接字绑定到当前 SYN。
                 iface.poll_ingress_single(now, &mut device, &mut sockets);
                 listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
             }
@@ -324,8 +319,7 @@ async fn run(
         let mut index = 0;
         while index < closing.len() {
             let socket = sockets.get::<tcp::Socket>(*closing[index].handle);
-            // Closed can still have an RST to dispatch. TIME-WAIT must also
-            // remain available to acknowledge a retransmitted peer FIN.
+            // Closed 状态仍可能需要发送 RST。TIME-WAIT 状态也须保留，以确认对端重传的 FIN。
             if socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none() {
                 closed.push(closing.swap_remove(index));
             } else {
@@ -333,7 +327,7 @@ async fn run(
             }
         }
 
-        // wake up all closed sockets (smoltcp seems have a bug that it doesn't wake up closed sockets)
+        // 显式唤醒所有已关闭的套接字，避免 smoltcp 遗漏唤醒。
         for (_, socket) in sockets.iter_mut() {
             if let Socket::Tcp(tcp) = socket
                 && tcp.state() == smoltcp::socket::tcp::State::Closed
@@ -360,14 +354,12 @@ fn prepare_tcp_close(
     let mut changed = false;
     for entry in closing {
         let socket = sockets.get_mut::<tcp::Socket>(*entry.handle);
-        // There is no application reader anymore. Keep the receive window
-        // open so queued peer data cannot prevent its FIN from reaching us.
+        // 应用读取端已释放，保持接收窗口打开，避免对端因排队数据未发完而无法发送 FIN。
         if socket.can_recv() {
             let _ = socket.recv(|data| (data.len(), ()));
             changed = true;
         }
-        // The normal TCP timeout measures inactivity, so ACKs can extend it.
-        // A released application resource has an absolute teardown deadline.
+        // 常规 TCP 空闲超时可被 ACK 延长；应用资源释放后应使用绝对清理期限。
         if now >= entry.deadline && socket.state() != tcp::State::Closed {
             socket.abort();
             changed = true;
@@ -427,8 +419,7 @@ impl Reactor {
         deadline: Instant,
     ) {
         self.get_socket::<tcp::Socket>(*handle).close();
-        // The receiver and all closing sockets belong to run(), so stopping
-        // the reactor also releases them without a detached cleanup task.
+        // 接收端和正在关闭的套接字由 run 持有，停止事件循环即可释放，不需要另建清理任务。
         let _ = self.closing_tcp.send(ClosingTcpSocket {
             handle,
             deadline,
@@ -543,9 +534,7 @@ impl Reactor {
             .unwrap_or_default()
     }
     pub fn notify(&self) {
-        // The externally driven WASI runtime can park immediately after a
-        // socket enqueues work. Keep one permit when the reactor has not
-        // reached its select yet; notify_waiters() would lose that edge.
+        // WASI 由外部驱动，套接字入队后运行时可能立即挂起。事件循环尚未进入 select 时须保留一次通知，notify_waiters 会丢失这次唤醒。
         self.notify.notify_one();
     }
     pub fn iface(&self) -> &BufferInterface {

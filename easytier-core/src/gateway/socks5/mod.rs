@@ -1,4 +1,4 @@
-//! SOCKS5 protocol and Host-listener Adapter for the gateway data plane.
+//! 网关数据面的 SOCKS5 协议及宿主监听适配器。
 
 #![forbid(unsafe_code)]
 

@@ -1,16 +1,4 @@
-//! Host-operation Adapter for the shared connector composition.
-//!
-//! This module was previously named `host`, which collided with the
-//! top-level [`crate::host`] layer, and one concept was split across two
-//! same-named `environment.rs` files. The ownership split is:
-//!
-//! - Mechanical environment queries implement
-//!   [`crate::host::environment::HostConnectorEnvironmentIo`].
-//! - [`HostConnectorRuntime`] adapts host socket/listener factories and an
-//!   injected environment snapshot to the shared connector runtime and
-//!   environment traits.
-//! - [`HostConnectorEnvironmentSnapshot`] is connectivity's captured view of
-//!   the host environment.
+//! 为连接器提供宿主套接字工厂和实例环境。[`crate::host::environment::HostConnectorEnvironmentIo`] 执行底层查询，[`HostConnectorEnvironmentSnapshot`] 保存已观测的状态，[`HostConnectorRuntime`] 将两者交给连接策略。
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -44,19 +32,24 @@ use crate::{
     },
 };
 
-/// Host-observed facts consumed by core connector policy.
-///
-/// The host normalizes this snapshot before constructing an instance. Core
-/// owns all selection and connection policy applied to these facts.
+/// 宿主归一化后提交给实例的网络环境快照。核心据此选择地址和连接路径。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConnectorEnvironmentSnapshot {
+    /// 可通告的公网 IPv4 地址。
     pub public_ipv4: Option<Ipv4Addr>,
+    /// 网络接口上的 IPv4 地址。
     pub interface_ipv4s: Vec<Ipv4Addr>,
+    /// 可通告的公网 IPv6 地址。
     pub public_ipv6: Option<Ipv6Addr>,
+    /// 网络接口上的 IPv6 地址。
     pub interface_ipv6s: Vec<Ipv6Addr>,
+    /// 宿主对外公布的监听地址。
     pub mapped_listeners: Vec<Url>,
+    /// 判定本机回环连接时使用的地址集合。
     pub local_ips: Vec<IpAddr>,
+    /// 避免占用的 TCP 端口。
     pub protected_tcp_ports: Vec<u16>,
+    /// 按目的地址选择的 IPv6 源地址。
     pub preferred_ipv6_sources: Vec<PreferredIpv6Source>,
 }
 
@@ -97,13 +90,12 @@ impl HostConnectorEnvironmentSnapshot {
     }
 }
 
-/// One host handle domain capable of creating and operating connector sockets.
+/// 在同一宿主句柄域内创建和操作连接套接字的接口。
 pub trait ConnectorHostSocketBackend: HostSocketBackend + HostTcpListenerBackend {}
 
 impl<T> ConnectorHostSocketBackend for T where T: HostSocketBackend + HostTcpListenerBackend {}
 
-/// Adapts mechanical host sockets and captured environment state to the
-/// shared connector composition.
+/// 将宿主套接字操作及环境快照适配到共享连接器。
 pub struct HostConnectorRuntime<B, E>
 where
     B: ConnectorHostSocketBackend,
@@ -122,6 +114,7 @@ where
     B: ConnectorHostSocketBackend,
     E: HostConnectorEnvironmentIo,
 {
+    /// 用宿主网络能力构建连接器适配器。
     pub fn new(
         runtime: HostSocketRuntime,
         backend: Arc<B>,
@@ -138,6 +131,7 @@ where
         }
     }
 
+    /// 为连接器安装外部隧道实现。
     pub fn with_external_tunnel_connector(
         mut self,
         connector: Arc<dyn ExternalTunnelConnector>,
@@ -263,11 +257,11 @@ where
     }
 }
 
-/// Shared connector policy composed with a host-operation runtime.
+/// 组合宿主运行时和共享策略的连接器类型。
 pub type ConnectorHost<B, E> =
     ConnectorHostAdapter<HostConnectorRuntime<B, E>, HostConnectorRuntime<B, E>>;
 
-/// Builds the shared connector host over one host-operation backend.
+/// 从宿主操作后端创建实例连接器。
 pub fn new_connector_host<B, E>(
     socket_runtime: HostSocketRuntime,
     backend: Arc<B>,
@@ -287,6 +281,7 @@ where
     ConnectorHostAdapter::new(runtime.clone(), runtime)
 }
 
+/// 创建可将指定协议委托给宿主的连接器。
 pub fn new_connector_host_with_external_tunnel<B, E>(
     socket_runtime: HostSocketRuntime,
     backend: Arc<B>,

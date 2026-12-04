@@ -126,8 +126,7 @@ impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
     }
 
     pub fn stop(&self) {
-        // Serialize shutdown with publication of a newly opened socket and its
-        // receive task. Opening itself must not hold this synchronous lock.
+        // 新套接字及接收任务的发布须与关闭操作互斥；异步打开套接字时不持有此同步锁。
         let mut socket = self.socket.lock().unwrap();
         if !self.started.swap(false, Ordering::AcqRel) {
             return;
@@ -152,7 +151,7 @@ impl<R: IcmpProxyRuntime + 'static> IcmpProxyService<R> {
             return Ok(socket);
         }
 
-        // Roll back partial resources on errors, caller cancellation or stop.
+        // 出错、调用方取消或停止时释放已取得的部分资源。
         let rollback = guarden::guard! { self.runtime.stop_icmp(); };
         let socket = tokio::select! {
             biased;
@@ -441,7 +440,7 @@ mod tests {
                 mapped_cidr: Some("192.0.2.0/24".parse().unwrap()),
             }],
         });
-        // The first concurrent requests must share both the socket and receiver.
+        // 并发到达的首批请求须共用套接字和接收任务。
         futures::future::join_all((0..16).map(|_| {
             service
                 .clone()
@@ -465,7 +464,7 @@ mod tests {
                 .is_some()
         );
         assert_eq!(runtime.socket.sent.lock().unwrap().len(), 16);
-        // Keep the socket for in-flight replies and subsequent network additions.
+        // 保留套接字以接收在途响应，并服务后续新增网络。
         assert_eq!(runtime.stops.load(Ordering::Acquire), 0);
         table.update_snapshot(ProxyCidrSnapshot {
             rules: vec![ProxyCidrRule {

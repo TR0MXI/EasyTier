@@ -160,7 +160,7 @@ where
     let is_syn = tcp_packet.syn() && !tcp_packet.ack();
 
     if is_syn {
-        // Own virtual IP traffic must stay local; it can never reach a peer.
+        // 发往本节点虚拟 IP 的流量必须在本地交付。
         if ctx.local_ipv4 == Some(dst_ip) {
             return false;
         }

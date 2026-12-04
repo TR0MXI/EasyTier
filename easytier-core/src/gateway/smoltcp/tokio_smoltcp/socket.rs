@@ -18,9 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(super) const TCP_LISTENER_MAX_PENDING: usize = 16;
 
-/// A TCP socket server, listening for connections.
-///
-/// You can accept a new connection by using the accept method.
+/// 接收入站 TCP 连接的套接字，调用 `accept` 取得下一个连接。
 pub struct TcpListener {
     id: TcpListenerId,
     reactor: Arc<Reactor>,
@@ -89,7 +87,7 @@ fn sa2ep(addr: SocketAddr) -> IpEndpoint {
     }
 }
 
-/// A TCP stream between a local and a remote socket.
+/// 本地套接字与远端之间的 TCP 字节流。
 pub struct TcpStream {
     handle: SocketHandle,
     reactor: Arc<Reactor>,
@@ -97,7 +95,7 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
-    /// Release the application stream while the reactor finishes TCP teardown.
+    /// 释放应用持有的流，由协议栈继续完成 TCP 关闭过程。
     pub(crate) fn close(self, keep_alive: impl Send + 'static) {
         self.reactor.close_tcp(
             self.handle,
@@ -113,11 +111,9 @@ impl TcpStream {
     ) -> io::Result<TcpStream> {
         let handle = reactor.socket_allocator().new_tcp_socket();
 
-        // see https://github.com/spacemeowx2/tokio-smoltcp/pull/12
+        // 参见 https://github.com/spacemeowx2/tokio-smoltcp/pull/12
         let connect_result = {
-            // Issue #11. We must lock the context before we call connect to
-            // avoid lock inversion deadlocks, but drop it before constructing
-            // the TcpStream to avoid a second mutable borror of the reactor.
+            // 见上游问题 #11。调用 connect 前锁住上下文以避免锁序反转，构造 TcpStream 前释放锁，避免再次可变借用事件循环。
             let mut context = reactor.context();
             reactor.get_socket::<tcp::Socket>(*handle).connect(
                 &mut context,
@@ -224,7 +220,7 @@ impl AsyncWrite for TcpStream {
     }
 }
 
-/// A UDP socket.
+/// 通过 smoltcp 收发数据报的 UDP 套接字。
 pub struct UdpSocket {
     handle: SocketHandle,
     reactor: Arc<Reactor>,
@@ -250,7 +246,7 @@ impl UdpSocket {
             local_addr,
         })
     }
-    /// Note that on multiple calls to a poll_* method in the send direction, only the Waker from the Context passed to the most recent call will be scheduled to receive a wakeup.
+    /// 连续轮询发送方向时，仅最近一次调用提供的任务唤醒器会收到通知。
     pub fn poll_send_to(
         &self,
         cx: &Context<'_>,
@@ -261,7 +257,7 @@ impl UdpSocket {
         let target_ip: IpEndpoint = sa2ep(target);
 
         match socket.send_slice(buf, target_ip) {
-            // the buffer is full
+            // 缓冲区已满。
             Err(udp::SendError::BufferFull) => {}
             r => {
                 r.map_err(map_err)?;
@@ -273,11 +269,11 @@ impl UdpSocket {
         socket.register_send_waker(cx.waker());
         Poll::Pending
     }
-    /// See note on `poll_send_to`
+    /// 发送侧的唤醒规则见 `poll_send_to`。
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
         poll_fn(|cx| self.poll_send_to(cx, buf, target)).await
     }
-    /// Note that on multiple calls to a poll_* method in the recv direction, only the Waker from the Context passed to the most recent call will be scheduled to receive a wakeup.
+    /// 连续轮询接收方向时，仅最近一次调用提供的任务唤醒器会收到通知。
     pub fn poll_recv_from(
         &self,
         cx: &Context<'_>,
@@ -286,7 +282,7 @@ impl UdpSocket {
         let mut socket = self.reactor.get_socket::<udp::Socket>(*self.handle);
 
         match socket.recv_slice(buf) {
-            // the buffer is empty
+            // 缓冲区已空。
             Err(udp::RecvError::Exhausted) => {}
             r => {
                 let (size, metadata) = r.map_err(map_err)?;
@@ -298,7 +294,7 @@ impl UdpSocket {
         socket.register_recv_waker(cx.waker());
         Poll::Pending
     }
-    /// See note on `poll_recv_from`
+    /// 接收侧的唤醒规则见 `poll_recv_from`。
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         poll_fn(|cx| self.poll_recv_from(cx, buf)).await
     }
@@ -456,8 +452,7 @@ mod tests {
 
         let fin = recv_tcp(&mut egress).await;
         assert_eq!(fin.control, TcpControl::Fin);
-        // Lose the first FIN. The application handle is gone, but the reactor
-        // must still retransmit the same sequence number.
+        // 丢弃第一个 FIN。即使应用句柄已释放，事件循环仍须以相同序号重传。
         let retransmit = tokio::time::timeout(StdDuration::from_secs(3), egress.recv())
             .await
             .unwrap()
@@ -475,7 +470,7 @@ mod tests {
         assert_eq!(ack.ack_number, Some(TcpSeqNumber(1002)));
         assert!(retained.upgrade().is_some());
 
-        // Lose our final ACK. TIME-WAIT must acknowledge the repeated FIN.
+        // 丢弃最后一个 ACK，验证 TIME-WAIT 状态会确认重传的 FIN。
         ingress.send(Ok(peer_fin)).await.unwrap();
         let ack = recv_tcp(&mut egress).await;
         assert_eq!(ack.control, TcpControl::None);
@@ -500,7 +495,7 @@ mod tests {
         let reactor = stream.reactor.clone();
         let keep_alive = Arc::new(());
         let retained = Arc::downgrade(&keep_alive);
-        // Exercise the same reactor deadline with a short test budget.
+        // 缩短测试期限，验证同一事件循环的超时逻辑。
         reactor.close_tcp(
             stream.handle,
             Box::new(keep_alive),
@@ -517,7 +512,7 @@ mod tests {
             )))
             .await
             .unwrap();
-        // The peer ACKs our FIN but never closes its own half (FIN-WAIT-2).
+        // 对端确认本地 FIN 但不关闭自身发送方向，连接进入 FIN-WAIT-2。
         let reset = recv_tcp(&mut egress).await;
         assert_eq!(reset.control, TcpControl::Rst);
         tokio::time::timeout(StdDuration::from_secs(1), async {

@@ -1,4 +1,4 @@
-//! Complete EasyTier TOML configuration model.
+//! EasyTier 配置文件的 TOML 模型与读写接口。
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -16,173 +16,256 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::{acl::Acl, common::SecureModeConfig};
 
+/// Magic DNS 默认使用的权威区域名。
 pub const DEFAULT_ET_DNS_ZONE: &str = "et.net.";
 
 pub use crate::proto::common::{Flags, FlagsPatch};
 
-// File and management inputs share these protobuf Raw messages.
+// 文件和管理接口复用这些 protobuf 原始消息。
 pub use crate::proto::core_config::{DnsConfigRaw as DnsConfig, DnsZoneConfigRaw as DnsZoneConfig};
 
 pub(crate) fn default_instance_name() -> String {
     "default".to_owned()
 }
 
+/// 读写实例配置并导出 TOML 的接口。
 #[auto_impl::auto_impl(Box, &)]
 pub trait ConfigLoader: Send + Sync {
+    /// 读取实例 UUID。
     fn get_id(&self) -> uuid::Uuid;
+    /// 设置实例 UUID。
     fn set_id(&self, id: uuid::Uuid);
 
+    /// 读取主机名。
     fn get_hostname(&self) -> String;
+    /// 设置主机名。
     fn set_hostname(&self, name: Option<String>);
 
+    /// 读取 DNS 配置。
     fn get_dns(&self) -> Option<DnsConfig>;
+    /// 设置 DNS 配置。
     fn set_dns(&self, dns: Option<DnsConfig>);
 
+    /// 读取实例名。
     fn get_inst_name(&self) -> String;
+    /// 设置实例名。
     fn set_inst_name(&self, name: String);
 
+    /// 读取网络命名空间。
     fn get_netns(&self) -> Option<String>;
+    /// 设置网络命名空间。
     fn set_netns(&self, ns: Option<String>);
 
+    /// 读取虚拟 IPv4 地址和前缀。
     fn get_ipv4(&self) -> Option<cidr::Ipv4Inet>;
+    /// 设置虚拟 IPv4 地址和前缀。
     fn set_ipv4(&self, addr: Option<cidr::Ipv4Inet>);
 
+    /// 读取虚拟 IPv6 地址和前缀。
     fn get_ipv6(&self) -> Option<cidr::Ipv6Inet>;
+    /// 设置虚拟 IPv6 地址和前缀。
     fn set_ipv6(&self, addr: Option<cidr::Ipv6Inet>);
 
+    /// 读取公网 IPv6 前缀提供服务的启用状态。
     fn get_ipv6_public_addr_provider(&self) -> bool;
+    /// 设置公网 IPv6 前缀提供服务的启用状态。
     fn set_ipv6_public_addr_provider(&self, enabled: bool);
 
+    /// 读取自动获取公网 IPv6 地址的开关。
     fn get_ipv6_public_addr_auto(&self) -> bool;
+    /// 设置自动获取公网 IPv6 地址的开关。
     fn set_ipv6_public_addr_auto(&self, enabled: bool);
 
+    /// 读取可供分配的公网 IPv6 前缀。
     fn get_ipv6_public_addr_prefix(&self) -> Option<cidr::Ipv6Cidr>;
+    /// 设置可供分配的公网 IPv6 前缀。
     fn set_ipv6_public_addr_prefix(&self, prefix: Option<cidr::Ipv6Cidr>);
 
+    /// 读取 IPv4 自动分配策略。
     fn get_dhcp_config(&self) -> DhcpConfig;
+    /// 设置 IPv4 自动分配策略。
     fn set_dhcp_config(&self, dhcp: DhcpConfig);
 
+    /// 读取 IPv4 自动分配开关。
     fn get_dhcp(&self) -> bool {
         self.get_dhcp_config().enabled()
     }
 
+    /// 设置 IPv4 自动分配开关。
     fn set_dhcp(&self, dhcp: bool) {
         self.set_dhcp_config(DhcpConfig::Enabled(dhcp));
     }
 
+    /// 读取 IPv6 自动分配策略。
     fn get_dhcpv6_config(&self) -> DhcpConfig<cidr::Ipv6Cidr>;
+    /// 设置 IPv6 自动分配策略。
     fn set_dhcpv6_config(&self, dhcp: DhcpConfig<cidr::Ipv6Cidr>);
 
+    /// 读取 IPv6 自动分配开关。
     fn get_dhcpv6(&self) -> bool {
         self.get_dhcpv6_config().enabled()
     }
 
+    /// 设置 IPv6 自动分配开关。
     fn set_dhcpv6(&self, dhcp: bool) {
         self.set_dhcpv6_config(DhcpConfig::Enabled(dhcp));
     }
 
+    /// 添加代理网段及其可选映射。
     fn add_proxy_cidr(
         &self,
         cidr: cidr::Ipv4Cidr,
         mapped_cidr: Option<cidr::Ipv4Cidr>,
     ) -> Result<(), anyhow::Error>;
+    /// 移除指定 IPv4 代理网段。
     fn remove_proxy_cidr(&self, cidr: cidr::Ipv4Cidr);
+    /// 清空代理网段列表。
     fn clear_proxy_cidrs(&self);
+    /// 读取代理网段列表。
     fn get_proxy_cidrs(&self) -> Vec<ProxyNetworkConfig>;
 
+    /// 读取组网认证身份。
     fn get_network_identity(&self) -> NetworkIdentity;
+    /// 设置组网认证身份。
     fn set_network_identity(&self, identity: NetworkIdentity);
 
+    /// 读取生效的监听地址。
     fn get_listener_uris(&self) -> Vec<url::Url>;
 
+    /// 读取手动连接的节点列表。
     fn get_peers(&self) -> Vec<PeerConfig>;
+    /// 设置手动连接的节点列表。
     fn set_peers(&self, peers: Vec<PeerConfig>);
 
+    /// 读取显式配置的监听地址。
     fn get_listeners(&self) -> Option<Vec<url::Url>>;
+    /// 设置显式配置的监听地址。
     fn set_listeners(&self, listeners: Vec<url::Url>);
 
+    /// 读取对外公布的映射监听地址。
     fn get_mapped_listeners(&self) -> Vec<url::Url>;
+    /// 设置对外公布的映射监听地址。
     fn set_mapped_listeners(&self, listeners: Option<Vec<url::Url>>);
 
+    /// 读取 VPN 入口配置。
     fn get_vpn_portal_config(&self) -> Option<VpnPortalConfig>;
+    /// 设置 VPN 入口配置。
     fn set_vpn_portal_config(&self, config: VpnPortalConfig);
 
+    /// 读取生效的协议和服务标志。
     fn get_flags(&self) -> Flags;
-    /// Replace all flags with explicitly supplied values.
+    /// 使用显式提供的值替换全部标志。
     fn set_flags(&self, flags: Flags);
-    /// The user-supplied values, before application defaults are resolved.
+    /// 返回应用默认值之前用户显式提供的字段。
     fn get_flags_patch(&self) -> FlagsPatch;
-    /// Apply only supplied fields, preserving absence and explicit defaults.
+    /// 仅更新此次提交的字段，区分省略字段与显式设置的默认值。
     fn patch_flags(&self, flags: FlagsPatch);
 
+    /// 读取出口节点地址。
     fn get_exit_nodes(&self) -> Vec<IpAddr>;
+    /// 设置出口节点地址。
     fn set_exit_nodes(&self, nodes: Vec<IpAddr>);
 
+    /// 读取手动 IPv4 路由。
     fn get_routes(&self) -> Option<Vec<cidr::Ipv4Cidr>>;
+    /// 设置手动 IPv4 路由。
     fn set_routes(&self, routes: Option<Vec<cidr::Ipv4Cidr>>);
 
+    /// 读取 SOCKS5 入口地址。
     fn get_socks5_portal(&self) -> Option<url::Url>;
+    /// 设置 SOCKS5 入口地址。
     fn set_socks5_portal(&self, addr: Option<url::Url>);
 
+    /// 读取端口转发规则。
     fn get_port_forwards(&self) -> Vec<PortForwardConfig>;
+    /// 设置端口转发规则。
     fn set_port_forwards(&self, forwards: Vec<PortForwardConfig>);
 
+    /// 读取访问控制规则。
     fn get_acl(&self) -> Option<Acl>;
+    /// 设置访问控制规则。
     fn set_acl(&self, acl: Option<Acl>);
 
+    /// 读取 TCP 端口白名单。
     fn get_tcp_whitelist(&self) -> Vec<String>;
+    /// 设置 TCP 端口白名单。
     fn set_tcp_whitelist(&self, whitelist: Vec<String>);
 
+    /// 读取 UDP 端口白名单。
     fn get_udp_whitelist(&self) -> Vec<String>;
+    /// 设置 UDP 端口白名单。
     fn set_udp_whitelist(&self, whitelist: Vec<String>);
 
+    /// 读取 IPv4 的 UDP 探测服务器。
     fn get_stun_servers(&self) -> Option<Vec<String>>;
+    /// 设置 IPv4 的 UDP 探测服务器。
     fn set_stun_servers(&self, servers: Option<Vec<String>>);
 
+    /// 读取 TCP 探测服务器。
     fn get_tcp_stun_servers(&self) -> Option<Vec<String>> {
         None
     }
+    /// 设置 TCP 探测服务器。
     fn set_tcp_stun_servers(&self, _servers: Option<Vec<String>>) {}
 
+    /// 读取 IPv6 的 UDP 探测服务器。
     fn get_stun_servers_v6(&self) -> Option<Vec<String>>;
+    /// 设置 IPv6 的 UDP 探测服务器。
     fn set_stun_servers_v6(&self, servers: Option<Vec<String>>);
 
+    /// 读取安全模式参数。
     fn get_secure_mode(&self) -> Option<SecureModeConfig>;
+    /// 设置安全模式参数。
     fn set_secure_mode(&self, secure_mode: Option<SecureModeConfig>);
 
+    /// 读取凭证文件路径。
     fn get_credential_file(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// 设置凭证文件路径。
     fn set_credential_file(&self, _path: Option<std::path::PathBuf>) {}
 
+    /// 读取受管凭证列表。
     fn get_managed_credentials(&self) -> Vec<ManagedCredentialConfig> {
         Vec::new()
     }
+    /// 设置受管凭证列表。
     fn set_managed_credentials(&self, _credentials: Vec<ManagedCredentialConfig>) {}
 
+    /// 读取网络配置来源。
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
     }
+    /// 设置网络配置来源。
     fn set_network_config_source(&self, _source: Option<ConfigSource>) {}
 
+    /// 将配置导出为 TOML。
     fn dump(&self) -> String;
+    /// 导出用于展示的脱敏配置。
     fn dump_redacted(&self) -> String {
         self.dump()
     }
 }
 
+/// 为日志初始化提供配置的接口。
 pub trait LoggingConfigLoader {
+    /// 读取文件日志配置。
     fn get_file_logger_config(&self) -> FileLoggerConfig;
 
+    /// 读取控制台日志配置。
     fn get_console_logger_config(&self) -> ConsoleLoggerConfig;
 }
 
 use super::NetworkSecretDigest;
 
+/// TOML 中保存的网络名称和认证信息。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NetworkIdentity {
+    /// 节点所属的网络名称。
     pub network_name: String,
+    /// 用户配置的网络共享密钥。
     pub network_secret: Option<String>,
+    /// 运行期间计算的网络密钥摘要。
     #[serde(skip)]
     pub network_secret_digest: Option<NetworkSecretDigest>,
 }
@@ -217,15 +300,19 @@ impl From<NetworkIdentity> for super::NetworkIdentity {
     }
 }
 
+/// 标识网络配置的管理来源。
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigSource {
+    /// 由本地用户管理。
     #[default]
     User,
+    /// 由 Web 管理端下发。
     Web,
 }
 
 impl ConfigSource {
+    /// 返回配置来源的序列化名称。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
@@ -266,12 +353,12 @@ impl std::hash::Hash for NetworkIdentity {
 }
 
 impl NetworkIdentity {
+    /// 用网络名称和共享密钥创建身份。
     pub fn new(network_name: String, network_secret: String) -> Self {
         super::NetworkIdentity::new(network_name, network_secret).into()
     }
 
-    /// Create a NetworkIdentity for a credential node (no network_secret).
-    /// The node identifies by network_name only and authenticates via credential keypair.
+    /// 创建凭证节点的网络身份。节点凭网络名称标识所属网络，使用凭证密钥对完成认证。
     pub fn new_credential(network_name: String) -> Self {
         super::NetworkIdentity::new_credential(network_name).into()
     }
@@ -283,37 +370,55 @@ impl Default for NetworkIdentity {
     }
 }
 
+/// 待拨号的对端地址和可选公钥。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PeerConfig {
+    /// 远端隧道地址。
     pub uri: url::Url,
+    /// 用于固定对端身份的公钥。
     pub peer_public_key: Option<String>,
 }
 
+/// 通过本节点提供访问的 IPv4 网段。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct ProxyNetworkConfig {
-    pub cidr: cidr::Ipv4Cidr,                // the CIDR of the proxy network
-    pub mapped_cidr: Option<cidr::Ipv4Cidr>, // allow remap the proxy CIDR to another CIDR
+    /// 实际代理的 IPv4 网段。
+    pub cidr: cidr::Ipv4Cidr,
+    /// 对外展示的映射网段。
+    pub mapped_cidr: Option<cidr::Ipv4Cidr>,
+    /// 配置允许访问的来源范围。
     pub allow: Option<Vec<String>>,
 }
 
+/// 写入磁盘的日志配置。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct FileLoggerConfig {
+    /// 日志记录的最低级别。
     pub level: Option<String>,
+    /// 日志文件名称。
     pub file: Option<String>,
+    /// 保存日志的目录。
     pub dir: Option<String>,
+    /// 单个日志文件的大小限制，单位为 MB。
     pub size_mb: Option<u64>,
+    /// 滚动日志保留的文件数。
     pub count: Option<usize>,
 }
 
+/// 输出到控制台的日志配置。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct ConsoleLoggerConfig {
+    /// 日志记录的最低级别。
     pub level: Option<String>,
 }
 
+/// 文件及控制台输出的日志设置。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, bon::Builder)]
 pub struct LoggingConfig {
+    /// 文件输出参数。
     #[builder(into)]
     pub file_logger: Option<FileLoggerConfig>,
+    /// 控制台输出参数。
     #[builder(into)]
     pub console_logger: Option<ConsoleLoggerConfig>,
 }
@@ -328,14 +433,19 @@ impl LoggingConfigLoader for &LoggingConfig {
     }
 }
 
+/// WireGuard 入口及授权客户端配置。
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct VpnPortalConfig {
+    /// 入口的可选启用开关。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// 入口绑定的 UDP 地址。
     pub wireguard_listen: SocketAddr,
+    /// WireGuard 入口私钥。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard_private_key: Option<String>,
+    /// 允许接入的客户端列表。
     #[serde(default)]
     pub clients: Vec<VpnPortalClientConfig>,
 }
@@ -355,11 +465,15 @@ impl std::fmt::Debug for VpnPortalConfig {
     }
 }
 
+/// 单个入口客户端的名称、地址和组信息。
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct VpnPortalClientConfig {
+    /// 客户端名称。
     pub name: String,
+    /// 分配给客户端的虚拟 IPv4 地址和前缀。
     pub virtual_ip: cidr::Ipv4Inet,
+    /// 持有者所属的 ACL 组名。
     #[serde(default)]
     pub groups: Vec<String>,
 }
@@ -368,29 +482,36 @@ fn default_true() -> bool {
     true
 }
 
+/// 可持久化的受管凭证及其授权范围。
 #[optionize::optionized]
 #[cfg_attr(any(feature = "web-client", feature = "browser-config"), optionize(object = easytier_proto::api::manage::ManagedCredentialConfig))]
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedCredentialConfig {
+    /// 区分凭证的持久标识。
     #[optionize(flatten)]
     pub credential_id: String,
+    /// 用于认证的凭证密钥。
     #[optionize(flatten)]
     pub credential_secret: String,
+    /// 持有者所属的 ACL 组名。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[optionize(flatten)]
     pub groups: Vec<String>,
+    /// 是否允许持有者中继流量。
     #[serde(default)]
     #[optionize(flatten)]
     pub allow_relay: bool,
+    /// 持有者可以通告的代理网段。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[optionize(flatten)]
     pub allowed_proxy_cidrs: Vec<String>,
+    /// 到期的 Unix 时间戳。
     #[optionize(flatten)]
     pub expiry_unix: i64,
     #[serde(default = "default_true")]
-    // The mapped field is `Option<bool>` (the protocol spells it `optional bool`),
-    // so this document default does not describe it.
+    // 映射字段使用 Option<bool>，对应协议里的 optional bool，此处的文档默认值不适用于它。
+    /// 是否允许多个会话复用此凭证。
     #[optionize(attrs(.., -serde), default = |_| default_true())]
     pub reusable: bool,
 }
@@ -499,6 +620,7 @@ fn format_toml_parse_error(
     format!("failed to parse config TOML from {source_name}: {error}")
 }
 
+/// 保存和修改 EasyTier 实例配置的 TOML 模型。
 #[derive(Debug, Clone)]
 pub struct TomlConfig {
     config: Arc<Mutex<Config>>,
@@ -575,10 +697,12 @@ impl TomlConfig {
         }
     }
 
+    /// 从 TOML 文本加载配置。
     pub fn new_from_str(config_str: &str) -> Result<Self, anyhow::Error> {
         Self::new_from_str_with_source("inline config", config_str)
     }
 
+    /// 加载 TOML 配置并关联诊断所用的来源信息。
     pub fn new_from_str_with_source(
         source_name: &str,
         config_str: &str,
@@ -614,7 +738,7 @@ impl TomlConfig {
 
         let old_ns = config.get_network_identity();
 
-        // Detect credential mode: secure_mode enabled + no network_secret in TOML
+        // 启用安全模式且 TOML 未提供网络密钥时，按凭证模式处理。
         let is_credential = has_network_identity
             && config
                 .get_secure_mode()
@@ -797,7 +921,6 @@ impl ConfigLoader for TomlConfig {
                 mapped_cidr.network_length()
             ));
         }
-        // insert if no duplicate
         if !locked_config
             .proxy_network
             .as_ref()
@@ -927,11 +1050,8 @@ impl ConfigLoader for TomlConfig {
     }
 
     fn patch_flags(&self, flags: FlagsPatch) {
-        // Protobuf merge: an update overwrites exactly the fields it carries,
-        // and presence is the encoding, so a flag explicitly set to its default
-        // value is applied like any other. Optionize's merge cannot express that
-        // here, because the one flattened nullable field would have to assign
-        // unconditionally.
+        // protobuf 通过字段是否存在表达更新，显式填写默认值也应覆盖原值。
+        // Optionize 合并时必须无条件赋值展平的可空字段，不能表达这里的语义。
         let mut config = self.config.lock().unwrap();
         let update = prost::Message::encode_to_vec(&flags);
         prost::Message::merge(&mut config.flags, update.as_slice())
@@ -1104,7 +1224,7 @@ impl ConfigLoader for TomlConfig {
     }
 }
 
-/// Transitional name retained while native consumers migrate to [`TomlConfig`].
+/// 原生调用方使用的 [`TomlConfig`] 类型别名。
 pub type TomlConfigLoader = TomlConfig;
 
 #[cfg(test)]
@@ -1157,11 +1277,15 @@ mod tests {
         ] {
             let config =
                 TomlConfig::new_from_str(&format!("dhcp = true\ndhcpv6 = {value}")).unwrap();
-            let exported = config.dump();
-            let restored = TomlConfig::new_from_str(&exported).unwrap();
-            assert_eq!(restored.get_dhcpv6_config(), config.get_dhcpv6_config());
-            assert!(restored.get_dhcp());
-            assert!(exported.contains("dhcp = true"));
+            assert!(config.get_dhcp());
+            #[cfg(feature = "config-write")]
+            {
+                let exported = config.dump();
+                let restored = TomlConfig::new_from_str(&exported).unwrap();
+                assert_eq!(restored.get_dhcpv6_config(), config.get_dhcpv6_config());
+                assert!(restored.get_dhcp());
+                assert!(exported.contains("dhcp = true"));
+            }
         }
         for value in [
             "yes",
@@ -1412,7 +1536,7 @@ mod compatibility_tests {
 
     #[test]
     fn socket_mark_config_file_roundtrip_none_some_and_zero() {
-        // Omitting the flag leaves socket_mark unset (None) -> SO_MARK untouched.
+        // 省略标志时 socket_mark 为 None，保留原有 SO_MARK。
         let cfg = TomlConfigLoader::new_from_str(
             r#"
 [network_identity]
@@ -1423,7 +1547,7 @@ network_secret = "s"
         .unwrap();
         assert_eq!(cfg.get_flags().socket_mark, None);
 
-        // socket_mark = 0 is a legitimate value distinct from "unset".
+        // 显式填零是有效标记，应区别于未设置。
         let cfg = TomlConfigLoader::new_from_str(
             r#"
 [network_identity]
@@ -1437,7 +1561,7 @@ socket_mark = 0
         .unwrap();
         assert_eq!(cfg.get_flags().socket_mark, Some(0));
 
-        // A non-zero mark round-trips as Some(v).
+        // 非零标记经过序列化和解析后仍为 Some(v)。
         let cfg = TomlConfigLoader::new_from_str(
             r#"
 [network_identity]
@@ -1451,9 +1575,7 @@ socket_mark = 66
         .unwrap();
         assert_eq!(cfg.get_flags().socket_mark, Some(66));
 
-        // set_flags(None) must round-trip through TOML without
-        // resurrecting a value (guards the gen_flags merge against dropping
-        // the key when the serialized default is null).
+        // set_flags(None) 经过 TOML 往返后仍为空；默认值序列化为 null 时，合并也应保留清空操作。
         cfg.set_flags(Flags {
             socket_mark: None,
             ..cfg.get_flags()
@@ -1604,7 +1726,6 @@ socketMark = "0"
         assert!(stun_servers.is_none());
         assert!(config.get_tcp_stun_servers().is_none());
 
-        // Test setting custom stun servers
         let custom_servers = vec!["txt:stun.easytier.cn".to_string()];
         config.set_stun_servers(Some(custom_servers.clone()));
 

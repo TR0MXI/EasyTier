@@ -1,4 +1,4 @@
-//! Asynchronous local RPC operations backed by the shared operation broker.
+//! 使用共享操作管理器跟踪异步的本地 RPC。
 
 use std::sync::{Arc, Mutex};
 

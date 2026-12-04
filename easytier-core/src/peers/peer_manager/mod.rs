@@ -1,13 +1,20 @@
+//! 协调节点连接和路由，并将入站、出站数据包交给各自的处理路径。
+
 pub(super) mod inbound;
+mod outbound;
+mod pipeline;
+
+use outbound::PeerOutboundPacketRouter;
+#[cfg(test)]
+pub(crate) use outbound::send_msg_internal;
+pub(crate) use pipeline::PipelineRegistrationGuard;
+use pipeline::{NicPacketPipeline, PeerPacketPipeline, PipelineEntry};
 
 use std::time::{Duration, SystemTime};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Weak},
 };
 
 use anyhow::Context;
@@ -26,24 +33,18 @@ use url::Url;
 use crate::{
     config::{
         P2pPolicyFlags, PeerId, ProxyNetworkConfig,
-        peers::{
-            AclRuleConfig, HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig,
-            PeerRuntimeSnapshot,
-        },
+        peers::{AclRuleConfig, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot},
         runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
         toml::ManagedCredentialConfig,
     },
     events::CoreEventSink,
     foundation::task::ExternalTaskSignal,
     host::packet::{HostPacket, HostPacketSender},
-    packet::{
-        CompressorAlgo, PacketType, ZCPacket,
-        compressor::{Compressor as _, DefaultCompressor},
-    },
+    packet::{CompressorAlgo, PacketType, ZCPacket},
     proto::common::{Flags, PeerFeatureFlag, StunInfo, Url as ProtoUrl},
     proto::core_peer::peer::{ListPublicIpv6InfoResponse, PeerConnInfo, Route as CoreRoute},
     tunnel::{
-        Tunnel, TunnelError,
+        Tunnel,
         encrypt::{
             Encryptor, NullCipher, create_encryptor, derive_key_128, derive_key_256,
             validate_algorithm,
@@ -62,7 +63,7 @@ use super::{
     },
     context::{
         ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContext,
-        PeerPacketPolicy, PeerStunInfoSource,
+        PeerStunInfoSource,
     },
     credential_manager::{CredentialManager, CredentialStorage},
     error::Error,
@@ -74,8 +75,8 @@ use super::{
     recv_queue::PeerDataWorkers,
     relay_peer_map::RelayPeerMap,
     route::{
-        ArcRoute, DisabledRoute, ForeignNetworkRouteInfoMap, NextHopPolicy, Route, RouteInterface,
-        peer_ospf_route::PeerRoute,
+        ArcRoute, DisabledRoute, ForeignNetworkRouteInfoMap, NextHopPolicy, PeerRoute, Route,
+        RouteInterface,
     },
     traffic_metrics::{
         InstanceLabelKind, LogicalTrafficMetrics, TrafficMetricRecorder,
@@ -89,28 +90,47 @@ use crate::proto::peer_rpc::{
     PeerInfoForGlobalMap, RouteForeignNetworkInfos, RouteForeignNetworkSummary,
 };
 
+/// 节点及其当前连接的快照。
 #[derive(Debug, Clone)]
 pub struct PeerSnapshot {
+    /// 节点标识。
     pub peer_id: PeerId,
+    /// 默认发送连接的标识。
     pub default_conn_id: Option<PeerConnId>,
+    /// 到该节点的直连数。
     pub directly_connected_conns: Vec<PeerConnId>,
+    /// 该节点的连接信息集合。
     pub conns: Vec<PeerConnInfo>,
 }
 
+/// 本地节点运行状态快照。
 #[derive(Debug, Clone)]
 pub struct NodeSnapshot {
+    /// 节点标识。
     pub peer_id: PeerId,
+    /// 本地虚拟 IPv4 地址。
     pub ipv4_addr: Option<cidr::Ipv4Inet>,
+    /// 本地虚拟 IPv6 地址。
     pub ipv6_addr: Option<cidr::Ipv6Inet>,
+    /// 本节点代理的网段。
     pub proxy_networks: Vec<ProxyNetworkConfig>,
+    /// 向对端通告的主机名。
     pub hostname: String,
+    /// 当前的 NAT 和 STUN 信息。
     pub stun_info: StunInfo,
+    /// 实例标识。
     pub instance_id: uuid::Uuid,
+    /// 本地监听端点。
     pub listeners: Vec<Url>,
+    /// EasyTier 版本。
     pub version: String,
+    /// 本节点支持的协议能力。
     pub feature_flags: PeerFeatureFlag,
+    /// 已知接口和公网地址。
     pub ip_list: GetIpListResponse,
+    /// 当前公网 IPv6 地址。
     pub public_ipv6_addr: Option<cidr::Ipv6Inet>,
+    /// 本节点提供的公网 IPv6 前缀。
     pub ipv6_public_addr_prefix: Option<cidr::Ipv6Inet>,
 }
 
@@ -159,18 +179,18 @@ impl PeerRpcManagerTransport for RpcTransport {
             .peers
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("peer map is gone"))?;
-        // NOTE: if route info is not exchanged, this will return None. treat it as public server.
+        // 路由信息尚未交换时无法判定节点角色，此处按公共服务器处理。
         let is_dst_peer_public_server = peers
             .get_route_peer_info(dst_peer_id)
             .await
             .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
-            // if dst is directly connected, it's must not public server
+            // 可以直接连接的目的节点按普通节点处理。
             .unwrap_or(!peers.has_peer(dst_peer_id));
         if !is_dst_peer_public_server && !self.is_secure_mode_enabled {
             msg.try_for_each_packet_mut(|packet| self.encryptor.encrypt(packet))
                 .with_context(|| "encrypt failed")?;
         }
-        // send to self and this packet will be forwarded in peer_recv loop
+        // 发回本地接收队列，由节点收包循环继续转发。
         peers.send_msg_directly(msg, self.my_peer_id).await?;
         Ok(())
     }
@@ -201,25 +221,30 @@ fn random_peer_id() -> PeerId {
     }
 }
 
+/// 实例选用的路由算法。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteAlgoType {
+    /// 启用 OSPF 路由。
     Ospf,
+    /// 禁用动态路由。
     None,
 }
 
+/// 构建可移植节点管理器所需的配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortablePeerManagerConfig {
+    /// 用于初始化节点的运行快照。
     pub snapshot: PeerRuntimeSnapshot,
+    /// 要启用的路由算法。
     pub route_algo: RouteAlgoType,
+    /// 出口节点的地址集合。
     pub exit_nodes: Vec<IpAddr>,
-    /// Defaults inherited by peer contexts created for foreign networks.
-    ///
-    /// This is explicit because those contexts participate in the same
-    /// handshake as the parent but do not inherit all parent policy flags.
+    /// 传递给外部网络上下文的默认值。外部网络参与相同的握手，但只继承明确选择的策略标志。
     pub foreign_context_default_flags: Flags,
 }
 
 impl PortablePeerManagerConfig {
+    /// 构建节点管理配置并归一化身份。
     pub fn new(mut runtime: PeerRuntimeConfig) -> Self {
         let policy = &runtime.core.peer_policy;
         let traffic = &runtime.core.traffic;
@@ -311,18 +336,10 @@ fn validate_portable_routes(routes: &crate::config::RouteConfig) -> anyhow::Resu
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) enum RouteAlgoInst {
     Ospf(Arc<PeerRoute>),
     None,
-}
-
-impl Clone for RouteAlgoInst {
-    fn clone(&self) -> Self {
-        match self {
-            RouteAlgoInst::Ospf(route) => RouteAlgoInst::Ospf(route.clone()),
-            RouteAlgoInst::None => RouteAlgoInst::None,
-        }
-    }
 }
 
 impl RouteAlgoInst {
@@ -359,13 +376,6 @@ impl RouteAlgoInst {
     }
 }
 
-fn network_secret_digest_is_empty(network: &NetworkIdentity) -> bool {
-    network
-        .network_secret_digest
-        .as_ref()
-        .is_none_or(|d| d.iter().all(|b| *b == 0))
-}
-
 pub(crate) async fn add_new_peer_conn(
     peer_map: &PeerMap,
     local_identity: &NetworkIdentity,
@@ -382,14 +392,13 @@ pub(crate) async fn add_new_peer_conn(
         ));
     }
 
-    // For credential nodes, network_secret_digest is either None or all-zeros
-    // (all-zeros when received over the wire via handshake).
-    // In this case, only compare network_name.
-    let my_digest_empty = network_secret_digest_is_empty(local_identity);
-    let peer_digest_empty = network_secret_digest_is_empty(&peer_identity);
+    // 凭证节点的密钥摘要为空，经过握手传输后也可能全为零；两种情况下都只比较网络名。
+    let my_digest_empty =
+        crate::config::digest_is_empty(local_identity.network_secret_digest.as_ref());
+    let peer_digest_empty =
+        crate::config::digest_is_empty(peer_identity.network_secret_digest.as_ref());
 
     let identity_ok = if my_digest_empty || peer_digest_empty {
-        // Credential node: only check network_name
         local_identity.network_name == peer_identity.network_name
     } else {
         local_identity == &peer_identity
@@ -493,209 +502,21 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct PeerPipelineEntry {
-    active: Option<Arc<AtomicBool>>,
-    filter: Arc<dyn PeerPacketFilter + Send + Sync>,
-}
-
-#[derive(Clone)]
-pub(crate) struct NicPipelineEntry {
-    active: Option<Arc<AtomicBool>>,
-    filter: Arc<dyn super::NicPacketFilter + Send + Sync>,
-}
-
-type PeerPacketPipeline = Arc<ArcSwap<Vec<PeerPipelineEntry>>>;
-type NicPacketPipeline = Arc<ArcSwap<Vec<NicPipelineEntry>>>;
-
-impl PeerPipelineEntry {
-    fn filter_if_active(&self) -> Option<&Arc<dyn PeerPacketFilter + Send + Sync>> {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| !active.load(Ordering::Acquire))
-        {
-            return None;
-        }
-        Some(&self.filter)
-    }
-}
-
-impl NicPipelineEntry {
-    fn filter_if_active(&self) -> Option<&Arc<dyn super::NicPacketFilter + Send + Sync>> {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| !active.load(Ordering::Acquire))
-        {
-            return None;
-        }
-        Some(&self.filter)
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct PipelineRegistrationGuard {
-    active: Arc<AtomicBool>,
-    unregister: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl PipelineRegistrationGuard {
-    pub fn close(&self) {
-        if self.active.swap(false, Ordering::AcqRel) {
-            (self.unregister)();
-        }
-    }
-}
-
-impl Drop for PipelineRegistrationGuard {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-fn permanent_peer_pipeline_entry(filter: BoxPeerPacketFilter) -> PeerPipelineEntry {
-    PeerPipelineEntry {
-        active: None,
-        filter: Arc::from(filter),
-    }
-}
-
-fn permanent_nic_pipeline_entry(filter: BoxNicPacketFilter) -> NicPipelineEntry {
-    NicPipelineEntry {
-        active: None,
-        filter: Arc::from(filter),
-    }
-}
-
-fn managed_peer_pipeline_entry(
-    filter: BoxPeerPacketFilter,
-    pipeline: &PeerPacketPipeline,
-) -> (PeerPipelineEntry, PipelineRegistrationGuard) {
-    let active = Arc::new(AtomicBool::new(true));
-    let weak_pipeline = Arc::downgrade(pipeline);
-    let registration = active.clone();
-    (
-        PeerPipelineEntry {
-            active: Some(active.clone()),
-            filter: Arc::from(filter),
-        },
-        PipelineRegistrationGuard {
-            active,
-            unregister: Arc::new(move || {
-                let Some(pipeline) = weak_pipeline.upgrade() else {
-                    return;
-                };
-                pipeline.rcu(|current| {
-                    Arc::new(
-                        current
-                            .iter()
-                            .filter(|entry| {
-                                entry
-                                    .active
-                                    .as_ref()
-                                    .is_none_or(|active| !Arc::ptr_eq(active, &registration))
-                            })
-                            .cloned()
-                            .collect(),
-                    )
-                });
-            }),
-        },
-    )
-}
-
-#[cfg(any(feature = "proxy-packet", test))]
-fn managed_nic_pipeline_entry(
-    filter: BoxNicPacketFilter,
-    pipeline: &NicPacketPipeline,
-) -> (NicPipelineEntry, PipelineRegistrationGuard) {
-    let active = Arc::new(AtomicBool::new(true));
-    let weak_pipeline = Arc::downgrade(pipeline);
-    let registration = active.clone();
-    (
-        NicPipelineEntry {
-            active: Some(active.clone()),
-            filter: Arc::from(filter),
-        },
-        PipelineRegistrationGuard {
-            active,
-            unregister: Arc::new(move || {
-                let Some(pipeline) = weak_pipeline.upgrade() else {
-                    return;
-                };
-                pipeline.rcu(|current| {
-                    Arc::new(
-                        current
-                            .iter()
-                            .filter(|entry| {
-                                entry
-                                    .active
-                                    .as_ref()
-                                    .is_none_or(|active| !Arc::ptr_eq(active, &registration))
-                            })
-                            .cloned()
-                            .collect(),
-                    )
-                });
-            }),
-        },
-    )
-}
-
-fn append_peer_pipeline(pipeline: &PeerPacketPipeline, entry: PeerPipelineEntry) {
-    pipeline.rcu(|current| {
-        let mut next = Vec::with_capacity(current.len() + 1);
-        next.extend(
-            current
-                .iter()
-                .filter(|entry| {
-                    entry
-                        .active
-                        .as_ref()
-                        .is_none_or(|active| active.load(Ordering::Acquire))
-                })
-                .cloned(),
-        );
-        next.push(entry.clone());
-        Arc::new(next)
-    });
-}
-
-fn append_nic_pipeline(pipeline: &NicPacketPipeline, entry: NicPipelineEntry) {
-    pipeline.rcu(|current| {
-        let mut next = Vec::with_capacity(current.len() + 1);
-        next.extend(
-            current
-                .iter()
-                .filter(|entry| {
-                    entry
-                        .active
-                        .as_ref()
-                        .is_none_or(|active| active.load(Ordering::Acquire))
-                })
-                .cloned(),
-        );
-        next.push(entry.clone());
-        Arc::new(next)
-    });
-}
-
 async fn init_packet_process_pipeline(
     peer_packet_process_pipeline: &PeerPacketPipeline,
     nic_channel: HostPacketSender,
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
 ) {
-    // for tun/tap ip/eth packet.
-    append_peer_pipeline(
+    // 处理虚拟网卡的 IP 包和以太网帧。
+    pipeline::append(
         peer_packet_process_pipeline,
-        permanent_peer_pipeline_entry(Box::new(NicPacketProcessor { nic_channel })),
+        PipelineEntry::permanent(Arc::new(NicPacketProcessor { nic_channel })),
     );
 
-    // for peer rpc packet
-    append_peer_pipeline(
+    // 处理节点 RPC 包。
+    pipeline::append(
         peer_packet_process_pipeline,
-        permanent_peer_pipeline_entry(Box::new(PeerRpcPacketProcessor {
+        PipelineEntry::permanent(Arc::new(PeerRpcPacketProcessor {
             peer_rpc_tspt_sender,
         })),
     );
@@ -711,10 +532,10 @@ async fn add_route<T>(
 ) where
     T: Route + PeerPacketFilter + Send + Sync + 'static,
 {
-    // for route
-    append_peer_pipeline(
+    // 处理路由包。
+    pipeline::append(
         peer_packet_process_pipeline,
-        permanent_peer_pipeline_entry(Box::new(route.clone())),
+        PipelineEntry::permanent(Arc::new(route.clone())),
     );
 
     let _route_id = route
@@ -731,13 +552,15 @@ async fn add_route<T>(
     peers.add_route(arc_route).await;
 }
 
-pub(crate) struct PeerManagerTrafficCounters {
+#[derive(Clone)]
+struct PeerManagerTrafficCounters {
     pub self_tx_packets: CounterHandle,
     pub self_tx_bytes: CounterHandle,
     pub compress_tx_bytes_before: CounterHandle,
     pub compress_tx_bytes_after: CounterHandle,
 }
 
+/// 协调节点会话、选路和数据包处理的管理器。
 pub struct PeerManagerCore {
     my_peer_id: PeerId,
     tasks: SyncMutex<JoinSet<()>>,
@@ -759,7 +582,6 @@ pub struct PeerManagerCore {
     peer_session_store: Arc<PeerSessionStore>,
     encryptor: Arc<dyn Encryptor + 'static>,
     data_compress_algo: CompressorAlgo,
-    exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
     acl_filter: Arc<AclFilter>,
     context: Arc<CorePeerContext>,
     runtime_config: CoreRuntimeConfigStore,
@@ -786,8 +608,7 @@ fn check_resolved_remote_addr_not_from_virtual_network(
         return Ok(());
     };
 
-    // If no-tun is enabled, the src ip of packet in virtual network is converted to loopback.
-    // TCP/QUIC/KCP proxy listeners already filter those connections.
+    // 关闭 TUN 时虚拟网络的源 IP 会转换为回环地址，TCP、QUIC 和 KCP 代理监听器已过滤这些连接。
     if ip.is_loopback() || !context.is_ip_in_same_network(&ip) {
         return Ok(());
     }
@@ -879,8 +700,7 @@ impl PeerManagerCore {
             anyhow::bail!("portable peer manager construction requires an entered Tokio runtime");
         }
 
-        // Peer IDs identify one live process incarnation. They are never
-        // configuration: every new PeerManager gets a fresh runtime identity.
+        // 每次创建节点管理器都分配新的节点标识，用于识别本次运行的进程实例。
         let my_peer_id = random_peer_id();
         runtime.core.node.peer_id = Some(my_peer_id);
         let instance_id = runtime
@@ -1107,15 +927,12 @@ impl PeerManagerCore {
             nic_packet_process_pipeline.clone(),
             encryptor.clone(),
             data_compress_algo,
-            exit_nodes.clone(),
+            exit_nodes,
             recent_traffic.clone(),
             traffic_metrics.clone(),
             acl_filter.clone(),
             is_secure_mode_enabled,
-            self_tx_counters.self_tx_packets.clone(),
-            self_tx_counters.self_tx_bytes.clone(),
-            self_tx_counters.compress_tx_bytes_before.clone(),
-            self_tx_counters.compress_tx_bytes_after.clone(),
+            self_tx_counters.clone(),
         );
 
         Self {
@@ -1139,7 +956,6 @@ impl PeerManagerCore {
             peer_session_store,
             encryptor,
             data_compress_algo,
-            exit_nodes,
             acl_filter,
             runtime_config: core_context.runtime_config_store(),
             runtime_config_update: Mutex::new(()),
@@ -1152,6 +968,7 @@ impl PeerManagerCore {
         }
     }
 
+    /// 返回本地节点标识。
     pub fn my_peer_id(&self) -> PeerId {
         self.my_peer_id
     }
@@ -1209,10 +1026,12 @@ impl PeerManagerCore {
         revoked
     }
 
+    /// 获取实例共享的指标管理器。
     pub fn stats_manager(&self) -> Arc<StatsManager> {
         self.context.stats_manager()
     }
 
+    /// 判断当前身份是否有权管理凭证。
     pub fn can_manage_credentials(&self) -> bool {
         self.context.network_identity().network_secret.is_some()
     }
@@ -1222,10 +1041,12 @@ impl PeerManagerCore {
             .set_avoid_relay_data_preference(avoid_relay_data);
     }
 
+    /// 通知相关任务凭证已变更。
     pub fn notify_credential_changed(&self) {
         self.context.issue_credential_changed();
     }
 
+    /// 列出节点和直接连接的快照。
     pub async fn list_peer_snapshots(&self) -> Vec<PeerSnapshot> {
         let foreign_peer_map = self.foreign_network_client.get_peer_map();
         let mut peers = self.peers.list_peers();
@@ -1281,31 +1102,37 @@ impl PeerManagerCore {
         }
     }
 
+    /// 列出当前路由条目。
     pub async fn list_route_snapshots(&self) -> Vec<CoreRoute> {
         self.get_route().list_routes().await
     }
 
+    /// 列出通过组网可达的公网 IPv6 路由。
     pub async fn list_public_ipv6_routes(&self) -> BTreeSet<cidr::Ipv6Inet> {
         self.get_route().list_public_ipv6_routes().await
     }
 
+    /// 当前公网 IPv6 地址。
     pub async fn public_ipv6_addr(&self) -> Option<cidr::Ipv6Inet> {
         self.get_route().get_my_public_ipv6_addr().await
     }
 
+    /// 导出路由诊断信息。
     pub async fn dump_route(&self) -> String {
         self.get_route().dump().await
     }
 
+    /// 查询本地公网 IPv6 信息。
     pub async fn local_public_ipv6_info(&self) -> ListPublicIpv6InfoResponse {
         self.get_route().get_local_public_ipv6_info().await
     }
 
+    /// 读取外部网络路由详情。
     pub async fn foreign_network_route_infos(&self) -> RouteForeignNetworkInfos {
         self.get_route().list_foreign_network_info().await
     }
 
-    /// Whether the foreign network peer map can route back to `peer_id`.
+    /// 判断外部网络节点表是否有到指定节点的回程路由。
     #[doc(hidden)]
     pub async fn foreign_network_has_gateway(
         &self,
@@ -1317,6 +1144,7 @@ impl PeerManagerCore {
             .await
     }
 
+    /// 读取外部网络及其节点信息。
     pub async fn list_foreign_network_infos(
         &self,
         include_trusted_keys: bool,
@@ -1326,15 +1154,17 @@ impl PeerManagerCore {
             .await
     }
 
+    /// 生成外部网络路由汇总。
     pub async fn foreign_network_route_summary(&self) -> RouteForeignNetworkSummary {
         self.get_route().get_foreign_network_summary().await
     }
 
+    /// 获取 ACL 处理统计。
     pub fn acl_stats(&self) -> crate::proto::acl::AclStats {
         self.acl_filter.get_stats()
     }
 
-    /// Bytes charged by the foreign network forward limiter, if configured.
+    /// 读取外部网络转发限速器已计费的字节数；未配置时返回空值。
     #[doc(hidden)]
     pub fn foreign_forward_metered_bytes(&self, network_name: &str) -> Option<u64> {
         self.context
@@ -1342,7 +1172,7 @@ impl PeerManagerCore {
             .map(|limiter| limiter.metered_bytes())
     }
 
-    /// Bytes charged by the instance-wide receive limiter, if configured.
+    /// 读取实例接收限速器已计费的字节数；未配置时返回空值。
     #[doc(hidden)]
     pub fn instance_recv_metered_bytes(&self) -> Option<u64> {
         self.context
@@ -1350,6 +1180,7 @@ impl PeerManagerCore {
             .map(|limiter| limiter.metered_bytes())
     }
 
+    /// 取得当前访问控制过滤器。
     pub fn acl_filter(&self) -> Arc<AclFilter> {
         self.acl_filter.clone()
     }
@@ -1377,8 +1208,7 @@ impl PeerManagerCore {
         let next_acl = reload_acl.then(|| config.services.acl.clone());
         let next_built_acl = next_acl.as_ref().map(AclRuleConfig::build).transpose()?;
 
-        // Commit prepared host resources only after all fallible validation,
-        // with no cancellation point before publishing their configuration.
+        // 所有可能失败的校验通过后再提交宿主资源。从提交到发布配置之间不得引入取消点。
         let committed = before_publish();
         self.set_avoid_relay_data_preference(config.peer.avoid_relay_data_preference);
         let published = self
@@ -1395,9 +1225,7 @@ impl PeerManagerCore {
         Ok((published, committed))
     }
 
-    /// Keeps this manager's ACL rules and group assignments aligned with a
-    /// network policy source. The subscription is owned by this manager and is
-    /// stopped with its other runtime tasks.
+    /// 持续从网络策略源同步 ACL 规则和组分配。管理器持有该订阅，并随其他运行任务一同停止。
     pub(crate) async fn follow_network_policy(
         self: &Arc<Self>,
         source: CoreRuntimeConfigStore,
@@ -1483,6 +1311,7 @@ impl PeerManagerCore {
         Ok(())
     }
 
+    /// 返回管理器所属网络的名称。
     pub fn network_name(&self) -> &str {
         &self.network_name
     }
@@ -1491,6 +1320,7 @@ impl PeerManagerCore {
         (self.context.hostname(), self.context.ipv4().map(Into::into))
     }
 
+    /// 读取当前点对点连接策略。
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
         let flags = self.context.flags();
         P2pPolicyFlags {
@@ -1503,22 +1333,27 @@ impl PeerManagerCore {
         }
     }
 
+    /// 判断是否禁用了 TCP 打洞。
     pub fn tcp_hole_punching_disabled(&self) -> bool {
         self.context.flags().disable_tcp_hole_punching
     }
 
+    /// 取得直接连接的节点表。
     pub fn get_peer_map(&self) -> Arc<PeerMap> {
         self.peers.clone()
     }
 
+    /// 取得中继会话的节点表。
     pub fn get_relay_peer_map(&self) -> Arc<RelayPeerMap> {
         self.relay_peer_map.clone()
     }
 
+    /// 取得节点间 RPC 管理器。
     pub fn get_peer_rpc_mgr(&self) -> Arc<super::peer_rpc::PeerRpcManager> {
         self.peer_rpc_mgr.clone()
     }
 
+    /// 取得节点会话存储。
     pub fn get_peer_session_store(&self) -> Arc<PeerSessionStore> {
         self.peer_session_store.clone()
     }
@@ -1530,10 +1365,12 @@ impl PeerManagerCore {
         self.context.is_ip_local_virtual_ip(ip)
     }
 
+    /// 取得外部网络的出站客户端。
     pub fn get_foreign_network_client(&self) -> Arc<ForeignNetworkClient> {
         self.foreign_network_client.clone()
     }
 
+    /// 判断 IPv6 地址是否由 EasyTier 管理。
     pub async fn is_easytier_managed_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
         if self.context.is_ip_local_ipv6(ip) {
             return true;
@@ -1545,10 +1382,12 @@ impl PeerManagerCore {
             .any(|route| route.address() == *ip)
     }
 
+    /// 获取节点流量统计记录器。
     pub fn traffic_metrics(&self) -> Arc<TrafficMetricRecorder> {
         self.traffic_metrics.clone()
     }
 
+    /// 取得当前路由接口。
     pub fn get_route(&self) -> ArcRoute {
         self.route.clone()
     }
@@ -1560,6 +1399,7 @@ impl PeerManagerCore {
         route.withdraw_self_conn_info().await
     }
 
+    /// 记录向目标节点发送流量的需求。
     pub fn mark_recent_traffic(&self, dst_peer_id: PeerId) {
         let flags = self.context.flags();
         self.recent_traffic
@@ -1568,26 +1408,31 @@ impl PeerManagerCore {
             });
     }
 
+    /// 判断指定时刻是否仍有近期流量需求。
     pub fn has_recent_traffic(&self, peer_id: PeerId, now: Instant) -> bool {
         self.recent_traffic.has(peer_id, now, |peer_id| {
             self.has_directly_connected_conn(peer_id)
         })
     }
 
+    /// 清除目标节点的近期流量标记。
     pub fn clear_recent_traffic(&self, peer_id: PeerId) {
         self.recent_traffic.clear(peer_id);
     }
 
+    /// 取得唤醒按需直连任务的信号。
     pub fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
         self.recent_traffic.p2p_demand_notify()
     }
 
+    /// 清理过期或已直连的流量记录。
     pub fn gc_recent_traffic(&self) {
         self.recent_traffic.gc(Instant::now(), |peer_id| {
             self.has_directly_connected_conn(peer_id)
         });
     }
 
+    /// 判断节点是否存在直接连接。
     pub fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
         if let Some(peer) = self.peers.get_peer_by_id(peer_id) {
             peer.has_directly_connected_conn()
@@ -1596,6 +1441,7 @@ impl PeerManagerCore {
         }
     }
 
+    /// 将已拨通的隧道作为客户端接入。
     pub async fn add_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -1623,6 +1469,7 @@ impl PeerManagerCore {
             .await
     }
 
+    /// 将已接受的隧道作为服务端接入。
     pub async fn add_tunnel_as_server(&self, tunnel: Box<dyn Tunnel>) -> Result<(), Error> {
         self.add_tunnel_as_server_with_origin(tunnel, PeerConnectionOrigin::Listener)
             .await
@@ -1647,19 +1494,19 @@ impl PeerManagerCore {
             .await
     }
 
+    /// 注册处理对端来包的过滤器，新注册的过滤器优先执行。
     pub async fn add_packet_process_pipeline(&self, pipeline: BoxPeerPacketFilter) {
-        // newest pipeline will be executed first
-        append_peer_pipeline(
+        pipeline::append(
             &self.peer_packet_process_pipeline,
-            permanent_peer_pipeline_entry(pipeline),
+            PipelineEntry::permanent(Arc::from(pipeline)),
         );
     }
 
+    /// 注册处理网卡出站包的过滤器，新注册的过滤器优先执行。
     pub async fn add_nic_packet_process_pipeline(&self, pipeline: BoxNicPacketFilter) {
-        // newest pipeline will be executed first
-        append_nic_pipeline(
+        pipeline::append(
             &self.nic_packet_process_pipeline,
-            permanent_nic_pipeline_entry(pipeline),
+            PipelineEntry::permanent(Arc::from(pipeline)),
         );
     }
 
@@ -1667,10 +1514,7 @@ impl PeerManagerCore {
         &self,
         pipeline: BoxPeerPacketFilter,
     ) -> PipelineRegistrationGuard {
-        let (entry, guard) =
-            managed_peer_pipeline_entry(pipeline, &self.peer_packet_process_pipeline);
-        append_peer_pipeline(&self.peer_packet_process_pipeline, entry);
-        guard
+        pipeline::register(&self.peer_packet_process_pipeline, Arc::from(pipeline))
     }
 
     #[cfg(feature = "proxy-packet")]
@@ -1678,10 +1522,7 @@ impl PeerManagerCore {
         &self,
         pipeline: BoxNicPacketFilter,
     ) -> PipelineRegistrationGuard {
-        let (entry, guard) =
-            managed_nic_pipeline_entry(pipeline, &self.nic_packet_process_pipeline);
-        append_nic_pipeline(&self.nic_packet_process_pipeline, entry);
-        guard
+        pipeline::register(&self.nic_packet_process_pipeline, Arc::from(pipeline))
     }
 
     #[cfg(feature = "proxy-packet")]
@@ -1689,6 +1530,7 @@ impl PeerManagerCore {
         self.peers.local_packet_sender()
     }
 
+    /// 打开并注册路由服务。
     pub async fn add_route<T>(&self, route: Arc<T>)
     where
         T: Route + PeerPacketFilter + Send + Sync + 'static,
@@ -1704,31 +1546,12 @@ impl PeerManagerCore {
         .await;
     }
 
+    /// 按标识移除网卡包过滤器。
     pub async fn remove_nic_packet_process_pipeline(&self, id: String) -> Result<(), Error> {
-        let snapshot = self.nic_packet_process_pipeline.load_full();
-        let Some(target) = snapshot
-            .iter()
-            .find(|entry| {
-                entry
-                    .filter_if_active()
-                    .is_some_and(|filter| filter.id() == id)
-            })
-            .map(|entry| entry.filter.clone())
-        else {
-            return Err(Error::NotFound);
-        };
-        self.nic_packet_process_pipeline.rcu(|current| {
-            Arc::new(
-                current
-                    .iter()
-                    .filter(|entry| !Arc::ptr_eq(&entry.filter, &target))
-                    .cloned()
-                    .collect(),
-            )
-        });
-        Ok(())
+        pipeline::remove_nic_filter(&self.nic_packet_process_pipeline, &id)
     }
 
+    /// 向代理指定的节点发送数据包。
     pub async fn send_msg_for_proxy(
         &self,
         msg: ZCPacket,
@@ -1739,22 +1562,26 @@ impl PeerManagerCore {
             .await
     }
 
+    /// 查询目标 IP 对应的目的节点，并返回是否经出口节点转发。
     pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
         self.outbound_packet_router.get_msg_dst_peer(addr).await
     }
 
+    /// 查询目标 IPv4 对应的目的节点，并返回是否经出口节点转发。
     pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
         self.outbound_packet_router
             .get_msg_dst_peer_ipv4(ipv4_addr)
             .await
     }
 
+    /// 查询目标 IPv6 对应的目的节点，并返回是否经出口节点转发。
     pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
         self.outbound_packet_router
             .get_msg_dst_peer_ipv6(ipv6_addr)
             .await
     }
 
+    /// 根据 IP 地址选路并发送包。
     pub async fn send_msg_by_ip(
         &self,
         msg: ZCPacket,
@@ -1766,33 +1593,35 @@ impl PeerManagerCore {
             .await
     }
 
+    /// 检查目标是否允许 KCP 代理。
     pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
         self.outbound_packet_router
             .check_allow_kcp_to_dst(dst_ip)
             .await
     }
 
+    /// 检查目标是否允许 QUIC 代理。
     pub async fn check_allow_quic_to_dst(&self, dst_ip: &IpAddr) -> bool {
         self.outbound_packet_router
             .check_allow_quic_to_dst(dst_ip)
             .await
     }
 
+    /// 替换出口节点地址列表。
     pub async fn update_exit_nodes(&self, exit_nodes: Vec<IpAddr>) {
-        *self.exit_nodes.write().await = exit_nodes;
+        *self.outbound_packet_router.exit_nodes.write().await = exit_nodes;
     }
 
-    /// Shares the network's current exit nodes, including later updates, while
-    /// keeping this peer's route lookup and packet identity independent.
+    /// 共享网络当前以及后续更新的出口节点，同时保留本节点独立的路由查询和数据包身份。
     pub(super) fn inherit_exit_nodes(&mut self, network: &Self) {
-        self.exit_nodes = network.exit_nodes.clone();
-        self.outbound_packet_router.exit_nodes = self.exit_nodes.clone();
+        self.outbound_packet_router.exit_nodes = network.outbound_packet_router.exit_nodes.clone();
     }
 
     fn reload_acl(&self, acl: Option<&crate::proto::acl::Acl>) {
         self.acl_filter.reload_rules(acl);
     }
 
+    /// 等待节点管理任务退出。
     pub async fn wait(&self) {
         while !self.tasks.lock().is_empty() {
             crate::foundation::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -1831,6 +1660,7 @@ impl PeerManagerCore {
         self.peer_rpc_mgr.rpc_server().registry().unregister_all();
     }
 
+    /// 关闭指定节点的一条连接。
     pub async fn close_peer_conn(
         &self,
         peer_id: PeerId,
@@ -2144,8 +1974,7 @@ impl PeerConnectionAdmission {
     }
 }
 
-// Keep lazy-p2p demand alive across the 5s task rescan interval and a full on-demand
-// connect attempt, without retaining extra per-task state in the hot path.
+// 保留直连需求，覆盖 5 秒的任务扫描间隔和一次完整的按需连接尝试，避免在收包路径上保存额外的任务状态。
 pub(crate) const RECENT_HAVE_TRAFFIC_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) fn should_mark_recent_traffic_for_fanout(total_dst_peers: usize) -> bool {
@@ -2398,516 +2227,6 @@ impl PeerMaintenanceTasks {
     }
 }
 
-pub(crate) async fn try_compress_and_encrypt(
-    compress_algo: CompressorAlgo,
-    encryptor: &Arc<dyn Encryptor + 'static>,
-    msg: &mut ZCPacket,
-    secure_mode_enabled: bool,
-) -> Result<(), Error> {
-    let compressor = DefaultCompressor {};
-    compressor
-        .compress(msg, compress_algo)
-        .await
-        .with_context(|| "compress failed")?;
-    if !secure_mode_enabled {
-        encryptor.encrypt(msg).with_context(|| "encrypt failed")?;
-    }
-    Ok(())
-}
-
-struct PeerOutboundPacketRouterCounters {
-    self_tx_packets: CounterHandle,
-    self_tx_bytes: CounterHandle,
-    compress_tx_bytes_before: CounterHandle,
-    compress_tx_bytes_after: CounterHandle,
-}
-
-pub(crate) struct PeerOutboundPacketRouter {
-    my_peer_id: PeerId,
-    context: ArcPeerContext,
-    host_routing: HostRoutingPolicy,
-    peers: Arc<PeerMap>,
-    route: ArcRoute,
-    foreign_network_client: Arc<ForeignNetworkClient>,
-    relay_peer_map: Arc<RelayPeerMap>,
-    nic_packet_process_pipeline: NicPacketPipeline,
-    encryptor: Arc<dyn Encryptor>,
-    data_compress_algo: CompressorAlgo,
-    exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
-    recent_traffic: RecentTrafficTracker,
-    traffic_metrics: Arc<TrafficMetricRecorder>,
-    acl_filter: Arc<AclFilter>,
-    is_secure_mode_enabled: bool,
-    counters: PeerOutboundPacketRouterCounters,
-}
-
-impl PeerOutboundPacketRouter {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        my_peer_id: PeerId,
-        context: ArcPeerContext,
-        peers: Arc<PeerMap>,
-        route: ArcRoute,
-        foreign_network_client: Arc<ForeignNetworkClient>,
-        relay_peer_map: Arc<RelayPeerMap>,
-        nic_packet_process_pipeline: NicPacketPipeline,
-        encryptor: Arc<dyn Encryptor>,
-        data_compress_algo: CompressorAlgo,
-        exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
-        recent_traffic: RecentTrafficTracker,
-        traffic_metrics: Arc<TrafficMetricRecorder>,
-        acl_filter: Arc<AclFilter>,
-        is_secure_mode_enabled: bool,
-        self_tx_packets: CounterHandle,
-        self_tx_bytes: CounterHandle,
-        compress_tx_bytes_before: CounterHandle,
-        compress_tx_bytes_after: CounterHandle,
-    ) -> Self {
-        let host_routing = context.host_routing_policy();
-        Self {
-            my_peer_id,
-            context,
-            host_routing,
-            peers,
-            route,
-            foreign_network_client,
-            relay_peer_map,
-            nic_packet_process_pipeline,
-            encryptor,
-            data_compress_algo,
-            exit_nodes,
-            recent_traffic,
-            traffic_metrics,
-            acl_filter,
-            is_secure_mode_enabled,
-            counters: PeerOutboundPacketRouterCounters {
-                self_tx_packets,
-                self_tx_bytes,
-                compress_tx_bytes_before,
-                compress_tx_bytes_after,
-            },
-        }
-    }
-
-    fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
-        if let Some(peer) = self.peers.get_peer_by_id(peer_id) {
-            peer.has_directly_connected_conn()
-        } else {
-            self.foreign_network_client.get_peer_map().has_peer(peer_id)
-        }
-    }
-
-    fn mark_recent_traffic_with_policy(
-        &self,
-        dst_peer_id: PeerId,
-        packet_policy: PeerPacketPolicy,
-    ) {
-        self.recent_traffic.mark(
-            dst_peer_id,
-            packet_policy.disable_p2p,
-            packet_policy.lazy_p2p,
-            |peer_id| self.has_directly_connected_conn(peer_id),
-        );
-    }
-
-    async fn run_nic_packet_process_pipeline(&self, mut data: ZCPacket) -> Option<ZCPacket> {
-        // Enforce ACL for outbound (NIC-originated) packets. If ACL denies, stop processing.
-        if !self.acl_filter.process_packet_with_acl(
-            &data,
-            false,
-            None,
-            |_| false,
-            self.route.as_ref(),
-        ) {
-            return None;
-        }
-
-        let pipelines = self.nic_packet_process_pipeline.load_full();
-        for pipeline in pipelines.iter().rev() {
-            if let Some(filter) = pipeline.filter_if_active() {
-                data = filter.try_process_packet_from_nic(data).await?;
-            }
-        }
-
-        Some(data)
-    }
-
-    fn check_p2p_only_before_send(
-        &self,
-        dst_peer_id: PeerId,
-        packet_policy: PeerPacketPolicy,
-    ) -> Result<(), Error> {
-        if packet_policy.p2p_only && !self.peers.has_peer(dst_peer_id) {
-            return Err(Error::RouteError(None));
-        }
-        Ok(())
-    }
-
-    async fn check_allow_wrapped_proxy_to_dst(
-        &self,
-        dst_ip: &IpAddr,
-        dst_allows_input: impl Fn(crate::proto::common::PeerFeatureFlag) -> bool,
-        next_hop_disables_relay: impl Fn(crate::proto::common::PeerFeatureFlag) -> bool,
-    ) -> bool {
-        let Some(dst_peer_id) = self.route.get_peer_id_by_ip(dst_ip).await else {
-            return false;
-        };
-        let Some(peer_info) = self.route.get_peer_info(dst_peer_id).await else {
-            return false;
-        };
-
-        if !peer_info
-            .feature_flag
-            .map(dst_allows_input)
-            .unwrap_or(false)
-        {
-            return false;
-        }
-
-        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
-        let Some(next_hop_id) = self
-            .route
-            .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
-            .await
-        else {
-            return false;
-        };
-
-        if next_hop_id == dst_peer_id {
-            return true;
-        }
-
-        let Some(next_hop_info) = self.route.get_peer_info(next_hop_id).await else {
-            return false;
-        };
-
-        !next_hop_info
-            .feature_flag
-            .map(next_hop_disables_relay)
-            .unwrap_or(false)
-    }
-
-    pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
-        self.check_allow_wrapped_proxy_to_dst(
-            dst_ip,
-            |feature_flag| feature_flag.kcp_input,
-            |feature_flag| feature_flag.no_relay_kcp,
-        )
-        .await
-    }
-
-    pub async fn check_allow_quic_to_dst(&self, dst_ip: &IpAddr) -> bool {
-        self.check_allow_wrapped_proxy_to_dst(
-            dst_ip,
-            |feature_flag| feature_flag.quic_input,
-            |feature_flag| feature_flag.no_relay_quic,
-        )
-        .await
-    }
-
-    pub async fn send_msg_for_proxy(
-        &self,
-        mut msg: ZCPacket,
-        dst_peer_id: PeerId,
-    ) -> Result<(), Error> {
-        let packet_policy = self.context.packet_policy();
-        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
-        self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
-
-        if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
-            msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
-        }
-
-        self.counters
-            .compress_tx_bytes_before
-            .add(msg.buf_len() as u64);
-
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
-
-        self.counters
-            .compress_tx_bytes_after
-            .add(msg.buf_len() as u64);
-
-        let msg_len = msg.buf_len() as u64;
-        let result = send_msg_internal(
-            self.peers.as_ref(),
-            &self.foreign_network_client,
-            &self.relay_peer_map,
-            Some(&self.traffic_metrics),
-            msg,
-            dst_peer_id,
-            packet_policy.p2p_only,
-        )
-        .await;
-        if result.is_ok() {
-            self.counters.self_tx_bytes.add(msg_len);
-            self.counters.self_tx_packets.inc();
-        }
-        result
-    }
-
-    pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
-        match addr {
-            IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(ipv4_addr).await,
-            IpAddr::V6(ipv6_addr) => self.get_msg_dst_peer_ipv6(ipv6_addr).await,
-        }
-    }
-
-    fn is_all_peers_broadcast_ipv4(&self, ipv4_addr: &Ipv4Addr) -> bool {
-        ipv4_addr.is_broadcast()
-            || ipv4_addr.is_multicast()
-            || self.context.ipv4().is_some_and(|local| {
-                local.network_length() < 31 && *ipv4_addr == local.last_address()
-            })
-    }
-
-    fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv6()
-            .map(|x| x.network_length())
-            .unwrap_or(64);
-        let ipv6_inet = cidr::Ipv6Inet::new(*ipv6_addr, network_length).unwrap();
-        ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
-    }
-
-    fn select_ipv4_broadcast_peers<'a>(
-        routes: impl IntoIterator<Item = &'a CoreRoute>,
-        my_peer_id: PeerId,
-    ) -> Vec<PeerId> {
-        routes
-            .into_iter()
-            .filter_map(|route| {
-                (route.peer_id != my_peer_id && route.ipv4_addr.is_some()).then_some(route.peer_id)
-            })
-            .collect()
-    }
-
-    pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
-        let mut is_exit_node = false;
-        let mut dst_peers = vec![];
-        if self.is_all_peers_broadcast_ipv4(ipv4_addr) {
-            dst_peers.extend(Self::select_ipv4_broadcast_peers(
-                &self.peers.list_route_infos().await,
-                self.my_peer_id,
-            ));
-        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr).await {
-            dst_peers.push(peer_id);
-        } else if !self
-            .context
-            .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
-        {
-            for exit_node in self.exit_nodes.read().await.iter() {
-                let IpAddr::V4(exit_node) = exit_node else {
-                    continue;
-                };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await {
-                    dst_peers.push(peer_id);
-                    is_exit_node = true;
-                    break;
-                }
-            }
-        }
-        if self.host_routing.local_exit_node_fallback
-            && dst_peers.is_empty()
-            && !self
-                .context
-                .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
-        {
-            tracing::trace!(
-                %ipv4_addr,
-                "no peer route for external IPv4; use local exit-node fallback"
-            );
-            dst_peers.push(self.my_peer_id);
-            is_exit_node = true;
-        }
-        (dst_peers, is_exit_node)
-    }
-
-    pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
-        let mut is_exit_node = false;
-        let mut dst_peers = vec![];
-        if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
-            dst_peers.extend(self.peers.list_routes().await.iter().map(|x| *x.key()));
-        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr).await {
-            dst_peers.push(peer_id);
-        } else if !ipv6_addr.is_unicast_link_local()
-            && let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id().await
-        {
-            dst_peers.push(peer_id);
-        } else if !ipv6_addr.is_unicast_link_local() {
-            // NOTE: never route link local address to exit node.
-            for exit_node in self.exit_nodes.read().await.iter() {
-                let IpAddr::V6(exit_node) = exit_node else {
-                    continue;
-                };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
-                    dst_peers.push(peer_id);
-                    is_exit_node = true;
-                    break;
-                }
-            }
-        }
-
-        (dst_peers, is_exit_node)
-    }
-
-    pub async fn send_msg_by_ip(
-        &self,
-        mut msg: ZCPacket,
-        mut ip_addr: IpAddr,
-        not_send_to_self: bool,
-    ) -> Result<(), Error> {
-        tracing::trace!(
-            "do send_msg in peer manager, msg: {:?}, ip_addr: {}",
-            msg,
-            ip_addr
-        );
-
-        msg.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Data as u8);
-        let filters_registered = !self.nic_packet_process_pipeline.load().is_empty();
-        let Some(mut msg) = self.run_nic_packet_process_pipeline(msg).await else {
-            return Ok(());
-        };
-
-        if filters_registered
-            && let Ok(meta) = crate::instance::packet_io::parse_ip_packet(msg.payload())
-            && meta.destination != ip_addr
-        {
-            tracing::trace!(
-                original_dst = %ip_addr,
-                new_dst = %meta.destination,
-                "destination rewritten by nic packet filter"
-            );
-            ip_addr = meta.destination;
-        }
-
-        msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
-
-        let packet_policy = self.context.packet_policy();
-        let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
-        if cur_to_peer_id != 0 {
-            self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
-            return send_msg_internal(
-                self.peers.as_ref(),
-                &self.foreign_network_client,
-                &self.relay_peer_map,
-                Some(&self.traffic_metrics),
-                msg,
-                cur_to_peer_id,
-                packet_policy.p2p_only,
-            )
-            .await;
-        }
-
-        let (dst_peers, is_exit_node) = match ip_addr {
-            IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(&ipv4_addr).await,
-            IpAddr::V6(ipv6_addr) => self.get_msg_dst_peer_ipv6(&ipv6_addr).await,
-        };
-
-        if dst_peers.is_empty() {
-            tracing::info!("no peer id for ip: {}", ip_addr);
-            return Ok(());
-        }
-
-        self.counters
-            .compress_tx_bytes_before
-            .add(msg.buf_len() as u64);
-
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-        )
-        .await?;
-
-        self.counters
-            .compress_tx_bytes_after
-            .add(msg.buf_len() as u64);
-
-        msg.mut_peer_manager_header()
-            .unwrap()
-            .set_latency_first(packet_policy.latency_first)
-            .set_exit_node(is_exit_node);
-
-        let mut errs: Vec<Error> = vec![];
-        let mut msg = Some(msg);
-        let total_dst_peers = dst_peers.len();
-        let should_mark_recent_traffic = should_mark_recent_traffic_for_fanout(total_dst_peers);
-        for (i, peer_id) in dst_peers.iter().enumerate() {
-            if should_mark_recent_traffic {
-                self.mark_recent_traffic_with_policy(*peer_id, packet_policy);
-            }
-            if let Err(e) = self.check_p2p_only_before_send(*peer_id, packet_policy) {
-                errs.push(e);
-                continue;
-            }
-
-            let mut msg = if i == total_dst_peers - 1 {
-                msg.take().unwrap()
-            } else {
-                msg.clone().unwrap()
-            };
-
-            let hdr = msg.mut_peer_manager_header().unwrap();
-            hdr.to_peer_id.set(*peer_id);
-
-            if !self.host_routing.local_exit_node_fallback
-                && not_send_to_self
-                && *peer_id == self.my_peer_id
-                && !self.context.is_ip_local_virtual_ip(&ip_addr)
-            {
-                // Keep the loop-prevention flags for proxy-induced self-delivery where
-                // the destination is not this node's own EasyTier-managed IP.
-                hdr.set_not_send_to_tun(true);
-                hdr.set_no_proxy(true);
-            }
-
-            self.counters.self_tx_bytes.add(msg.buf_len() as u64);
-            self.counters.self_tx_packets.inc();
-
-            if let Err(e) = send_msg_internal(
-                self.peers.as_ref(),
-                &self.foreign_network_client,
-                &self.relay_peer_map,
-                Some(&self.traffic_metrics),
-                msg,
-                *peer_id,
-                packet_policy.p2p_only,
-            )
-            .await
-            {
-                errs.push(e);
-            }
-        }
-
-        tracing::trace!(?dst_peers, "do send_msg in peer manager done");
-
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            tracing::error!(?errs, "send_msg has error");
-            if errs
-                .iter()
-                .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
-            {
-                // Keep congestion distinguishable from fatal send failures,
-                // including when a fanout packet encounters multiple full queues.
-                Err(TunnelError::BufferFull.into())
-            } else {
-                Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
-            }
-        }
-    }
-}
-
 struct PeerManagerRouteInterface {
     my_peer_id: PeerId,
     peers: Weak<PeerMap>,
@@ -2990,1583 +2309,5 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 }
 
-pub(crate) async fn send_msg_internal(
-    peers: &PeerMap,
-    foreign_network_client: &Arc<ForeignNetworkClient>,
-    relay_peer_map: &Arc<RelayPeerMap>,
-    direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
-    msg: ZCPacket,
-    dst_peer_id: PeerId,
-    p2p_only: bool,
-) -> Result<(), Error> {
-    let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
-    let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
-    let packet_type = msg.peer_manager_header().unwrap().packet_type;
-    let msg_len = msg.batch_buf_len() as u64;
-    let packet_count = msg.batch_len() as u64;
-    let latency_first_gateway = if is_latency_first {
-        peers
-            .get_gateway_peer_id(dst_peer_id, policy.clone())
-            .await
-            .filter(|gateway| *gateway != dst_peer_id)
-    } else {
-        None
-    };
-    let send_result = async {
-        if let Some(gateway) = latency_first_gateway
-            && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
-        {
-            return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
-        }
-        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
-            match peer.try_send_msg(msg).await? {
-                None => return Ok(()),
-                Some(_) if p2p_only => {
-                    return Err(Error::PeerNoConnectionError(dst_peer_id));
-                }
-                Some(msg) => msg,
-            }
-        } else {
-            msg
-        };
-        if peers.is_self(dst_peer_id) {
-            peers.send_msg_directly(msg, dst_peer_id).await
-        } else if foreign_network_client.has_next_hop(dst_peer_id) {
-            foreign_network_client.send_msg(msg, dst_peer_id).await
-        } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
-            if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
-                relay_peer_map.send_msg(msg, dst_peer_id, policy).await
-            } else {
-                tracing::warn!(
-                    ?gateway,
-                    ?dst_peer_id,
-                    "cannot send msg to peer through gateway"
-                );
-                Err(Error::RouteError(None))
-            }
-        } else if foreign_network_client.has_next_hop(dst_peer_id) {
-            // check foreign network again. so in happy path we can avoid extra check
-            foreign_network_client.send_msg(msg, dst_peer_id).await
-        } else {
-            tracing::debug!(?dst_peer_id, "no gateway for peer");
-            Err(Error::RouteError(None))
-        }
-    }
-    .await;
-
-    if send_result.is_ok()
-        && let Some(metrics) = direct_tx_metrics
-    {
-        metrics
-            .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
-            .await;
-    }
-
-    send_result
-}
-
 #[cfg(test)]
-mod tests {
-    use super::inbound::{is_relay_data_zc_packet, process_peer_packet, should_drop_relay_data};
-    use crate::peers::{PeerPacketIngress, traffic_metrics::is_relay_data_packet_type};
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        time::Duration,
-    };
-
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-    use dashmap::DashMap;
-    use quanta::Instant;
-    use x25519_dalek::{PublicKey, StaticSecret};
-
-    use super::*;
-    use crate::{
-        config::runtime::CoreRuntimeConfig,
-        config::{CoreConfig, NetworkIdentity, NodeConfig, ProxyNetworkConfig},
-        host::packet::{HostPacketSender, host_packet_channel},
-        peers::context::{PeerContext, PeerEvent},
-        proto::common::{PeerFeatureFlag, StunInfo},
-    };
-
-    impl PeerManagerCore {
-        pub(crate) fn new_portable_for_test(
-            config: PortablePeerManagerConfig,
-            nic_channel: HostPacketSender,
-        ) -> anyhow::Result<Self> {
-            let runtime_config = CoreRuntimeConfigStore::new(
-                CoreRuntimeConfig::default(),
-                Arc::new(config.snapshot.clone()),
-            );
-            let public_ipv6_runtime =
-                CorePublicIpv6Runtime::new(runtime_config.clone(), Arc::new(()), Arc::new(()));
-            let stun_info_source = Arc::new(RuntimeConfigStunInfoSource(runtime_config.clone()));
-            Self::new(
-                config,
-                Vec::new(),
-                runtime_config,
-                stun_info_source,
-                nic_channel,
-                public_ipv6_runtime,
-                Arc::new(()),
-                None,
-                Arc::new(()),
-            )
-        }
-    }
-
-    #[tokio::test]
-    async fn direct_and_routed_data_reach_the_same_host_receiver() {
-        use crate::tunnel::ring::create_ring_tunnel_pair;
-
-        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("host-ingress"));
-        config.snapshot.flags.enable_encryption = false;
-        config.snapshot.flags.disable_relay_data = true;
-        let (host_tx, mut host_rx) = host_packet_channel();
-        let core = PeerManagerCore::new_portable_for_test(config, host_tx).unwrap();
-        let local_id = core.my_peer_id();
-        let remote_id = local_id ^ 1;
-        let (left, right) = create_ring_tunnel_pair();
-        let mut local = PeerConn::new(
-            local_id,
-            core.context.clone(),
-            left,
-            core.peer_session_store.clone(),
-        );
-        let mut remote = PeerConn::new(
-            remote_id,
-            core.context.clone(),
-            right,
-            Arc::new(PeerSessionStore::new()),
-        );
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (a, b) = tokio::join!(
-                local.do_handshake_as_client(),
-                remote.do_handshake_as_server_ext(|_, _| Ok(()))
-            );
-            a.unwrap();
-            b.unwrap();
-            core.peers.add_new_peer_conn(local).await.unwrap();
-            core.run().await.unwrap();
-            // A direct packet uses the peer FIFO. A previously forwarded packet uses the general queue.
-            for hops in [1, 2] {
-                let mut payload = [0; 21];
-                payload[0] = 0x45;
-                payload[2..4].copy_from_slice(&21u16.to_be_bytes());
-                payload[20] = hops;
-                let mut packet = ZCPacket::new_with_payload(&payload);
-                packet.fill_peer_manager_hdr(remote_id, local_id, PacketType::Data as u8);
-                packet.mut_peer_manager_header().unwrap().forward_counter = hops;
-                remote.send_msg(packet).await.unwrap();
-                assert_eq!(host_rx.recv().await.unwrap().payload(), &payload);
-            }
-            core.stop().await;
-        })
-        .await
-        .unwrap();
-    }
-
-    #[cfg(not(target_os = "wasi"))]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn blocked_peer_preserves_order_and_another_peer_keeps_running() {
-        use tokio::sync::Notify;
-
-        struct Gate {
-            entered: Arc<Notify>,
-            resume: Arc<Notify>,
-            delivered: mpsc::UnboundedSender<(PeerId, u8)>,
-        }
-
-        #[async_trait::async_trait]
-        impl PeerPacketFilter for Gate {
-            async fn try_process_packet_from_peer(
-                &self,
-                packet: ZCPacket,
-            ) -> PeerPacketFilterResult {
-                let hdr = packet.peer_manager_header().unwrap();
-                if hdr.packet_type != PacketType::Data as u8 {
-                    return PeerPacketFilterResult::Pass(packet);
-                }
-                let peer_id = hdr.from_peer_id.get();
-                let seq = packet.payload()[20];
-                if peer_id == 2 && seq == 0 {
-                    self.entered.notify_one();
-                    self.resume.notified().await;
-                }
-                self.delivered.send((peer_id, seq)).unwrap();
-                PeerPacketFilterResult::Consumed
-            }
-        }
-
-        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("peer-rx-order"));
-        config.snapshot.flags.enable_encryption = false;
-        let core = build_portable_config_for_test(config).unwrap();
-        let slow_queue = core.data_workers.open_queue();
-        let slow = &slow_queue.sender;
-        let entered = Arc::new(Notify::new());
-        let resume = Arc::new(Notify::new());
-        let (delivered, mut received) = mpsc::unbounded_channel();
-        core.add_packet_process_pipeline(Box::new(Gate {
-            entered: entered.clone(),
-            resume: resume.clone(),
-            delivered,
-        }))
-        .await;
-
-        let packet = |peer_id, seq| {
-            let mut bytes = [0; 21];
-            bytes[0] = 0x45;
-            bytes[2..4].copy_from_slice(&21u16.to_be_bytes());
-            bytes[20] = seq;
-            let mut packet = ZCPacket::new_with_payload(&bytes);
-            packet.fill_peer_manager_hdr(peer_id, core.my_peer_id(), PacketType::Data as u8);
-            packet
-        };
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            slow.send(packet(2, 0)).await.unwrap();
-            core.start_peer_recv();
-            entered.notified().await;
-            let fast_queue = core.data_workers.open_queue();
-            let fast = &fast_queue.sender;
-
-            let capacity = u8::try_from(slow.max_capacity()).unwrap();
-            for seq in 1..=capacity {
-                slow.send(packet(2, seq)).await.unwrap();
-            }
-            let mut pending = Box::pin(slow.send(packet(2, capacity + 1)));
-            assert!(futures::poll!(&mut pending).is_pending());
-            fast.send(packet(4, 99)).await.unwrap();
-            assert_eq!(received.recv().await, Some((4, 99)));
-            resume.notify_one();
-            pending.await.unwrap();
-            for expected in 0..=capacity + 1 {
-                assert_eq!(received.recv().await, Some((2, expected)));
-            }
-
-            slow.send(packet(2, 0)).await.unwrap();
-            entered.notified().await;
-            for seq in 1..=capacity {
-                slow.send(packet(2, seq)).await.unwrap();
-            }
-            let mut blocked = Box::pin(slow.send(packet(2, 42)));
-            assert!(futures::poll!(&mut blocked).is_pending());
-            core.stop().await;
-            assert_eq!(blocked.await.unwrap_err().0.payload()[20], 42);
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn dropping_manager_closes_peer_queue_with_live_sender() {
-        let core = build_portable_for_test(portable_runtime_config("peer-rx-drop")).unwrap();
-        let queue = core.data_workers.open_queue();
-        core.start_peer_recv();
-        drop(core);
-        tokio::time::timeout(Duration::from_secs(5), queue.sender.closed())
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn packet_batches_resume_at_next_filter_in_order() {
-        struct Filter {
-            stage: u8,
-            seen: Arc<std::sync::Mutex<Vec<(u8, u8)>>>,
-        }
-        #[async_trait::async_trait]
-        impl PeerPacketFilter for Filter {
-            async fn try_process_packet_from_peer(
-                &self,
-                packet: ZCPacket,
-            ) -> PeerPacketFilterResult {
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .push((self.stage, packet.payload()[0]));
-                match self.stage {
-                    0 => PeerPacketFilterResult::Consumed,
-                    1 | 2 => {
-                        let mut extra = packet.clone();
-                        extra.mut_payload()[0] += if self.stage == 1 { 10 } else { 1 };
-                        PeerPacketFilterResult::PassBatch(vec![packet, extra])
-                    }
-                    _ => PeerPacketFilterResult::Pass(packet),
-                }
-            }
-        }
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let pipelines = (0..4)
-            .map(|stage| {
-                permanent_peer_pipeline_entry(Box::new(Filter {
-                    stage,
-                    seen: seen.clone(),
-                }))
-            })
-            .collect::<Vec<_>>();
-        process_peer_packet(&pipelines, ZCPacket::new_with_payload(&[0])).await;
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![
-                (3, 0),
-                (2, 0),
-                (1, 0),
-                (0, 0),
-                (0, 10),
-                (1, 1),
-                (0, 1),
-                (0, 11),
-            ]
-        );
-    }
-
-    struct RuntimeConfigStunInfoSource(CoreRuntimeConfigStore);
-
-    impl PeerStunInfoSource for RuntimeConfigStunInfoSource {
-        fn stun_info(&self) -> StunInfo {
-            self.0.snapshot().peer.runtime.stun_info.clone()
-        }
-    }
-
-    struct SameNetworkContext {
-        contains_every_address: bool,
-    }
-
-    impl PeerContext for SameNetworkContext {
-        fn network_identity(&self) -> NetworkIdentity {
-            NetworkIdentity {
-                network_name: "test".to_string(),
-                network_secret: None,
-                network_secret_digest: None,
-            }
-        }
-
-        fn is_ip_in_same_network(&self, ip: &IpAddr) -> bool {
-            self.contains_every_address
-                || matches!(ip, IpAddr::V4(ip) if ip.octets()[0..2] == [10, 144])
-        }
-    }
-
-    #[derive(Default)]
-    struct CountingPeerEventSink(AtomicUsize);
-
-    impl crate::events::CoreEventSink for CountingPeerEventSink {
-        fn emit(&self, _event: crate::events::CoreEvent) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    struct DropCountingNicFilter(Arc<AtomicUsize>);
-
-    impl Drop for DropCountingNicFilter {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl super::super::NicPacketFilter for DropCountingNicFilter {
-        async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket> {
-            Some(data)
-        }
-    }
-
-    #[tokio::test]
-    async fn full_host_packet_queue_does_not_block_peer_packet_processing() {
-        let (nic_channel, mut nic_receiver) = mpsc::channel(1);
-        nic_channel
-            .send(HostPacket::copy_from_payload(b"queued"))
-            .await
-            .unwrap();
-        let processor = NicPacketProcessor { nic_channel };
-        let mut packet = ZCPacket::new_with_payload(b"next");
-        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-
-        let result = tokio::time::timeout(
-            Duration::from_millis(100),
-            processor.try_process_packet_from_peer(packet),
-        )
-        .await;
-
-        assert!(result.is_ok(), "a full host queue blocked the peer router");
-        assert!(matches!(result.unwrap(), PeerPacketFilterResult::Consumed));
-        assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"queued");
-    }
-
-    #[test]
-    fn managed_nic_pipeline_removal_preserves_in_flight_snapshot() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let pipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        let (entry, registration) =
-            managed_nic_pipeline_entry(Box::new(DropCountingNicFilter(drops.clone())), &pipeline);
-        append_nic_pipeline(&pipeline, entry);
-        let reader = pipeline.load_full();
-
-        registration.close();
-
-        assert!(pipeline.load().is_empty());
-        assert_eq!(drops.load(Ordering::Relaxed), 0);
-
-        drop(reader);
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn managed_pipeline_guard_releases_filter_without_a_runtime() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let pipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        let (entry, registration) =
-            managed_nic_pipeline_entry(Box::new(DropCountingNicFilter(drops.clone())), &pipeline);
-        append_nic_pipeline(&pipeline, entry);
-
-        drop(registration);
-
-        assert!(pipeline.load().is_empty());
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-    }
-
-    fn portable_runtime_config(network_name: &str) -> PeerRuntimeConfig {
-        PeerRuntimeConfig {
-            core: CoreConfig {
-                node: NodeConfig {
-                    peer_id: None,
-                    network_name: network_name.to_owned(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            network_identity: NetworkIdentity {
-                network_name: network_name.to_owned(),
-                network_secret: Some("secret".to_owned()),
-                network_secret_digest: None,
-            },
-            stun_info: StunInfo::default(),
-            feature_flags: PeerFeatureFlag::default(),
-            secure_mode: None,
-            host_routing: HostRoutingPolicy::default(),
-        }
-    }
-
-    fn credential_secure_mode() -> crate::proto::common::SecureModeConfig {
-        let private = StaticSecret::from([7; 32]);
-        let public = PublicKey::from(&private);
-        crate::proto::common::SecureModeConfig {
-            enabled: true,
-            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-            local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-        }
-    }
-
-    fn build_portable_for_test(runtime: PeerRuntimeConfig) -> anyhow::Result<PeerManagerCore> {
-        build_portable_config_for_test(PortablePeerManagerConfig::new(runtime))
-    }
-
-    fn build_portable_config_for_test(
-        config: PortablePeerManagerConfig,
-    ) -> anyhow::Result<PeerManagerCore> {
-        let (packet_tx, _packet_rx) = host_packet_channel();
-        PeerManagerCore::new_portable_for_test(config, packet_tx)
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_builds_and_stops_from_normalized_config() {
-        let runtime = portable_runtime_config("portable-net");
-        let core = build_portable_for_test(runtime).unwrap();
-
-        assert_eq!(core.context.network_name(), "portable-net");
-        assert_ne!(core.context.instance_id(), uuid::Uuid::nil());
-        assert_eq!(core.data_compress_algo, CompressorAlgo::None);
-        assert!(core.list_foreign_network_infos(false).await.is_empty());
-
-        core.run().await.unwrap();
-        let route = core.route_algo_inst.ospf_route().unwrap();
-        assert!(route.task_count() > 0);
-        assert!(!core.stats_manager().cleanup_task_is_stopped());
-        assert!(!core.acl_filter.cleanup_task_is_stopped());
-        core.clear_resources().await;
-        assert_eq!(route.task_count(), 0);
-        assert!(core.stats_manager().cleanup_task_is_stopped());
-        assert!(core.acl_filter.cleanup_task_is_stopped());
-        assert!(core.foreign_network_manager.is_stopped_for_test().await);
-        assert!(
-            !core
-                .foreign_network_manager
-                .admission_is_open_for_test()
-                .await
-        );
-    }
-    #[tokio::test]
-    async fn runtime_updates_retain_manager_owned_peer_identity() {
-        let core = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        let current = core.runtime_config.snapshot();
-        let expected_peer_id = core.my_peer_id();
-        let expected_instance_id = current.peer.runtime.core.node.instance_id;
-        let mut next = current.as_ref().clone();
-        let next_peer = Arc::make_mut(&mut next.peer);
-        next_peer.runtime.core.node.peer_id = Some(expected_peer_id.wrapping_add(1));
-        next_peer.runtime.core.node.instance_id = Some([1; 16]);
-        let submitted = next.peer.clone();
-
-        let published = core.update_runtime_config(next).await.unwrap();
-
-        assert_eq!(
-            published.peer.runtime.core.node.peer_id,
-            Some(expected_peer_id)
-        );
-        assert_eq!(
-            published.peer.runtime.core.node.instance_id,
-            expected_instance_id
-        );
-        assert_eq!(
-            submitted.runtime.core.node.peer_id,
-            Some(expected_peer_id.wrapping_add(1))
-        );
-        assert_eq!(submitted.runtime.core.node.instance_id, Some([1; 16]));
-        core.clear_resources().await;
-    }
-
-    #[cfg(not(feature = "zstd"))]
-    #[tokio::test]
-    async fn portable_peer_manager_rejects_requested_unavailable_zstd() {
-        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
-        config.snapshot.flags.data_compress_algo =
-            crate::proto::common::CompressionAlgoPb::Zstd.into();
-
-        let error = build_portable_config_for_test(config).err().unwrap();
-
-        assert_eq!(
-            error.to_string(),
-            "compression algorithm is unavailable in this build: ZstdDefault"
-        );
-    }
-
-    #[cfg(not(any(
-        feature = "aes-gcm",
-        feature = "openssl-crypto",
-        feature = "ring-crypto"
-    )))]
-    #[tokio::test]
-    async fn portable_peer_manager_rejects_requested_unavailable_aes() {
-        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
-        config.snapshot.flags.enable_encryption = true;
-        config.snapshot.flags.encryption_algorithm = "aes-gcm".to_owned();
-
-        let error = build_portable_config_for_test(config).err().unwrap();
-
-        assert_eq!(
-            error.to_string(),
-            "encryption algorithm is unavailable in this build: aes-gcm"
-        );
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_rejects_unknown_encryption_algorithm() {
-        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
-        config.snapshot.flags.enable_encryption = true;
-        config.snapshot.flags.encryption_algorithm = "rot13".to_owned();
-
-        let error = build_portable_config_for_test(config).err().unwrap();
-
-        assert_eq!(error.to_string(), "invalid encryption algorithm: rot13");
-    }
-
-    #[tokio::test]
-    async fn unknown_ipv6_has_no_peer_destination() {
-        let core = build_portable_for_test(portable_runtime_config("ipv6-net")).unwrap();
-        let unknown = "fd00::2".parse().unwrap();
-
-        let (peers, is_self) = core.get_msg_dst_peer_ipv6(&unknown).await;
-
-        assert!(peers.is_empty());
-        assert!(!is_self);
-    }
-
-    #[cfg(feature = "aes-gcm")]
-    #[tokio::test]
-    async fn proxy_ip_responses_get_flow_keys_without_classifying_fragments_or_wrapped_data() {
-        struct CaptureProxyPackets(mpsc::UnboundedSender<ZCPacket>);
-
-        #[async_trait::async_trait]
-        impl PeerPacketFilter for CaptureProxyPackets {
-            async fn try_process_packet_from_peer(
-                &self,
-                packet: ZCPacket,
-            ) -> PeerPacketFilterResult {
-                let packet_type = packet.peer_manager_header().unwrap().packet_type;
-                if [
-                    PacketType::Data,
-                    PacketType::KcpSrc,
-                    PacketType::KcpDst,
-                    PacketType::QuicSrc,
-                    PacketType::QuicDst,
-                ]
-                .iter()
-                .any(|kind| *kind as u8 == packet_type)
-                {
-                    self.0.send(packet).unwrap();
-                    PeerPacketFilterResult::Consumed
-                } else {
-                    PeerPacketFilterResult::Pass(packet)
-                }
-            }
-        }
-
-        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("proxy-flow-key"));
-        config.snapshot.flags.enable_encryption = true;
-        config.snapshot.flags.encryption_algorithm = "aes-gcm".to_owned();
-        let core = build_portable_config_for_test(config).unwrap();
-        core.run().await.unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        core.add_packet_process_pipeline(Box::new(CaptureProxyPackets(tx)))
-            .await;
-
-        let expected = crate::packet::FlowKey {
-            src: ([10, 0, 0, 1], 1234).into(),
-            dst: ([10, 0, 0, 2], 5000).into(),
-            protocol: 17,
-        };
-        for (packet_type, fragment_flags, key) in [
-            (PacketType::Data, 0u16, Some(expected)),
-            (PacketType::Data, 0x2000, None),
-            (PacketType::Data, 1, None),
-            (PacketType::KcpSrc, 0, None),
-            (PacketType::KcpDst, 0, None),
-            (PacketType::QuicSrc, 0, None),
-            (PacketType::QuicDst, 0, None),
-        ] {
-            // Wrapped payloads deliberately resemble IP to check the packet-type guard.
-            let mut bytes = vec![0u8; 28];
-            bytes[0] = 0x45;
-            bytes[2..4].copy_from_slice(&28u16.to_be_bytes());
-            bytes[6..8].copy_from_slice(&fragment_flags.to_be_bytes());
-            bytes[8] = 64;
-            bytes[9] = 17;
-            bytes[12..16].copy_from_slice(&[10, 0, 0, 1]);
-            bytes[20..22].copy_from_slice(&1234u16.to_be_bytes());
-            bytes[22..24].copy_from_slice(&5000u16.to_be_bytes());
-            bytes[24..26].copy_from_slice(&8u16.to_be_bytes());
-            set_packet_destination(&mut bytes, expected.dst.ip());
-            let mut packet = ZCPacket::new_with_payload(&bytes);
-            packet.fill_peer_manager_hdr(core.my_peer_id(), core.my_peer_id(), packet_type as u8);
-            packet.mut_peer_manager_header().unwrap().set_no_proxy(true);
-            assert!(packet.flow_key.is_none());
-            core.send_msg_for_proxy(packet, core.my_peer_id())
-                .await
-                .unwrap();
-            let received = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(received.flow_key, key, "{packet_type:?}/{fragment_flags}");
-            assert_eq!(received.payload(), bytes);
-        }
-        core.clear_resources().await;
-    }
-
-    fn set_packet_destination(packet: &mut [u8], destination: IpAddr) {
-        match destination {
-            IpAddr::V4(destination) => {
-                assert_eq!(packet[0] >> 4, 4);
-                packet[16..20].copy_from_slice(&destination.octets());
-                packet[10..12].fill(0);
-                let mut checksum: u32 = packet[..20]
-                    .chunks_exact(2)
-                    .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
-                    .sum();
-                while checksum >> 16 != 0 {
-                    checksum = (checksum & 0xffff) + (checksum >> 16);
-                }
-                packet[10..12].copy_from_slice(&(!(checksum as u16)).to_be_bytes());
-            }
-            IpAddr::V6(destination) => {
-                assert_eq!(packet[0] >> 4, 6);
-                packet[24..40].copy_from_slice(&destination.octets());
-            }
-        }
-    }
-
-    struct DestinationRewriteNicFilter(IpAddr);
-
-    #[async_trait::async_trait]
-    impl super::super::NicPacketFilter for DestinationRewriteNicFilter {
-        async fn try_process_packet_from_nic(&self, mut packet: ZCPacket) -> Option<ZCPacket> {
-            // Leave to_peer_id unset: the router must use the rewritten IP header.
-            assert_eq!(packet.peer_manager_header().unwrap().to_peer_id.get(), 0);
-            set_packet_destination(packet.mut_payload(), self.0);
-            Some(packet)
-        }
-    }
-
-    async fn check_nic_filter_destination_routing(addresses: [IpAddr; 4]) {
-        let [source, original, rewritten, unrouted] = addresses;
-        let mut peers = Vec::new();
-        let mut receivers = Vec::new();
-        for address in [source, original, rewritten] {
-            let mut runtime = portable_runtime_config("nic-filter-routing");
-            match address {
-                IpAddr::V4(ip) => {
-                    runtime.core.routes.ipv4 = Some(cidr::Ipv4Inet::new(ip, 24).unwrap())
-                }
-                IpAddr::V6(ip) => {
-                    runtime.core.routes.ipv6 = Some(cidr::Ipv6Inet::new(ip, 64).unwrap())
-                }
-            }
-            let (sender, receiver) = host_packet_channel();
-            let peer = PeerManagerCore::new_portable_for_test(
-                PortablePeerManagerConfig::new(runtime),
-                sender,
-            )
-            .unwrap();
-            peer.run().await.unwrap();
-            peers.push(peer);
-            receivers.push(receiver);
-        }
-        let sender = &peers[0];
-        for peer in &peers[1..] {
-            let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
-            let (client_result, server_result) = tokio::join!(
-                sender.add_client_tunnel(client),
-                peer.add_tunnel_as_server(server),
-            );
-            client_result.unwrap();
-            server_result.unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if sender.get_msg_dst_peer(&original).await == (vec![peers[1].my_peer_id()], false)
-                    && sender.get_msg_dst_peer(&rewritten).await
-                        == (vec![peers[2].my_peer_id()], false)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("both destination routes must be ready before sending");
-        assert_eq!(
-            sender.get_msg_dst_peer(&unrouted).await,
-            (Vec::new(), false)
-        );
-        sender
-            .add_nic_packet_process_pipeline(Box::new(DestinationRewriteNicFilter(rewritten)))
-            .await;
-
-        // Exercise both misdelivery to an existing peer and silent loss for an
-        // address with no route. Send once per case, without retrying data packets.
-        for destination in [original, unrouted] {
-            let mut payload = match source {
-                IpAddr::V4(source) => {
-                    let mut payload = vec![0u8; 20];
-                    payload[0] = 0x45;
-                    payload[2..4].copy_from_slice(&20u16.to_be_bytes());
-                    payload[8] = 64;
-                    payload[9] = 253; // Experimental protocol; no transport header.
-                    payload[12..16].copy_from_slice(&source.octets());
-                    payload
-                }
-                IpAddr::V6(source) => {
-                    let mut payload = vec![0u8; 40];
-                    payload[0] = 0x60;
-                    payload[6] = 59; // No next header.
-                    payload[7] = 64;
-                    payload[8..24].copy_from_slice(&source.octets());
-                    payload
-                }
-            };
-            set_packet_destination(&mut payload, destination);
-            sender
-                .send_msg_by_ip(ZCPacket::new_with_payload(&payload), destination, false)
-                .await
-                .unwrap();
-
-            let packet = tokio::time::timeout(Duration::from_secs(5), receivers[2].recv())
-                .await
-                .expect("rewritten destination peer did not receive the packet")
-                .unwrap()
-                .into_core_packet();
-            set_packet_destination(&mut payload, rewritten);
-            assert_eq!(packet.payload(), payload);
-            let header = packet.peer_manager_header().unwrap();
-            assert_eq!(header.from_peer_id.get(), sender.my_peer_id());
-            assert_eq!(header.to_peer_id.get(), peers[2].my_peer_id());
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), receivers[1].recv())
-                    .await
-                    .is_err(),
-                "packet reached the old destination"
-            );
-        }
-
-        for peer in &peers {
-            peer.clear_resources().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn nic_filter_rewritten_ipv4_destination_controls_routing() {
-        check_nic_filter_destination_routing([
-            "10.82.0.1".parse().unwrap(),
-            "10.82.0.2".parse().unwrap(),
-            "10.82.0.3".parse().unwrap(),
-            "10.82.0.99".parse().unwrap(),
-        ])
-        .await;
-    }
-
-    #[tokio::test]
-    async fn nic_filter_rewritten_ipv6_destination_controls_routing() {
-        check_nic_filter_destination_routing([
-            "fd00::1".parse().unwrap(),
-            "fd00::2".parse().unwrap(),
-            "fd00::3".parse().unwrap(),
-            "fd00::99".parse().unwrap(),
-        ])
-        .await;
-    }
-
-    #[tokio::test]
-    async fn foreign_network_stop_waits_for_inflight_admission() {
-        let core = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        let manager = core.foreign_network_manager.clone();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let admission_manager = manager.clone();
-        let admission_entered = entered.clone();
-        let admission_release = release.clone();
-        let admission = tokio::spawn(async move {
-            admission_manager
-                .hold_admission_for_test(admission_entered, admission_release)
-                .await
-        });
-        entered.notified().await;
-
-        let stop_manager = manager.clone();
-        let stop = tokio::spawn(async move { stop_manager.stop().await });
-        tokio::task::yield_now().await;
-        assert!(!stop.is_finished());
-
-        release.notify_waiters();
-        admission.await.unwrap().unwrap();
-        stop.await.unwrap();
-        assert!(manager.is_stopped_for_test().await);
-        assert!(!manager.admission_is_open_for_test().await);
-
-        core.clear_resources().await;
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_uses_host_context_adapters() {
-        let config = PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
-        let runtime_config = CoreRuntimeConfigStore::new(
-            CoreRuntimeConfig::default(),
-            Arc::new(config.snapshot.clone()),
-        );
-        let public_ipv6_runtime =
-            CorePublicIpv6Runtime::new(runtime_config.clone(), Arc::new(()), Arc::new(()));
-        let events = Arc::new(CountingPeerEventSink::default());
-        let (packet_tx, _packet_rx) = host_packet_channel();
-
-        let core = PeerManagerCore::new(
-            config,
-            Vec::new(),
-            runtime_config,
-            Arc::new(()),
-            packet_tx,
-            public_ipv6_runtime,
-            events.clone(),
-            None,
-            Arc::new(()),
-        )
-        .unwrap();
-
-        core.context.issue_event(PeerEvent::PeerAdded(99));
-        assert_eq!(events.0.load(Ordering::Relaxed), 1);
-        core.clear_resources().await;
-    }
-
-    #[tokio::test]
-    async fn portable_peer_assembly_preserves_submitted_acl_groups() {
-        let mut config = PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
-        let acl = crate::proto::acl::Acl {
-            acl_v1: Some(crate::proto::acl::AclV1 {
-                chains: Vec::new(),
-                group: Some(crate::proto::acl::GroupInfo {
-                    declares: vec![crate::proto::acl::GroupIdentity {
-                        group_name: "ops".to_owned(),
-                        group_secret: "ops-secret".to_owned(),
-                    }],
-                    members: vec!["ops".to_owned()],
-                }),
-            }),
-        };
-        config.snapshot.set_acl_groups(Some(&acl));
-        let (packet_tx, _packet_rx) = host_packet_channel();
-
-        let core = PeerManagerCore::new_portable_for_test(config, packet_tx).unwrap();
-
-        let groups = core.context.peer_groups(86);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].group_name, "ops");
-        assert!(groups[0].verify("ops-secret", 86));
-        assert_eq!(core.context.acl_group_declarations()[0].group_name, "ops");
-        core.clear_resources().await;
-    }
-
-    #[tokio::test]
-    async fn credential_peer_policy_sync_excludes_group_material() {
-        let mut runtime = portable_runtime_config("portable-net");
-        runtime.network_identity.network_secret = None;
-        runtime.network_identity.network_secret_digest = None;
-        runtime.secure_mode = Some(credential_secure_mode());
-        let core = Arc::new(build_portable_for_test(runtime).unwrap());
-
-        let acl = crate::proto::acl::Acl {
-            acl_v1: Some(crate::proto::acl::AclV1 {
-                chains: Vec::new(),
-                group: Some(crate::proto::acl::GroupInfo {
-                    declares: vec![crate::proto::acl::GroupIdentity {
-                        group_name: "ops".to_owned(),
-                        group_secret: "ops-secret".to_owned(),
-                    }],
-                    members: vec!["ops".to_owned()],
-                }),
-            }),
-        };
-        let mut services = CoreRuntimeConfig::default();
-        services.acl.acl = Some(acl.clone());
-        let mut source_peer = core.runtime_config.snapshot().peer.as_ref().clone();
-        source_peer.set_acl_groups(Some(&acl));
-        let source = CoreRuntimeConfigStore::new(services, Arc::new(source_peer));
-
-        core.follow_network_policy(source.clone(), vec!["ops".to_owned()])
-            .await
-            .unwrap();
-
-        let applied = core.runtime_config.snapshot();
-        assert!(applied.peer.acl_group_declarations.is_empty());
-        assert!(applied.peer.peer_group_memberships.is_empty());
-        assert!(
-            applied
-                .services
-                .acl
-                .acl
-                .as_ref()
-                .unwrap()
-                .acl_v1
-                .as_ref()
-                .unwrap()
-                .group
-                .is_none()
-        );
-
-        source.update_services(|services| {
-            services.acl.tcp_whitelist = vec!["22".to_owned()];
-        });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let applied = core.runtime_config.snapshot();
-                if applied.services.acl.tcp_whitelist == ["22"] {
-                    assert!(
-                        applied
-                            .services
-                            .acl
-                            .acl
-                            .as_ref()
-                            .unwrap()
-                            .acl_v1
-                            .as_ref()
-                            .unwrap()
-                            .group
-                            .is_none()
-                    );
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        core.clear_resources().await;
-    }
-
-    #[tokio::test]
-    async fn node_snapshot_exposes_normalized_runtime_state() {
-        let instance_id = uuid::Uuid::from_u128(0x00112233445566778899aabbccddeeff);
-        let mut runtime = portable_runtime_config("portable-net");
-        runtime.core.node.instance_id = Some(*instance_id.as_bytes());
-        runtime.core.node.hostname = Some("portable-node".to_owned());
-        runtime.core.routes.ipv4 = Some("10.20.0.91/16".parse().unwrap());
-        runtime.core.routes.proxy_networks = vec![ProxyNetworkConfig {
-            real: "10.40.0.0/16".parse().unwrap(),
-            mapped: Some("10.50.0.0/16".parse().unwrap()),
-        }];
-        runtime.stun_info.public_ip = vec!["192.0.2.91".to_owned()];
-        let core = build_portable_for_test(runtime).unwrap();
-        let listener = Url::parse("tcp://0.0.0.0:11010").unwrap();
-
-        let snapshot = core.node_snapshot(vec![listener.clone()]).await;
-
-        assert_eq!(snapshot.peer_id, core.my_peer_id());
-        assert_eq!(snapshot.instance_id, instance_id);
-        assert_eq!(snapshot.hostname, "portable-node");
-        assert_eq!(snapshot.ipv4_addr, Some("10.20.0.91/16".parse().unwrap()));
-        assert_eq!(snapshot.proxy_networks.len(), 1);
-        assert_eq!(snapshot.listeners, vec![listener]);
-        assert_eq!(snapshot.stun_info.public_ip, vec!["192.0.2.91"]);
-        assert_eq!(snapshot.version, env!("CARGO_PKG_VERSION"));
-        assert!(snapshot.public_ipv6_addr.is_none());
-        assert!(snapshot.ipv6_public_addr_prefix.is_none());
-
-        let dns_identity = core.dns_route_identity();
-        assert_eq!(
-            dns_identity,
-            (
-                "portable-node".to_owned(),
-                Some("10.20.0.91/16".parse::<cidr::Ipv4Inet>().unwrap().into()),
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_auth_uses_managed_credentials() {
-        let admin_a = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        let admin_b = build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        let generated = admin_a.credential_manager().generate_credential(
-            vec!["guest".to_owned()],
-            false,
-            Vec::new(),
-            Duration::from_secs(3600),
-        );
-        let private_bytes: [u8; 32] = BASE64_STANDARD
-            .decode(generated.secret)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let public_key = PublicKey::from(&StaticSecret::from(private_bytes));
-
-        assert!(
-            admin_a
-                .context
-                .is_pubkey_trusted(public_key.as_bytes(), "portable-net")
-        );
-        assert!(
-            !admin_a
-                .context
-                .is_pubkey_trusted(public_key.as_bytes(), "other")
-        );
-        let trusted = admin_a.context.trusted_credential_pubkeys("secret");
-        assert_eq!(trusted.len(), 1);
-
-        let propagated_key = trusted[0].credential.as_ref().unwrap().pubkey.clone();
-        admin_b.context.update_trusted_keys(
-            std::collections::HashMap::from([(
-                propagated_key.clone(),
-                crate::peers::context::TrustedKeyMetadata {
-                    source: crate::peers::context::TrustedKeySource::OspfCredential,
-                    expiry_unix: None,
-                },
-            )]),
-            "portable-net",
-        );
-        assert!(
-            admin_b
-                .context
-                .is_pubkey_trusted(&propagated_key, "portable-net")
-        );
-        assert!(admin_b.context.is_pubkey_trusted_with_source(
-            &propagated_key,
-            "portable-net",
-            crate::peers::context::TrustedKeySource::OspfCredential,
-        ));
-        assert!(!admin_b.context.is_pubkey_trusted_with_source(
-            &propagated_key,
-            "portable-net",
-            crate::peers::context::TrustedKeySource::OspfNode,
-        ));
-
-        assert!(
-            admin_a
-                .credential_manager()
-                .revoke_credential(&generated.credential_id)
-                .unwrap()
-        );
-        admin_b
-            .context
-            .update_trusted_keys(std::collections::HashMap::new(), "portable-net");
-        assert!(
-            !admin_b
-                .context
-                .is_pubkey_trusted(&propagated_key, "portable-net")
-        );
-    }
-
-    #[tokio::test]
-    async fn ipv4_broadcast_uses_local_subnet() {
-        for (prefix, dst, expected) in [
-            (Some(24), "10.126.126.255", true),
-            (Some(24), "203.0.113.255", false),
-            (Some(16), "203.0.255.255", false),
-            (Some(31), "10.126.126.11", false),
-            (Some(32), "10.126.126.10", false),
-            (None, "10.126.126.255", false),
-            (None, "255.255.255.255", true),
-            (None, "224.0.0.1", true),
-        ] {
-            let mut runtime = portable_runtime_config("portable-net");
-            runtime.core.routes.ipv4 = prefix
-                .map(|len| cidr::Ipv4Inet::new("10.126.126.10".parse().unwrap(), len).unwrap());
-            let core = build_portable_for_test(runtime).unwrap();
-            assert_eq!(
-                core.outbound_packet_router
-                    .is_all_peers_broadcast_ipv4(&dst.parse().unwrap()),
-                expected,
-                "prefix {prefix:?}, destination {dst}",
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn portable_host_policy_controls_local_exit_node_fallback() {
-        let external_ipv4 = Ipv4Addr::new(203, 0, 113, 10);
-        let default_core =
-            build_portable_for_test(portable_runtime_config("portable-net")).unwrap();
-        assert_eq!(
-            default_core.get_msg_dst_peer_ipv4(&external_ipv4).await,
-            (Vec::new(), false)
-        );
-
-        let mut runtime = portable_runtime_config("portable-net");
-        runtime.host_routing.local_exit_node_fallback = true;
-        let fallback_core = build_portable_for_test(runtime).unwrap();
-        assert_eq!(
-            fallback_core.get_msg_dst_peer_ipv4(&external_ipv4).await,
-            (vec![fallback_core.my_peer_id()], true)
-        );
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_rejects_inconsistent_network_names() {
-        let mut runtime = portable_runtime_config("identity-net");
-        runtime.core.node.network_name = "node-net".to_owned();
-        let (packet_tx, _packet_rx) = host_packet_channel();
-
-        let result = PeerManagerCore::new_portable_for_test(
-            PortablePeerManagerConfig::new(runtime),
-            packet_tx,
-        );
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_rejects_unavailable_config_capabilities() {
-        let mut digest_mismatch = portable_runtime_config("portable-net");
-        digest_mismatch.network_identity.network_secret_digest = Some([1; 32]);
-        assert!(build_portable_for_test(digest_mismatch).is_err());
-
-        let mut secure_without_keys = portable_runtime_config("portable-net");
-        secure_without_keys.secure_mode = Some(crate::proto::common::SecureModeConfig {
-            enabled: true,
-            ..Default::default()
-        });
-        assert!(build_portable_for_test(secure_without_keys).is_err());
-
-        let mut mismatched_keys = portable_runtime_config("portable-net");
-        mismatched_keys.secure_mode = Some(credential_secure_mode());
-        mismatched_keys
-            .secure_mode
-            .as_mut()
-            .unwrap()
-            .local_public_key = Some(BASE64_STANDARD.encode([9; 32]));
-        assert!(build_portable_for_test(mismatched_keys).is_err());
-
-        let mut credential_without_secure_mode = portable_runtime_config("portable-net");
-        credential_without_secure_mode
-            .network_identity
-            .network_secret = None;
-        credential_without_secure_mode
-            .network_identity
-            .network_secret_digest = None;
-        assert!(build_portable_for_test(credential_without_secure_mode).is_err());
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_accepts_credential_client_config() {
-        let mut runtime = portable_runtime_config("portable-net");
-        runtime.network_identity.network_secret = None;
-        runtime.network_identity.network_secret_digest = None;
-        runtime.secure_mode = Some(credential_secure_mode());
-
-        let core = build_portable_for_test(runtime).unwrap();
-        assert!(core.context.feature_flags().is_credential_peer);
-        assert!(core.context.network_identity().network_secret.is_none());
-        assert!(core.is_secure_mode_enabled);
-        core.clear_resources().await;
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_accepts_legacy_unlimited_limits() {
-        let runtime = portable_runtime_config("portable-net");
-        let mut flags = PortablePeerManagerConfig::new(runtime.clone())
-            .snapshot
-            .flags;
-        flags.instance_recv_bps_limit = u64::MAX;
-        flags.foreign_relay_bps_limit = u64::MAX;
-        let mut config = PortablePeerManagerConfig::new(runtime.clone());
-        config.snapshot = PeerRuntimeSnapshot::new(runtime, flags);
-
-        let core = build_portable_config_for_test(config).unwrap();
-        assert!(core.context.recv_limiter("portable-net", false).is_none());
-        assert!(core.context.recv_limiter("foreign-net", true).is_none());
-        core.clear_resources().await;
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_builds_configured_recv_limiters() {
-        let mut runtime = portable_runtime_config("portable-net");
-        runtime.core.traffic.instance_recv_bps_limit = Some(1024);
-        runtime.core.traffic.foreign_relay_bps_limit = Some(2048);
-        let core = build_portable_for_test(runtime).unwrap();
-
-        let instance_a = core.context.recv_limiter("portable-net", false).unwrap();
-        let instance_b = core.context.recv_limiter("other-net", false).unwrap();
-        assert!(Arc::ptr_eq(&instance_a, &instance_b));
-
-        let foreign_a = core.context.recv_limiter("foreign-a", true).unwrap();
-        let foreign_a_again = core.context.recv_limiter("foreign-a", true).unwrap();
-        let foreign_b = core.context.recv_limiter("foreign-b", true).unwrap();
-        let foreign_named_instance = core.context.recv_limiter("instance", true).unwrap();
-        assert!(Arc::ptr_eq(&foreign_a, &foreign_a_again));
-        assert!(!Arc::ptr_eq(&foreign_a, &foreign_b));
-        assert!(!Arc::ptr_eq(&instance_a, &foreign_a));
-        assert!(!Arc::ptr_eq(&instance_a, &foreign_named_instance));
-
-        core.clear_resources().await;
-        assert!(core.context.recv_limiter("portable-net", false).is_none());
-        assert!(core.context.recv_limiter("foreign-a", true).is_none());
-    }
-
-    #[tokio::test]
-    async fn portable_peer_manager_rejects_invalid_identity_and_prefixes() {
-        let mut digest_only = portable_runtime_config("portable-net");
-        digest_only.network_identity.network_secret = None;
-        digest_only.network_identity.network_secret_digest = Some([1; 32]);
-        assert!(build_portable_for_test(digest_only).is_err());
-
-        let mut proxy_host_bits = portable_runtime_config("portable-net");
-        proxy_host_bits.core.routes.proxy_networks = vec![crate::config::ProxyNetworkConfig {
-            real: "10.50.0.7/16".parse().unwrap(),
-            mapped: None,
-        }];
-        assert!(build_portable_for_test(proxy_host_bits).is_err());
-
-        let mut wrong_proxy_family = portable_runtime_config("portable-net");
-        wrong_proxy_family.core.routes.proxy_networks = vec![crate::config::ProxyNetworkConfig {
-            real: "10.50.0.0/16".parse().unwrap(),
-            mapped: Some("2001:db8::/64".parse().unwrap()),
-        }];
-        assert!(build_portable_for_test(wrong_proxy_family).is_err());
-
-        let mut advertised = portable_runtime_config("portable-net");
-        advertised
-            .core
-            .routes
-            .advertised_routes
-            .push("10.60.0.0/16".parse().unwrap());
-        assert!(build_portable_for_test(advertised).is_err());
-
-        let mut foreign = portable_runtime_config("portable-net");
-        foreign
-            .core
-            .routes
-            .foreign_networks
-            .push(crate::config::ForeignNetworkConfig {
-                name: "other-net".to_owned(),
-                cidrs: Vec::new(),
-            });
-        assert!(build_portable_for_test(foreign).is_err());
-    }
-
-    #[test]
-    fn portable_peer_manager_reports_missing_tokio_runtime() {
-        let result = build_portable_for_test(portable_runtime_config("portable-net"));
-
-        let Err(error) = result else {
-            panic!("construction outside Tokio must fail");
-        };
-        assert!(error.to_string().contains("entered Tokio runtime"));
-    }
-
-    #[test]
-    fn recent_traffic_fanout_policy_only_marks_single_peer() {
-        assert!(should_mark_recent_traffic_for_fanout(0));
-        assert!(should_mark_recent_traffic_for_fanout(1));
-        assert!(!should_mark_recent_traffic_for_fanout(2));
-    }
-
-    fn resolved_remote_addr_from_url(addr: Option<&str>) -> Option<ProtoUrl> {
-        addr.map(|addr| Url::parse(addr).unwrap().into())
-    }
-
-    #[test]
-    fn resolved_remote_addr_check_rejects_virtual_network_ip() {
-        let context: ArcPeerContext = Arc::new(SameNetworkContext {
-            contains_every_address: false,
-        });
-        let resolved_remote_addr = resolved_remote_addr_from_url(Some("tcp://10.144.0.2:1234"));
-
-        let err =
-            check_resolved_remote_addr_not_from_virtual_network(&context, resolved_remote_addr);
-
-        assert!(matches!(err, Err(Error::Other(_))));
-    }
-
-    #[test]
-    fn resolved_remote_addr_check_allows_external_or_non_ip_sources() {
-        let context: ArcPeerContext = Arc::new(SameNetworkContext {
-            contains_every_address: false,
-        });
-        for resolved_remote_addr_url in [
-            Some("tcp://192.0.2.10:1234"),
-            Some("tcp://example.test:1234"),
-            Some("ring://peer"),
-            Some("unix:///tmp/easytier.sock"),
-            None,
-        ] {
-            assert!(
-                check_resolved_remote_addr_not_from_virtual_network(
-                    &context,
-                    resolved_remote_addr_from_url(resolved_remote_addr_url),
-                )
-                .is_ok()
-            );
-        }
-    }
-
-    #[test]
-    fn resolved_remote_addr_check_allows_loopback_inside_virtual_network() {
-        let context: ArcPeerContext = Arc::new(SameNetworkContext {
-            contains_every_address: true,
-        });
-        let resolved_remote_addr = resolved_remote_addr_from_url(Some("tcp://127.0.0.1:1234"));
-
-        let ret =
-            check_resolved_remote_addr_not_from_virtual_network(&context, resolved_remote_addr);
-
-        assert!(ret.is_ok());
-    }
-
-    #[test]
-    fn disable_relay_data_classifies_data_plane_packets_only() {
-        for packet_type in [
-            PacketType::Data,
-            PacketType::KcpSrc,
-            PacketType::KcpDst,
-            PacketType::QuicSrc,
-            PacketType::QuicDst,
-            PacketType::DataWithKcpSrcModified,
-            PacketType::DataWithQuicSrcModified,
-            PacketType::ForeignNetworkPacket,
-        ] {
-            assert!(is_relay_data_packet_type(packet_type as u8));
-        }
-
-        for packet_type in [
-            PacketType::RpcReq,
-            PacketType::RpcResp,
-            PacketType::Ping,
-            PacketType::Pong,
-            PacketType::HandShake,
-            PacketType::NoiseHandshakeMsg1,
-            PacketType::NoiseHandshakeMsg2,
-            PacketType::NoiseHandshakeMsg3,
-            PacketType::RelayHandshake,
-            PacketType::RelayHandshakeAck,
-        ] {
-            assert!(!is_relay_data_packet_type(packet_type as u8));
-        }
-    }
-
-    #[test]
-    fn disable_relay_data_inspects_foreign_network_inner_packet_type() {
-        let network_name = "net1".to_string();
-
-        let mut rpc_packet = ZCPacket::new_with_payload(b"rpc");
-        rpc_packet.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
-        let mut foreign_rpc_packet =
-            ZCPacket::new_for_foreign_network(&network_name, 2, &rpc_packet);
-        foreign_rpc_packet.fill_peer_manager_hdr(10, 20, PacketType::ForeignNetworkPacket as u8);
-
-        assert_eq!(
-            foreign_rpc_packet.foreign_network_inner_packet_type(),
-            Some(PacketType::RpcReq as u8)
-        );
-        assert!(!is_relay_data_zc_packet(&foreign_rpc_packet));
-
-        let mut data_packet = ZCPacket::new_with_payload(b"data");
-        data_packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        let mut foreign_data_packet =
-            ZCPacket::new_for_foreign_network(&network_name, 2, &data_packet);
-        foreign_data_packet.fill_peer_manager_hdr(10, 20, PacketType::ForeignNetworkPacket as u8);
-
-        assert_eq!(
-            foreign_data_packet.foreign_network_inner_packet_type(),
-            Some(PacketType::Data as u8)
-        );
-        assert!(is_relay_data_zc_packet(&foreign_data_packet));
-    }
-
-    fn data_packet(from_peer_id: PeerId, to_peer_id: PeerId) -> ZCPacket {
-        let mut packet = ZCPacket::new_with_payload(b"data");
-        packet.fill_peer_manager_hdr(from_peer_id, to_peer_id, PacketType::Data as u8);
-        packet
-    }
-
-    #[test]
-    fn forged_attached_source_header_does_not_bypass_relay_disable() {
-        let packet = data_packet(77, 3);
-        for origin in [
-            PeerConnectionOrigin::Manual,
-            PeerConnectionOrigin::Direct,
-            PeerConnectionOrigin::Listener,
-            PeerConnectionOrigin::TcpHolePunch,
-            PeerConnectionOrigin::UdpHolePunch,
-        ] {
-            let network_ingress = PeerPacketIngress::Peer {
-                peer_id: 2,
-                conn_id: PeerConnId::new_v4(),
-                origin,
-            };
-
-            assert!(should_drop_relay_data(
-                true,
-                &packet,
-                network_ingress,
-                || false,
-            ));
-        }
-    }
-
-    #[test]
-    fn attached_ingress_and_destination_bypass_relay_disable() {
-        let packet = data_packet(2, 3);
-        let attached_ingress = PeerPacketIngress::Peer {
-            peer_id: 2,
-            conn_id: PeerConnId::new_v4(),
-            origin: PeerConnectionOrigin::Attached,
-        };
-        let network_ingress = PeerPacketIngress::Peer {
-            peer_id: 2,
-            conn_id: PeerConnId::new_v4(),
-            origin: PeerConnectionOrigin::Listener,
-        };
-
-        assert!(!should_drop_relay_data(
-            true,
-            &packet,
-            attached_ingress,
-            || false,
-        ));
-        assert!(!should_drop_relay_data(
-            true,
-            &packet,
-            network_ingress,
-            || true,
-        ));
-    }
-
-    fn route_with_ipv4(
-        peer_id: u32,
-        ipv4_addr: Option<std::net::Ipv4Addr>,
-    ) -> crate::proto::core_peer::peer::Route {
-        crate::proto::core_peer::peer::Route {
-            peer_id,
-            ipv4_addr: ipv4_addr.map(|addr| cidr::Ipv4Inet::new(addr, 24).unwrap().into()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn ipv4_broadcast_peer_selection_skips_peers_without_ipv4() {
-        let routes = vec![
-            route_with_ipv4(1, Some(std::net::Ipv4Addr::new(10, 126, 126, 1))),
-            route_with_ipv4(2, None),
-            route_with_ipv4(3, Some(std::net::Ipv4Addr::new(10, 126, 126, 3))),
-            route_with_ipv4(4, None),
-        ];
-
-        assert_eq!(
-            PeerOutboundPacketRouter::select_ipv4_broadcast_peers(&routes, 3),
-            vec![1]
-        );
-    }
-
-    #[test]
-    fn gc_recent_traffic_removes_expired_and_connected_entries() {
-        let stale_peer = 1;
-        let direct_peer = 2;
-        let active_peer = 3;
-        let recent_have_traffic = DashMap::new();
-
-        recent_have_traffic.insert(
-            stale_peer,
-            Instant::now() - RECENT_HAVE_TRAFFIC_TTL - Duration::from_millis(1),
-        );
-        recent_have_traffic.insert(direct_peer, Instant::now());
-        recent_have_traffic.insert(active_peer, Instant::now());
-
-        let future_peer = 4;
-        recent_have_traffic.insert(future_peer, Instant::now() + Duration::from_secs(1));
-
-        gc_recent_traffic_entries(&recent_have_traffic, Instant::now(), |peer_id| {
-            peer_id == direct_peer
-        });
-
-        assert!(!recent_have_traffic.contains_key(&stale_peer));
-        assert!(!recent_have_traffic.contains_key(&direct_peer));
-        assert!(recent_have_traffic.contains_key(&active_peer));
-        assert!(recent_have_traffic.contains_key(&future_peer));
-    }
-
-    #[test]
-    fn recent_traffic_notifies_only_when_demand_becomes_active() {
-        let tracker = RecentTrafficTracker::new(1);
-        let peer_id = 2;
-        let signal = tracker.p2p_demand_notify();
-
-        let initial_version = signal.version();
-        tracker.mark(peer_id, false, true, |_| false);
-        assert_eq!(signal.version(), initial_version + 1);
-
-        let first_seen = *tracker.recent_have_traffic.get(&peer_id).unwrap();
-        std::thread::sleep(Duration::from_millis(5));
-        tracker.mark(peer_id, false, true, |_| false);
-        assert_eq!(
-            signal.version(),
-            initial_version + 1,
-            "fresh demand should not wake all p2p workers again"
-        );
-        let refreshed_seen = *tracker.recent_have_traffic.get(&peer_id).unwrap();
-        assert!(refreshed_seen > first_seen);
-
-        if let Some(mut last_seen) = tracker.recent_have_traffic.get_mut(&peer_id) {
-            *last_seen = Instant::now() - RECENT_HAVE_TRAFFIC_TTL - Duration::from_millis(1);
-        }
-        tracker.mark(peer_id, false, true, |_| false);
-        assert_eq!(signal.version(), initial_version + 2);
-    }
-
-    #[test]
-    fn recent_traffic_tolerates_future_timestamps() {
-        let tracker = RecentTrafficTracker::new(1);
-        let peer_id = 2;
-        tracker
-            .recent_have_traffic
-            .insert(peer_id, Instant::now() + Duration::from_secs(1));
-
-        assert!(tracker.has(peer_id, Instant::now(), |_| false));
-        tracker.mark(peer_id, false, true, |_| false);
-    }
-}
+mod tests;

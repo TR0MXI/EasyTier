@@ -14,6 +14,7 @@ use crate::{
     socket::{SocketContext, SocketListener},
 };
 
+/// 监听计划的准备与校验。
 pub mod plan;
 #[cfg(any(
     test,
@@ -23,32 +24,40 @@ pub mod plan;
     )
 ))]
 pub(crate) mod queue;
+/// 入站传输的接收和协议升级。
 pub mod transport;
 
+/// 为核心创建外部协议监听器的接口。
 pub trait ExternalListenerFactory<Accepted>: Send + Sync + 'static
 where
     Accepted: Send + 'static,
 {
+    /// 判断工厂支持的 URL 协议。
     fn supports_scheme(&self, scheme: &str) -> bool;
 
+    /// 根据请求创建监听器。
     fn create(
         &self,
         request: ExternalListenerRequest,
     ) -> Box<dyn SocketListener<Accepted = Accepted>>;
 }
 
+/// 创建外部监听器所需的端点和上下文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalListenerRequest {
+    /// 要监听的端点地址。
     pub url: Url,
+    /// 绑定套接字所用的网络上下文。
     pub socket_context: SocketContext,
 }
 
-/// One listener supplied by the Host rather than the portable TOML model.
-/// Host listeners are mandatory: startup fails when one cannot bind.
+/// 宿主提供的必需监听端点。绑定失败会导致实例启动失败。
 pub type HostListenerRegistration = ExternalListenerRequest;
 
+/// 处理宿主已接受套接字的接口。
 #[async_trait]
 pub trait AcceptedSocketHandler<Accepted>: Send + Sync {
+    /// 将新连接交给后续协议处理。
     async fn handle_accepted_socket(&self, accepted: Accepted) -> anyhow::Result<()>;
 }
 
@@ -143,9 +152,12 @@ impl<Accepted> ListenerFactory<Accepted> {
     }
 }
 
+/// 监听器启动和接受连接时的重试策略。
 #[derive(Debug, Clone)]
 pub struct ListenerManagerOptions {
+    /// 绑定监听端点失败后的重试间隔。
     pub listen_retry_delay: Duration,
+    /// 接受连接失败后的重试间隔。
     pub accept_retry_delay: Duration,
 }
 
@@ -158,6 +170,7 @@ impl Default for ListenerManagerOptions {
     }
 }
 
+/// 管理实例的监听端点和接收任务。
 pub struct ListenerManager<Accepted, H: ?Sized> {
     factories: Vec<ListenerFactory<Accepted>>,
     handler: Arc<H>,
@@ -200,10 +213,12 @@ where
     Accepted: Send + 'static,
     H: AcceptedSocketHandler<Accepted> + ?Sized + 'static,
 {
+    /// 使用指定事件接收器构建管理器。
     pub fn new_with_events(handler: Arc<H>, events: Arc<dyn CoreEventSink>) -> Self {
         Self::new_with_options(handler, events, ListenerManagerOptions::default())
     }
 
+    /// 使用指定重试参数构建管理器。
     pub fn new_with_options(
         handler: Arc<H>,
         events: Arc<dyn CoreEventSink>,
@@ -239,6 +254,7 @@ where
         }
     }
 
+    /// 注册一个待启动的监听端点。
     pub fn add_listener<C>(&mut self, creator: C, must_succeed: bool)
     where
         C: Fn() -> Box<dyn SocketListener<Accepted = Accepted>> + Send + Sync + 'static,
@@ -251,6 +267,7 @@ where
         self.factories.push(factory);
     }
 
+    /// 启动监听任务。
     pub async fn run(&self) -> anyhow::Result<()> {
         let _operation = self.operation.lock().await;
         if self.cancel.is_cancelled() {
@@ -319,6 +336,7 @@ where
         Ok(())
     }
 
+    /// 停止监听并回收任务。
     pub async fn stop(&self) {
         self.cancel.cancel();
         let _operation = self.operation.lock().await;
@@ -428,7 +446,7 @@ async fn run_accepted_task_runner(
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
     cancel: CancellationToken,
 ) {
-    // Preserve the reaping deadline when new accepts win the select.
+    // 若优先接受了新连接，仍须保留原定的任务清理时间。
     let mut reap_interval = crate::foundation::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -897,8 +915,7 @@ mod tests {
             cancel.clone(),
         ));
 
-        // Keep accepting more frequently than the one-second reaping period.
-        // Waiting for completion ensures that retained entries are finished tasks.
+        // 接入间隔短于一秒的清理周期。先等待任务完成，再检查仍保留的条目。
         for _ in 0..100 {
             let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
             spawner.spawn(async move {

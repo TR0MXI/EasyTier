@@ -1,4 +1,4 @@
-//! Local IP flow metadata for unfragmented TCP and UDP packets.
+//! 从未分片的 TCP 和 UDP 包中提取本地调度使用的流信息。
 
 use std::net::SocketAddr;
 
@@ -7,16 +7,20 @@ use super::{
     ip::{parse_ip_packet, parse_transport_ports},
 };
 
+/// 标识同一数据流的地址、端口和协议。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FlowKey {
+    /// 流量的源端点。
     pub src: SocketAddr,
+    /// 流量的目标端点。
     pub dst: SocketAddr,
+    /// IP 上层协议号。
     pub protocol: u8,
 }
 
 pub(crate) fn parse_flow_key(packet: &ZCPacket) -> Option<FlowKey> {
     let parsed = parse_ip_packet(packet.payload())?;
-    // Skip every actual fragment, including the first one with ports.
+    // 跳过所有实际分片，包括含端口的首片。
     if parsed.is_fragment || !parsed.has_valid_length {
         return None;
     }
@@ -58,7 +62,7 @@ mod tests {
         bytes[0] = 0x60;
         let len = (bytes.len() - 40) as u16;
         bytes[4..6].copy_from_slice(&len.to_be_bytes());
-        bytes[6] = 0; // Hop-by-hop options before the transport/fragment header.
+        bytes[6] = 0; // 逐跳选项位于传输层首部或分片首部之前。
         bytes[23] = 1;
         bytes[39] = 2;
         bytes[40] = if fragment.is_some() { 44 } else { 17 };

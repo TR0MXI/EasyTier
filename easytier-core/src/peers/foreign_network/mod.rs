@@ -1,5 +1,4 @@
-//! Foreign network management: the manager owning foreign-network entries
-//! and the client connecting to foreign networks.
+//! 管理外部网络的注册记录，以及连接这些网络的客户端。
 
 pub(crate) mod client;
 
@@ -50,7 +49,7 @@ use super::{
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
     public_ipv6::{DisabledPublicIpv6Runtime, PublicIpv6Runtime},
     relay_peer_map::RelayPeerMap,
-    route::{NextHopPolicy, Route, RouteInterface, peer_ospf_route::PeerRoute},
+    route::{NextHopPolicy, PeerRoute, Route, RouteInterface},
     traffic_metrics::{
         TrafficKind, TrafficMetricRecorder, data_packet_payload_len, is_relay_data_packet_type,
         traffic_kind,
@@ -60,6 +59,7 @@ use super::{
 };
 use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap};
 
+/// 公共服务器生成的主机名前缀。
 pub const PUBLIC_SERVER_HOSTNAME_PREFIX: &str = "PublicServer_";
 
 pub(crate) fn desired_foreign_avoid_relay_data(
@@ -145,20 +145,20 @@ impl PeerStunInfoSource for ParentStunInfoSource {
     }
 }
 
-/// Adapts a foreign network's peer map and RPC manager to the peer-center
-/// trait so each foreign network runs its own peer-center instance.
+/// 将外部网络的节点表和 RPC 管理器接入节点中心，为每个外部网络建立独立实例。
 pub struct PeerMapWithPeerRpcManager {
+    /// 取得外部网络的节点表。
     pub peer_map: Arc<PeerMap>,
+    /// 取得外部网络使用的 RPC 管理器。
     pub rpc_mgr: Arc<PeerRpcManager>,
+    /// 外部网络的名称。
     pub network_name: String,
 }
 
 #[async_trait::async_trait]
 impl PeerCenterPeerManagerTrait for PeerMapWithPeerRpcManager {
     async fn list_peers(&self) -> PeerInfoForGlobalMap {
-        // TODO: currently latency between public server cannot be calculated because one public-server pair
-        // has no connection between them. (hard to get latency from peer manager because it's hard to transform the peer id)
-        // but it's fine because we don't want too much traffic between public servers.
+        // TODO：公共服务器之间可能没有直连，跨网络节点标识也难以转换，目前无法计算此类节点对的延迟。维持现状可减少公共服务器之间的流量。
         direct_peer_info(std::slice::from_ref(&self.peer_map)).await
     }
 
@@ -264,7 +264,7 @@ impl PeerRpcManagerTransport for RpcTransport {
             .upgrade()
             .ok_or(anyhow::anyhow!("peer map is gone"))?;
 
-        // send to ourselves so we can handle it in forward logic.
+        // 发回本地，由转发逻辑处理。
         peer_map.send_msg_directly(msg, self.my_peer_id).await?;
         Ok(())
     }
@@ -288,24 +288,36 @@ impl Drop for RpcTransport {
     }
 }
 
+/// 外部网络中受信任公钥的快照。
 #[derive(Clone, Debug)]
 pub struct ForeignNetworkTrustedKeyInfo {
+    /// 受信任的公钥字节。
     pub pubkey: Vec<u8>,
+    /// 信任信息来源。
     pub source: TrustedKeySource,
+    /// 信任记录的到期时间戳。
     pub expiry_unix: Option<i64>,
 }
 
+/// 外部网络节点的连接快照。
 #[derive(Clone, Debug, Default)]
 pub struct ForeignNetworkPeerInfo {
+    /// 该节点的标识。
     pub peer_id: PeerId,
+    /// 通向该节点的连接。
     pub conns: Vec<PeerConnInfo>,
 }
 
+/// 单个外部网络的运行快照。
 #[derive(Clone, Debug, Default)]
 pub struct ForeignNetworkEntryInfo {
+    /// 该网络共享密钥的摘要。
     pub network_secret_digest: Vec<u8>,
+    /// 本节点在该外部网络中的标识。
     pub my_peer_id_for_this_network: PeerId,
+    /// 该网络中已知的节点。
     pub peers: Vec<ForeignNetworkPeerInfo>,
+    /// 该网络当前信任的公钥。
     pub trusted_keys: Vec<ForeignNetworkTrustedKeyInfo>,
 }
 
@@ -748,8 +760,7 @@ impl ForeignNetworkManagerData {
         true
     }
 
-    /// Removes the current entry and closes all of its peer connections. A
-    /// secret-verified peer will reconnect and establish a fresh entry.
+    /// 移除当前记录并关闭其全部节点连接。通过密钥认证的节点可重新连接并建立新记录。
     async fn remove_network_and_close_peers(
         &self,
         network_name: &String,
@@ -890,13 +901,6 @@ pub(crate) struct ForeignNetworkManager {
 }
 
 impl ForeignNetworkManager {
-    fn network_secret_digest_is_empty(network: &NetworkIdentity) -> bool {
-        network
-            .network_secret_digest
-            .as_ref()
-            .is_none_or(|d| d.iter().all(|b| *b == 0))
-    }
-
     fn should_reject_credential_trust_path(identity_type: PeerIdentityType) -> bool {
         matches!(identity_type, PeerIdentityType::Admin)
     }
@@ -963,9 +967,7 @@ impl ForeignNetworkManager {
         if *lifecycle == ForeignNetworkManagerState::Stopped {
             return;
         }
-        // Set this before the first await so cancellation permanently closes
-        // admission. A later stop call can safely resume the idempotent
-        // teardown while admissions remain rejected.
+        // 首次等待前关闭接纳。即使本次停止被取消，后续停止操作仍可继续幂等清理，期间不再接收新连接。
         *lifecycle = ForeignNetworkManagerState::Stopping;
 
         let mut reaper = self.task_reaper.lock().await;
@@ -986,9 +988,7 @@ impl ForeignNetworkManager {
         for entry in entries {
             entry.stop().await;
         }
-        // Keep entries discoverable until every nested graph is stopped. If
-        // this future is cancelled, the next stop call can snapshot and retry
-        // the remaining idempotent teardown instead of losing ownership.
+        // 在嵌套的节点图全部停止前保留可查找的条目。若此操作被取消，下次停止仍可找到尚待清理的资源。
         self.data.peer_network_map.clear();
         self.data.network_peer_maps.clear();
         self.data.network_peer_last_update.clear();
@@ -1029,7 +1029,8 @@ impl ForeignNetworkManager {
             return ret.map_err(Error::Other);
         }
 
-        let peer_digest_empty = Self::network_secret_digest_is_empty(&peer_network);
+        let peer_digest_empty =
+            crate::config::digest_is_empty(peer_network.network_secret_digest.as_ref());
         let Some((entry, new_added)) = self
             .data
             .get_or_insert_entry(
@@ -1194,9 +1195,7 @@ impl ForeignNetworkManager {
                             skipped,
                             "foreign network event handler lagged; closing the network so peers reconnect"
                         );
-                        // Remove the stale entry and close all of its peers.
-                        // A secret-verified peer will reconnect and establish
-                        // a fresh entry.
+                        // 移除过期记录并关闭关联节点。通过密钥验证的节点会重连并建立新记录。
                         let _ = data
                             .remove_network_and_close_peers(
                                 &network_name,
@@ -1216,8 +1215,7 @@ impl ForeignNetworkManager {
         });
     }
 
-    /// Whether the peer map of `network_name` can route a packet back to
-    /// `peer_id`, using the same gateway lookup the packet router performs.
+    /// 按包路由器相同的网关查找规则，判断外部网络能否将包送回目标节点。
     #[doc(hidden)]
     pub async fn has_gateway_for_peer(&self, network_name: &str, peer_id: PeerId) -> Option<bool> {
         let item = self

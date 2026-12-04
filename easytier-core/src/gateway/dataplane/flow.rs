@@ -1,4 +1,4 @@
-//! Shared data-plane flow registration and ownership.
+//! 数据面共享的流注册表及所有权管理。
 
 use std::{
     net::SocketAddr,
@@ -127,12 +127,7 @@ impl<V> FlowTable<V> {
         self.count.load(Ordering::Relaxed)
     }
 
-    /// Returns whether no flow is visible or being published.
-    ///
-    /// New entries reserve their count before they become visible, while
-    /// removals release their count after the entry is gone. Consequently a
-    /// zero observed here is a safe fast-path signal without inspecting every
-    /// DashMap shard.
+    /// 判断是否既无可见条目也无正在发布的流。插入在发布前增加计数，移除在条目不可见后减少计数，因此读到零即可跳过所有分片的查找。
     pub fn is_idle(&self) -> bool {
         self.count.load(Ordering::Acquire) == 0
     }
@@ -185,8 +180,7 @@ impl<V> FlowTable<V> {
                 )
             }
             Entry::Vacant(vacant) => {
-                // Reserve the count while holding the shard lock so retain cannot
-                // observe the entry before its count is accounted for.
+                // 持有分片锁时先更新计数，避免清理程序观察到尚未计入总数的条目。
                 let count = self.increment_count();
                 vacant.insert(RegisteredFlow {
                     registration,

@@ -13,7 +13,7 @@ use std::{
 pub(super) const TCP_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const TCP_LISTENER_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `BufferSize` is used to configure the size of the socket buffer.
+/// 指定套接字缓冲区的容量。
 #[derive(Debug, Clone, Copy)]
 pub struct BufferSize {
     pub tcp_rx_size: usize,

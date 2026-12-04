@@ -9,10 +9,12 @@ impl<H> CoreInstance<H>
 where
     H: CoreInstanceHost,
 {
+    /// 读取 TCP 代理映射表快照。
     pub fn tcp_proxy_entry_snapshots(&self) -> Vec<TcpNatEntrySnapshot> {
         self.packet_proxy.tcp_entry_snapshots()
     }
 
+    /// 读取封装传输的 TCP 代理映射。
     pub fn wrapped_tcp_proxy_entry_snapshots(
         &self,
         transport: WrappedTransportKind,
@@ -26,6 +28,7 @@ where
             })
     }
 
+    /// 判断指定的封装传输代理是否已启动。
     pub fn wrapped_transport_is_started(
         &self,
         transport: WrappedTransportKind,

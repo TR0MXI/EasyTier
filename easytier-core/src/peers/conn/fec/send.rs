@@ -42,8 +42,7 @@ impl Tx {
         }
     }
 
-    /// Preparing a source does not consume its ID or repair allowance. The
-    /// writer commits it only after the underlying sink accepts the frame.
+    /// 准备源帧时保留编号和修复额度，底层发送端接受该帧后再提交。
     pub fn prepare(&self, packet: &ZCPacket) -> Option<(u64, ZCPacket)> {
         packet.peer_manager_header()?;
         let peer = packet.tunnel_payload();
@@ -98,10 +97,10 @@ impl Tx {
                 .batch_started
                 .is_some_and(|start| start + BATCH_DELAY <= now);
         let total = if finished {
-            // Preserve prompt tail protection without waiting for more sources.
+            // 及时为最后的源帧提供保护，无需等待更多源帧。
             self.batch_sources.div_ceil(5)
         } else {
-            // Spend each whole repair allowance as soon as it is available.
+            // 累积到完整的一份修复配额后立即使用。
             self.batch_sources / 5
         };
         let count = total - self.batch_repairs;

@@ -11,12 +11,14 @@ use crate::socket::{
 
 use super::first_success;
 
+/// UDP 拨号成功后的会话及其端点信息。
 pub struct ConnectedUdpSession {
     session: UdpSession,
     keep_alive: Box<dyn Send + Sync>,
 }
 
 impl ConnectedUdpSession {
+    /// 保存已连接的 UDP 会话和维持其生命周期的资源。
     pub fn new<T>(session: UdpSession, keep_alive: T) -> Self
     where
         T: Send + Sync + 'static,
@@ -27,21 +29,27 @@ impl ConnectedUdpSession {
         }
     }
 
+    /// 借用已建立的 UDP 会话。
     pub fn session(&self) -> &UdpSession {
         &self.session
     }
 
+    /// 取出 UDP 会话及需要与之一起保留的资源。
     pub fn into_parts(self) -> (UdpSession, Box<dyn Send + Sync>) {
         (self.session, self.keep_alive)
     }
 }
 
+/// UDP 会话的分流方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpSessionMode {
+    /// 使用 EasyTier 的 UDP 复用协议。
     EasyTierMux,
+    /// 按数据报特征识别上层协议。
     Classified(UdpSessionProtocol),
 }
 
+/// 通过宿主套接字建立 UDP 会话。
 pub async fn connect_udp<H>(
     host: Arc<H>,
     remote_addr: SocketAddr,

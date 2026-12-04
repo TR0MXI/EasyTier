@@ -12,10 +12,14 @@ use crate::proto::rpc_types::handler::{Handler, HandlerExt};
 
 use super::RpcController;
 
+/// 注册服务时用于定位实现的标识。
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub struct ServiceKey {
+    /// 服务所在的业务域。
     pub domain_name: String,
+    /// 服务名称。
     pub service_name: String,
+    /// 协议描述中的名称。
     pub proto_name: String,
 }
 
@@ -74,6 +78,7 @@ impl ServiceEntry {
     }
 }
 
+/// 按域和服务名分派 RPC 的注册表。
 pub struct ServiceRegistry {
     table: DashMap<ServiceKey, ServiceEntry>,
 }
@@ -85,12 +90,14 @@ impl Default for ServiceRegistry {
 }
 
 impl ServiceRegistry {
+    /// 创建空服务注册表。
     pub fn new() -> Self {
         Self {
             table: DashMap::with_shard_amount(small_map_shard_amount()),
         }
     }
 
+    /// 使用另一注册表的服务替换现有注册。
     pub fn replace_registry(&self, registry: &ServiceRegistry) {
         self.table.clear();
         for item in registry.table.iter() {
@@ -99,6 +106,7 @@ impl ServiceRegistry {
         }
     }
 
+    /// 注册服务实现。
     pub fn register<H: Handler<Controller = RpcController>>(&self, h: H, domain_name: &str) {
         let desc = h.service_descriptor();
         let key = ServiceKey {
@@ -110,6 +118,7 @@ impl ServiceRegistry {
         self.table.insert(key, entry);
     }
 
+    /// 查询指定方法编号对应的名称。
     pub fn get_method_name(&self, rpc_desc: &RpcDescriptor) -> Option<String> {
         let service_key = ServiceKey::from(rpc_desc);
         let entry = self.table.get(&service_key)?;
@@ -142,6 +151,7 @@ impl ServiceRegistry {
         })
     }
 
+    /// 移除指定的服务注册。
     pub fn unregister<H: Handler<Controller = RpcController>>(
         &self,
         h: H,
@@ -156,14 +166,17 @@ impl ServiceRegistry {
         self.table.remove(&key).map(|_| ())
     }
 
+    /// 移除指定业务域的服务。
     pub fn unregister_by_domain(&self, domain_name: &str) {
         self.table.retain(|k, _| k.domain_name != domain_name);
     }
 
+    /// 移除全部服务注册。
     pub fn unregister_all(&self) {
         self.table.clear();
     }
 
+    /// 查找并调用请求指定的方法。
     pub async fn call_method(
         &self,
         rpc_desc: RpcDescriptor,

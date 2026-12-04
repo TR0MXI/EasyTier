@@ -3,12 +3,14 @@ use crate::{
     wasi::imports::emit_event,
 };
 
+/// 将核心事件转交给 WASI 宿主的接收器。
 #[derive(Debug)]
 pub struct WasiHostEventSink {
     handle: u64,
 }
 
 impl WasiHostEventSink {
+    /// 创建与宿主关联的事件接收器。
     pub fn new(handle: u64) -> Self {
         Self { handle }
     }

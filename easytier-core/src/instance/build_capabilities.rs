@@ -1,7 +1,4 @@
-//! Compile-time capability selection for portable Instance validation.
-//!
-//! Cargo features are localized here so configuration validation remains one
-//! unconditional path in `CoreInstance`.
+//! 将 Cargo 特性映射为实例能力，使所有构建使用同一条配置校验路径。
 
 use crate::config::{peers::PeerRuntimeSnapshot, runtime::CoreRuntimeConfig};
 

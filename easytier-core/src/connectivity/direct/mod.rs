@@ -68,24 +68,31 @@ const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
 const MAX_IPV6_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 const MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 
+/// 提供直连探测和拨号所需的宿主能力。
 #[async_trait]
 pub trait DirectConnectorHost: ManualConnectorHost {
+    /// 收集可用于直连的候选地址。
     async fn collect_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse;
 
+    /// 收集可用于外部网络直连的地址。
     async fn collect_foreign_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse {
         self.collect_ip_addrs(context).await
     }
 
+    /// 返回已映射到外部网络的监听端点。
     fn mapped_listeners(&self) -> Vec<Url>;
 
+    /// 判断候选地址是否属于本机。
     fn is_local_ip(&self, ip: &IpAddr) -> bool;
 
+    /// 查询目标对应的首选 IPv6 源地址。
     async fn preferred_ipv6_source(
         &self,
         ip: Ipv6Addr,
         context: SocketContext,
     ) -> Option<PreferredIpv6Source>;
 
+    /// 查询连接外部网络节点时的首选 IPv6 源地址。
     async fn preferred_foreign_ipv6_source(
         &self,
         ip: Ipv6Addr,
@@ -120,15 +127,24 @@ impl DirectTransport {
     }
 }
 
+/// 直连协议选择和本地绑定策略。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectConnectorOptions {
+    /// 优先尝试的传输协议。
     pub default_protocol: String,
+    /// 允许使用 IPv6 候选地址。
     pub enable_ipv6: bool,
+    /// 允许连接公共服务器。
     pub allow_public_server: bool,
+    /// 将连接绑定到指定设备。
     pub bind_device: bool,
+    /// 允许按接口选择绑定地址。
     pub allow_interface_bind: bool,
+    /// TCP 拨号使用的绑定选项。
     pub tcp_bind: TcpBindOptions,
+    /// UDP 拨号使用的绑定选项。
     pub udp_bind: UdpBindOptions,
+    /// 启用测试用的直连候选地址和对端校验策略。
     #[serde(skip)]
     pub testing: bool,
 }
@@ -496,9 +512,7 @@ where
                 fallback_at,
                 &mut tasks,
             );
-            // Slow DNS must not hold numeric candidates outside the window.
-            // Domains are fallback candidates because their eventual dial can
-            // resolve to a different address than this observation.
+            // DNS 解析较慢时，IP 候选仍应及时进入拨号窗口。域名在实际拨号时可能解析到不同地址，因此作为后备候选。
             for listener in domain_listeners {
                 if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
                     break;
@@ -538,8 +552,7 @@ where
                 if let Some(deadline) = delay_until {
                     crate::foundation::time::sleep_until(deadline).await;
                 }
-                // The existing URL guard skips dialing if another candidate
-                // authenticated during the interface candidate's head start.
+                // 接口候选优先尝试期间，若已有其他候选完成认证，URL 检查会跳过后续拨号。
                 data.try_connect_to_url(dst_peer_id, url.to_string()).await
             });
         }
@@ -1271,7 +1284,7 @@ fn resolve_literal_url(url: &Url, ip_version: IpVersion) -> anyhow::Result<Socke
 }
 
 fn is_interface_candidate(url: &Url, interface_ipv4s: &HashSet<Ipv4Addr>) -> bool {
-    // Non-special schemes such as tcp can expose an IPv4 literal as a domain.
+    // 对于 tcp 等非特殊协议，URL 解析器可能把 IPv4 字面量表示为域名。
     url.host_str()
         .and_then(|host| host.parse::<Ipv4Addr>().ok())
         .is_some_and(|ip| interface_ipv4s.contains(&ip))
@@ -1400,13 +1413,13 @@ mod tests {
 
     #[tokio::test]
     async fn public_ipv6_udp_refuses_easytier_managed_local_source() {
-        // TestHost reports [::1] as the local source for every IPv6 remote.
+        // 测试宿主为所有远端 IPv6 地址报告同一本地源地址 [::1]。
         let mut runtime = PeerRuntimeSnapshot::default().runtime;
         runtime.core.routes.ipv6 = Some("::1/128".parse().unwrap());
         let (packet_tx, _packet_rx) = host_packet_channel();
         let peer_manager = Arc::new(
             PeerManagerCore::new_portable_for_test(
-                PortablePeerManagerConfig::new(runtime),
+                PortablePeerManagerConfig::for_test(runtime),
                 packet_tx,
             )
             .unwrap(),

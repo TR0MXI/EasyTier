@@ -9,10 +9,7 @@ mod udp;
 pub(crate) use tcp::connect_tcp;
 pub use udp::{ConnectedUdpSession, UdpSessionMode, connect_udp};
 
-/// A host-created non-IP byte stream with host-provided endpoint metadata.
-///
-/// Unix and in-process transports use the same stream framing boundary as TCP,
-/// but their endpoints cannot be represented by `SocketAddr`.
+/// 带宿主端点信息的非 IP 字节流。Unix 和进程内传输采用 TCP 的分帧方式，用 URL 表示其端点。
 pub struct ConnectedByteStream<S> {
     socket: S,
     local_url: Option<Url>,
@@ -21,6 +18,7 @@ pub struct ConnectedByteStream<S> {
 }
 
 impl<S> ConnectedByteStream<S> {
+    /// 将已连接字节流与其端点信息关联。
     pub fn new(
         socket: S,
         local_url: Option<Url>,
@@ -35,6 +33,7 @@ impl<S> ConnectedByteStream<S> {
         }
     }
 
+    /// 取出字节流、本地地址、远端地址和解析后的远端地址。
     pub fn into_parts(self) -> (S, Option<Url>, Url, Option<Url>) {
         (
             self.socket,
@@ -45,13 +44,13 @@ impl<S> ConnectedByteStream<S> {
     }
 }
 
-/// A transport endpoint established by a connectivity strategy.
-///
-/// Manual, direct, and hole-punch strategies stop at this boundary. Protocol
-/// code consumes the endpoint and upgrades it into an EasyTier tunnel.
+/// 手动拨号、直连或打洞建立的底层端点。协议层接管端点并将其升级为 EasyTier 隧道。
 pub enum ConnectedTransport<TcpSocket> {
+    /// 已连接的 TCP 套接字。
     Tcp(TcpSocket),
+    /// 已建立的 UDP 会话。
     Udp(ConnectedUdpSession),
+    /// 携带端点信息的宿主字节流。
     ByteStream(ConnectedByteStream<TcpSocket>),
 }
 

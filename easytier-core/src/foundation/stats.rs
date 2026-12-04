@@ -14,22 +14,32 @@ use crate::foundation::time::interval;
 const METRIC_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const METRIC_RETENTION_EPOCHS: u32 = 3;
 
+/// 标识一次 RPC 调用的指标标签。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RpcMetricLabels {
+    /// 调用所属的网络。
     pub network_name: String,
+    /// 请求发起方的节点标识。
     pub src_peer_id: u32,
+    /// 请求目标的节点标识。
     pub dst_peer_id: u32,
+    /// RPC 服务名称。
     pub service_name: String,
+    /// 调用的方法名称。
     pub method_name: String,
 }
 
+/// RPC 指标使用的结束状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RpcMetricStatus {
+    /// 调用成功。
     Success,
+    /// 调用出错。
     Error,
 }
 
 impl RpcMetricStatus {
+    /// 返回指标中使用的状态名称。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Success => "success",
@@ -38,11 +48,15 @@ impl RpcMetricStatus {
     }
 }
 
+/// 记录 RPC 请求、响应和耗时的接口。
 pub trait RpcMetrics: Send + Sync + 'static {
+    /// 记录客户端发起请求。
     fn client_tx(&self, _labels: &RpcMetricLabels) {}
 
+    /// 记录客户端收到响应及其耗时。
     fn client_rx(&self, _labels: &RpcMetricLabels, _duration_ms: u64) {}
 
+    /// 记录客户端调用失败。
     fn client_error(
         &self,
         _labels: &RpcMetricLabels,
@@ -51,10 +65,13 @@ pub trait RpcMetrics: Send + Sync + 'static {
     ) {
     }
 
+    /// 记录服务端收到请求。
     fn server_rx(&self, _labels: &RpcMetricLabels) {}
 
+    /// 记录服务端发送响应及其耗时。
     fn server_tx(&self, _labels: &RpcMetricLabels, _duration_ms: u64) {}
 
+    /// 记录服务端处理失败。
     fn server_error(
         &self,
         _labels: &RpcMetricLabels,
@@ -64,9 +81,12 @@ pub trait RpcMetrics: Send + Sync + 'static {
     }
 }
 
+/// 可跨任务共享的 RPC 指标接收器。
 pub type ArcRpcMetrics = Arc<dyn RpcMetrics>;
 
+/// 提供可选的 RPC 指标接收器。
 pub trait RpcMetricsProvider: Send + Sync + 'static {
+    /// 取得接收 RPC 指标的共享对象。
     fn into_rpc_metrics(self) -> Option<ArcRpcMetrics>;
 }
 
@@ -91,130 +111,131 @@ where
     }
 }
 
-/// Predefined metric names for type safety
+/// 核心统计支持的指标名称。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MetricName {
-    /// RPC calls sent to peers
+    /// 客户端发给对端的 RPC 请求数。
     PeerRpcClientTx,
-    /// RPC calls received from peers
+    /// 客户端收到的 RPC 响应数。
     PeerRpcClientRx,
-    /// RPC calls sent to peers
+    /// 服务端发出的 RPC 响应数。
     PeerRpcServerTx,
-    /// RPC calls received from peers
+    /// 服务端收到的 RPC 请求数。
     PeerRpcServerRx,
-    /// RPC call duration in milliseconds
+    /// RPC 调用耗时，单位为毫秒。
     PeerRpcDuration,
-    /// RPC errors
+    /// RPC 调用错误计数。
     PeerRpcErrors,
 
-    /// Data-plane traffic bytes sent
+    /// 发送的数据面字节数。
     TrafficBytesTx,
-    /// Data-plane traffic bytes sent, grouped by destination instance
+    /// 按目标实例统计的发送数据字节数。
     TrafficBytesTxByInstance,
-    /// Data-plane traffic bytes received
+    /// 接收的数据面字节数。
     TrafficBytesRx,
-    /// Data-plane traffic bytes received, grouped by source instance
+    /// 按来源实例统计的接收数据字节数。
     TrafficBytesRxByInstance,
-    /// Control-plane traffic bytes sent
+    /// 发送的控制面字节数。
     TrafficControlBytesTx,
-    /// Control-plane traffic bytes sent, grouped by destination instance
+    /// 按目标实例统计的发送控制字节数。
     TrafficControlBytesTxByInstance,
-    /// Control-plane traffic bytes received
+    /// 接收的控制面字节数。
     TrafficControlBytesRx,
-    /// Control-plane traffic bytes received, grouped by source instance
+    /// 按来源实例统计的接收控制字节数。
     TrafficControlBytesRxByInstance,
-    /// Traffic bytes forwarded
+    /// 中继转发的字节数。
     TrafficBytesForwarded,
-    /// Control-plane traffic bytes forwarded
+    /// 中继转发的控制字节数。
     TrafficControlBytesForwarded,
-    /// Traffic bytes sent to self
+    /// 本节点发送的字节数。
     TrafficBytesSelfTx,
-    /// Traffic bytes received from self
+    /// 本节点接收的字节数。
     TrafficBytesSelfRx,
-    /// Traffic bytes forwarded for foreign network, rx to local
+    /// 外部网络转发到本地的字节数。
     TrafficBytesForeignForwardRx,
-    /// Traffic bytes forwarded for foreign network, tx from local
+    /// 本地转发到外部网络的字节数。
     TrafficBytesForeignForwardTx,
-    /// Traffic bytes forwarded for foreign network, forward
+    /// 为外部网络中继的字节数。
     TrafficBytesForeignForwardForwarded,
 
-    /// Data-plane traffic packets sent
+    /// 发送的数据面包数。
     TrafficPacketsTx,
-    /// Data-plane traffic packets sent, grouped by destination instance
+    /// 按目标实例统计的发送数据包数。
     TrafficPacketsTxByInstance,
-    /// Data-plane traffic packets received
+    /// 接收的数据面包数。
     TrafficPacketsRx,
-    /// Data-plane traffic packets received, grouped by source instance
+    /// 按来源实例统计的接收数据包数。
     TrafficPacketsRxByInstance,
-    /// Control-plane traffic packets sent
+    /// 发送的控制面包数。
     TrafficControlPacketsTx,
-    /// Control-plane traffic packets sent, grouped by destination instance
+    /// 按目标实例统计的发送控制包数。
     TrafficControlPacketsTxByInstance,
-    /// Control-plane traffic packets received
+    /// 接收的控制面包数。
     TrafficControlPacketsRx,
-    /// Control-plane traffic packets received, grouped by source instance
+    /// 按来源实例统计的接收控制包数。
     TrafficControlPacketsRxByInstance,
-    /// Traffic packets forwarded
+    /// 中继转发的包数。
     TrafficPacketsForwarded,
-    /// Control-plane traffic packets forwarded
+    /// 中继转发的控制包数。
     TrafficControlPacketsForwarded,
-    /// Traffic packets sent to self
+    /// 本节点发送的包数。
     TrafficPacketsSelfTx,
-    /// Traffic packets received from self
+    /// 本节点接收的包数。
     TrafficPacketsSelfRx,
-    /// Traffic packets forwarded for foreign network, rx to local
+    /// 外部网络转发到本地的包数。
     TrafficPacketsForeignForwardRx,
-    /// Traffic packets forwarded for foreign network, tx from local
+    /// 本地转发到外部网络的包数。
     TrafficPacketsForeignForwardTx,
-    /// Traffic packets forwarded for foreign network, forward
+    /// 为外部网络中继的包数。
     TrafficPacketsForeignForwardForwarded,
 
-    /// FEC source frames accepted by the UDP tunnel sink
+    /// UDP 隧道发送端接受的 FEC 源帧数。
     UdpFecSourcePacketsTx,
-    /// FEC source frame bytes accepted by the UDP tunnel sink
+    /// UDP 隧道发送端接受的 FEC 源帧字节数。
     UdpFecSourceBytesTx,
-    /// FEC repair frames accepted by the UDP tunnel sink
+    /// UDP 隧道发送端接受的 FEC 修复帧数。
     UdpFecRepairPacketsTx,
-    /// FEC repair frame bytes accepted by the UDP tunnel sink
+    /// UDP 隧道发送端接受的 FEC 修复帧字节数。
     UdpFecRepairBytesTx,
-    /// Valid FEC source frames received, including duplicate originals
+    /// 收到的有效 FEC 源帧数，含重复帧。
     UdpFecSourcePacketsRx,
-    /// Received FEC source frame bytes, excluding the UDP tunnel header
+    /// 收到的 FEC 源帧字节数，扣除 UDP 隧道首部。
     UdpFecSourceBytesRx,
-    /// Valid FEC repair frames received
+    /// 收到的有效 FEC 修复帧数。
     UdpFecRepairPacketsRx,
-    /// Received FEC repair frame bytes, excluding the UDP tunnel header
+    /// 收到的 FEC 修复帧字节数，扣除 UDP 隧道首部。
     UdpFecRepairBytesRx,
-    /// Deduplicated packets restored before connection filtering
+    /// 进入连接过滤器前恢复并去重的节点包数。
     UdpFecPacketsRecovered,
 
-    /// Bytes accepted from one VPN portal client into the mesh
+    /// 从指定 VPN 入口客户端接入组网的字节数。
     VpnPortalClientBytesTx,
-    /// Bytes delivered from the mesh to one VPN portal client
+    /// 从组网交付给指定 VPN 入口客户端的字节数。
     VpnPortalClientBytesRx,
-    /// Packets accepted from one VPN portal client into the mesh
+    /// 从指定 VPN 入口客户端接入组网的包数。
     VpnPortalClientPacketsTx,
-    /// Packets delivered from the mesh to one VPN portal client
+    /// 从组网交付给指定 VPN 入口客户端的包数。
     VpnPortalClientPacketsRx,
 
-    /// UDP broadcast relay packets captured from the raw socket
+    /// 通过原始套接字捕获的 UDP 广播包数。
     UdpBroadcastRelayPacketsCaptured,
-    /// UDP broadcast relay packets ignored before forwarding
+    /// 转发前忽略的 UDP 广播包数。
     UdpBroadcastRelayPacketsIgnored,
-    /// UDP broadcast relay packets forwarded
+    /// 成功转发的 UDP 广播包数。
     UdpBroadcastRelayPacketsForwarded,
-    /// UDP broadcast relay packets that failed to forward
+    /// 转发失败的 UDP 广播包数。
     UdpBroadcastRelayPacketsForwardFailed,
 
-    /// Compression bytes before compression
+    /// 接收方向统计的压缩前字节数。
     CompressionBytesRxBefore,
-    /// Compression bytes after compression
+    /// 接收方向统计的压缩后字节数。
     CompressionBytesRxAfter,
-    /// Compression bytes before compression
+    /// 发送方向统计的压缩前字节数。
     CompressionBytesTxBefore,
-    /// Compression bytes after compression
+    /// 发送方向统计的压缩后字节数。
     CompressionBytesTxAfter,
 
+    /// TCP 代理连接事件。
     TcpProxyConnect,
 }
 
@@ -330,38 +351,38 @@ impl fmt::Display for MetricName {
     }
 }
 
-/// Predefined label types for type safety
+/// 指标支持的标签类型。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LabelType {
-    /// Network Name
+    /// 实例所属的网络名称。
     NetworkName(String),
-    /// Destination instance ID
+    /// 目标实例标识。
     ToInstanceId(String),
-    /// Source instance ID
+    /// 来源实例标识。
     FromInstanceId(String),
-    /// Source peer ID
+    /// 来源节点标识。
     SrcPeerId(u32),
-    /// Destination peer ID
+    /// 目标节点标识。
     DstPeerId(u32),
-    /// Service name
+    /// 服务名称。
     ServiceName(String),
-    /// Method name
+    /// 方法名称。
     MethodName(String),
-    /// Protocol type
+    /// 传输协议类型。
     Protocol(String),
-    /// Direction (tx/rx)
+    /// 发送或接收方向。
     Direction(String),
-    /// Compression algorithm
+    /// 压缩算法。
     CompressionAlgo(String),
-    /// Error type
+    /// 错误类别。
     ErrorType(String),
-    /// Status
+    /// 操作状态。
     Status(String),
-    /// Dst Ip
+    /// 原始目标 IP 地址。
     DstIp(String),
-    /// Mapped Dst Ip
+    /// 映射后的目标 IP 地址。
     MappedDstIp(String),
-    /// Stable VPN portal client name
+    /// VPN 入口客户端的稳定名称。
     VpnPortalClient(String),
 }
 
@@ -388,6 +409,7 @@ impl fmt::Display for LabelType {
 }
 
 impl LabelType {
+    /// 指标标签的键。
     pub fn key(&self) -> &'static str {
         match self {
             LabelType::NetworkName(_) => "network_name",
@@ -408,6 +430,7 @@ impl LabelType {
         }
     }
 
+    /// 返回标签值的字符串表示。
     pub fn value(&self) -> String {
         match self {
             LabelType::NetworkName(name) => name.clone(),
@@ -429,14 +452,17 @@ impl LabelType {
     }
 }
 
-/// Label represents a key-value pair for metric identification
+/// 标识一条指标序列的标签键值对。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Label {
+    /// 指标标签的键。
     pub key: String,
+    /// 指标标签的值。
     pub value: String,
 }
 
 impl Label {
+    /// 用给定的键和值创建标签。
     pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             key: key.into(),
@@ -444,6 +470,7 @@ impl Label {
         }
     }
 
+    /// 从预定义标签构造键值对。
     pub fn from_label_type(label_type: &LabelType) -> Self {
         Self {
             key: label_type.key().to_string(),
@@ -452,45 +479,48 @@ impl Label {
     }
 }
 
-/// LabelSet represents a collection of labels for a metric
+/// 一条指标序列的标签集合。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LabelSet {
     labels: Vec<Label>,
 }
 
 impl LabelSet {
+    /// 创建空标签集合。
     pub fn new() -> Self {
         Self { labels: Vec::new() }
     }
 
+    /// 追加一个自定义标签。
     pub fn with_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.labels.push(Label::new(key, value));
-        self.labels.sort_by(|a, b| a.key.cmp(&b.key)); // Keep labels sorted for consistent hashing
+        self.labels.sort_by(|a, b| a.key.cmp(&b.key)); // 按键排序，使标签的哈希值与插入顺序无关。
         self
     }
 
-    /// Add a typed label to the set
+    /// 向集合添加预定义类型的标签。
     pub fn with_label_type(mut self, label_type: LabelType) -> Self {
         self.labels.push(Label::from_label_type(&label_type));
-        self.labels.sort_by(|a, b| a.key.cmp(&b.key)); // Keep labels sorted for consistent hashing
+        self.labels.sort_by(|a, b| a.key.cmp(&b.key)); // 按键排序，使标签的哈希值与插入顺序无关。
         self
     }
 
-    /// Create a LabelSet from multiple LabelTypes
+    /// 从多个预定义标签创建标签集合。
     pub fn from_label_types(label_types: &[LabelType]) -> Self {
         let mut labels = Vec::new();
         for label_type in label_types {
             labels.push(Label::from_label_type(label_type));
         }
-        labels.sort_by(|a, b| a.key.cmp(&b.key)); // Keep labels sorted for consistent hashing
+        labels.sort_by(|a, b| a.key.cmp(&b.key)); // 按键排序，使标签的哈希值与插入顺序无关。
         Self { labels }
     }
 
+    /// 借用集合中的所有标签。
     pub fn labels(&self) -> &[Label] {
         &self.labels
     }
 
-    /// Generate a string key for this label set
+    /// 生成此标签集合的字符串键。
     pub fn to_key(&self) -> String {
         if self.labels.is_empty() {
             return String::new();
@@ -510,7 +540,7 @@ impl Default for LabelSet {
     }
 }
 
-/// MetricData contains both the counter and its last active cleanup epoch.
+/// 共享计数器及其最后活跃的清理轮次。
 #[derive(Debug)]
 struct MetricData {
     counter: AtomicU64,
@@ -548,7 +578,7 @@ fn cleanup_metrics(counters: &DashMap<MetricKey, Arc<MetricData>>, current_epoch
     counters.shrink_to_fit();
 }
 
-/// MetricKey uniquely identifies a metric with its name and labels
+/// 用名称和标签唯一标识一条指标序列。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MetricKey {
     name: MetricName,
@@ -572,11 +602,11 @@ impl fmt::Display for MetricKey {
     }
 }
 
-/// A handle to a shared metric counter. Additions wrap on overflow.
+/// 共享计数器的句柄，加法溢出时回绕。
 #[derive(Clone)]
 pub struct CounterHandle {
     metric_data: Arc<MetricData>,
-    _key: MetricKey, // Keep key for debugging purposes
+    _key: MetricKey, // 保留原键以便调试。
 }
 
 impl CounterHandle {
@@ -587,49 +617,53 @@ impl CounterHandle {
         }
     }
 
-    /// Increment the counter by the given amount
+    /// 将指定增量加到计数器上。
     pub fn add(&self, delta: u64) {
         self.metric_data.counter.fetch_add(delta, Ordering::Relaxed);
         self.metric_data.touch();
     }
 
-    /// Increment the counter by 1
+    /// 将计数器递增一。
     pub fn inc(&self) {
         self.add(1);
     }
 
-    /// Get the current value of the counter
+    /// 读取当前计数值。
     pub fn get(&self) -> u64 {
         self.metric_data.counter.load(Ordering::Relaxed)
     }
 
-    /// Reset the counter to zero
+    /// 将计数值清零。
     pub fn reset(&self) {
         self.set(0);
     }
 
-    /// Set the counter to a specific value
+    /// 将计数器设置为给定值。
     pub fn set(&self, value: u64) {
         self.metric_data.counter.store(value, Ordering::Relaxed);
         self.metric_data.touch();
     }
 }
 
-/// MetricSnapshot represents a point-in-time view of a metric
+/// 某一时刻采样的指标名称、标签和值。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricSnapshot {
+    /// 采样所属的指标名称。
     pub name: MetricName,
+    /// 用于区分指标序列的标签。
     pub labels: LabelSet,
+    /// 采集快照时的指标值。
     pub value: u64,
 }
 
 impl MetricSnapshot {
+    /// 返回可用于导出的指标名称。
     pub fn name_str(&self) -> String {
         self.name.to_string()
     }
 }
 
-/// StatsManager manages global statistics with high performance counters
+/// 管理实例的指标及其共享计数器。
 pub struct StatsManager {
     counters: Arc<DashMap<MetricKey, Arc<MetricData>>>,
     activity_epoch: Arc<AtomicU32>,
@@ -637,7 +671,7 @@ pub struct StatsManager {
 }
 
 impl StatsManager {
-    /// Create a new StatsManager
+    /// 创建空的统计管理器。
     pub fn new() -> Self {
         let manager = Self {
             counters: Arc::new(DashMap::new()),
@@ -686,7 +720,7 @@ impl StatsManager {
         }
     }
 
-    /// Get or create a counter with the given name and labels
+    /// 按名称和标签取得计数器，首次使用时创建。
     pub fn get_counter(&self, name: MetricName, labels: LabelSet) -> CounterHandle {
         let key = MetricKey::new(name, labels);
 
@@ -699,7 +733,7 @@ impl StatsManager {
         CounterHandle::new(metric_data, key)
     }
 
-    /// Get all metric snapshots
+    /// 采集所有指标的当前值。
     pub fn get_all_metrics(&self) -> Vec<MetricSnapshot> {
         let mut metrics = Vec::new();
 
@@ -716,7 +750,7 @@ impl StatsManager {
             });
         }
 
-        // Sort by metric name and then by labels for consistent output
+        // 按指标名称和标签排序，保证输出稳定。
         metrics.sort_by(|a, b| {
             a.name
                 .to_string()
@@ -727,12 +761,12 @@ impl StatsManager {
         metrics
     }
 
-    /// Clear all metrics
+    /// 移除所有指标。
     pub fn clear(&self) {
         self.counters.clear();
     }
 
-    /// Export metrics in Prometheus format
+    /// 按 Prometheus 文本格式导出指标。
     pub fn export_prometheus(&self) -> String {
         let metrics = self.get_all_metrics();
         let mut output = String::new();
@@ -776,11 +810,13 @@ impl Default for StatsManager {
     }
 }
 
+/// 将 RPC 事件记录到实例统计管理器。
 pub struct StatsRpcMetrics {
     stats_manager: Arc<StatsManager>,
 }
 
 impl StatsRpcMetrics {
+    /// 将 RPC 计数和耗时样本记录到指定的统计管理器。
     pub fn new(stats_manager: Arc<StatsManager>) -> Self {
         Self { stats_manager }
     }
@@ -1088,23 +1124,19 @@ mod tests {
     async fn test_stats_manager() {
         let stats = StatsManager::new();
 
-        // Test simple counter
         let counter1 = stats.get_simple_counter(MetricName::PeerRpcClientTx);
         counter1.inc();
         counter1.add(5);
 
-        // Test counter with labels
         let labels = LabelSet::new()
             .with_label("peer_id", "peer1")
             .with_label("method", "ping");
         let counter2 = stats.get_counter(MetricName::PeerRpcClientTx, labels.clone());
         counter2.add(3);
 
-        // Check metrics
         let metrics = stats.get_all_metrics();
         assert_eq!(metrics.len(), 2);
 
-        // Find the simple counter
         let simple_metric = metrics
             .iter()
             .find(|m| m.labels.labels().is_empty())
@@ -1112,7 +1144,6 @@ mod tests {
         assert_eq!(simple_metric.name, MetricName::PeerRpcClientTx);
         assert_eq!(simple_metric.value, 6);
 
-        // Find the labeled counter
         let labeled_metric = metrics
             .iter()
             .find(|m| !m.labels.labels().is_empty())
@@ -1257,7 +1288,6 @@ mod tests {
     async fn test_prometheus_export_format() {
         let stats_manager = StatsManager::new();
 
-        // Create test metrics
         let counter = stats_manager.get_counter(
             MetricName::PeerRpcClientTx,
             LabelSet::new()
@@ -1266,12 +1296,10 @@ mod tests {
         );
         counter.add(42);
 
-        // Export to Prometheus format
         let prometheus_text = stats_manager.export_prometheus();
 
         println!("{}", prometheus_text);
 
-        // Verify the format
         assert!(prometheus_text.contains("peer_rpc_client_tx"));
         assert!(prometheus_text.contains("42"));
         assert!(prometheus_text.contains("src_peer_id=\"123\""));

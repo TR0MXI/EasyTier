@@ -1,4 +1,4 @@
-//! Portable normalization from the shared TOML model into one core instance.
+//! 将共享 TOML 模型归一化为可移植的实例配置。
 
 use std::collections::BTreeSet;
 
@@ -33,33 +33,50 @@ use super::{CoreConnectivityConfig, CoreConnectivityMode, CoreInstanceConfig};
 const OSPF_UPDATE_MY_FOREIGN_NETWORK_INTERVAL_SEC: u64 = 10;
 const MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK: usize = 3;
 
-/// Host facts and policy that cannot be derived from the shared TOML model.
-///
-/// This input deliberately contains no routes, ACL, peer, gateway, listener,
-/// or other portable configuration. Core combines it with TOML through one
-/// normalization path for both initial construction and runtime patching.
+/// 补充无法从 TOML 推导的宿主能力与策略。核心将其与 TOML 合并，创建实例和应用运行时补丁均走同一条归一化路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreInstanceHostConfig {
+    /// 未配置主机名时使用的名称。
     pub hostname_fallback: Option<String>,
+    /// 宿主的选路策略。
     pub host_routing: HostRoutingPolicy,
+    /// 由宿主强制启用出口节点。
     pub force_exit_node: bool,
+    /// 允许绑定到指定网络接口。
     pub allow_interface_bind: bool,
+    /// 宿主是否可使用 smoltcp。
     pub smoltcp_available: bool,
+    /// 宿主是否要求使用 smoltcp。
     pub requires_smoltcp: bool,
+    /// ICMP 初始化失败时是否终止启动。
     pub icmp_failure_is_fatal: bool,
+    /// 宿主是否支持提供公网 IPv6 前缀。
     pub public_ipv6_provider_supported: bool,
+    /// 是否启动网关服务。
     pub gateway_enabled: bool,
+    /// 是否启动数据包代理。
     pub proxy_enabled: bool,
+    /// 是否启用 VPN 入口。
     pub vpn_portal_enabled: bool,
+    /// 是否启用 Magic DNS。
     pub magic_dns_enabled: bool,
+    /// 是否启用 KCP 代理。
     pub kcp_enabled: bool,
+    /// 是否启用 QUIC 代理。
     pub quic_enabled: bool,
+    /// 是否转发 UDP 广播。
     pub udp_broadcast_enabled: bool,
+    /// 是否启用 UPnP 端口映射。
     pub upnp_enabled: bool,
+    /// 是否启用 TCP 打洞。
     pub tcp_hole_punching_enabled: bool,
+    /// 是否在归一化时忽略宿主不支持的选项。
     pub ignore_unsupported_config: bool,
+    /// 实例采用的连接模式。
     pub connectivity: CoreConnectivityMode,
+    /// 向节点通告的 EasyTier 版本。
     pub easytier_version: String,
+    /// 可用于端点连接的协议。
     pub endpoint_protocols: Vec<String>,
 }
 
@@ -92,11 +109,7 @@ impl Default for CoreInstanceHostConfig {
 }
 
 impl CoreInstanceHostConfig {
-    /// Record whether this host can serve the TCP subnet proxy from a user-space TCP stack.
-    ///
-    /// Hosts without an OS TUN device (WASI guests, sandboxes) can only forward proxied TCP
-    /// through such a stack, so they must advertise it for the proxy runtime to pick that path.
-    /// `requires_smoltcp` is sticky: once the host needs the stack it keeps needing it.
+    /// 记录宿主能否通过用户态 TCP 栈提供网段代理。缺少 TUN 设备的宿主依靠该协议栈转发；一旦要求 `requires_smoltcp`，后续更新会保留此要求。
     pub fn set_smoltcp_stack(&mut self, available: bool) {
         self.smoltcp_available = available;
         self.requires_smoltcp |= available;
@@ -168,16 +181,12 @@ impl CoreInstanceHostConfig {
 }
 
 impl CoreInstanceConfig {
-    /// Normalizes the complete shared TOML model using OS-independent defaults.
-    ///
-    /// A Host may still project runtime facts such as a fallback hostname or
-    /// platform capability after parsing, but it does not need another network
-    /// configuration schema.
+    /// 使用平台无关的默认值归一化完整 TOML 配置。宿主可补充默认主机名和平台能力。
     pub fn from_toml(config: &TomlConfig) -> anyhow::Result<Self> {
         Self::from_toml_with_host(config, &CoreInstanceHostConfig::default())
     }
 
-    /// Normalizes TOML with explicit Host facts and policy.
+    /// 结合显式提供的宿主能力和策略归一化 TOML。
     pub fn from_toml_with_host(
         config: &TomlConfig,
         host: &CoreInstanceHostConfig,
@@ -760,6 +769,7 @@ data_compress_algo = "Zstd"
         config.set_exit_nodes(vec!["10.144.144.2".parse().unwrap()]);
         config.set_ipv6_public_addr_provider(true);
         config.get_id();
+        #[cfg(feature = "config-write")]
         let before = config.dump();
 
         let host = CoreInstanceHostConfig {
@@ -777,6 +787,7 @@ data_compress_algo = "Zstd"
 
         let normalized = CoreInstanceConfig::from_toml_with_host(&config, &host).unwrap();
 
+        #[cfg(feature = "config-write")]
         assert_eq!(config.dump(), before);
         assert!(!normalized.connectivity.startup_plan.packet_proxy);
         assert_eq!(normalized.connectivity.initial_peers.len(), 1);
@@ -813,10 +824,12 @@ data_compress_algo = "Zstd"
         assert!(!flags.enable_kcp_proxy);
         assert!(flags.disable_kcp_input);
         assert!(!flags.accept_dns);
-        let expected_encryption = if algorithm_is_available(EncryptionAlgorithm::ChaCha20) {
-            EncryptionAlgorithm::ChaCha20
-        } else {
+        let expected_encryption = if !algorithm_is_available(EncryptionAlgorithm::ChaCha20)
+            && algorithm_is_available(EncryptionAlgorithm::AesGcm)
+        {
             EncryptionAlgorithm::AesGcm
+        } else {
+            EncryptionAlgorithm::ChaCha20
         };
         assert_eq!(flags.encryption_algorithm, expected_encryption.to_string());
         assert_eq!(

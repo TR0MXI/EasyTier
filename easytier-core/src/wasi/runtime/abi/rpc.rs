@@ -1,4 +1,4 @@
-//! Protobuf RPC guest exports bound to one WASI core instance.
+//! 绑定到单个 WASI 核心实例的 protobuf RPC 导出函数。
 
 use crate::{
     rpc::operation::{RpcAccessError, RpcOperationId, RpcSubmitError},
@@ -75,10 +75,7 @@ pub extern "C" fn easytier_rpc_abi_version() -> u32 {
     RPC_ABI_VERSION
 }
 
-/// Submits one serialized `common.DirectRpcRequest`.
-///
-/// The full protobuf method name is mandatory. On success, writes the opaque
-/// operation ID as one big-endian `u64` to `output_operation`.
+/// 提交序列化的 `common.DirectRpcRequest`，必须给出 protobuf 方法全名。成功时将不透明操作编号按大端 u64 写入 `output_operation`。
 #[unsafe(no_mangle)]
 pub extern "C" fn easytier_rpc_request_submit(
     handle: u64,
@@ -116,13 +113,7 @@ pub extern "C" fn easytier_rpc_request_submit(
     })
 }
 
-/// Probes or consumes one serialized `common.RpcResponse`.
-///
-/// Returns [`RPC_STATUS_PENDING`] while the operation is running. Passing
-/// `(output, capacity) == (0, 0)` returns the required byte length without
-/// consuming the response. If `capacity` is too small, the required length is
-/// returned and the response remains available. Otherwise the response is
-/// copied, consumed, and its byte length is returned.
+/// 查询或取走序列化的 `common.RpcResponse`。运行中返回 [`RPC_STATUS_PENDING`]；空指针且零容量时只查询长度。容量不足时返回所需长度并保留响应，否则复制并消费响应，返回其长度。
 #[unsafe(no_mangle)]
 pub extern "C" fn easytier_rpc_response_take(
     handle: u64,
@@ -194,7 +185,7 @@ pub extern "C" fn easytier_rpc_response_take(
     })
 }
 
-/// Cancels and discards a pending operation, or discards an untaken response.
+/// 取消并丢弃未完成的操作，或丢弃已完成但尚未取走的响应。
 #[unsafe(no_mangle)]
 pub extern "C" fn easytier_rpc_operation_free(handle: u64, operation: u64) -> i32 {
     with_instance(handle, |instance| {

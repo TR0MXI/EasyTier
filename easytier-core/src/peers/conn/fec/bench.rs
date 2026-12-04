@@ -1,4 +1,4 @@
-//! Deterministic offline comparison; no sockets, congestion model or CPU clock.
+//! 确定性的离线比较，不依赖套接字、拥塞模型或 CPU 时钟。
 
 use std::{path::PathBuf, time::Instant as WallInstant};
 
@@ -132,10 +132,10 @@ fn inputs(case: &str) -> Vec<Input> {
 
 fn lost(case: &str, seed: u64, repair: bool, id: usize, at_ms: u64) -> bool {
     if case == "burst_loss" {
-        // An eight-millisecond outage every 100ms affects both frame kinds.
+        // 每 100 毫秒模拟 8 毫秒断流，源帧和修复帧均受影响。
         return (at_ms + seed) % 100 < 8;
     }
-    // Source IDs and repair ordinals share their masks across both codecs.
+    // 两种编解码器共用源标识和修复序号的位掩码。
     let mut value = seed
         ^ (id as u64).wrapping_mul(0x9e3779b97f4a7c15)
         ^ if repair { 0xd1b54a32d192ed03 } else { 0 };
@@ -219,7 +219,7 @@ fn sliding(case: &str, seed: u64, input: &[Input]) -> Outcome {
 
 fn block(case: &str, seed: u64, input: &[Input]) -> Outcome {
     let mut out = Outcome::new(input);
-    // Cache the ten fixed block layouts outside the measured coding work.
+    // 在计时前缓存十种固定的分块布局，仅测量编解码耗时。
     let codecs: Vec<_> = (1usize..=10)
         .map(|k| ReedSolomon::new(k, k.div_ceil(5)).unwrap())
         .collect();
@@ -300,8 +300,7 @@ fn block(case: &str, seed: u64, input: &[Input]) -> Outcome {
         out.rx_equations_peak = out
             .rx_equations_peak
             .max(received[k..].iter().flatten().count());
-        // All zero-delay frame arrivals are complete. No later block covers
-        // these sources, so keeping a failed block cannot recover more data.
+        // 零延迟帧已全部到达，后续块不再覆盖这些源符号，此时保留解码失败的块也无法恢复更多数据。
         sources.clear();
         received.clear();
         first = next;

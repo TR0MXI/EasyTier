@@ -10,7 +10,7 @@ use tokio_util::sync::{PollSendError, PollSender};
 
 use super::device::AsyncDevice;
 
-/// A device that send and receive packets using a channel.
+/// 使用通道收发数据包的网络设备。
 pub struct ChannelDevice {
     recv: Receiver<io::Result<Vec<u8>>>,
     send: PollSender<Vec<u8>>,
@@ -24,9 +24,7 @@ pub type ChannelDeviceNewRet = (
 );
 
 impl ChannelDevice {
-    /// Make a new `ChannelDevice` with the given `recv` and `send` channels.
-    ///
-    /// The `caps` is used to determine the device capabilities. `DeviceCapabilities::max_transmission_unit` must be set.
+    /// 从收发通道创建网络设备。`caps` 描述设备能力，调用方须设置 `DeviceCapabilities::max_transmission_unit`。
     pub fn new(caps: DeviceCapabilities) -> ChannelDeviceNewRet {
         let (tx1, rx1) = channel(1000);
         let (tx2, rx2) = channel(1000);

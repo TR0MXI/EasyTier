@@ -1,4 +1,4 @@
-//! WASI host ABI codecs shared by concrete adapters.
+//! WASI 宿主接口的适配器共用的 ABI 编解码。
 
 pub(crate) mod common;
 #[cfg(feature = "proxy-smoltcp-stack")]

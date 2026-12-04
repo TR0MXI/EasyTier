@@ -1,8 +1,4 @@
-//! Portable SOCKS5 wire types and codecs: protocol constants, error and
-//! address types, and the UDP request header encode/decode helpers.
-//!
-//! DNS resolution, socket creation, listeners, and concrete command execution
-//! are deliberately supplied by host adapters outside this module.
+//! SOCKS5 的协议常量、错误、目标地址以及 UDP 报头编解码。DNS 解析、套接字操作与命令执行由宿主适配层提供。
 
 mod target_addr;
 
@@ -90,18 +86,6 @@ impl fmt::Display for AuthenticationMethod {
     }
 }
 
-//impl Vec<AuthenticationMethod> {
-//    pub fn as_bytes(&self) -> &[u8] {
-//        self.iter().map(|l| l.as_u8()).collect()
-//    }
-//}
-//
-//impl From<&[AuthenticationMethod]> for &[u8] {
-//    fn from(_: Vec<AuthenticationMethod>) -> Self {
-//        &[0x00]
-//    }
-//}
-
 #[derive(Error, Debug)]
 pub(crate) enum SocksError {
     #[error("i/o error: {0}")]
@@ -121,14 +105,13 @@ pub(crate) enum SocksError {
     #[error("Error with reply: {0}.")]
     ReplyError(#[from] ReplyError),
 
-    //    #[error("Other: `{0}`.")]
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
 pub(crate) type Result<T, E = SocksError> = core::result::Result<T, E>;
 
-/// SOCKS5 reply code
+/// SOCKS5 协议应答码。
 #[derive(Error, Debug, Copy, Clone)]
 pub(crate) enum ReplyError {
     #[error("Succeeded")]
@@ -147,7 +130,6 @@ pub(crate) enum ReplyError {
     CommandNotSupported,
     #[error("Address type not supported")]
     AddressTypeNotSupported,
-    //    OtherReply(u8),
 }
 
 impl ReplyError {
@@ -163,44 +145,22 @@ impl ReplyError {
             ReplyError::ConnectionTimeout       => consts::SOCKS5_REPLY_TTL_EXPIRED,
             ReplyError::CommandNotSupported     => consts::SOCKS5_REPLY_COMMAND_NOT_SUPPORTED,
             ReplyError::AddressTypeNotSupported => consts::SOCKS5_REPLY_ADDRESS_TYPE_NOT_SUPPORTED,
-//            ReplyError::OtherReply(c)           => c,
         }
     }
 }
 
-/// Generate UDP header
-///
-/// # UDP Request header structure.
-/// ```text
-/// +----+------+------+----------+----------+----------+
-/// |RSV | FRAG | ATYP | DST.ADDR | DST.PORT |   DATA   |
-/// +----+------+------+----------+----------+----------+
-/// | 2  |  1   |  1   | Variable |    2     | Variable |
-/// +----+------+------+----------+----------+----------+
-///
-/// The fields in the UDP request header are:
-///
-///     o  RSV  Reserved X'0000'
-///     o  FRAG    Current fragment number
-///     o  ATYP    address type of following addresses:
-///        o  IP V4 address: X'01'
-///        o  DOMAINNAME: X'03'
-///        o  IP V6 address: X'04'
-///     o  DST.ADDR       desired destination address
-///     o  DST.PORT       desired destination port
-///     o  DATA     user data
-/// ```
+/// 编码 UDP 请求首部。依次写入两字节保留位（零）、一字节分片号、一字节地址类型、目标地址和两字节目标端口，其后是载荷。地址类型 1、3、4 分别表示 IPv4、域名、IPv6。
 pub(super) fn new_udp_header<T: ToTargetAddr>(target_addr: T) -> Result<Vec<u8>> {
     let mut header = vec![
-        0, 0, // RSV
-        0, // FRAG
+        0, 0, // 保留字段（RSV）。
+        0, // 分片标识（FRAG）。
     ];
     header.append(&mut target_addr.to_target_addr()?.to_be_bytes()?);
 
     Ok(header)
 }
 
-/// Parse data from UDP client on raw buffer, return (frag, target_addr, payload).
+/// 解析客户端 UDP 数据报，返回分片号、目标地址和载荷。
 pub(super) async fn parse_udp_request(mut req: &[u8]) -> Result<(u8, TargetAddr, &[u8])> {
     let mut rsv = [0u8; 2];
     req.read_exact(&mut rsv)
@@ -218,9 +178,9 @@ pub(super) async fn parse_udp_request(mut req: &[u8]) -> Result<(u8, TargetAddr,
     let [frag, atyp] = frag_and_type;
 
     let target_addr = read_address(&mut req, atyp).await.map_err(|e| {
-        // print explicit error
+        // 记录具体错误。
         error!("{:#}", e);
-        // then convert it to a reply
+        // 将错误映射为协议响应。
         ReplyError::AddressTypeNotSupported
     })?;
 

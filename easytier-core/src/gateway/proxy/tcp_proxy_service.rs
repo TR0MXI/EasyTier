@@ -518,8 +518,7 @@ async fn copy_bidirectional(
     src: &mut dyn TcpProxyStream,
     dst: &mut dyn TcpProxyStream,
 ) -> Result<(), ProxyRuntimeError> {
-    // Forward EOF to the opposite writer while continuing to relay its reply.
-    // Returning on the first EOF would discard responses to half-closed requests.
+    // 一侧读到 EOF 后结束另一侧写入，仍继续转发其响应，避免丢失半关闭连接的回复。
     tokio::io::copy_bidirectional(src, dst).await?;
     Ok(())
 }
@@ -571,8 +570,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     async fn response_after_half_close(source_closes_first: bool, request_size: usize) {
-        // Small buffers force the relay to make progress in both directions;
-        // the response is deliberately larger than either relay buffer.
+        // 小缓冲区迫使中继交替推进两个方向，响应长度超过两个方向各自的缓冲区容量。
         let (mut client, mut src) = tokio::io::duplex(64);
         let (mut dst, mut server) = tokio::io::duplex(64);
         let request = vec![0x35; request_size];

@@ -16,20 +16,19 @@ use tracing::{debug, error, info, trace};
 
 #[derive(Clone)]
 pub(crate) struct Config<A: Authentication = DenyAuthentication> {
-    /// Timeout of the command request
+    /// 执行命令请求的超时。
     request_timeout: u64,
-    /// Avoid useless roundtrips if we don't need the Authentication layer
+    /// 跳过认证层以减少握手往返。
     skip_auth: bool,
-    /// Enable dns-resolving
+    /// 是否解析请求中的域名。
     dns_resolve: bool,
-    /// Enable command execution
+    /// 是否执行已解析的命令。
     execute_command: bool,
-    /// Enable UDP support
+    /// 是否支持 UDP 转发。
     allow_udp: bool,
-    /// For some complex scenarios, we may want to either accept Username/Password configuration
-    /// or IP Whitelisting, in case the client send only 1-2 auth methods (no auth) rather than 3 (with auth)
+    /// 客户端未提供用户名密码认证时，允许认证策略根据来源地址等条件决定是否接受。
     allow_no_auth: bool,
-    /// Contains the authentication trait to use the user against with
+    /// 用于校验客户端身份的认证实现。
     auth: Option<Arc<A>>,
 }
 
@@ -47,7 +46,7 @@ impl<A: Authentication> Default for Config<A> {
     }
 }
 
-/// Use this trait to handle a custom authentication on your end.
+/// 为 SOCKS5 会话提供自定义认证。
 #[async_trait::async_trait]
 pub(crate) trait Authentication: Send + Sync {
     type Item;
@@ -55,7 +54,7 @@ pub(crate) trait Authentication: Send + Sync {
     async fn authenticate(&self, credentials: Option<(String, String)>) -> Option<Self::Item>;
 }
 
-/// This will simply return Option::None, which denies the authentication
+/// 始终返回空结果并拒绝认证。
 #[derive(Copy, Clone, Default)]
 pub(crate) struct DenyAuthentication {}
 
@@ -68,7 +67,7 @@ impl Authentication for DenyAuthentication {
     }
 }
 
-/// While this one will always allow the user in.
+/// 始终接受客户端的身份。
 #[derive(Copy, Clone, Default)]
 pub(crate) struct AcceptAuthentication {}
 
@@ -82,22 +81,20 @@ impl Authentication for AcceptAuthentication {
 }
 
 impl<A: Authentication> Config<A> {
-    /// How much time it should wait until the request timeout.
+    /// 指定命令请求的等待时限。
     pub fn set_request_timeout(&mut self, n: u64) -> &mut Self {
         self.request_timeout = n;
         self
     }
 
-    /// Skip the entire auth/handshake part, which means the server will directly wait for
-    /// the command request.
+    /// 跳过认证握手，直接等待客户端发送命令。
     pub fn set_skip_auth(&mut self, value: bool) -> &mut Self {
         self.skip_auth = value;
         self.auth = None;
         self
     }
 
-    /// For some complex scenarios, we may want to either accept Username/Password configuration
-    /// or IP Whitelisting, in case the client send only 2 auth methods rather than 3 (with auth)
+    /// 允许没有声明用户名密码认证的客户端进入自定义认证流程，例如由来源地址白名单决定是否接受。
     pub fn set_allow_no_auth(&mut self, value: bool) -> &mut Self {
         self.allow_no_auth = value;
         self
@@ -125,7 +122,7 @@ pub(crate) trait Socks5ServerRuntime: Send + Sync {
     async fn bind_udp_association(&self) -> Result<Box<dyn Socks5UdpAssociation>>;
 }
 
-/// Wrap TcpStream and contains Socks5 protocol implementation.
+/// 在 TCP 字节流上实现 SOCKS5 服务端握手和命令处理。
 pub(crate) struct Socks5Socket<
     T: AsyncRead + AsyncWrite + Unpin,
     A: Authentication,
@@ -135,7 +132,7 @@ pub(crate) struct Socks5Socket<
     config: Arc<Config<A>>,
     target_addr: Option<TargetAddr>,
     cmd: Option<Socks5Command>,
-    /// Socket address which will be used in the reply message.
+    /// 设置应答消息中返回的地址。
     reply_ip: Option<IpAddr>,
     tcp_connector: C,
     runtime: Arc<dyn Socks5ServerRuntime>,
@@ -161,12 +158,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         }
     }
 
-    /// Process clients SOCKS requests
-    /// This is the entry point where a whole request is processed.
+    /// 处理一次客户端 SOCKS 请求的入口。
     pub async fn upgrade_to_socks5(mut self) -> Result<Socks5Socket<T, A, C>> {
         trace!("upgrading to socks5...");
 
-        // Handshake
+        // 握手阶段。
         if !self.config.skip_auth {
             let methods = self.get_methods().await?;
 
@@ -182,36 +178,21 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         match self.request().await {
             Ok(_) => {}
             Err(SocksError::ReplyError(e)) => {
-                // If a reply error has been returned, we send it to the client
+                // 将协议错误对应的响应发回客户端。
                 self.reply_error(&e).await?;
-                return Err(e.into()); // propagate the error to end this connection's task
+                return Err(e.into()); // 继续向上传播错误，结束本连接任务。
             }
-            // if any other errors has been detected, we simply end connection's task
+            // 遇到其他错误直接结束连接任务。
             Err(d) => return Err(d),
         };
 
         Ok(self)
     }
 
-    /// Read the authentication method provided by the client.
-    /// A client send a list of methods that he supports, he could send
-    ///
-    ///   - 0: Non auth
-    ///   - 2: Auth with username/password
-    ///
-    /// Altogether, then the server choose to use of of these,
-    /// or deny the handshake (thus the connection).
-    ///
-    /// # Examples
-    /// ```text
-    ///                    {SOCKS Version, methods-length}
-    ///     eg. (non-auth) {5, 2}
-    ///     eg. (auth)     {5, 3}
-    /// ```
-    ///
+    /// 读取客户端支持的认证方法列表。方法 0 表示无需认证，方法 2 表示用户名和密码；服务端从中选择可接受的方法。
     async fn get_methods(&mut self) -> Result<Vec<u8>> {
         trace!("Socks5Socket: get_methods()");
-        // read the first 2 bytes which contains the SOCKS version and the methods len()
+        // 前两个字节依次为 SOCKS 版本和认证方法数量。
         let mut header = [0u8; 2];
         self.inner
             .read_exact(&mut header)
@@ -228,9 +209,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             return Err(SocksError::UnsupportedSocksVersion(version));
         }
 
-        // {METHODS available from the client}
-        // eg. (non-auth) {0, 1}
-        // eg. (auth)     {0, 1, 2}
+        // 客户端支持的方法列表，例如 [0, 1] 或 [0, 1, 2]。
         let mut methods = vec![0u8; methods_len as usize];
         self.inner
             .read_exact(&mut methods)
@@ -238,43 +217,25 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             .context("Can't get methods.")?;
         debug!("methods supported sent by the client: {:?}", &methods);
 
-        // Return methods available
+        // 返回选定的方法。
         Ok(methods)
     }
 
-    /// Decide to whether or not, accept the authentication method.
-    /// Don't forget that the methods list sent by the client, contains one or more methods.
-    ///
-    /// # Request
-    ///
-    ///  Client send an array of 3 entries: [0, 1, 2]
-    /// ```text
-    ///                          {SOCKS Version,  Authentication chosen}
-    ///     eg. (non-auth)       {5, 0}
-    ///     eg. (GSSAPI)         {5, 1}
-    ///     eg. (auth)           {5, 2}
-    /// ```
-    ///
-    /// # Response
-    /// ```text
-    ///     eg. (accept non-auth) {5, 0x00}
-    ///     eg. (non-acceptable)  {5, 0xff}
-    /// ```
-    ///
+    /// 选择双方支持的认证方法并写回应答。`[5, 0]` 表示接受无认证连接，`[5, 255]` 表示没有可接受的方法。
     async fn can_accept_method(&mut self, client_methods: Vec<u8>) -> Result<u8> {
         let method_supported;
 
         if let Some(_auth) = self.config.auth.as_ref() {
             if client_methods.contains(&consts::SOCKS5_AUTH_METHOD_PASSWORD) {
-                // can auth with password
+                // 客户端支持密码认证。
                 method_supported = consts::SOCKS5_AUTH_METHOD_PASSWORD;
             } else {
-                // client hasn't provided a password
+                // 客户端未提供密码。
                 if self.config.allow_no_auth {
-                    // but we allow no auth, for ip whitelisting
+                    // 允许无密码模式，由 IP 白名单决定是否接纳。
                     method_supported = consts::SOCKS5_AUTH_METHOD_NONE;
                 } else {
-                    // we don't allow no auth, so we deny the entry
+                    // 禁用无密码模式时拒绝接入。
                     debug!("Don't support this auth method, reply with (0xff)");
                     self.inner
                         .write_all(&[
@@ -359,18 +320,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         Ok((username, password))
     }
 
-    /// Only called if
-    ///  - this server has `Authentication` trait implemented.
-    ///  - and the client supports authentication via username/password
-    ///  - or the client doesn't send authentication, but we let the trait decides if the `allow_no_auth()` set as `true`
+    /// 执行配置的认证策略。客户端声明用户名密码认证，或策略允许处理无认证请求时，会进入此步骤。
     async fn authenticate(&mut self, auth_method: u8) -> Result<A::Item> {
         let credentials = if auth_method == consts::SOCKS5_AUTH_METHOD_PASSWORD {
             let credentials = Self::read_username_password(&mut self.inner).await?;
             Some(credentials)
         } else {
-            // the client hasn't provided any credentials, the function auth.authenticate()
-            // will then check None, according to other parameters provided by the trait
-            // such as IP, etc.
+            // 未提交凭证时向认证器传入 None，允许其按来源 IP 等信息判断。
             None
         };
 
@@ -378,7 +334,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
 
         if let Some(credentials) = auth.authenticate(credentials).await {
             if auth_method == consts::SOCKS5_AUTH_METHOD_PASSWORD {
-                // only the password way expect to write a response at this moment
+                // 只有密码认证需要在此处写入响应。
                 self.inner
                     .write_all(&[1, consts::SOCKS5_REPLY_SUCCEEDED])
                     .await
@@ -400,7 +356,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         }
     }
 
-    /// Wrapper to principally cover ReplyError types for both functions read & execute request.
+    /// 读取并执行请求，将两个阶段产生的协议错误转换为 SOCKS5 应答。
     async fn request(&mut self) -> Result<()> {
         self.read_command().await?;
 
@@ -417,7 +373,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         Ok(())
     }
 
-    /// Reply error to the client with the reply code according to the RFC.
+    /// 按 SOCKS5 应答码向客户端报告错误。
     async fn reply_error(&mut self, error: &ReplyError) -> Result<()> {
         let reply = new_reply(error, "0.0.0.0:0".parse().unwrap());
         debug!("reply error to be written: {:?}", &reply);
@@ -432,20 +388,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         Ok(())
     }
 
-    /// Decide to whether or not, accept the authentication method.
-    /// Don't forget that the methods list sent by the client, contains one or more methods.
-    ///
-    /// # Request
-    /// ```text
-    ///          +----+-----+-------+------+----------+----------+
-    ///          |VER | CMD |  RSV  | ATYP | DST.ADDR | DST.PORT |
-    ///          +----+-----+-------+------+----------+----------+
-    ///          | 1  |  1  |   1   |  1   | Variable |    2     |
-    ///          +----+-----+-------+------+----------+----------+
-    /// ```
-    ///
-    /// It the request is correct, it should returns a ['SocketAddr'].
-    ///
+    /// 读取命令请求中的版本、命令、保留位、地址类型、目的地址和端口，并检查格式。
     async fn read_command(&mut self) -> Result<()> {
         let mut header = [0u8; 4];
         self.inner
@@ -481,13 +424,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             },
         }
 
-        // Guess address type
+        // 识别地址类型。
         let target_addr = read_address(&mut self.inner, address_type)
             .await
             .map_err(|e| {
-                // print explicit error
+                // 记录具体错误。
                 error!("{:#}", e);
-                // then convert it to a reply
+                // 将错误转换为协议响应。
                 ReplyError::AddressTypeNotSupported
             })?;
 
@@ -498,12 +441,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         Ok(())
     }
 
-    /// This function is public, it can be call manually on your own-willing
-    /// if config flag has been turned off: `Config::dns_resolve == false`.
+    /// 解析目的域名。关闭自动解析时，调用方可以手动执行此操作。
     pub async fn resolve_dns(&mut self) -> Result<()> {
         trace!("resolving dns");
         if let Some(target_addr) = self.target_addr.take() {
-            // decide whether we have to resolve DNS or not
+            // 按目标地址类型决定是否需要 DNS 解析。
             self.target_addr = match target_addr {
                 TargetAddr::Domain(_, _) => Some(self.runtime.resolve_dns(target_addr).await?),
                 TargetAddr::Ip(_) => Some(target_addr),
@@ -513,7 +455,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         Ok(())
     }
 
-    /// Execute the socks5 command that the client wants.
+    /// 执行客户端请求的 SOCKS5 命令。
     async fn execute_command(&mut self) -> Result<()> {
         match &self.cmd {
             None => Err(ReplyError::CommandNotSupported.into()),
@@ -531,8 +473,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         }
     }
 
-    /// Connect to the target address that the client wants,
-    /// then forward the data between them (client <=> target address).
+    /// 连接客户端指定的目标地址并双向转发字节流。
     async fn execute_command_connect(&mut self) -> Result<()> {
         let addr = match self.target_addr.as_ref().context("target_addr empty")? {
             TargetAddr::Ip(addr) => *addr,
@@ -544,7 +485,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
             }
         };
 
-        // TCP connect with timeout, to avoid memory leak for connection that takes forever
+        // 限制 TCP 建连等待时间，及时释放长期未连接的资源。
         let outbound = self
             .tcp_connector
             .tcp_connect(addr, self.config.request_timeout)
@@ -567,23 +508,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
         transfer(&mut self.inner, outbound).await
     }
 
-    /// Bind to a random UDP port, wait for the traffic from
-    /// the client, and then forward the data to the remote addr.
+    /// 绑定临时 UDP 端口，接收客户端数据报并转发到远端。
     async fn execute_command_udp_assoc(&mut self) -> Result<()> {
-        // The DST.ADDR and DST.PORT fields contain the address and port that
-        // the client expects to use to send UDP datagrams on for the
-        // association. The server MAY use this information to limit access
-        // to the association.
-        // @see Page 6, https://datatracker.ietf.org/doc/html/rfc1928.
-        //
-        // We do NOT limit the access from the client currently in this implementation.
+        // DST.ADDR 和 DST.PORT 表示客户端预计用于发送关联 UDP 数据报的地址和端口。
+        // RFC 1928 第 6 页允许服务端据此限制来源；当前实现未作此限制。见 https://datatracker.ietf.org/doc/html/rfc1928
         let _not_used = self.target_addr.as_ref();
 
-        // Listen with UDP6 socket, so the client can connect to it with either
-        // IPv4 or IPv6.
+        // 使用 IPv6 UDP 套接字，以便接受 IPv4 和 IPv6 客户端。
         let association = self.runtime.bind_udp_association().await?;
 
-        // Respect the pre-populated reply IP address.
+        // 优先使用预先填入的响应 IP 地址。
         self.inner
             .write(&new_reply(
                 &ReplyError::Succeeded,
@@ -603,8 +537,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
     }
 }
 
-/// Copy data between two peers
-/// Using 2 different generators, because they could be different structs with same traits.
+/// 在两个实现兼容读写接口的端点间双向复制数据。
 async fn transfer<I, O>(mut inbound: I, mut outbound: O) -> Result<()>
 where
     I: AsyncRead + AsyncWrite + Unpin,
@@ -618,15 +551,13 @@ where
     Ok(())
 }
 
-// Fixes the issue "cannot borrow data in dereference of `Pin<&mut >` as mutable"
-//
-// cf. https://users.rust-lang.org/t/take-in-impl-future-cannot-borrow-data-in-a-dereference-of-pin/52042
+// 从固定位置取出值以满足 Pin 的可变借用约束。参见 https://users.rust-lang.org/t/take-in-impl-future-cannot-borrow-data-in-a-dereference-of-pin/52042
 impl<T, A: Authentication, S: AsyncTcpConnector> Unpin for Socks5Socket<T, A, S> where
     T: AsyncRead + AsyncWrite + Unpin
 {
 }
 
-/// Allow us to read directly from the struct
+/// 直接从底层连接读取字节。
 impl<T, A: Authentication, S: AsyncTcpConnector> AsyncRead for Socks5Socket<T, A, S>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -640,7 +571,7 @@ where
     }
 }
 
-/// Allow us to write directly into the struct
+/// 直接向底层连接写入字节。
 impl<T, A: Authentication, S: AsyncTcpConnector> AsyncWrite for Socks5Socket<T, A, S>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -668,7 +599,7 @@ where
     }
 }
 
-/// Generate reply code according to the RFC.
+/// 按 SOCKS5 规范生成应答码。
 fn new_reply(error: &ReplyError, sock_addr: SocketAddr) -> Vec<u8> {
     let (addr_type, mut ip_oct, mut port) = match sock_addr {
         SocketAddr::V4(sock) => (
@@ -685,9 +616,9 @@ fn new_reply(error: &ReplyError, sock_addr: SocketAddr) -> Vec<u8> {
 
     let mut reply = vec![
         consts::SOCKS5_VERSION,
-        error.as_u8(), // transform the error into byte code
-        0x00,          // reserved
-        addr_type,     // address type (ipv4, v6, domain)
+        error.as_u8(), // 将错误转换为协议状态码。
+        0x00,          // 保留字节。
+        addr_type,     // 地址类型为 IPv4、IPv6 或域名。
     ];
     reply.append(&mut ip_oct);
     reply.append(&mut port);

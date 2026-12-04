@@ -52,6 +52,7 @@ fn can_expire(packet: &ZCPacket) -> bool {
     traffic_kind(header.packet_type) == TrafficKind::Data
 }
 
+/// 基于消息队列的隧道发送端。
 #[derive(Clone)]
 pub struct MpscTunnelSender {
     sender: Sender<QueuedPacket>,
@@ -120,6 +121,7 @@ impl MpscTunnelSender {
         ))
     }
 
+    /// 等待容量并发送一个包。
     pub async fn send(&self, item: ZCPacket) -> Result<(), TunnelError> {
         let (sender, item) = self.prepare(item)?;
         match sender.try_send(item) {
@@ -131,6 +133,7 @@ impl MpscTunnelSender {
         }
     }
 
+    /// 尝试立即发送一个包。
     pub fn try_send(&self, item: ZCPacket) -> Result<(), TunnelError> {
         let (sender, item) = self.prepare(item)?;
         sender.try_send(item).map_err(|e| match e {
@@ -144,8 +147,7 @@ impl MpscTunnelSender {
     }
 }
 
-/// Only connection writers expand batches. Internal RPC rings keep one entry
-/// per RPC. Ordinary fragments stay FIFO, including pre-encrypted relay traffic.
+/// 写入连接时展开分片批次。内部 RPC 环形队列按调用入队，普通分片及预加密的中继流量均保持先进先出。
 pub(crate) struct MpscTunnelReceiver {
     receiver: Receiver<QueuedPacket>,
     heartbeat: Option<Receiver<QueuedPacket>>,
@@ -251,6 +253,7 @@ impl MpscTunnelReceiver {
     }
 }
 
+/// 以消息队列承载节点包的隧道。
 pub struct MpscTunnel<T> {
     tx: Option<MpscTunnelSender>,
     tunnel: T,
@@ -259,6 +262,7 @@ pub struct MpscTunnel<T> {
 }
 
 impl<T: Tunnel> MpscTunnel<T> {
+    /// 为给定隧道添加发送队列，并设置可选的发送超时。
     pub fn new(tunnel: T, send_timeout: Option<Duration>) -> Self {
         Self::new_inner(tunnel, send_timeout, MpscTunnelReceiver::channel(false))
     }
@@ -324,8 +328,7 @@ impl<T: Tunnel> MpscTunnel<T> {
             return sink.flush().await;
         }
 
-        // Bound each flush/timeout round; a large RPC must not own one
-        // seven-second send future. Check for Ping/Pong between every fragment.
+        // 分轮刷新并限制每轮等待时间，以免大型 RPC 独占一次七秒发送操作。每个分片之间均检查 Ping/Pong。
         let limit = if connection { 8 } else { usize::MAX };
         for _ in 1..limit {
             let Some(item) = rx.try_recv() else {
@@ -367,19 +370,23 @@ impl<T: Tunnel> MpscTunnel<T> {
         }
     }
 
+    /// 取出或访问隧道接收流。
     pub fn get_stream(&mut self) -> Pin<Box<dyn ZCPacketStream>> {
         self.stream.take().unwrap()
     }
 
+    /// 取得隧道发送端。
     pub fn get_sink(&self) -> MpscTunnelSender {
         self.tx.as_ref().unwrap().clone()
     }
 
+    /// 关闭消息队列隧道。
     pub fn close(&mut self) {
         self.tx.take();
         self.task.abort();
     }
 
+    /// 返回隧道端点元数据。
     pub fn tunnel_info(&self) -> Option<TunnelInfo> {
         self.tunnel.info()
     }
@@ -588,8 +595,7 @@ mod tests {
             })
             .collect();
         sender.send(ZCPacket::batch(packets)).await.unwrap();
-        // Ring sockets reserve at least eight transport slots. Let the
-        // writer fill those slots and wait on the next fragment.
+        // 环形套接字至少预留八个传输槽位。先让写入端用满槽位，再等待下一分片。
         tokio::task::yield_now().await;
         for kind in [PacketType::Ping, PacketType::Pong] {
             let mut packet = ZCPacket::new_with_payload(b"heartbeat");
@@ -607,16 +613,14 @@ mod tests {
             } else {
                 heartbeats.push((kind, indexes.len()));
             }
-            // About 2.93 KB/s for a normal RPC fragment. The complete batch
-            // takes much longer than seven seconds, but each flush progresses.
+            // 普通 RPC 分片约以 2.93 KB/s 传输。整个批次超过七秒，但每次刷新都能推进。
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
         assert_eq!(indexes, (0..207).collect::<Vec<_>>());
         assert_eq!(heartbeats.len(), 2);
         assert_eq!(heartbeats[0].0, PacketType::Ping as u8);
         assert_eq!(heartbeats[1].0, PacketType::Pong as u8);
-        // Eight packets may already be buffered, and one feed may already
-        // be waiting when the heartbeats arrive. Neither can be preempted.
+        // 心跳到达时，最多已有八个包进入缓冲区，另一次入队可能正在等待；这些已开始的操作都不能被抢占。
         assert!(heartbeats.iter().all(|(_, before)| *before <= 9));
         tunnel.close();
         tokio::task::yield_now().await;

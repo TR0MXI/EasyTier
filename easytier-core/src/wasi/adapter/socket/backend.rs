@@ -28,6 +28,7 @@ use crate::wasi::{
 
 use super::{WasiHostTcpIo, udp::WasiHostUdpIo};
 
+/// 提供 WASI 宿主套接字操作的后端。
 #[derive(Default)]
 pub struct WasiHostSocketBackend {
     tcp: WasiHostTcpIo,

@@ -1,4 +1,4 @@
-//! Application-level network ownership and configuration rules, independent of any UI host.
+//! 应用层对网络实例的管理和配置规则，可由不同界面宿主使用。
 use super::application_rpc::{InstanceControl, RpcInstanceControl};
 use crate::config::api_input::NetworkConfig;
 use crate::config::toml::{ConfigLoader, ConfigSource, TomlConfig};
@@ -16,43 +16,59 @@ use easytier_proto::rpc_types::controller::BaseController;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// 管理操作在运行时和存储侧的执行结果。
 #[derive(Clone, Default, Debug, serde::Serialize)]
 pub struct OperationOutcome {
+    /// 运行时是否已应用本次变更。
     pub runtime_applied: bool,
+    /// 持久化阶段返回的警告。
     pub persistence_warning: Option<String>,
+    /// 协调期望状态时返回的警告。
     pub reconciliation_warning: Option<String>,
 }
 
+/// 实例实际状态与期望状态的管理快照。
 #[derive(Clone, serde::Serialize)]
 pub struct ManagementStatus {
+    /// 当前运行的实例 UUID。
     pub running_instances: Vec<Uuid>,
+    /// 期望启用的实例 UUID。
     pub desired_enabled: Vec<Uuid>,
+    /// 是否成功取得实际运行状态。
     pub runtime_state_known: bool,
+    /// 最近一次管理操作的结果。
     pub last_outcome: OperationOutcome,
 }
 
-/// Platform effects are supplied by the caller, not owned by the application manager.
-/// Implementations must not hold a management lock while calling back into the manager.
+/// 由调用方实现的平台操作。回调管理器前必须释放管理锁。
 #[async_trait::async_trait]
 pub trait ManagementHost: Clone + Send + Sync + 'static {
+    /// 向宿主发送管理事件。
     fn emit<S: serde::Serialize + Clone>(&self, event: &str, payload: S) -> anyhow::Result<()>;
+    /// 查询多个实例是否共用 TUN 设备。
     fn shared_tun(&self) -> bool;
+    /// 开始观察指定实例的状态。
     async fn observe_instance(&self, instance_id: Uuid);
 }
 
+/// 随配置保存的来源标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum PersistedConfigSource {
+    /// 用户显式保存的配置。
     User,
+    /// 通过 Web 管理的配置。
     #[serde(alias = "webhook")]
     Web,
+    /// 旧格式中缺少明确来源。
     #[serde(other)]
     #[default]
     Legacy,
 }
 
 impl PersistedConfigSource {
+    /// 将运行时来源转换为持久化标识。
     pub fn from_runtime_source(source: ConfigSource) -> Self {
         match source {
             ConfigSource::User => Self::User,
@@ -62,8 +78,7 @@ impl PersistedConfigSource {
 
     fn merge_persisted(self, incoming: Self) -> Self {
         match (self, incoming) {
-            // Older runtimes report missing source as `user`. Keep the stronger persisted
-            // ownership until web sync or an explicit user save repairs it.
+            // 旧运行时将缺少的来源报告为 user。保留已持久化的归属信息，直至网页同步或用户显式保存。
             (Self::Web, Self::User) | (Self::Legacy, Self::User) => self,
             (_, next) => next,
         }
@@ -77,26 +92,34 @@ impl PersistedConfigSource {
     }
 }
 
+/// 应用管理器使用的一份网络配置。
 #[derive(Clone)]
 pub struct ApplicationConfig {
     inst_id: String,
+    /// 可用于创建实例的网络配置内容。
     pub config: NetworkConfig,
     source: PersistedConfigSource,
 }
 
+/// 持久化的配置及其来源。
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredConfig {
+    /// 可用于创建实例的网络配置内容。
     pub config: NetworkConfig,
+    /// 保存配置时的来源。
     #[serde(default)]
     pub source: PersistedConfigSource,
 }
 
-/// Durable storage supplied by a platform adapter. A successful write must be atomic;
-/// implementations must propagate errors rather than falling back to stale UI data.
+/// 平台提供的持久存储。写入须原子提交，失败时向上传递错误，避免回退到旧的界面数据。
 pub trait ConfigRepository: Send + Sync {
+    /// 读取已有配置或导入旧配置。
     fn load_or_import(&self, legacy: &[StoredConfig]) -> anyhow::Result<Vec<StoredConfig>>;
+    /// 原子保存配置列表。
     fn save_configs(&self, configs: &[StoredConfig]) -> anyhow::Result<()>;
+    /// 保存期望启用的实例集合。
     fn save_enabled(&self, ids: &[String]) -> anyhow::Result<()>;
+    /// 读取期望启用的实例集合。
     fn load_desired_enabled(&self) -> anyhow::Result<Vec<String>> {
         Ok(vec![])
     }
@@ -131,6 +154,7 @@ impl PersistentConfig<anyhow::Error> for ApplicationConfig {
     }
 }
 
+/// 管理网络配置、运行状态与持久化的应用存储。
 pub struct ApplicationStorage {
     network_configs: DashMap<Uuid, ApplicationConfig>,
     enabled_networks: DashSet<Uuid>,
@@ -354,9 +378,11 @@ impl<H: ManagementHost> Storage<H, ApplicationConfig, anyhow::Error> for Applica
     }
 }
 
+/// 协调宿主、存储和管理 RPC 的应用客户端。
 pub struct ApplicationClient<H: ManagementHost> {
     host_type: std::marker::PhantomData<H>,
     storage: ApplicationStorage,
+    /// 取得远端管理 RPC 接口。
     pub rpc_manager: Arc<BidirectRpcManager>,
     control: Arc<dyn InstanceControl>,
     operations: tokio::sync::Mutex<()>,
@@ -364,9 +390,7 @@ pub struct ApplicationClient<H: ManagementHost> {
     runtime_state_known: std::sync::atomic::AtomicBool,
 }
 impl<H: ManagementHost> ApplicationClient<H> {
-    /// Transport reconnects must not reconstruct application state from an older
-    /// durable snapshot. The caller holds exclusive access while replacing the
-    /// connection, so no operation can retain the previous mutation transport.
+    /// 在调用方独占访问期间替换 RPC 连接。重连保留当前应用状态，并使后续修改使用新连接。
     pub fn connect_or_reconnect(
         slot: &mut Option<Self>,
         tunnel: Box<dyn crate::tunnel::Tunnel>,
@@ -377,8 +401,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
             rpc_manager.run_with_tunnel(tunnel);
             client.control = Arc::new(RpcInstanceControl(rpc_manager.clone()));
             client.rpc_manager = rpc_manager;
-            // Keep configurations, desired intent and the last persistence result.
-            // Observations from the old endpoint are not proof of current runtime state.
+            // 保留配置、期望状态和最近的持久化结果。旧端点的观测值不能代表当前运行状态。
             client
                 .runtime_state_known
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -388,6 +411,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         Ok(())
     }
 
+    /// 读取实例管理状态。
     pub fn management_status(&self) -> ManagementStatus {
         ManagementStatus {
             running_instances: self.storage.enabled_networks.iter().map(|id| *id).collect(),
@@ -413,7 +437,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
             errors.push("Runtime state has not been confirmed".into());
         }
         let persistence_warning = self.storage.persist_intent().err().map(|e| e.to_string());
-        // Try both view updates, even if one subscriber cannot be reached.
+        // 即使一个订阅者不可达，也要尝试更新另一个视图。
         for effect in [
             self.storage.save_configs(app),
             self.storage.save_enabled_networks(app),
@@ -433,7 +457,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         };
         *self.last_outcome.lock().unwrap() = outcome.clone();
         if outcome.persistence_warning.is_some() || outcome.reconciliation_warning.is_some() {
-            // This is also queryable; event delivery is not the only copy of the warning.
+            // 警告也可主动查询，事件交付失败后仍能读取。
             let _ = app.emit("management_warning", outcome.clone());
         }
         outcome
@@ -460,7 +484,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
                 for id in newly_observed {
                     app.observe_instance(id).await;
                 }
-                // Existing GUI reconciliation re-queries instance configuration and native VPN state.
+                // 图形客户端恢复状态时会重新查询实例配置和原生 VPN 状态。
                 let effect = app.emit("vpn_service_stop", "").map_err(|e| e.to_string());
                 self.complete(app, false, vec![effect]);
             }
@@ -485,6 +509,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         }
     }
 
+    /// 根据配置启动网络实例。
     pub async fn run_network(
         &self,
         app: &H,
@@ -529,12 +554,11 @@ impl<H: ManagementHost> ApplicationClient<H> {
         ids: &[Uuid],
         remove_config: bool,
     ) -> Result<OperationOutcome, String> {
-        // Disconnect must not depend on a successful config read or disk write.
+        // 配置读取或写盘失败时仍应能够断开连接。
         if !remove_config {
             for id in ids {
                 if !self.storage.network_configs.contains_key(id) {
-                    // Preserve a remotely-created profile where possible, but never require
-                    // its retrieval or persistence in order to disconnect it.
+                    // 尽量保留远端创建的配置；无法读取或持久化该配置时也应允许断开。
                     if let Ok(Ok((cfg, source))) = tokio::time::timeout(
                         std::time::Duration::from_secs(2),
                         self.handle_get_network_config_with_source(app.clone(), *id),
@@ -571,6 +595,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         Ok(self.complete(app, true, vec![effect]))
     }
 
+    /// 停止指定网络实例。
     pub async fn stop_network(
         &self,
         app: &H,
@@ -581,6 +606,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         self.stop_confirmed(app, &[id], remove_config).await
     }
 
+    /// 更新实例的启用状态。
     pub async fn enable_network(&self, app: &H, id: Uuid) -> Result<OperationOutcome, String> {
         let (config, source) = self
             .handle_get_network_config_with_source(app.clone(), id)
@@ -594,14 +620,16 @@ impl<H: ManagementHost> ApplicationClient<H> {
         .await
     }
 
+    /// 保存网络实例配置。
     pub async fn save_configuration(&self, app: &H, config: NetworkConfig) -> anyhow::Result<()> {
         let _operation = self.operations.lock().await;
         let id = Uuid::parse_str(config.instance_id())?;
-        // Editing a profile is not an instance start/stop operation.
+        // 编辑配置不会启停实例。
         self.storage
             .save_config(app, id, config, PersistedConfigSource::User)
     }
 
+    /// 增量更新 VPN 入口的客户端。
     pub async fn patch_vpn_portal_clients(
         &self,
         app: H,
@@ -614,6 +642,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
             .map_err(|error| anyhow::anyhow!(error.to_string()))
     }
 
+    /// 使用给定宿主和存储建立管理客户端。
     pub fn new(
         tunnel: Box<dyn crate::tunnel::Tunnel>,
         repository: Option<std::sync::Arc<dyn ConfigRepository>>,
@@ -645,6 +674,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         })
     }
 
+    /// 列出启用 TUN 的活动实例 UUID。
     pub fn get_enabled_instances_with_tun_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
         self.storage
             .network_configs
@@ -654,6 +684,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
             .filter_map(|c| c.config.instance_id().parse::<uuid::Uuid>().ok())
     }
 
+    /// 无实例需要 TUN 时通知宿主停止 VPN。
     pub fn notify_vpn_stop_if_no_tun(&self, app: &H) -> Result<(), String> {
         let has_tun = self.get_enabled_instances_with_tun_ids().any(|_| true);
         if has_tun && app.shared_tun() {
@@ -666,6 +697,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         Ok(())
     }
 
+    /// 启动实例前执行宿主准备工作。
     pub async fn pre_run_network_instance_hook(
         &self,
         app: &H,
@@ -673,8 +705,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         source: PersistedConfigSource,
     ) -> Result<(), String> {
         let instance_id = cfg.get_id();
-        // Persist required configuration before VPN preparation or instance replacement.
-        // Storage failure must leave the running networks untouched.
+        // 准备 VPN 或替换实例前先持久化所需配置，存储失败时继续运行现有网络。
         self.storage
             .save_config(app, instance_id, NetworkConfig::from(cfg), source)
             .map_err(|e| e.to_string())?;
@@ -687,6 +718,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         Ok(())
     }
 
+    /// 启动后记录并观察实例状态。
     pub async fn post_run_network_instance_hook(
         &self,
         app: &H,
@@ -700,18 +732,20 @@ impl<H: ManagementHost> ApplicationClient<H> {
         Ok(self.complete(app, true, vec![effect]))
     }
 
+    /// 远端删除实例后同步管理状态。
     pub async fn post_remote_remove_network_instances_hook(
         &self,
         app: &H,
         ids: &[uuid::Uuid],
     ) -> Result<(), String> {
-        // The web client has already removed these instances. Disk failure cannot undo it.
+        // 网页客户端已移除这些实例，写盘失败无法撤销该操作。
         self.storage.forget(ids);
         let effect = self.notify_vpn_stop_if_no_tun(app);
         self.complete(app, true, vec![effect]);
         Ok(())
     }
 
+    /// 停止实例后更新状态并通知宿主。
     pub async fn post_stop_network_instances_hook(&self, app: &H) -> Result<(), String> {
         self.notify_vpn_stop_if_no_tun(app)?;
         Ok(())
@@ -727,6 +761,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         )
     }
 
+    /// 更新运行时日志级别。
     pub async fn set_logging_level(&self, level: String) -> Result<(), anyhow::Error> {
         let logger_rpc = self
             .get_logger_rpc_client()
@@ -742,6 +777,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         Ok(())
     }
 
+    /// 加载已保存的网络配置。
     pub async fn load_configs(
         &self,
         app: H,
@@ -749,7 +785,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
         enabled_networks: Vec<String>,
     ) -> anyhow::Result<()> {
         let _operation = self.operations.lock().await;
-        // Do not replace newer in-memory intent with an older snapshot after a failed write.
+        // 写入失败后保留较新的内存状态，防止旧快照将其覆盖。
         if self
             .last_outcome
             .lock()
@@ -761,14 +797,13 @@ impl<H: ManagementHost> ApplicationClient<H> {
             self.last_outcome.lock().unwrap().persistence_warning = None;
         }
         {
-            // A concurrent web hook must not persist a half-replaced configuration list.
-            // Release this storage lock before the asynchronous instance restoration below.
+            // 防止并发网页回调将替换到一半的配置列表持久化。在异步恢复实例前先释放存储锁。
             let _mutation = self.storage.mutation.lock().unwrap();
             let configs = match &self.storage.repository {
                 Some(repository) => repository.load_or_import(&configs)?,
                 None => configs,
             };
-            // Validate the complete input before replacing the in-memory view.
+            // 替换内存视图前校验整个输入。
             for stored in &configs {
                 Uuid::parse_str(stored.config.instance_id())?;
             }
@@ -1016,14 +1051,14 @@ mod tests {
         let outcome = client.stop_network(&host, removed_id, true).await.unwrap();
         assert!(outcome.runtime_applied && outcome.persistence_warning.is_some());
         assert!(!control.running.lock().unwrap().contains(&removed_id));
-        // The on-disk snapshot really is stale, not a stub that always returns empty.
+        // 磁盘快照确已过期，用真实旧值验证恢复行为。
         assert_eq!(repository.snapshot().unwrap().configs.len(), 2);
 
         for _ in 0..2 {
             let old_rpc = slot.as_ref().unwrap().rpc_manager.clone();
             let (tunnel, _peer) = create_ring_tunnel_pair();
             backend.fail_read.store(true, Ordering::SeqCst);
-            // The GUI uses this exact entry point with the same repository.
+            // 图形客户端使用同一仓库和入口。
             ApplicationClient::connect_or_reconnect(&mut slot, tunnel, Some(repository.clone()))
                 .unwrap();
             let client = slot.as_ref().unwrap();
@@ -1047,7 +1082,7 @@ mod tests {
                 outcome.persistence_warning
             );
             assert!(status.last_outcome.runtime_applied);
-            // The frontend reload after reconnect cannot resurrect a failed deletion either.
+            // 重连后重新加载前端也不能恢复删除失败前的旧记录。
             assert!(
                 client
                     .load_configs(host.clone(), vec![], vec![])
@@ -1212,7 +1247,7 @@ mod tests {
                 .is_some()
         );
         assert!(!client.management_status().runtime_state_known);
-        // A second start cannot use stale runtime state, but stop remains available.
+        // 再次启动时须核实当前运行状态，此时仍允许停止。
         assert!(
             client
                 .run_network(&host, config(), PersistedConfigSource::User)

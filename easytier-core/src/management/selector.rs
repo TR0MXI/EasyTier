@@ -7,16 +7,20 @@ use crate::instance::{
     manager::{InstanceFactory, InstanceManager, ManagedInstance},
 };
 
-/// Transport-independent selector for one managed Instance.
+/// 独立于传输协议的实例选择条件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagementSelector {
+    /// 按实例 UUID 选择。
     Id(uuid::Uuid),
+    /// 按实例名称选择。
     Name(String),
+    /// 仅在能唯一确定实例时使用默认选择。
     UnambiguousDefault,
 }
 
-/// Instance metadata required by process-level management selection.
+/// 选择受管实例时所需的元数据。
 pub trait ManagementInstance: ManagedInstance {
+    /// 返回选择器指定的实例名称。
     fn instance_name(&self) -> &str;
 }
 
@@ -29,7 +33,7 @@ where
     }
 }
 
-/// Resolves one stateless management selector through the canonical Manager.
+/// 通过进程级管理器解析无状态的实例选择器。
 pub fn resolve_instance<F>(
     manager: &InstanceManager<F>,
     identifier: Option<&InstanceIdentifier>,
@@ -50,7 +54,7 @@ where
     resolve_management_instance(manager, &selector)
 }
 
-/// Resolves one Instance without coupling the caller to an RPC request type.
+/// 根据选择条件解析实例，调用方无需构造 RPC 请求。
 pub fn resolve_management_instance<F>(
     manager: &InstanceManager<F>,
     selector: &ManagementSelector,
@@ -85,7 +89,7 @@ where
     }
 }
 
-/// Resolves a unique name, distinguishing a missing name from ambiguity.
+/// 按唯一名称查找实例，分别报告未命中和名称冲突。
 pub fn resolve_optional_instance_by_name<F>(
     manager: &InstanceManager<F>,
     name: &str,

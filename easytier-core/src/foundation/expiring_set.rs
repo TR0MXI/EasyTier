@@ -2,10 +2,7 @@ use std::{hash::Hash, time::Duration, time::Instant};
 
 use dashmap::DashMap;
 
-/// A thread-safe set whose entries expire after a per-insert TTL.
-///
-/// `contains` lazily removes expired entries, so periodic `cleanup` calls
-/// are only needed to reclaim memory for keys that stop being read.
+/// 线程安全的集合，条目的生存时间由每次插入指定。`contains` 在读取时删除过期条目，定期调用 `cleanup` 可回收不再访问的键。
 #[derive(Debug, Clone)]
 pub struct ExpiringSet<K>
 where
@@ -29,23 +26,25 @@ impl<K> ExpiringSet<K>
 where
     K: Eq + Hash + Clone,
 {
+    /// 插入元素并记录过期时间。
     pub fn insert(&self, key: K, ttl: Duration) {
         self.entries.insert(key, Instant::now() + ttl);
     }
 
+    /// 判断元素是否仍在有效期内。
     pub fn contains(&self, key: &K) -> bool {
         match self
             .entries
             .remove_if(key, |_, expires_at| *expires_at <= Instant::now())
         {
-            // Existed and expired: removed while holding the shard lock, so a
-            // concurrent insert of the same key cannot be dropped by us.
+            // 在分片锁内删除过期记录，避免误删并发写入的同名新记录。
             Some(_) => false,
-            // Not removed: either absent, or still fresh.
+            // 记录不存在或仍然有效。
             None => self.entries.contains_key(key),
         }
     }
 
+    /// 清除已过期的元素。
     pub fn cleanup(&self) {
         let now = Instant::now();
         self.entries.retain(|_, expires_at| *expires_at > now);

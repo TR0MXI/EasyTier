@@ -1,4 +1,4 @@
-//! Runtime implementation and lifecycle exports for a WASI core instance.
+//! WASI 核心实例的运行时及生命周期导出。
 
 use crate::{
     config::toml::TomlConfig,
@@ -152,9 +152,7 @@ pub(super) fn new_wasi_core_runtime(
         adapters.config.ignore_unsupported_config = true;
         adapters.config.endpoint_protocols = host_tunnel_schemes.to_vec();
     }
-    // A WASI guest has no OS TUN, so the TCP subnet proxy can only forward through the
-    // user-space stack. Advertise it whenever it is compiled in; never clear the flag, since
-    // the host-tunnel mode above may rely on it independently of this feature.
+    // WASI 客户机没有操作系统 TUN，TCP 子网代理只能使用用户态协议栈。编入该栈时始终通告其能力，保留宿主隧道模式可能已启用的标志。
     if cfg!(feature = "proxy-smoltcp-stack") {
         adapters.config.set_smoltcp_stack(true);
     }
@@ -686,16 +684,13 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// WASI command entrypoint used only to initialize the host runtime.
+    /// WASI 命令入口，用于初始化宿主运行时。
     pub extern "C" fn _start() {
         crate::wasi::logger::init();
     }
 
     #[unsafe(no_mangle)]
-    /// Allocates a guest-owned ABI buffer and returns its linear-memory offset.
-    ///
-    /// The runtime may write at most `length` bytes through wasm memory, then
-    /// pass the pointer to another lifecycle export and eventually free it.
+    /// 分配来宾 ABI 缓冲区并返回线性内存偏移。宿主最多写入指定长度的字节，可将偏移传给其他导出函数，使用完毕后应释放。
     pub extern "C" fn easytier_buffer_alloc(length: u32) -> u32 {
         let length = usize::try_from(length).expect("u32 fits usize on wasm32");
         if length == 0 || length > MAX_GUEST_BUFFER_LEN {
@@ -720,7 +715,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Releases a buffer previously returned by [`easytier_buffer_alloc`].
+    /// 释放 [`easytier_buffer_alloc`] 分配的缓冲区。
     pub extern "C" fn easytier_buffer_free(pointer: u32) -> i32 {
         with_abi_state_mut(|state| {
             if state.buffers.remove(&pointer).is_some() {
@@ -733,12 +728,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Creates one core instance from a versioned envelope containing TOML.
-    ///
-    /// `config_pointer` must name a live ABI buffer. `packet_sink_handle` and
-    /// `event_sink_handle` identify the host sinks used for locally delivered
-    /// raw IP packets and best-effort instance events.
-    /// Returns zero on failure; retrieve the reason through the error exports.
+    /// 从含 TOML 的版本化文档创建实例。配置指针须指向有效 ABI 缓冲区，包和事件句柄分别接收本地 IP 包及尽力而为的事件。失败返回零，可通过错误接口读取原因。
     pub extern "C" fn easytier_instance_create(
         config_pointer: u32,
         config_length: u32,
@@ -803,7 +793,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Schedules instance startup. Completion is advanced by subsequent drive calls.
+    /// 调度实例启动，后续驱动调用推进启动任务。
     pub extern "C" fn easytier_instance_start(handle: u64) -> i32 {
         with_instance(handle, |instance| match instance.start() {
             Ok(()) => Ok(0),
@@ -815,7 +805,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Requests graceful instance shutdown. Completion is advanced by drive calls.
+    /// 请求优雅关闭，后续驱动调用推进停止任务。
     pub extern "C" fn easytier_instance_stop(handle: u64) -> i32 {
         with_instance(handle, |instance| {
             instance.stop();
@@ -824,10 +814,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Runs one bounded turn of the instance's externally driven Tokio runtime.
-    ///
-    /// The return value is the current lifecycle state code, or a negative ABI
-    /// status on failure. Call after a timer deadline or host completion.
+    /// 在外部驱动的 Tokio 运行时执行有界的一轮任务。计时器到期或宿主操作完成时调用，返回当前生命周期状态或负的 ABI 错误码。
     pub extern "C" fn easytier_instance_drive(handle: u64) -> i32 {
         with_instance(handle, |instance| {
             instance.drive()?;
@@ -836,10 +823,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Wakes tasks whose host I/O operation may have completed.
-    ///
-    /// The runtime calls this after finishing one or more `easytier_host`
-    /// operations; it does not itself consume a host completion.
+    /// 在一个或多个宿主操作完成后唤醒等待任务。结果由任务随后取回。
     pub extern "C" fn easytier_instance_notify_completions(handle: u64) -> i32 {
         with_instance(handle, |instance| {
             instance.core.notify_host_completions();
@@ -848,14 +832,12 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Returns the current lifecycle state code without running the instance.
+    /// 读取实例当前的生命周期状态码，保持任务调度位置。
     pub extern "C" fn easytier_instance_state(handle: u64) -> i32 {
         with_instance(handle, |instance| Ok(instance.state_code()))
     }
 
-    /// Returns milliseconds until the next required drive, rounded up. A zero
-    /// means lifecycle work remains locally runnable. `i64::MAX` means core is
-    /// waiting only for a host completion; negative values are ABI status codes.
+    /// 返回距离下次所需驱动的毫秒数，向上取整。零表示本地还有就绪工作，`i64::MAX` 表示仅等宿主完成，负值表示 ABI 错误。
     #[unsafe(no_mangle)]
     pub extern "C" fn easytier_instance_next_deadline_millis(handle: u64) -> i64 {
         let instance_id = match with_abi_state_mut(|state| state.begin_instance_call(handle)) {
@@ -880,11 +862,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Copies a raw IP packet from a guest ABI buffer into EasyTier ingress.
-    ///
-    /// Packet processing is asynchronous; success only means the ingress task
-    /// was scheduled. The caller retains and may free the source buffer once
-    /// this function returns.
+    /// 从来宾缓冲区复制原始 IP 包并调度入站处理。成功表示已安排任务，调用返回后调用方即可释放缓冲区。
     pub extern "C" fn easytier_instance_send_packet(
         handle: u64,
         packet_pointer: u32,
@@ -905,19 +883,14 @@ mod abi {
 
     #[cfg(feature = "wasm-host-tunnel")]
     #[unsafe(no_mangle)]
-    /// Returns the host tunnel ABI version implemented by this guest.
+    /// 返回来宾实现的宿主隧道 ABI 版本。
     pub extern "C" fn easytier_host_tunnel_abi_version() -> u32 {
         crate::wasi::abi::HOST_TUNNEL_ABI_VERSION
     }
 
     #[cfg(feature = "wasm-host-tunnel")]
     #[unsafe(no_mangle)]
-    /// Transfers one host-owned transport into server tunnel admission.
-    ///
-    /// `metadata` is a versioned JSON document. A zero return transfers
-    /// ownership of `tunnel_handle` to the guest; on failure the host keeps
-    /// ownership and must close it. Admission is scheduled and completed by
-    /// later drive calls so the export never waits for the peer handshake.
+    /// 将宿主传输交给服务端接入流程。`metadata` 是带版本的 JSON 文档。返回零时来宾接管句柄；失败时宿主保留所有权并负责关闭。后续驱动调用完成握手。
     pub extern "C" fn easytier_instance_accept_tunnel(
         handle: u64,
         tunnel_handle: u64,
@@ -961,7 +934,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Destroys an instance and releases its lifecycle, timer, and runtime state.
+    /// 销毁实例并释放生命周期、定时器和运行时状态。
     pub extern "C" fn easytier_instance_drop(handle: u64) -> i32 {
         let instance_id = match with_abi_state_mut(|state| state.begin_instance_drop(handle)) {
             Ok(instance_id) => instance_id,
@@ -988,7 +961,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Returns the byte length of the most recent lifecycle error for `handle`.
+    /// 返回指定实例最近一次生命周期错误的字节长度。
     pub extern "C" fn easytier_instance_error_len(handle: u64) -> u32 {
         with_abi_state(|state| {
             u32::try_from(state.error_for_handle(handle).len()).unwrap_or(u32::MAX)
@@ -996,10 +969,7 @@ mod abi {
     }
 
     #[unsafe(no_mangle)]
-    /// Copies the most recent lifecycle error into a caller-owned ABI buffer.
-    ///
-    /// `capacity` must contain the whole error; on success returns the copied
-    /// byte count, otherwise a negative ABI status code.
+    /// 将最近一次生命周期错误复制到调用方缓冲区。容量须容纳完整错误；成功返回字节数，失败返回负的 ABI 状态。
     pub extern "C" fn easytier_instance_error_copy(
         handle: u64,
         destination: u32,

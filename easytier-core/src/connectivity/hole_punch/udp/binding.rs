@@ -1,4 +1,4 @@
-//! Core-owned UDP hole-punch socket/session runtime.
+//! 为 UDP 打洞创建套接字并管理会话。
 
 use std::{
     net::{IpAddr, SocketAddr},

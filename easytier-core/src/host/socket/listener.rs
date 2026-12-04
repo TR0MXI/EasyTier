@@ -8,43 +8,47 @@ use super::{
     factory::HostTcpConnectResult,
 };
 
+/// 宿主成功绑定 TCP 监听器后返回的信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostTcpBindResult {
+    /// 已创建的宿主监听句柄。
     pub handle: HostSocketHandle,
+    /// 实际绑定的本地地址。
     pub local_addr: SocketAddr,
 }
 
-/// Mechanical TCP listener creation and accept readiness.
+/// 宿主提供的 TCP 监听和接收操作。取消绑定须关闭已创建但尚未取回的监听器。已接收连接保留在宿主队列中，直到来宾轮询 `take_tcp_accept`；取消等待时应保留连接。
 ///
-/// Bind cancellation must close a completed but unobserved listener. Accepted
-/// connections stay in a host-owned listener queue until `take_tcp_accept` is
-/// called from a guest poll; canceling an accept waiter must not remove one.
-/// When bind options request socket protection, the host must complete and
-/// acknowledge protection before bind/listen and before exposing each accepted
-/// child. A protection error fails the corresponding bind or accept operation.
+/// 要求套接字保护时，须在绑定和监听前以及交付各子连接前确认保护成功；失败时对应的绑定或接收操作返回错误。
 pub trait HostTcpListenerIo: HostSocketIo {
+    /// 提交绑定 TCP 监听端点的请求。
     fn submit_tcp_bind(
         &self,
         operation: HostOperationId,
         options: &TcpListenOptions,
     ) -> io::Result<()>;
 
+    /// 轮询并取回绑定结果。
     fn take_tcp_bind(&self, operation: HostOperationId) -> Poll<io::Result<HostTcpBindResult>>;
 
+    /// 提交接受新 TCP 连接的请求。
     fn submit_tcp_accept(
         &self,
         handle: HostSocketHandle,
         operation: HostOperationId,
     ) -> io::Result<()>;
 
+    /// 轮询并取得接受的连接。
     fn take_tcp_accept(&self, operation: HostOperationId)
     -> Poll<io::Result<HostTcpConnectResult>>;
 }
 
+/// 宿主实现的 TCP 监听操作集合。
 pub trait HostTcpListenerBackend: HostTcpListenerIo + HostTcpIo {}
 
 impl<T> HostTcpListenerBackend for T where T: HostTcpListenerIo + HostTcpIo {}
 
+/// 将宿主监听能力适配到核心的工厂。
 pub struct HostTcpListenerFactory<B>
 where
     B: HostTcpListenerBackend,
@@ -69,6 +73,7 @@ impl<B> HostTcpListenerFactory<B>
 where
     B: HostTcpListenerBackend,
 {
+    /// 使用指定后端创建监听器工厂。
     pub fn new(runtime: HostSocketRuntime, backend: Arc<B>) -> Self {
         Self { runtime, backend }
     }
@@ -104,6 +109,7 @@ where
     }
 }
 
+/// 由宿主驱动的 TCP 监听器。
 pub struct HostTcpListener<B>
 where
     B: HostTcpListenerBackend,

@@ -18,11 +18,14 @@ use crate::{
     peers::credential_manager::CredentialManager,
 };
 
+/// 保存增量配置变更的接口。
 #[async_trait::async_trait]
 pub trait ConfigPatchPersistence: Send + Sync {
+    /// 持久化本次变更后的配置。
     async fn persist(&self, instance_id: uuid::Uuid, config: &TomlConfig) -> anyhow::Result<()>;
 }
 
+/// 校验配置补丁并应用到实例。
 pub async fn apply_config_patch<H>(
     instance: &Arc<CoreInstance<H>>,
     patch: InstanceConfigPatch,
@@ -42,20 +45,16 @@ where
     let candidate = config.detached_snapshot();
     let parsed_prefix =
         parse_ipv6_public_addr_prefix_patch(patch.ipv6_public_addr_prefix.as_deref())?;
-    // Take the credential set out first so the host-facing copy below never
-    // clones secret material.
+    // 先取出凭证集合，避免后续构造宿主副本时复制密钥材料。
     let mut patch = patch;
     let managed_credentials = patch.managed_credentials.take();
     let patch_for_host = patch_without_managed_credentials(&patch);
 
-    // Preserve the existing ordered partial-commit contract: earlier valid
-    // sub-patches remain applied if a later sub-patch fails.
+    // 依序应用子补丁；后续失败时，之前成功提交的修改仍然有效。
     let patch_result: anyhow::Result<(bool, bool)> = async {
         if !patch.port_forwards.is_empty() {
             patch_port_forwards(&candidate, patch.port_forwards)?;
-            // Port forwards have fallible host resources. Reserve them before the
-            // durable write, then commit resources and readback together. A failed
-            // bind or persistence operation must leave the previous rule usable.
+            // 端口转发需要先预留宿主资源，再持久化并一并发布资源和读回配置。绑定或持久化失败后原规则仍须可用。
             let normalized = validate_candidate(instance, &candidate)?;
             let runtime = runtime_config_from_normalized(&normalized);
             #[cfg(feature = "proxy-smoltcp-stack")]
@@ -133,16 +132,11 @@ where
         }
         let mut managed_credentials_changed = false;
 
-        // Runs last so client validation sees the fully patched candidate,
-        // including routes and the node IPv4 set earlier in this request.
+        // 最后验证客户端，使其能看到同一补丁已设置的路由和节点 IPv4 地址。
         if !patch.vpn_portal_clients.is_empty() {
             let previous = config.detached_snapshot();
             apply_vpn_portal_client_patches(&candidate, patch.vpn_portal_clients)?;
-            // Deep-validate and durably persist before hot-applying. A failed
-            // write leaves the live Portal untouched. If the host rejects the
-            // hot update, restore the previous durable snapshot before
-            // returning so a later patch cannot overwrite from stale shared
-            // state and a restart cannot apply a rejected client set.
+            // 先完整校验并持久化，再应用到运行中的入口。写入失败时维持现状；宿主拒绝更新时先恢复旧的持久化快照，防止重启加载被拒绝的客户端集。
             let normalized = validate_candidate(instance, &candidate)?;
             persist_candidate_if_changed(instance, &config, &candidate, persistence).await?;
             #[cfg(feature = "vpn-portal")]
@@ -178,29 +172,9 @@ where
         }
 
         if let Some(managed) = &managed_credentials {
-            // Managed credential patch transaction: validate and reserve →
-            // persist → install. The reservation prevents base or ephemeral
-            // credential mutations from invalidating the replacement while
-            // the durable write is in flight, without holding a synchronous
-            // lock across the await. Dropping the replacement before install
-            // releases the reservation.
-            //
-            // Accepted consistency limits:
-            //
-            // 1. A persistence implementation may finish its write after this
-            //    RPC future is cancelled. The reservation is then released and
-            //    the running instance keeps its previous credentials even if
-            //    the durable file contains the replacement. A retry, controller
-            //    reconcile, or restart is required to converge; until then a
-            //    removed credential may remain trusted by the running instance.
-            //
-            // 2. This instance operation is not serialized with a process-level
-            //    instance overwrite. The built-in web reconciler serializes its
-            //    own actions, but independently concurrent admin RPCs are
-            //    last-writer-wins and may leave the running instance and durable
-            //    file on different config generations. A restart aligns runtime
-            //    with the file; controller reconcile is required to restore its
-            //    desired generation.
+            // 先校验并预留凭证集，再持久化，最后安装。预留期间禁止其他基线或临时凭证修改，等待写入时无需持有同步锁。安装前释放替换对象即可解除预留。
+            // 调用方取消 RPC 后，持久化仍可能完成。此时运行中实例沿用旧凭证，文件可能已更新；重试、控制器重新协调或重启后才能收敛。在此之前已移除的凭证仍可能被信任。
+            // 此操作与进程级实例覆盖可并发。网页协调器只串行处理自身操作，多个独立管理 RPC 以最后一次写入为准，内存与文件可能属于不同版本。重启会加载文件，恢复控制器期望的版本则需要重新协调。
             let credential_manager = instance.credential_manager();
             let entries = managed
                 .entries
@@ -212,8 +186,7 @@ where
                 .map_err(anyhow::Error::msg)?;
             candidate.set_managed_credentials(entries);
             validate_candidate(instance, &candidate)?;
-            // When durable storage is configured, persist before installing
-            // secret authority so a successful replacement survives restart.
+            // 配有持久化存储时，先写盘再安装凭证，使成功替换的授权可经重启保留。
             if let Some(persistence) = persistence {
                 persistence
                     .persist(instance.instance_id(), &candidate)
@@ -506,8 +479,7 @@ fn patch_routes(
     let patches = patches.into_iter().map(Into::into).collect::<Vec<_>>();
     trace_patchables(&patches);
     config::patch_vec(&mut current, patches);
-    // Mode and list form one configuration update. An explicit mode supports
-    // empty manual routes; callers omitting it retain the released semantics.
+    // 模式与路由列表共同构成一次更新；显式模式支持空的手动路由，省略模式时沿用旧语义。
     config.set_routes(
         enable_manual_routes
             .unwrap_or(!current.is_empty())
@@ -543,9 +515,7 @@ fn patch_mapped_listeners(config: &TomlConfig, patches: Vec<UrlPatch>) -> anyhow
     Ok(())
 }
 
-/// Applies VPN portal client patches to the candidate TOML model. The live
-/// portal is updated by the caller after the candidate commits, so deep
-/// validation runs against the final configuration state.
+/// 在候选 TOML 模型上应用入口客户端补丁。调用方在提交后更新运行中的入口，使深层校验基于最终配置。
 pub(super) fn apply_vpn_portal_client_patches(
     config: &TomlConfig,
     patches: Vec<VpnPortalClientPatch>,

@@ -1,4 +1,4 @@
-//! Host-listener adapter that translates SOCKS5 sessions into data-plane calls.
+//! 接收宿主监听器上的 SOCKS5 会话并转换为数据面操作。
 
 use std::{
     net::SocketAddr,

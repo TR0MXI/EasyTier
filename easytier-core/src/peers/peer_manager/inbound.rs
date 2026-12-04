@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use super::{
-    PeerManagerCore, PeerPacketPipeline, PeerPipelineEntry, send_msg_internal,
-    try_compress_and_encrypt,
+    PeerManagerCore,
+    outbound::{send_msg_internal, try_compress_and_encrypt},
+    pipeline::{PeerPacketPipeline, PeerPipelineEntry},
 };
 use crate::{
     config::PeerId,
@@ -179,7 +180,7 @@ impl PeerPacketRouter {
             return;
         }
 
-        // Step 10b: credential nodes don't forward handshake packets
+        // 凭证节点不转发握手包。
         if self.is_credential_node
             && (packet_type == PacketType::HandShake as u8
                 || packet_type == PacketType::NoiseHandshakeMsg1 as u8
@@ -335,7 +336,7 @@ impl LocalPacketDelivery {
 
 pub(super) async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) {
     let mut first = Some((packet, pipelines.len()));
-    // The ordinary single-packet path does not allocate this queue.
+    // 单包路径不分配此队列。
     let mut pending = Vec::new();
     'packets: while let Some((mut packet, next)) = first.take().or_else(|| pending.pop()) {
         for (index, pipeline) in pipelines[..next].iter().enumerate().rev() {
@@ -346,7 +347,7 @@ pub(super) async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet:
                 PeerPacketFilterResult::Consumed => continue 'packets,
                 PeerPacketFilterResult::Pass(next) => packet = next,
                 PeerPacketFilterResult::PassBatch(packets) => {
-                    // Resume each packet after the filter that produced it.
+                    // 每个包从产生它的过滤器之后继续处理。
                     pending.extend(packets.into_iter().rev().map(|packet| (packet, index)));
                     continue 'packets;
                 }
@@ -375,7 +376,7 @@ pub(super) fn is_relay_data_zc_packet(packet: &ZCPacket) -> bool {
     is_relay_data_packet_type(hdr.packet_type)
 }
 
-// Called only for foreign envelopes or packets addressed to another node.
+// 仅处理外部网络封装或发给其他节点的包。
 pub(super) fn should_drop_relay_data(
     disabled: bool,
     packet: &ZCPacket,
@@ -419,9 +420,9 @@ async fn try_handle_foreign_network_packet(
             .add(packet_count);
     };
 
-    // NOTICE: the to peer id is modified by the src from foreign network my peer id to the origin my peer id
+    // 源端已将目的标识从外部网络中的本节点标识换为原网络标识。
     if to_peer_id == my_peer_id {
-        // packet sent from other peer to me, extract the inner packet and forward it
+        // 解出发给本节点的外层封装，转发内部数据包。
         add_counter(
             MetricName::TrafficBytesForeignForwardRx,
             MetricName::TrafficPacketsForeignForwardRx,
@@ -443,7 +444,7 @@ async fn try_handle_foreign_network_packet(
         }
         Ok(())
     } else if Some(from_peer_id) == foreign_network_my_peer_id {
-        // to_peer_id is my peer id for the foreign network, need to convert to the origin my_peer_id of dst
+        // 将外部网络视角下的目的标识换为原网络的目的标识。
         let Some(to_peer_id) = peer_map
             .get_origin_my_peer_id(&foreign_network_name, to_peer_id)
             .await
@@ -461,7 +462,7 @@ async fn try_handle_foreign_network_packet(
             MetricName::TrafficPacketsForeignForwardTx,
         );
 
-        // modify the to_peer id from foreign network my peer id to the origin my peer id
+        // 将外部网络中的本节点标识替换为原网络标识。
         packet.for_each_packet_mut(|packet| {
             packet
                 .mut_peer_manager_header()
@@ -470,7 +471,7 @@ async fn try_handle_foreign_network_packet(
                 .set(to_peer_id);
         });
 
-        // packet is generated from foreign network mgr and should be forward to other peer
+        // 将外部网络管理器生成的包转发给其他节点。
         if let Err(e) = peer_map
             .send_msg(packet, to_peer_id, NextHopPolicy::LeastHop)
             .await
@@ -483,7 +484,7 @@ async fn try_handle_foreign_network_packet(
         }
         Ok(())
     } else {
-        // target is not me, forward it. try get origin peer id
+        // 目的节点不是本地，先查询其原网络标识再转发。
         add_counter(
             MetricName::TrafficBytesForeignForwardForwarded,
             MetricName::TrafficPacketsForeignForwardForwarded,

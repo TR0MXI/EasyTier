@@ -1,4 +1,4 @@
-//! WASI imports for host-owned message tunnels.
+//! WASI 中宿主消息隧道的导入适配。
 
 use std::{
     collections::HashMap,
@@ -42,6 +42,7 @@ use crate::wasi::imports::{start_tunnel_connect, take_tunnel_connect};
 #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
 const MAX_PENDING_HOST_TUNNELS: usize = 256;
 
+/// 通过 WASI 宿主导入收发隧道包的适配器。
 #[derive(Default)]
 pub struct WasiHostTunnelIo {
     receive_capacities: Mutex<HashMap<HostOperationId, usize>>,
@@ -234,7 +235,7 @@ impl ExternalTunnelConnector for WasiHostTunnelConnector {
 #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
 type HostTunnelQueue = HostListenerQueue<Box<dyn Tunnel>>;
 
-/// Owns the Host Tunnel I/O Adapter and its listener admission queue.
+/// 持有宿主隧道 I/O 适配器和监听接入队列。
 #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
 pub(crate) struct WasiHostTunnelIngress {
     runtime: crate::host::socket::HostSocketRuntime,

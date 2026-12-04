@@ -1,4 +1,4 @@
-//! TCP stream and listener resources exposed by the data plane.
+//! 数据面提供的 TCP 流与监听器。
 
 use std::{
     future::Future,
@@ -16,14 +16,14 @@ use super::{
     TCP_ENTRY,
 };
 
-/// Tracks how an established stream keeps its inbound flow alive.
+/// 记录已建立的 TCP 流持有的入站流注册。
 pub(super) enum DataPlaneTcpStreamRoute {
     Outbound { _flow: FlowLease<FlowData> },
     Accepted { _flow: FlowLease<FlowData> },
     External,
 }
 
-/// A TCP stream created by the data-plane API.
+/// 由数据面接口创建的 TCP 流。
 pub struct DataPlaneTcpStream {
     stream: Option<DataPlaneTcpIo>,
     pub(super) local_addr: SocketAddr,
@@ -34,7 +34,7 @@ pub struct DataPlaneTcpStream {
     write_closed: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
-/// A TCP listener created by the data-plane API.
+/// 由数据面接口创建的 TCP 监听器。
 pub struct DataPlaneTcpListener {
     pub(super) listener: TcpListener,
     pub(super) local_addr: SocketAddr,
@@ -63,6 +63,7 @@ impl DataPlaneTcpStream {
         }
     }
 
+    /// 返回资源绑定的本地地址。
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -74,8 +75,7 @@ impl Drop for DataPlaneTcpStream {
             if self.generation.is_closed() {
                 return;
             }
-            // The application is done, but FIN retransmissions and the peer's
-            // FIN still need this flow and the network stack until TCP closes.
+            // 应用虽已结束，TCP 仍需保留流和网络栈来重传 FIN 并接收对端的 FIN。
             let route = std::mem::replace(&mut self._route, DataPlaneTcpStreamRoute::External);
             let lease = self._data_plane_lease.take();
             stream.close((route, lease));
@@ -84,10 +84,12 @@ impl Drop for DataPlaneTcpStream {
 }
 
 impl DataPlaneTcpListener {
+    /// 返回资源绑定的本地地址。
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
+    /// 等待并接收下一条入站 TCP 连接。
     pub async fn accept(&mut self) -> Result<(DataPlaneTcpStream, SocketAddr), std::io::Error> {
         self.generation
             .ensure_open()

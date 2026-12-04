@@ -30,20 +30,25 @@ use super::{
     config_source_to_rpc, network_instance_running_info,
 };
 
+/// 在进程级实例变更前后执行的宿主回调。
 #[async_trait::async_trait]
 pub trait InstanceMutationHooks: Send + Sync + 'static {
+    /// 查询宿主是否管理远端配置实例。
     fn manages_remote_config_instances(&self) -> bool {
         false
     }
 
+    /// 在启动实例前准备宿主资源。
     async fn pre_run_network_instance(&self, _config: &TomlConfig) -> Result<(), String> {
         Ok(())
     }
 
+    /// 在实例成功启动后通知宿主。
     async fn post_run_network_instance(&self, _instance_id: &uuid::Uuid) -> Result<(), String> {
         Ok(())
     }
 
+    /// 将已移除和剩余的实例标识通知宿主。
     async fn post_remove_network_instances(
         &self,
         _instance_ids: &[uuid::Uuid],
@@ -55,20 +60,23 @@ pub trait InstanceMutationHooks: Send + Sync + 'static {
 #[async_trait::async_trait]
 impl InstanceMutationHooks for () {}
 
-/// Host Adapter for configuration-file effects used by process management.
+/// 进程管理使用的宿主配置文件操作。
 #[async_trait::async_trait]
 pub trait ConfigFileStorage: Send + Sync + 'static {
+    /// 检查配置文件状态。
     async fn inspect(&self, path: &Path) -> ConfigFileControl;
 
+    /// 读取配置文件内容。
     async fn read(&self, path: &Path) -> anyhow::Result<Option<Vec<u8>>>;
 
-    /// Atomically replaces the file and restricts newly created files to the
-    /// current user when the Host supports file permissions.
+    /// 原子替换文件。在支持文件权限的宿主上，新建文件仅允许当前用户访问。
     async fn write(&self, path: &Path, contents: &[u8]) -> anyhow::Result<()>;
 
+    /// 移除指定配置文件。
     async fn remove(&self, path: &Path) -> anyhow::Result<()>;
 }
 
+/// 表示宿主未提供配置文件存储。
 #[derive(Default)]
 pub struct UnsupportedConfigFileStorage;
 
@@ -94,14 +102,16 @@ impl ConfigFileStorage for UnsupportedConfigFileStorage {
     }
 }
 
-/// Result of one process-level removal transaction.
+/// 一次进程级实例移除事务的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceMutationResult {
+    /// 操作后保留的实例标识。
     pub remaining_instance_ids: Vec<uuid::Uuid>,
+    /// 此次移除的实例标识。
     pub removed_instance_ids: Vec<uuid::Uuid>,
 }
 
-/// Transport-independent process-level Instance management.
+/// 独立于传输协议的进程级实例管理。
 pub struct ProcessManagement<F>
 where
     F: InstanceFactory,
@@ -132,6 +142,7 @@ where
     F::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
     H: CoreInstanceHost,
 {
+    /// 使用给定管理器创建进程 RPC 服务。
     pub fn new(
         instances: Arc<InstanceManager<F>>,
         hooks: Arc<dyn InstanceMutationHooks>,
@@ -213,6 +224,7 @@ where
         }
     }
 
+    /// 启动请求指定的实例。
     pub async fn run_network_instance(
         &self,
         config: TomlConfig,
@@ -321,6 +333,7 @@ where
         Ok(instance_id)
     }
 
+    /// 保留请求列出的实例。
     pub async fn retain_network_instances(
         &self,
         retained: Vec<uuid::Uuid>,
@@ -329,7 +342,7 @@ where
         self.retain_network_instances_locked(retained).await
     }
 
-    /// Resolves retained names and mutates the collection in one transaction.
+    /// 在同一事务中按名称查找需保留的实例并更新集合。
     pub async fn retain_owned_network_instances_by_name(
         &self,
         retained_names: Vec<String>,
@@ -385,6 +398,7 @@ where
         })
     }
 
+    /// 删除请求指定的实例。
     pub async fn delete_network_instances(
         &self,
         requested: Vec<uuid::Uuid>,
@@ -431,7 +445,7 @@ where
         })
     }
 
-    /// Starts one caller-owned Instance while preserving its static control.
+    /// 启动调用方管理的实例并保留其静态配置控制项。
     pub async fn run_owned_network_instance(
         &self,
         config: TomlConfig,
@@ -451,7 +465,7 @@ where
         self.instances.run_network_instance(config, control)
     }
 
-    /// Removes caller-owned Instances without applying remote config-file policy.
+    /// 移除调用方管理的实例，沿用调用方的配置文件策略。
     pub async fn delete_owned_network_instances(
         &self,
         requested: Vec<uuid::Uuid>,
@@ -460,7 +474,7 @@ where
             .await
     }
 
-    /// Selects caller-owned Instances and removes them under one lock.
+    /// 在持有同一把锁期间选中并移除调用方管理的实例。
     pub async fn delete_owned_network_instances_selected_by(
         &self,
         select: impl FnOnce() -> Vec<uuid::Uuid>,
@@ -470,7 +484,7 @@ where
         self.delete_owned_network_instances_locked(requested).await
     }
 
-    /// Resolves requested names and removes them in one transaction.
+    /// 在同一事务中解析实例名称并执行移除。
     pub async fn delete_owned_network_instances_by_name(
         &self,
         requested_names: Vec<String>,
@@ -525,7 +539,7 @@ enum ConfigFileCleanup {
     Restore { path: PathBuf, contents: Vec<u8> },
 }
 
-/// Protobuf projection over transport-independent process management.
+/// 将 protobuf 请求映射到进程管理操作。
 pub struct ProcessManagementRpc<F>
 where
     F: InstanceFactory,
@@ -550,6 +564,7 @@ where
     F::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
     H: CoreInstanceHost,
 {
+    /// 使用给定管理器创建进程 RPC 服务。
     pub fn new(
         instances: Arc<InstanceManager<F>>,
         hooks: Arc<dyn InstanceMutationHooks>,

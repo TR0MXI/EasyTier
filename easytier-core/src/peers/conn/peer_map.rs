@@ -43,7 +43,7 @@ pub struct PeerMap {
     peer_map: DashMap<PeerId, Arc<Peer>>,
     packet_send: PacketRecvChan,
     data_workers: Option<Arc<PeerDataWorkers>>,
-    // Held only while publishing/removing peers, after the connection handshake.
+    // 握手结束后，仅在发布或移除节点时持有此锁。
     membership: Mutex<()>,
     routes: RwLock<Vec<ArcRoute>>,
     alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
@@ -221,13 +221,12 @@ impl PeerMap {
             return Some(dst_peer_id);
         }
 
-        // get route info
         for route in self.routes.read().await.iter() {
             if let Some(gateway_peer_id) = route
                 .get_next_hop_with_policy(dst_peer_id, policy.clone())
                 .await
             {
-                // NOTIC: for foreign network, gateway_peer_id may not connect to me
+                // 外部网络的网关节点可能没有直连本节点。
                 return Some(gateway_peer_id);
             }
         }
@@ -387,7 +386,7 @@ impl PeerMap {
         }
         self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
         drop(membership);
-        // Shrink the map and release the removed peer outside the membership lock.
+        // 在成员锁外收缩映射并释放已移除的节点。
         shrink_dashmap(&self.peer_map, None);
         tracing::info!(
             ?peer_id,
@@ -425,7 +424,7 @@ impl PeerMap {
             {
                 continue;
             }
-            // A new connection may have arrived since the asynchronous liveness scan.
+            // 异步存活检查后可能有新连接到达。
             self.remove_peer(peer_id, true);
         }
     }
@@ -448,7 +447,7 @@ impl PeerMap {
     }
 
     pub async fn need_relay_by_foreign_network(&self, dst_peer_id: PeerId) -> Result<bool, Error> {
-        // if gateway_peer_id is not connected to me, means need relay by foreign network
+        // 网关节点未与本地直连时，需要经外部网络中继。
         let gateway_id = self
             .get_gateway_peer_id(dst_peer_id, NextHopPolicy::LeastHop)
             .await
@@ -475,8 +474,7 @@ impl Drop for PeerMap {
     }
 }
 
-/// Aggregates the directly-connected peers of several peer maps into the
-/// peer-center reporting format, keeping the lowest observed latency per peer.
+/// 将多个节点表中的直连对端合并为节点中心报告，每个对端保留最低的已观测延迟。
 pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForGlobalMap {
     let mut peers = BTreeSet::new();
     for peer_map in peer_maps {
@@ -511,14 +509,7 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
     ret
 }
 
-/// Lowest latency among the connections that already have a latency sample.
-///
-/// A freshly established connection reports `latency_us == 0` until its first
-/// ping completes. Treating that as a real value would advertise the peer as
-/// 1 ms away to the peer center, so latency-first routing could detour through
-/// a slow or lossy link until the next report. Unmeasured connections are
-/// skipped instead; a peer with none measured is left out of the report and is
-/// reported once its first sample arrives, because the peer list changes then.
+/// 在已有样本的连接中取最低延迟。新连接完成首次探测前 `latency_us` 为零，若上报将被视为 1 毫秒并可能干扰延迟优先选路。只有获得首个样本才将该节点加入报告。
 fn min_measured_latency_us(latencies_us: impl IntoIterator<Item = u64>) -> Option<u64> {
     latencies_us.into_iter().filter(|lat| *lat > 0).min()
 }
@@ -626,7 +617,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                // Keep the empty Peer in the map: no periodic cleanup runs here.
+                // 此处没有定时清理，保留映射中的空节点。
                 assert!(peers.has_peer(2));
             }
             assert_eq!(

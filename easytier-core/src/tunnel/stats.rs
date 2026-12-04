@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use atomic_shim::AtomicU64;
 
+/// 在采样窗口中记录延迟的统计器。
 pub struct WindowLatency {
     latency_us_window: Vec<AtomicU32>,
     latency_us_window_index: AtomicU32,
@@ -22,6 +23,7 @@ impl std::fmt::Debug for WindowLatency {
 }
 
 impl WindowLatency {
+    /// 创建可容纳指定样本数的延迟窗口。
     pub fn new(window_size: u32) -> Self {
         Self {
             latency_us_window: (0..window_size).map(|_| AtomicU32::new(0)).collect(),
@@ -33,6 +35,7 @@ impl WindowLatency {
         }
     }
 
+    /// 记录一次延迟样本。
     pub fn record_latency(&self, latency_us: u32) {
         let index = self.latency_us_window_index.fetch_add(1, Relaxed);
         if self.count.load(Relaxed) < self.latency_us_window_size {
@@ -49,6 +52,7 @@ impl WindowLatency {
         }
     }
 
+    /// 返回以微秒为单位的窗口延迟。
     pub fn get_latency_us<T: From<u32> + std::ops::Div<Output = T>>(&self) -> T {
         let count = self.count.load(Relaxed);
         let sum = self.sum.load(Relaxed);
@@ -60,7 +64,7 @@ impl WindowLatency {
     }
 }
 
-/// Byte and packet totals are sampled independently while traffic is active.
+/// 流量活跃时分别采样字节数和包数。
 #[derive(Debug, Default)]
 pub struct Throughput {
     tx_bytes: AtomicU64,
@@ -81,31 +85,38 @@ impl Clone for Throughput {
 }
 
 impl Throughput {
+    /// 创建收发计数为零的吞吐量统计器。
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// 已发送字节数。
     pub fn tx_bytes(&self) -> u64 {
         self.tx_bytes.load(Relaxed)
     }
 
+    /// 已接收字节数。
     pub fn rx_bytes(&self) -> u64 {
         self.rx_bytes.load(Relaxed)
     }
 
+    /// 已发送包数。
     pub fn tx_packets(&self) -> u64 {
         self.tx_packets.load(Relaxed)
     }
 
+    /// 已接收包数。
     pub fn rx_packets(&self) -> u64 {
         self.rx_packets.load(Relaxed)
     }
 
+    /// 累计一次发送的字节数与包数。
     pub fn record_tx_bytes(&self, bytes: u64) {
         self.tx_bytes.fetch_add(bytes, Relaxed);
         self.tx_packets.fetch_add(1, Relaxed);
     }
 
+    /// 累计一次接收的字节数与包数。
     pub fn record_rx_bytes(&self, bytes: u64) {
         self.rx_bytes.fetch_add(bytes, Relaxed);
         self.rx_packets.fetch_add(1, Relaxed);

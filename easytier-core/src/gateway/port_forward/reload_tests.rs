@@ -256,8 +256,7 @@ async fn udp_removal_waits_for_response_tasks_already_removed_from_map() {
         .clone();
     let (started, ready) = oneshot::channel();
     let (release, waiting) = std::sync::mpsc::channel();
-    // A running blocking task makes the delay between abort and socket release
-    // deterministic, as can happen when a response task is currently executing.
+    // 用阻塞任务控制取消到套接字释放之间的延迟，模拟正在执行的响应任务。
     let task = tracker.spawn_blocking(move || {
         started.send(()).unwrap();
         waiting.recv().unwrap();

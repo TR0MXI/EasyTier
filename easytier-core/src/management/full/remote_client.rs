@@ -17,6 +17,7 @@ use crate::config::toml::{ConfigSource, TomlConfig};
 
 use super::{config_source_from_rpc, config_source_to_rpc};
 
+/// 通过远端 RPC 和存储协调网络配置的管理接口。
 #[async_trait]
 pub trait RemoteClientManager<T, C, E>
 where
@@ -24,26 +25,29 @@ where
     C: PersistentConfig<E> + Send + 'static,
     E: Send + 'static,
 {
+    /// 查找指定客户端的实例管理 RPC 接口。
     fn get_rpc_client(
         &self,
         identify: T,
     ) -> Option<Box<dyn WebClientService<Controller = BaseController> + Send>>;
 
+    /// 取得网络配置持久化接口。
     fn get_storage(&self) -> &impl Storage<T, C, E>;
 
+    /// 查找指定客户端的配置 RPC 接口。
     fn get_config_rpc_client(
         &self,
         identify: T,
     ) -> Option<Box<dyn ConfigRpc<Controller = BaseController> + Send>>;
 
+    /// 合并指定客户端的 VPN 入口变更并同步到运行配置。
     async fn handle_patch_vpn_portal_clients(
         &self,
         identify: T,
         inst_id: uuid::Uuid,
         patches: Vec<VpnPortalClientPatch>,
     ) -> Result<(), RemoteClientError<E>> {
-        // The caller serializes this operation with its other device changes
-        // and (for Web) desired-config updates and runtime reconciliation.
+        // 调用方须与其他设备修改串行执行；网页端还需与期望配置更新和运行状态协调互斥。
         if patches.is_empty() {
             return Ok(());
         }
@@ -63,16 +67,14 @@ where
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
             let normalized = crate::instance::CoreInstanceConfig::from_toml(&candidate)
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
-            // Pending saved clients, addresses and ACL declarations may differ
-            // from runtime. Validate the actual saved candidate as well.
+            // 待应用的已保存客户端、地址和 ACL 声明可能不同于运行状态，也要校验实际的待保存配置。
             crate::gateway::vpn_portal::validate_clients(
                 normalized.vpn_portal.as_ref().unwrap(),
                 &super::config_patch::runtime_config_from_normalized(&normalized),
             )
             .map_err(|e| RemoteClientError::Other(e.to_string()))?;
             let updated = NetworkConfig::from(candidate);
-            // Keep pending saved changes, including the listener and key.
-            // Only the requested device changes belong to this operation.
+            // 保留尚未应用的监听器和密钥等配置，仅修改本次请求指定的设备属性。
             config.vpn_portal_config.as_mut().unwrap().clients =
                 updated.vpn_portal_config.unwrap().clients;
             desired = Some((config, stored.get_network_config_source()));
@@ -95,8 +97,7 @@ where
             )
             .await?;
 
-        // PatchConfig persists the node's TOML file, when present. GUI and
-        // Web also own saved configurations that must retain this change.
+        // 存在实例 TOML 文件时 PatchConfig 会持久化该文件；图形和网页客户端各自保存的配置也须保留本次变更。
         let (config, source) = if let Some(desired) = desired {
             desired
         } else {
@@ -123,6 +124,7 @@ where
             .map_err(RemoteClientError::PersistentError)
     }
 
+    /// 通过远端管理服务校验配置。
     async fn handle_validate_config(
         &self,
         identify: T,
@@ -142,6 +144,7 @@ where
             .map_err(RemoteClientError::RpcError)
     }
 
+    /// 在目标客户端上运行指定网络实例。
     async fn handle_run_network_instance(
         &self,
         identify: T,
@@ -152,6 +155,7 @@ where
             .await
     }
 
+    /// 使用指定来源的配置在客户端上启动网络实例。
     async fn handle_run_network_instance_with_source(
         &self,
         identify: T,
@@ -189,6 +193,7 @@ where
         Ok(())
     }
 
+    /// 查询客户端上运行实例的网络信息。
     async fn handle_collect_network_info(
         &self,
         identify: T,
@@ -213,6 +218,7 @@ where
         Ok(resp)
     }
 
+    /// 根据启用状态列出网络实例标识。
     async fn handle_list_network_instance_ids(
         &self,
         identify: T,
@@ -226,7 +232,7 @@ where
 
         let running_inst_ids = ret.inst_ids.clone().into_iter().collect();
 
-        // collect networks that are disabled
+        // 收集已停用的网络。
         let disabled_inst_ids = self
             .get_storage()
             .list_network_configs(identify, ListNetworkProps::All)
@@ -245,6 +251,7 @@ where
         })
     }
 
+    /// 从指定客户端移除网络实例及其配置。
     async fn handle_remove_network_instances(
         &self,
         identify: T,
@@ -273,6 +280,7 @@ where
         Ok(())
     }
 
+    /// 更新实例的期望启用状态并同步到客户端。
     async fn handle_update_network_state(
         &self,
         identify: T,
@@ -328,6 +336,7 @@ where
         Ok(())
     }
 
+    /// 汇总客户端的网络元数据。
     async fn handle_get_network_metas(
         &self,
         identify: T,
@@ -376,6 +385,7 @@ where
         Ok(GetNetworkMetasResponse { metas })
     }
 
+    /// 保存指定网络实例的配置。
     async fn handle_save_network_config(
         &self,
         identify: T,
@@ -386,6 +396,7 @@ where
             .await
     }
 
+    /// 将网络配置及其来源一并保存。
     async fn handle_save_network_config_with_source(
         &self,
         identify: T,
@@ -404,6 +415,7 @@ where
         Ok(())
     }
 
+    /// 读取实例关联的网络配置。
     async fn handle_get_network_config(
         &self,
         identify: T,
@@ -414,6 +426,7 @@ where
             .map(|(config, _)| config)
     }
 
+    /// 读取网络配置并保留其管理来源。
     async fn handle_get_network_config_with_source(
         &self,
         identify: T,
@@ -464,51 +477,70 @@ where
     }
 }
 
+/// 远端管理或存储访问返回的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteClientError<E> {
+    /// 找不到对应的远端客户端。
     #[error("Client not found")]
     ClientNotFound,
+    /// 找不到指定的网络或实例。
     #[error("Not found: {0}")]
     NotFound(String),
+    /// 远端 RPC 调用失败。
     #[error(transparent)]
     RpcError(#[from] easytier_proto::rpc_types::error::Error),
+    /// 网络配置持久化失败。
     #[error(transparent)]
     PersistentError(E),
+    /// 其他管理错误。
     #[error("Other error: {0}")]
     Other(String),
 }
 
+/// 列出网络时采用的状态筛选条件。
 pub enum ListNetworkProps {
+    /// 包含所有网络。
     All,
+    /// 只包含已启用的网络。
     EnabledOnly,
+    /// 只包含已停用的网络。
     DisabledOnly,
 }
 
+/// 实例标识列表的 JSON 响应。
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct ListNetworkInstanceIdsJsonResp {
     running_inst_ids: Vec<easytier_proto::common::Uuid>,
     disabled_inst_ids: Vec<easytier_proto::common::Uuid>,
 }
 
+/// 网络元数据查询结果。
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct GetNetworkMetasResponse {
     metas: std::collections::HashMap<uuid::Uuid, NetworkMeta>,
 }
 
+/// 保存于宿主存储中的一份网络配置。
 pub trait PersistentConfig<E> {
+    /// 返回配置关联的实例标识。
     fn get_network_inst_id(&self) -> &str;
+    /// 读取可用于启动网络的配置。
     fn get_network_config(&self) -> Result<NetworkConfig, E>;
+    /// 读取持久化配置的来源。
     fn get_network_config_source(&self) -> ConfigSource;
+    /// 返回运行时应使用的配置来源。
     fn get_runtime_network_config_source(&self) -> ConfigSource {
         self.get_network_config_source()
     }
 }
 
+/// 存取客户端网络配置的接口。
 #[async_trait]
 pub trait Storage<T, C, E>: Send + Sync
 where
     C: PersistentConfig<E>,
 {
+    /// 插入网络配置或更新已有记录。
     async fn insert_or_update_user_network_config(
         &self,
         identify: T,
@@ -517,9 +549,11 @@ where
         source: ConfigSource,
     ) -> Result<(), E>;
 
+    /// 删除指定的网络配置记录。
     async fn delete_network_configs(&self, identify: T, network_inst_ids: &[Uuid])
     -> Result<(), E>;
 
+    /// 更新持久化的网络启用状态。
     async fn update_network_config_state(
         &self,
         identify: T,
@@ -527,9 +561,11 @@ where
         disabled: bool,
     ) -> Result<(), E>;
 
+    /// 按条件列出网络配置。
     async fn list_network_configs(&self, identify: T, props: ListNetworkProps)
     -> Result<Vec<C>, E>;
 
+    /// 读取可用于启动网络的配置。
     async fn get_network_config(&self, identify: T, network_inst_id: &str) -> Result<Option<C>, E>;
 }
 
@@ -635,7 +671,7 @@ mod tests {
             &self,
             _: (),
         ) -> Option<Box<dyn WebClientService<Controller = BaseController> + Send>> {
-            // The session is unavailable for any read after PatchConfig.
+            // 执行 PatchConfig 后，读取会话已不可用。
             None
         }
 

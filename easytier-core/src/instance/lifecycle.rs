@@ -1,8 +1,4 @@
-//! Serial start/stop orchestration for `CoreInstance`.
-//!
-//! Each runtime Module owns its internal resources. `CoreInstance` only
-//! chooses their composition order and provides one outer cancellation and
-//! cleanup path.
+//! 串行协调实例的启动和停止。每个服务持有自己的资源，实例负责启动顺序、取消和整体清理。
 
 use std::sync::{Arc, Weak};
 
@@ -218,19 +214,18 @@ where
         }
         self.peer_center.stop().await;
 
-        // Host packet tasks can still call the packet plane, so stop them
-        // before clearing PeerManager resources.
+        // 宿主数据包任务仍可调用数据面，清理节点管理器资源前先停止这些任务。
         self.instance_runtime.shutdown().await;
         self.peer_manager.clear_resources().await;
         self.packet_egress.stop().await;
     }
 
-    /// Returns the optional Host-owned executor for this instance.
+    /// 返回宿主为实例提供的可选执行器。
     pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         self.instance_runtime.runtime_handle()
     }
 
-    /// Starts the complete instance through one serial composition path.
+    /// 按服务依赖顺序启动完整实例。
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         if let Some(runtime) = self.runtime_handle() {
             let instance = self.clone();
@@ -285,12 +280,12 @@ where
         Ok(())
     }
 
+    /// 停止实例服务并等待资源回收。
     pub async fn stop(self: &Arc<Self>) {
         self.cancel.cancel();
         if let Some(runtime) = self.runtime_handle() {
             let instance = self.clone();
-            // Cleanup must survive cancellation even before its first poll.
-            // Dropping a plain JoinHandle detaches rather than aborts the task.
+            // 即使清理操作在首次轮询前被取消，也要确保资源能被释放。普通 JoinHandle 析构时会分离任务。
             runtime
                 .spawn(async move { instance.stop_on_runtime().await })
                 .await

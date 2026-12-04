@@ -1,4 +1,4 @@
-//! Deadline-tracking Tokio time implementation for externally driven WASI runtimes.
+//! 为外部驱动的 WASI 运行时跟踪 Tokio 计时器的截止时间。
 
 mod tracked {
     use std::{

@@ -1,13 +1,8 @@
-//! WASI runtime integration for EasyTier core.
-//!
-//! Portable Host capability seams live in [`crate::host`]. This module owns
-//! the concrete WASI adapters, the `easytier_host` import contract, and the
-//! guest lifecycle ABI used by an externally driven WASI runtime.
+//! WASI 运行时适配。模块实现 [`crate::host`] 的能力接口、`easytier_host` 导入和供外部运行时驱动实例的来宾生命周期 ABI。
 
 pub mod abi;
 
-/// Concrete adapters a WASI guest uses to connect portable Host seams to the
-/// [`abi::HOST_IMPORT_MODULE`] runtime contract.
+/// 将可移植宿主接口接入 [`abi::HOST_IMPORT_MODULE`] 的 WASI 适配器。
 #[cfg(target_os = "wasi")]
 pub mod adapter;
 #[cfg(target_os = "wasi")]

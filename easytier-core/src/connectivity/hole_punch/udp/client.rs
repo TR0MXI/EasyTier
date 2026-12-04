@@ -131,8 +131,7 @@ where
         }
     }));
 
-    // The session layer owns receive while connecting. A reachable listener can
-    // reply to SYN's actual source even when the STUN candidate differs.
+    // 连接期间由会话层收包。即使实际源地址与 STUN 候选不同，监听器仍可直接回复 SYN 的来源。
     for _ in 0..2 {
         let connect = runtime.connect_with_socket(local_socket.clone(), remote_mapped_addr);
         tokio::pin!(connect);
@@ -223,8 +222,7 @@ where
                 ))
             })
             .clone();
-        // Successful candidates leave the array even if transport admission fails.
-        // Refill only those slots so other candidates retain their NAT mappings.
+        // 握手成功的候选即使未通过传输接纳也会移出数组。只补充空位，保留其他候选的 NAT 映射。
         udp_array.start().await?;
         Ok(udp_array)
     }
@@ -565,8 +563,7 @@ where
             );
 
             for _ in 0..2 {
-                // The peer may still be receiving raw HolePunch packets. Keep
-                // probing this candidate until it switches to a session listener.
+                // 对端可能仍在接收原始打洞包；在其切换为会话监听器之前继续探测。
                 send_from_local(socket.socket.as_ref(), &punch_packet, remote_mapped_addr).await?;
                 let connect = self
                     .runtime
@@ -1157,7 +1154,7 @@ mod tests {
             error.downcast_ref(),
             Some(UdpSessionConnectError::Timeout)
         ));
-        // Check before yielding: an aborted but unjoined reader still owns an Arc.
+        // 在让出执行权前检查，已取消但尚未回收的读取任务仍持有 Arc。
         assert_eq!(Arc::strong_count(&socket), 1);
 
         let array = UdpSocketArray::new_with_context(1, runtime.clone(), runtime.socket_context());
@@ -1237,7 +1234,7 @@ mod tests {
                 .connect_with_socket(punched.socket, remote)
                 .await
                 .unwrap();
-            // Model a successful UDP handshake followed by failed peer admission.
+            // 模拟 UDP 握手成功、随后对端接纳失败的情形。
             drop(connected);
 
             assert!(Arc::ptr_eq(
@@ -1254,8 +1251,7 @@ mod tests {
     #[tokio::test]
     async fn both_easy_sym_keeps_probing_hit_until_remote_listener_is_ready() {
         let mut runtime = MockRuntime::new();
-        // Initial probes produce a reverse hit, but the remote raw receiver
-        // needs more probes before it can accept SYN as a session listener.
+        // 首轮探测已收到反向包，对端仍需更多探测才能切换到可接收 SYN 的会话监听器。
         runtime.required_punch_packets = 6;
         let runtime = Arc::new(runtime);
         let client = UdpBothEasySymPunchClient::new(

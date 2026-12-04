@@ -1,6 +1,6 @@
-// most code is copied from https://github.com/spacemeowx2/tokio-smoltcp
+// 主要代码源自 https://github.com/spacemeowx2/tokio-smoltcp
 
-//! An asynchronous wrapper for smoltcp.
+//! smoltcp 协议栈的异步接口。
 
 use std::{
     io,
@@ -24,7 +24,7 @@ pub use socket_allocator::BufferSize;
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
-/// The async devices.
+/// 协议栈使用的异步网络设备。
 pub mod channel_device;
 pub mod device;
 mod reactor;
@@ -33,9 +33,7 @@ mod socket_allocator;
 #[cfg(test)]
 pub(super) mod test_utils;
 
-/// A config for a `Net`.
-///
-/// This is used to configure the `Net`.
+/// 创建 `Net` 时使用的网络配置。
 #[non_exhaustive]
 pub struct NetConfig {
     pub interface_config: Config,
@@ -60,10 +58,7 @@ impl NetConfig {
     }
 }
 
-/// `Net` is the main interface to the network stack.
-/// Socket creation and configuration is done through the `Net` interface.
-///
-/// When `Net` is dropped, all sockets are closed and the network stack is stopped.
+/// 协议栈的套接字创建与配置入口。释放 `Net` 时关闭全部套接字并停止协议栈。
 pub struct Net {
     reactor: Arc<Reactor>,
     ip_addr: IpCidr,
@@ -85,7 +80,11 @@ impl Net {
     const EPHEMERAL_PORT_START: u16 = 10000;
     const EPHEMERAL_PORT_END: u16 = 60001;
 
-    /// Creates a new `Net` instance. It panics if the medium is not supported.
+    /// 创建网络协议栈。
+    ///
+    /// # Panics
+    ///
+    /// 设备的链路介质不受支持时触发 panic。
     pub fn new<D: device::AsyncDevice + 'static>(device: D, config: NetConfig) -> Net {
         Self::new2(device, config)
     }
@@ -142,14 +141,14 @@ impl Net {
             })
             .unwrap()
     }
-    /// Visit each ephemeral port once, independently of concurrent allocations.
+    /// 遍历每个临时端口一次，并发分配不会扰乱本次遍历。
     pub(crate) fn ephemeral_ports(&self) -> impl Iterator<Item = u16> {
         let start = self.get_port();
         std::iter::once(start).chain(
             (start + 1..=Self::EPHEMERAL_PORT_END)
                 .chain(Self::EPHEMERAL_PORT_START..start)
                 .inspect(|&port| {
-                    // Follow the scan, but never overwrite another allocator's progress.
+                    // 跟随扫描进度，避免覆盖其他分配器已推进的位置。
                     let _ = self.from_port.compare_exchange(
                         port,
                         Self::next_port(port),
@@ -160,12 +159,12 @@ impl Net {
         )
     }
 
-    /// Creates a new TcpListener, which will be bound to the specified address.
+    /// 创建 TCP 监听器并绑定到指定地址。
     pub async fn tcp_bind(&self, addr: SocketAddr) -> io::Result<TcpListener> {
         let addr = self.set_address(addr);
         TcpListener::new(self.reactor.clone(), socket_addr_to_endpoint(addr)).await
     }
-    /// Opens a TCP connection to a remote host.
+    /// 打开通向远端主机的 TCP 连接。
     pub async fn tcp_connect(&self, addr: SocketAddr, local_port: u16) -> io::Result<TcpStream> {
         TcpStream::connect(
             self.reactor.clone(),
@@ -175,7 +174,7 @@ impl Net {
         .await
     }
 
-    /// This function will create a new UDP socket and attempt to bind it to the `addr` provided.
+    /// 创建 UDP 套接字并尝试绑定到指定地址。
     pub async fn udp_bind(&self, addr: SocketAddr) -> io::Result<UdpSocket> {
         let addr = self.set_address(addr);
         UdpSocket::new(self.reactor.clone(), socket_addr_to_endpoint(addr)).await
@@ -196,7 +195,7 @@ impl Net {
         addr
     }
 
-    /// Enable or disable the AnyIP capability.
+    /// 设置是否启用 AnyIP。
     pub fn set_any_ip(&self, any_ip: bool) {
         let iface = self.reactor.iface().clone();
         let mut iface: parking_lot::lock_api::MutexGuard<'_, parking_lot::RawMutex, Interface> =

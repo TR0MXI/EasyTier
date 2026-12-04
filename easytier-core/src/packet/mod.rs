@@ -1,10 +1,14 @@
+//! 节点数据包的缓冲区、封装布局及线格式。
+
 pub(crate) mod compressor;
 pub(crate) mod flow;
 mod hole_punch;
 pub(crate) mod ip;
 pub mod stun;
+mod wire;
 
 pub use flow::FlowKey;
+pub use wire::*;
 
 pub(crate) use hole_punch::{
     HOLE_PUNCH_PACKET_BODY_LEN, hole_punch_packet_tid, new_hole_punch_packet,
@@ -13,461 +17,44 @@ pub(crate) use hole_punch::{
 use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
-use easytier_proto::common::CompressionAlgoPb;
-use zerocopy::byteorder::*;
-use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::peers::conn::peer_session::PeerSession;
 
-type DefaultEndian = LittleEndian;
-
-const fn max(a: usize, b: usize) -> usize {
-    [a, b][(a < b) as usize]
-}
-
-// TCP TunnelHeader
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
-pub struct TCPTunnelHeader {
-    pub len: U32<DefaultEndian>,
-}
-pub const TCP_TUNNEL_HEADER_SIZE: usize = std::mem::size_of::<TCPTunnelHeader>();
-
-#[derive(IntoBytes, FromZeros, Immutable, Clone, Debug)]
-#[repr(u8)]
-pub enum UdpPacketType {
-    Invalid = 0,
-    Syn = 1,
-    Sack = 2,
-    Data = 3,
-    Fin = 4,
-    HolePunch = 5,
-    V4HolePunch = 6, // when receiving v4 hole punch packet, the packet contains a socket addr of other peer, we
-    // will send a hole punch packet to that peer. we only accept this packet from loopback interface.
-    V6HolePunch = 7, // when receiving v6 hole punch packet, the packet contains a socket addr of other peer, we
-                     // will send a hole punch packet to that peer. we only accept this packet from lookback interface.
-}
-
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
-pub struct V4HolePunchPacket {
-    pub dst_ipv4: [u8; 4],
-    pub dst_port: U16<DefaultEndian>,
-}
-
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
-pub struct V6HolePunchPacket {
-    pub dst_ipv6: [u8; 16],
-    pub dst_port: U16<DefaultEndian>,
-    pub preferred_src_ipv6: [u8; 16],
-    pub preferred_src_ifindex: U32<DefaultEndian>,
-}
-
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
-pub struct UDPTunnelHeader {
-    pub conn_id: U32<DefaultEndian>,
-    pub msg_type: u8,
-    pub padding: u8,
-    pub len: U16<DefaultEndian>,
-}
-pub const UDP_TUNNEL_HEADER_SIZE: usize = std::mem::size_of::<UDPTunnelHeader>();
-
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
-pub struct WGTunnelHeader {
-    pub ipv4_header: [u8; 20],
-}
-pub const WG_TUNNEL_HEADER_SIZE: usize = std::mem::size_of::<WGTunnelHeader>();
-
-#[derive(IntoBytes, FromZeros, Immutable, Copy, Clone, Debug)]
-#[repr(u8)]
-// Keep ordinary peer packet types below 64. The UDP FEC envelope reserves
-// the high two bits at this field's wire offset (byte 8) to distinguish its
-// independent frames from plain peer packets, including reordered handshakes.
-// See peers/conn/fec/wire.rs; these are not UDP transport message types.
-pub enum PacketType {
-    Invalid = 0,
-    Data = 1,
-    HandShake = 2,
-    RoutePacket = 3, // deprecated
-    Ping = 4,
-    Pong = 5,
-    TaRpc = 6, // deprecated
-    Route = 7, // deprecated
-    RpcReq = 8,
-    RpcResp = 9,
-    ForeignNetworkPacket = 10,
-    KcpSrc = 11,
-    KcpDst = 12,
-    QuicSrc = 16,
-    QuicDst = 17,
-    NoiseHandshakeMsg1 = 13,
-    NoiseHandshakeMsg2 = 14,
-    NoiseHandshakeMsg3 = 15,
-    RelayHandshake = 20,
-    RelayHandshakeAck = 21,
-
-    // used internally,
-    DataWithKcpSrcModified = 18,
-    DataWithQuicSrcModified = 19,
-}
-
-/// Largest expansion relative to a complete peer packet: the independent
-/// 14-byte FEC repair header and the encoded original length.
-pub const FEC_MAX_OVERHEAD: usize = 14 + 2;
-
-// The independent FEC envelope and ordinary peer packets share a discriminator
-// at byte 8. Keep these values shared with peers/conn/fec/wire.rs: UDP queue
-// admission must treat FEC frames as lossy data, not as reserved control traffic.
-pub(crate) const FEC_SOURCE_KIND: u8 = 0x40;
-pub(crate) const FEC_REPAIR_KIND: u8 = 0x80;
-pub(crate) const FEC_KIND_MASK: u8 = 0xc0;
-
-bitflags::bitflags! {
-    struct PeerManagerHeaderFlags: u8 {
-        const ENCRYPTED = 0b0000_0001;
-        const LATENCY_FIRST = 0b0000_0010;
-        const EXIT_NODE = 0b0000_0100;
-        const NO_PROXY = 0b0000_1000;
-        const COMPRESSED = 0b0001_0000;
-        // deprecated flags, can be reused.
-        const LIVENESS_PROBE = 0b0010_0000;
-        const NOT_SEND_TO_TUN = 0b0100_0000;
-        const LIVENESS_ECHO = 0b1000_0000;
-
-        const _ = !0;
-    }
-}
-
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
-pub struct PeerManagerHeader {
-    pub from_peer_id: U32<DefaultEndian>,
-    pub to_peer_id: U32<DefaultEndian>,
-    pub packet_type: u8,
-    pub flags: u8,
-    pub forward_counter: u8,
-    reserved: u8,
-    pub len: U32<DefaultEndian>,
-}
-pub const PEER_MANAGER_HEADER_SIZE: usize = std::mem::size_of::<PeerManagerHeader>();
-
-impl PeerManagerHeader {
-    pub fn is_encrypted(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits(self.flags)
-            .unwrap()
-            .contains(PeerManagerHeaderFlags::ENCRYPTED)
-    }
-
-    pub fn set_encrypted(&mut self, encrypted: bool) {
-        let mut flags = PeerManagerHeaderFlags::from_bits(self.flags).unwrap();
-        if encrypted {
-            flags.insert(PeerManagerHeaderFlags::ENCRYPTED);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::ENCRYPTED);
-        }
-        self.flags = flags.bits();
-    }
-
-    pub fn is_latency_first(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits(self.flags)
-            .unwrap()
-            .contains(PeerManagerHeaderFlags::LATENCY_FIRST)
-    }
-
-    pub fn is_exit_node(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits(self.flags)
-            .unwrap()
-            .contains(PeerManagerHeaderFlags::EXIT_NODE)
-    }
-
-    pub fn is_no_proxy(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits(self.flags)
-            .unwrap()
-            .contains(PeerManagerHeaderFlags::NO_PROXY)
-    }
-
-    pub fn is_compressed(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits(self.flags)
-            .unwrap()
-            .contains(PeerManagerHeaderFlags::COMPRESSED)
-    }
-
-    pub fn set_latency_first(&mut self, latency_first: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits(self.flags).unwrap();
-        if latency_first {
-            flags.insert(PeerManagerHeaderFlags::LATENCY_FIRST);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::LATENCY_FIRST);
-        }
-        self.flags = flags.bits();
-        self
-    }
-
-    pub fn set_exit_node(&mut self, exit_node: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits(self.flags).unwrap();
-        if exit_node {
-            flags.insert(PeerManagerHeaderFlags::EXIT_NODE);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::EXIT_NODE);
-        }
-        self.flags = flags.bits();
-        self
-    }
-
-    pub fn set_no_proxy(&mut self, no_proxy: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits(self.flags).unwrap();
-        if no_proxy {
-            flags.insert(PeerManagerHeaderFlags::NO_PROXY);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::NO_PROXY);
-        }
-        self.flags = flags.bits();
-        self
-    }
-
-    pub fn set_compressed(&mut self, compressed: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits(self.flags).unwrap();
-        if compressed {
-            flags.insert(PeerManagerHeaderFlags::COMPRESSED);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::COMPRESSED);
-        }
-        self.flags = flags.bits();
-        self
-    }
-
-    pub(crate) fn liveness_probe_token(&self) -> Option<u8> {
-        PeerManagerHeaderFlags::from_bits(self.flags)
-            .unwrap()
-            .contains(PeerManagerHeaderFlags::LIVENESS_PROBE)
-            .then_some(self.reserved)
-    }
-
-    pub(crate) fn liveness_echo_token(&self) -> Option<u8> {
-        PeerManagerHeaderFlags::from_bits(self.flags)
-            .unwrap()
-            .contains(PeerManagerHeaderFlags::LIVENESS_ECHO)
-            .then_some(self.reserved)
-    }
-
-    pub(crate) fn set_liveness_probe(&mut self, token: u8) {
-        self.set_liveness_marker(PeerManagerHeaderFlags::LIVENESS_PROBE, token);
-    }
-
-    pub(crate) fn set_liveness_echo(&mut self, token: u8) {
-        self.set_liveness_marker(PeerManagerHeaderFlags::LIVENESS_ECHO, token);
-    }
-
-    pub(crate) fn clear_liveness_marker(&mut self) {
-        let mut flags = PeerManagerHeaderFlags::from_bits(self.flags).unwrap();
-        flags
-            .remove(PeerManagerHeaderFlags::LIVENESS_PROBE | PeerManagerHeaderFlags::LIVENESS_ECHO);
-        self.flags = flags.bits();
-        self.reserved = 0;
-    }
-
-    fn set_liveness_marker(&mut self, marker: PeerManagerHeaderFlags, token: u8) {
-        self.clear_liveness_marker();
-        let mut flags = PeerManagerHeaderFlags::from_bits(self.flags).unwrap();
-        flags.insert(marker);
-        self.flags = flags.bits();
-        self.reserved = token;
-    }
-
-    pub fn mark_kcp_src_modified(&mut self) -> &mut Self {
-        assert_eq!(self.packet_type, PacketType::Data as u8);
-        self.packet_type = PacketType::DataWithKcpSrcModified as u8;
-        self
-    }
-
-    pub fn mark_quic_src_modified(&mut self) -> &mut Self {
-        assert_eq!(self.packet_type, PacketType::Data as u8);
-        self.packet_type = PacketType::DataWithQuicSrcModified as u8;
-        self
-    }
-
-    pub fn set_not_send_to_tun(&mut self, not_send_to_tun: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits(self.flags).unwrap();
-        if not_send_to_tun {
-            flags.insert(PeerManagerHeaderFlags::NOT_SEND_TO_TUN);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::NOT_SEND_TO_TUN);
-        }
-        self.flags = flags.bits();
-        self
-    }
-
-    pub fn is_not_send_to_tun(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits(self.flags)
-            .unwrap()
-            .contains(PeerManagerHeaderFlags::NOT_SEND_TO_TUN)
-    }
-}
-
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
-pub struct ForeignNetworkPacketHeader {
-    pub header_len: U16<DefaultEndian>,
-    pub dst_peer_id: U32<DefaultEndian>,
-    pub network_name_offset: U16<DefaultEndian>,
-    pub network_name_len: U16<DefaultEndian>,
-    /* variable length network_name string */
-}
-
-impl ForeignNetworkPacketHeader {
-    pub fn new(dst_peer_id: u32, network_name: &str) -> Self {
-        let network_name_offset = std::mem::size_of::<ForeignNetworkPacketHeader>() as u16;
-        let network_name_len = u16::try_from(network_name.len()).expect("network name too long");
-        let header_len = network_name_offset
-            .checked_add(network_name_len)
-            .expect("foreign network header too long");
-        Self {
-            header_len: U16::new(header_len),
-            dst_peer_id: U32::new(dst_peer_id),
-            network_name_offset: U16::new(network_name_offset),
-            network_name_len: U16::new(network_name_len),
-        }
-    }
-
-    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> String {
-        let offset = self.network_name_offset.get() as usize;
-        let len = self.network_name_len.get() as usize;
-        std::str::from_utf8(&zc_packet_payload[offset..offset + len])
-            .unwrap()
-            .to_string()
-    }
-
-    pub fn get_dst_peer_id(&self) -> u32 {
-        self.dst_peer_id.get()
-    }
-
-    pub fn get_header_len(&self) -> usize {
-        self.header_len.get() as usize
-    }
-}
-
-// reserve space for AEAD authentication tag and nonce
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug)]
-pub struct AeadTail<const TAG_SIZE: usize, const NONCE_SIZE: usize> {
-    pub tag: [u8; TAG_SIZE],
-    pub nonce: [u8; NONCE_SIZE],
-}
-
-impl<const TAG_SIZE: usize, const NONCE_SIZE: usize> AeadTail<TAG_SIZE, NONCE_SIZE> {
-    pub const TAG_SIZE: usize = TAG_SIZE;
-    pub const NONCE_SIZE: usize = NONCE_SIZE;
-
-    pub const SIZE: usize = std::mem::size_of::<Self>();
-}
-
-pub type StandardAeadTail = AeadTail<16, 12>;
-
-#[derive(IntoBytes, FromZeros, Immutable, Clone, Debug, Copy, PartialEq, Hash, Eq)]
-#[repr(u8)]
-pub enum CompressorAlgo {
-    None = 0,
-    ZstdDefault = 1,
-    Lzo = 2,
-}
-
-impl CompressorAlgo {
-    pub fn is_available(self) -> bool {
-        match self {
-            Self::None => true,
-            Self::ZstdDefault => compressor::zstd_available(),
-            Self::Lzo => cfg!(feature = "lzo"),
-        }
-    }
-
-    pub fn ensure_available(self) -> Result<(), CompressionUnavailableError> {
-        self.is_available()
-            .then_some(())
-            .ok_or(CompressionUnavailableError(self))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("invalid compression algorithm: {0:?}")]
-pub struct CompressionAlgoError(pub CompressionAlgoPb);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("compression algorithm is unavailable in this build: {0:?}")]
-pub struct CompressionUnavailableError(pub CompressorAlgo);
-
-impl TryFrom<CompressionAlgoPb> for CompressorAlgo {
-    type Error = CompressionAlgoError;
-
-    fn try_from(value: CompressionAlgoPb) -> Result<Self, Self::Error> {
-        match value {
-            CompressionAlgoPb::Zstd => Ok(CompressorAlgo::ZstdDefault),
-            CompressionAlgoPb::Lzo => Ok(CompressorAlgo::Lzo),
-            CompressionAlgoPb::None => Ok(CompressorAlgo::None),
-            _ => Err(CompressionAlgoError(value)),
-        }
-    }
-}
-
-impl TryFrom<CompressorAlgo> for CompressionAlgoPb {
-    type Error = CompressionAlgoError;
-
-    fn try_from(value: CompressorAlgo) -> Result<Self, Self::Error> {
-        match value {
-            CompressorAlgo::ZstdDefault => Ok(CompressionAlgoPb::Zstd),
-            CompressorAlgo::Lzo => Ok(CompressionAlgoPb::Lzo),
-            CompressorAlgo::None => Ok(CompressionAlgoPb::None),
-        }
-    }
-}
-
-#[repr(C, packed)]
-#[derive(IntoBytes, FromBytes, Immutable, KnownLayout, Clone, Debug, Default)]
-pub struct CompressorTail {
-    pub algo: u8,
-}
-pub const COMPRESSOR_TAIL_SIZE: usize = std::mem::size_of::<CompressorTail>();
-
-impl CompressorTail {
-    pub fn get_algo(&self) -> Option<CompressorAlgo> {
-        match self.algo {
-            1 => Some(CompressorAlgo::ZstdDefault),
-            2 => Some(CompressorAlgo::Lzo),
-            _ => None,
-        }
-    }
-
-    pub fn new(algo: CompressorAlgo) -> Self {
-        Self { algo: algo as u8 }
-    }
-}
-
-pub const TAIL_RESERVED_SIZE: usize = max(StandardAeadTail::SIZE, COMPRESSOR_TAIL_SIZE);
-
+/// 不同封装层在包缓冲区中的起始位置。
 #[derive(Default, Debug)]
 pub struct ZCPacketOffsets {
+    /// 有效载荷的起始偏移。
     pub payload_offset: usize,
+    /// 节点管理首部的起始偏移。
     pub peer_manager_header_offset: usize,
+    /// TCP 隧道首部的起始偏移。
     pub tcp_tunnel_header_offset: usize,
+    /// UDP 隧道首部的起始偏移。
     pub udp_tunnel_header_offset: usize,
+    /// WireGuard 隧道首部的起始偏移。
     pub wg_tunnel_header_offset: usize,
+    /// 虚拟隧道首部的起始偏移。
     pub dummy_tunnel_header_offset: usize,
 }
 
+/// 决定缓冲区首部布局的封装类型。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ZCPacketType {
-    // received from peer tcp connection
+    /// TCP 隧道布局。
     TCP,
-    // received from peer udp connection
+    /// UDP 隧道布局。
     UDP,
-    // received from peer wireguard connection
+    /// WireGuard 隧道布局。
     WG,
-    // received from local tun device, should reserve header space for tcp or udp tunnel
+    /// 从本地网卡收到的包，为后续隧道封装预留空间。
     NIC,
-    // tunnel without header
+    /// 内部虚拟隧道布局。
     DummyTunnel,
+}
+
+const fn max(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
 }
 
 const PAYLOAD_OFFSET_FOR_NIC_PACKET: usize = max(
@@ -475,8 +62,8 @@ const PAYLOAD_OFFSET_FOR_NIC_PACKET: usize = max(
     WG_TUNNEL_HEADER_SIZE,
 ) + PEER_MANAGER_HEADER_SIZE;
 
-// UDP Tunnel: TUN MTU + 24 (Easy) + 20 (Encrypted) + 8(UDP) + 20(IP) = TUN MTU + 72
-// TCP Tunnel: TUN MTU + 20 (Easy) + 20 (Encrypted) + 20(TCP) + 20(IP) = TUN MTU + 80
+// UDP 封装开销为 72 字节（EasyTier 24、加密 20、UDP 8、IP 20）。
+// TCP 封装开销为 80 字节（EasyTier 20、加密 20、TCP 20、IP 20）。
 
 const INVALID_OFFSET: usize = usize::MAX;
 
@@ -489,89 +76,37 @@ const fn get_converted_offset(old_hdr_size: usize, new_hdr_size: usize) -> usize
 }
 
 impl ZCPacketType {
+    /// 返回此封装类型下各层的偏移。
     pub fn get_packet_offsets(&self) -> ZCPacketOffsets {
-        match self {
-            ZCPacketType::TCP => ZCPacketOffsets {
-                payload_offset: TCP_TUNNEL_HEADER_SIZE + PEER_MANAGER_HEADER_SIZE,
-                peer_manager_header_offset: TCP_TUNNEL_HEADER_SIZE,
-                tcp_tunnel_header_offset: 0,
-                udp_tunnel_header_offset: get_converted_offset(
-                    TCP_TUNNEL_HEADER_SIZE,
-                    UDP_TUNNEL_HEADER_SIZE,
-                ),
-                wg_tunnel_header_offset: get_converted_offset(
-                    TCP_TUNNEL_HEADER_SIZE,
-                    WG_TUNNEL_HEADER_SIZE,
-                ),
-                dummy_tunnel_header_offset: get_converted_offset(TCP_TUNNEL_HEADER_SIZE, 0),
-            },
-            ZCPacketType::UDP => ZCPacketOffsets {
-                payload_offset: UDP_TUNNEL_HEADER_SIZE + PEER_MANAGER_HEADER_SIZE,
-                peer_manager_header_offset: UDP_TUNNEL_HEADER_SIZE,
-                tcp_tunnel_header_offset: get_converted_offset(
-                    UDP_TUNNEL_HEADER_SIZE,
-                    TCP_TUNNEL_HEADER_SIZE,
-                ),
-                udp_tunnel_header_offset: 0,
-                wg_tunnel_header_offset: get_converted_offset(
-                    UDP_TUNNEL_HEADER_SIZE,
-                    WG_TUNNEL_HEADER_SIZE,
-                ),
-                dummy_tunnel_header_offset: get_converted_offset(UDP_TUNNEL_HEADER_SIZE, 0),
-            },
-            ZCPacketType::WG => ZCPacketOffsets {
-                payload_offset: WG_TUNNEL_HEADER_SIZE + PEER_MANAGER_HEADER_SIZE,
-                peer_manager_header_offset: WG_TUNNEL_HEADER_SIZE,
-                tcp_tunnel_header_offset: get_converted_offset(
-                    WG_TUNNEL_HEADER_SIZE,
-                    TCP_TUNNEL_HEADER_SIZE,
-                ),
-                udp_tunnel_header_offset: get_converted_offset(
-                    WG_TUNNEL_HEADER_SIZE,
-                    UDP_TUNNEL_HEADER_SIZE,
-                ),
-                wg_tunnel_header_offset: 0,
-                dummy_tunnel_header_offset: get_converted_offset(WG_TUNNEL_HEADER_SIZE, 0),
-            },
-            ZCPacketType::NIC => ZCPacketOffsets {
-                payload_offset: PAYLOAD_OFFSET_FOR_NIC_PACKET,
-                peer_manager_header_offset: PAYLOAD_OFFSET_FOR_NIC_PACKET
-                    - PEER_MANAGER_HEADER_SIZE,
-                tcp_tunnel_header_offset: PAYLOAD_OFFSET_FOR_NIC_PACKET
-                    - PEER_MANAGER_HEADER_SIZE
-                    - TCP_TUNNEL_HEADER_SIZE,
-                udp_tunnel_header_offset: PAYLOAD_OFFSET_FOR_NIC_PACKET
-                    - PEER_MANAGER_HEADER_SIZE
-                    - UDP_TUNNEL_HEADER_SIZE,
-                wg_tunnel_header_offset: PAYLOAD_OFFSET_FOR_NIC_PACKET
-                    - PEER_MANAGER_HEADER_SIZE
-                    - WG_TUNNEL_HEADER_SIZE,
-                dummy_tunnel_header_offset: PAYLOAD_OFFSET_FOR_NIC_PACKET
-                    - PEER_MANAGER_HEADER_SIZE,
-            },
-            ZCPacketType::DummyTunnel => ZCPacketOffsets {
-                payload_offset: PEER_MANAGER_HEADER_SIZE,
-                peer_manager_header_offset: 0,
-                tcp_tunnel_header_offset: get_converted_offset(0, TCP_TUNNEL_HEADER_SIZE),
-                udp_tunnel_header_offset: get_converted_offset(0, UDP_TUNNEL_HEADER_SIZE),
-                wg_tunnel_header_offset: get_converted_offset(0, WG_TUNNEL_HEADER_SIZE),
-                dummy_tunnel_header_offset: 0,
-            },
+        let tunnel_header = match self {
+            Self::TCP => TCP_TUNNEL_HEADER_SIZE,
+            Self::UDP => UDP_TUNNEL_HEADER_SIZE,
+            Self::WG => WG_TUNNEL_HEADER_SIZE,
+            Self::NIC => PAYLOAD_OFFSET_FOR_NIC_PACKET - PEER_MANAGER_HEADER_SIZE,
+            Self::DummyTunnel => 0,
+        };
+        ZCPacketOffsets {
+            payload_offset: tunnel_header + PEER_MANAGER_HEADER_SIZE,
+            peer_manager_header_offset: tunnel_header,
+            tcp_tunnel_header_offset: get_converted_offset(tunnel_header, TCP_TUNNEL_HEADER_SIZE),
+            udp_tunnel_header_offset: get_converted_offset(tunnel_header, UDP_TUNNEL_HEADER_SIZE),
+            wg_tunnel_header_offset: get_converted_offset(tunnel_header, WG_TUNNEL_HEADER_SIZE),
+            dummy_tunnel_header_offset: tunnel_header,
         }
     }
 }
 
+/// 为不同隧道封装共享底层存储的数据包。
 #[derive(Clone)]
 pub struct ZCPacket {
     inner: BytesMut,
     packet_type: ZCPacketType,
-    /// Local scheduling metadata; never serialized into a tunnel packet.
+    /// 仅在本地调度时使用的流标识。
     pub(crate) flow_key: Option<FlowKey>,
-    /// Remaining RPC fragments, kept together only until the connection writer.
-    /// Box the Vec header so ordinary packets only carry one extra pointer.
+    /// 同一 RPC 剩余的分片，在写入连接时展开。单独分配向量以使普通包只增加一个指针。
     #[allow(clippy::box_collection)]
     batch: Option<Box<Vec<ZCPacket>>>,
-    /// A locally selected relay session; encryption is deferred to the writer.
+    /// 本地选定的中继会话，写入连接时才执行加密。
     pub(crate) peer_session: Option<std::sync::Arc<PeerSession>>,
 }
 
@@ -588,7 +123,7 @@ impl std::fmt::Debug for ZCPacket {
 }
 
 impl ZCPacket {
-    /// Keep a locally generated RPC in one queue entry without changing its wire format.
+    /// 将本地 RPC 的分片作为一项入队，各分片保留原有线格式。
     pub(crate) fn batch(mut packets: Vec<Self>) -> Self {
         let mut first = packets.remove(0);
         debug_assert!(first.batch.is_none());
@@ -656,6 +191,7 @@ impl ZCPacket {
         self.inner.get_mut(offset..)
     }
 
+    /// 分配网卡数据包缓冲区。
     pub fn new_nic_packet() -> Self {
         Self {
             inner: BytesMut::new(),
@@ -666,6 +202,7 @@ impl ZCPacket {
         }
     }
 
+    /// 接管已有缓冲区并指定其封装布局。
     pub fn new_from_buf(buf: BytesMut, packet_type: ZCPacketType) -> Self {
         Self {
             inner: buf,
@@ -676,6 +213,7 @@ impl ZCPacket {
         }
     }
 
+    /// 根据给定载荷创建数据包。
     pub fn new_with_payload(payload: &[u8]) -> Self {
         let mut buf = BytesMut::with_capacity(PAYLOAD_OFFSET_FOR_NIC_PACKET + payload.len());
         buf.extend_from_slice(&[0; PAYLOAD_OFFSET_FOR_NIC_PACKET]);
@@ -683,6 +221,7 @@ impl ZCPacket {
         Self::new_from_buf(buf, ZCPacketType::NIC)
     }
 
+    /// 创建用于 TUN 交付的数据包。
     pub fn new_for_tun(cap: usize, packet_info_len: usize) -> Self {
         let header_len = PAYLOAD_OFFSET_FOR_NIC_PACKET
             .checked_sub(packet_info_len)
@@ -692,6 +231,7 @@ impl ZCPacket {
         Self::new_from_buf(buf, ZCPacketType::NIC)
     }
 
+    /// 封装发往外部网络的数据包。
     pub fn new_for_foreign_network(
         network_name: &String,
         dst_peer_id: u32,
@@ -721,19 +261,23 @@ impl ZCPacket {
         ret
     }
 
+    /// 载荷采用的节点协议类型。
     pub fn packet_type(&self) -> ZCPacketType {
         self.packet_type
     }
 
+    /// 有效载荷的起始偏移。
     pub fn payload_offset(&self) -> usize {
         self.packet_type.get_packet_offsets().payload_offset
     }
 
+    /// 借用可修改的有效载荷。
     pub fn mut_payload(&mut self) -> &mut [u8] {
         let offset = self.payload_offset();
         &mut self.inner[offset..]
     }
 
+    /// 借用可修改的节点首部。
     pub fn mut_peer_manager_header(&mut self) -> Option<&mut PeerManagerHeader> {
         let offset = self
             .packet_type
@@ -745,6 +289,7 @@ impl ZCPacket {
             .map(|(header, _)| header)
     }
 
+    /// 借用可修改的 TCP 隧道首部。
     pub fn mut_tcp_tunnel_header(&mut self) -> Option<&mut TCPTunnelHeader> {
         let offset = self
             .packet_type
@@ -756,6 +301,7 @@ impl ZCPacket {
             .map(|(header, _)| header)
     }
 
+    /// 借用可修改的 UDP 隧道首部。
     pub fn mut_udp_tunnel_header(&mut self) -> Option<&mut UDPTunnelHeader> {
         let offset = self
             .packet_type
@@ -767,6 +313,7 @@ impl ZCPacket {
             .map(|(header, _)| header)
     }
 
+    /// 借用可修改的 WireGuard 隧道首部。
     pub fn mut_wg_tunnel_header(&mut self) -> Option<&mut WGTunnelHeader> {
         let offset = self
             .packet_type
@@ -778,16 +325,18 @@ impl ZCPacket {
             .map(|(header, _)| header)
     }
 
-    // ref versions
+    /// 借用有效载荷字节。
     pub fn payload(&self) -> &[u8] {
         &self.inner[self.payload_offset()..]
     }
 
+    /// 取得可独立持有的载荷字节。
     pub fn payload_bytes(mut self) -> BytesMut {
         self.inner.advance(self.payload_offset());
         self.inner
     }
 
+    /// 读取节点管理首部。
     pub fn peer_manager_header(&self) -> Option<&PeerManagerHeader> {
         let offset = self
             .packet_type
@@ -799,6 +348,7 @@ impl ZCPacket {
             .map(|(header, _)| header)
     }
 
+    /// 读取 UDP 隧道首部。
     pub fn udp_tunnel_header(&self) -> Option<&UDPTunnelHeader> {
         let offset = self
             .packet_type
@@ -810,6 +360,7 @@ impl ZCPacket {
             .map(|(header, _)| header)
     }
 
+    /// 借用 UDP 隧道的载荷。
     pub fn udp_payload(&self) -> &[u8] {
         &self.inner[self
             .packet_type
@@ -818,6 +369,7 @@ impl ZCPacket {
             + UDP_TUNNEL_HEADER_SIZE..]
     }
 
+    /// 取得可独立持有的 UDP 载荷字节。
     pub fn udp_payload_bytes(mut self) -> BytesMut {
         self.inner.advance(
             self.packet_type
@@ -828,14 +380,17 @@ impl ZCPacket {
         self.inner
     }
 
+    /// 返回有效载荷的长度。
     pub fn payload_len(&self) -> usize {
         self.inner.len() - self.payload_offset()
     }
 
+    /// 返回包缓冲区的总长度。
     pub fn buf_len(&self) -> usize {
         self.inner.len()
     }
 
+    /// 写入源节点、目标节点和包类型。
     pub fn fill_peer_manager_hdr(&mut self, from_peer_id: u32, to_peer_id: u32, packet_type: u8) {
         self.for_each_packet_mut(|packet| {
             let payload_len = packet.payload_len();
@@ -850,6 +405,7 @@ impl ZCPacket {
         });
     }
 
+    /// 借用当前隧道需要传送的字节。
     pub fn tunnel_payload(&self) -> &[u8] {
         &self.inner[self
             .packet_type
@@ -857,6 +413,7 @@ impl ZCPacket {
             .peer_manager_header_offset..]
     }
 
+    /// 取得可独立持有的隧道载荷。
     pub fn tunnel_payload_bytes(mut self) -> BytesMut {
         self.inner.advance(
             self.packet_type
@@ -866,6 +423,7 @@ impl ZCPacket {
         self.inner
     }
 
+    /// 切换到指定封装布局。
     pub fn convert_type(mut self, target_packet_type: ZCPacketType) -> Self {
         if target_packet_type == self.packet_type {
             return self;
@@ -898,7 +456,7 @@ impl ZCPacket {
         tracing::trace!(?self.packet_type, ?target_packet_type, ?new_offset, "convert zc packet type");
 
         if new_offset == INVALID_OFFSET {
-            // copy peer manager header and payload to new buffer
+            // 将节点首部和载荷一起复制到新缓冲区。
             let tunnel_payload = self.tunnel_payload();
             let new_pm_offset = target_packet_type
                 .get_packet_offsets()
@@ -918,6 +476,7 @@ impl ZCPacket {
         self
     }
 
+    /// 消耗数据包并取出底层字节。
     pub fn into_bytes(self) -> Bytes {
         debug_assert!(
             self.batch.is_none(),
@@ -926,19 +485,21 @@ impl ZCPacket {
         self.inner.freeze()
     }
 
+    /// 取出底层包缓冲区。
     pub fn inner(self) -> BytesMut {
         self.inner
     }
 
+    /// 可变借用底层包缓冲区。
     pub fn mut_inner(&mut self) -> &mut BytesMut {
         &mut self.inner
     }
 
+    /// 判断该包是否允许按有损方式交付。
     pub fn is_lossy(&self) -> bool {
         self.peer_manager_header()
             .map(|hdr| {
-                // For FEC this byte is the envelope discriminator, not an
-                // actual peer header. No other peer fields are inspected.
+                // FEC 帧在此字节存放帧类型，队列分类只读取这个字节。
                 let kind = hdr.packet_type;
                 kind == PacketType::Data as u8
                     || kind == FEC_SOURCE_KIND
@@ -947,6 +508,7 @@ impl ZCPacket {
             .unwrap_or(false)
     }
 
+    /// 读取外部网络封装首部。
     pub fn foreign_network_hdr(&self) -> Option<&ForeignNetworkPacketHeader> {
         if self.peer_manager_header().unwrap().packet_type == PacketType::ForeignNetworkPacket as u8
         {
@@ -958,11 +520,13 @@ impl ZCPacket {
         }
     }
 
+    /// 读取封装内部的包类型。
     pub fn foreign_network_inner_packet_type(&self) -> Option<u8> {
         self.foreign_network_inner_packet_info()
             .map(|(hdr, _)| hdr.packet_type)
     }
 
+    /// 读取内层节点包的类型及元数据。
     pub fn foreign_network_inner_packet_info(&self) -> Option<(&PeerManagerHeader, usize)> {
         if self.peer_manager_header()?.packet_type != PacketType::ForeignNetworkPacket as u8 {
             return None;
@@ -976,6 +540,7 @@ impl ZCPacket {
         Some((peer_manager_header, payload_len))
     }
 
+    /// 取出外部网络封装中的节点包。
     pub fn foreign_network_packet(mut self) -> Self {
         let batch = self.batch.take();
         let hdr = self.foreign_network_hdr().unwrap();
@@ -1000,10 +565,12 @@ impl ZCPacket {
         packet
     }
 
+    /// 读取源节点标识。
     pub fn get_src_peer_id(&self) -> Option<u32> {
         self.peer_manager_header().map(|hdr| hdr.from_peer_id.get())
     }
 
+    /// 读取节点包首部的目的节点标识。
     pub fn get_dst_peer_id(&self) -> Option<u32> {
         self.peer_manager_header().map(|hdr| hdr.to_peer_id.get())
     }
@@ -1099,11 +666,6 @@ mod tests {
         let tcp_tunnel_header = packet.mut_tcp_tunnel_header().unwrap();
         tcp_tunnel_header.len.set(payload.len() as u32);
 
-        // let udp_tunnel_header = packet.mut_udp_tunnel_header().unwrap();
-        // udp_tunnel_header.conn_id = 1;
-        // udp_tunnel_header.msg_type = 2;
-        // udp_tunnel_header.len = payload.len() as u32;
-
         assert_eq!(packet.payload(), b"hello world");
         assert_eq!(packet.payload_len(), 11);
         println!("{:?}", packet.inner);
@@ -1146,66 +708,5 @@ mod tests {
         let mut packet = ZCPacket::new_from_buf(BytesMut::from(&b"\x01"[..]), ZCPacketType::UDP);
 
         assert!(packet.mut_wg_tunnel_header().is_none());
-    }
-
-    #[test]
-    fn converts_compression_algo_none() {
-        assert_eq!(
-            CompressorAlgo::None,
-            CompressorAlgo::try_from(CompressionAlgoPb::None).unwrap()
-        );
-        assert_eq!(
-            CompressionAlgoPb::None,
-            CompressionAlgoPb::try_from(CompressorAlgo::None).unwrap()
-        );
-    }
-
-    #[test]
-    fn converts_zstd_compression_algo_in_every_profile() {
-        assert_eq!(
-            CompressorAlgo::ZstdDefault,
-            CompressorAlgo::try_from(CompressionAlgoPb::Zstd).unwrap()
-        );
-        assert_eq!(
-            CompressionAlgoPb::Zstd,
-            CompressionAlgoPb::try_from(CompressorAlgo::ZstdDefault).unwrap()
-        );
-        assert_eq!(
-            Some(CompressorAlgo::ZstdDefault),
-            CompressorTail { algo: 1 }.get_algo()
-        );
-    }
-
-    #[test]
-    fn converts_lzo_compression_algo_in_every_profile() {
-        assert_eq!(
-            CompressorAlgo::Lzo,
-            CompressorAlgo::try_from(CompressionAlgoPb::Lzo).unwrap()
-        );
-        assert_eq!(
-            CompressionAlgoPb::Lzo,
-            CompressionAlgoPb::try_from(CompressorAlgo::Lzo).unwrap()
-        );
-        assert_eq!(
-            Some(CompressorAlgo::Lzo),
-            CompressorTail { algo: 2 }.get_algo()
-        );
-        assert_eq!(CompressorAlgo::Lzo.is_available(), cfg!(feature = "lzo"));
-    }
-
-    #[cfg(not(feature = "zstd"))]
-    #[test]
-    fn reports_zstd_as_unavailable_without_changing_vocabulary() {
-        assert!(!CompressorAlgo::ZstdDefault.is_available());
-        assert_eq!(
-            CompressorAlgo::ZstdDefault.ensure_available().unwrap_err(),
-            CompressionUnavailableError(CompressorAlgo::ZstdDefault)
-        );
-    }
-
-    #[cfg(feature = "zstd")]
-    #[test]
-    fn reports_zstd_as_available_when_compiled() {
-        assert!(CompressorAlgo::ZstdDefault.is_available());
     }
 }

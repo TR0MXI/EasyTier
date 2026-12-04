@@ -22,8 +22,7 @@ use crate::{
     rpc::service_registry::ServiceRegistry,
 };
 
-/// Registers each Instance-targeted management protocol Interface once for
-/// the complete process-level Instance collection.
+/// 为整个进程的实例集合统一注册面向实例的管理协议。
 pub fn register_instance_management_rpc<F, H>(
     manager: Arc<InstanceManager<F>>,
     registry: &ServiceRegistry,

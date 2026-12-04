@@ -1,4 +1,4 @@
-//! Transport-neutral dispatch for one decoded RPC request.
+//! 分派一条已解码的 RPC 请求，可用于不同传输方式。
 
 use bytes::Bytes;
 use std::time::Duration;

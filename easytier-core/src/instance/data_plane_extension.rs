@@ -10,10 +10,12 @@ impl<H> CoreInstance<H>
 where
     H: CoreInstanceHost,
 {
+    /// 获取实例的数据面会话。
     pub fn data_plane_session(&self) -> Arc<DataPlaneSession<H>> {
         self.data_plane_session.clone()
     }
 
+    /// 通过实例数据面连接 TCP 端点。
     pub async fn data_plane_tcp_connect(
         &self,
         dst_addr: SocketAddr,
@@ -24,6 +26,7 @@ where
             .await
     }
 
+    /// 通过实例数据面绑定 TCP 监听器。
     pub async fn data_plane_tcp_bind(
         &self,
         local_port: u16,
@@ -34,6 +37,7 @@ where
             .await
     }
 
+    /// 通过实例数据面绑定 UDP 套接字。
     pub async fn data_plane_udp_bind(
         &self,
         local_port: u16,

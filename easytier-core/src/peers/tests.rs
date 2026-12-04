@@ -13,7 +13,7 @@ use crate::{
         conn::{
             peer_conn::{PeerConn, PeerConnId},
             peer_map::PeerMap,
-            peer_session::{PeerSession, PeerSessionStore},
+            peer_session::PeerSessionStore,
         },
         context::{NetworkIdentity, PeerContext},
         error::Error,
@@ -89,8 +89,14 @@ async fn peer_conn_handshake_over_memory_tunnel() {
     assert_eq!(server.get_conn_info().features, ["liveness-echo-v1"]);
 }
 
+#[cfg(any(
+    feature = "aes-gcm",
+    feature = "openssl-crypto",
+    feature = "ring-crypto"
+))]
 #[tokio::test(start_paused = true)]
 async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
+    use super::conn::peer_session::PeerSession;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::{SinkExt, StreamExt};
@@ -190,8 +196,7 @@ async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
             assert_eq!(packet.payload()[..4], sequence.to_le_bytes());
             assert_eq!(packet.payload()[4..], vec![sequence as u8; 1196]);
             if sequence == 100 {
-                // Actual native Pongs were received before half of the batch
-                // finished; business-packet liveness echoes cannot satisfy this.
+                // 批次尚未发送过半时应已收到真正的 Pong。业务包的保活回应不能满足此条件。
                 for received in &pongs {
                     assert!(received.load(Ordering::Relaxed) > 0);
                 }
@@ -213,8 +218,7 @@ async fn peer_conn_handshake_anonymizes_foreign_network_names() {
             let client_identity = if client_name == "net" {
                 NetworkIdentity::new(client_name.to_owned(), "secret".to_owned())
             } else {
-                // No name or secret is required to send a valid plaintext request:
-                // the client sends a 32-byte all-zero digest without a secret.
+                // 未指定网络密钥时客户端发送 32 字节全零摘要，因此无需网络名称或密钥也能构造有效的明文请求。
                 NetworkIdentity::new_credential(client_name.to_owned())
             };
             let mut client_ctx = NoopPeerContext::new(client_identity);

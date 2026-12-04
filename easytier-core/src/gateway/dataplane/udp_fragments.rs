@@ -1,4 +1,4 @@
-//! Route original UDP fragments together without assembling their payloads.
+//! 为同一 UDP 报文的原始分片选择一致的路由，保留各分片载荷。
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -57,14 +57,10 @@ pub(super) struct UdpFragments {
 
 impl UdpFragments {
     const CAPACITY: usize = 1024;
-    // Budget retained packet bytes, not allocator overhead.
+    // 按保留的包字节计算预算。
     const MAX_BYTES: usize = 1024 * 1024;
-    // A shallow cache cannot detect completion. Randomizing each sending stack's
-    // seed avoids deterministic IP ID reuse after a restart, but 16-bit IDs can
-    // still collide. We accept occasional UDP loss or delivery to the cached
-    // downstream route instead of tracking fragment ranges to detect completion.
-    // Hits refresh this idle timeout, so repeated collisions can prolong it.
-    // Expired/evicted unknown tails wait for a first fragment.
+    // 此缓存不跟踪分片范围，无法判断重组完成。每个发送栈使用随机种子可避免重启后按固定顺序复用 IP 标识，但 16 位标识仍会碰撞。
+    // 此时 UDP 可能丢包或沿缓存的下游路由投递。命中会刷新闲置期限，重复碰撞可延长缓存寿命；过期或被逐出后，未知尾片需等待首片。
     const TIMEOUT: Duration = Duration::from_secs(1);
 
     pub(super) fn set_local_ip(&mut self, local_ip: Option<Ipv4Addr>) {
@@ -101,7 +97,7 @@ impl UdpFragments {
         sender: &mpsc::Sender<ZCPacket>,
     ) -> PeerPacketFilterResult {
         self.set_local_ip(local_ip);
-        // The caller has already classified a valid IPv4 UDP fragment.
+        // 调用方已确认这是有效的 IPv4 UDP 分片。
         let ip = Ipv4Packet::new_checked(packet.payload()).unwrap();
         if Some(ip.dst_addr()) != local_ip {
             return PeerPacketFilterResult::Pass(packet);
@@ -118,7 +114,7 @@ impl UdpFragments {
             if payload.len() < UDP_HEADER_LEN {
                 return PeerPacketFilterResult::Consumed;
             }
-            // Its length covers the whole datagram, not just this fragment.
+            // UDP 长度字段包含整个数据报。
             let udp = UdpPacket::new_unchecked(payload);
             if usize::from(udp.len()) < UDP_HEADER_LEN {
                 return PeerPacketFilterResult::Consumed;
@@ -160,7 +156,7 @@ impl UdpFragments {
         }
         let result = if let Some(route) = &context.route {
             context.bytes = 0;
-            // Preserve ownership across close/rebind, including downstream routes.
+            // 关闭并重新绑定后仍应保留分片对应的流和下游路由。
             if let Some(registration) = route.registration {
                 if flows.registration(&route.entry) == Some(registration) {
                     for packet in std::iter::once(packet).chain(context.pending.drain(..)) {
@@ -183,7 +179,7 @@ impl UdpFragments {
             PeerPacketFilterResult::Consumed
         };
         self.bytes += context.bytes;
-        // Replacing an entry moves it to the back, keeping expiry and LRU order.
+        // 替换记录时移至队尾，以维持过期顺序和最近最少使用顺序。
         self.packets.insert(key, context);
         while self.packets.len() > Self::CAPACITY || self.bytes > Self::MAX_BYTES {
             self.evict_oldest();
@@ -212,8 +208,7 @@ mod tests {
         flows.insert(FlowKey::udp_bind(local), FlowData::Udp);
         let (sender, mut receiver) = mpsc::channel(16);
         let mut cache = UdpFragments::default();
-        // Use controlled seeds: random 16-bit IDs may legitimately collide.
-        // Each iteration drops the old sender and creates a real new stack.
+        // 随机的 16 位标识可能碰撞，测试使用可控种子。每轮都释放旧发送方并创建新协议栈。
         for (seed, port) in [(1, 40001), (2, 40000)] {
             let mut capabilities = smoltcp::phy::DeviceCapabilities::default();
             capabilities.medium = smoltcp::phy::Medium::Ip;
@@ -245,7 +240,7 @@ mod tests {
                 let ip = Ipv4Packet::new_checked(bytes.as_slice()).unwrap();
                 assert!(ip.more_frags() || ip.frag_offset() != 0);
                 let last = !ip.more_frags();
-                // Keep the old route live regardless of test-machine scheduling.
+                // 延长旧路由的有效期，消除测试机调度差异。
                 for context in cache.packets.values_mut() {
                     context.last_seen = Instant::now();
                 }

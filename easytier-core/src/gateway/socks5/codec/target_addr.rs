@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use tracing::debug;
 
-/// SOCKS5 reply code
+/// SOCKS5 协议应答码。
 #[derive(Error, Debug)]
 pub enum AddrError {
     #[error("DNS Resolution failed")]
@@ -34,15 +34,12 @@ pub enum AddrError {
     Custom(String),
 }
 
-/// A description of a connection target.
+/// SOCKS5 客户端指定的连接目标。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TargetAddr {
-    /// Connect to an IP address.
+    /// 连接指定 IP 地址和端口。
     Ip(SocketAddr),
-    /// Connect to a fully qualified domain name.
-    ///
-    /// The domain name will be passed along to the proxy server and DNS lookup
-    /// will happen there.
+    /// 连接完整域名，由代理服务器解析目标 IP。
     Domain(String, u16),
 }
 
@@ -56,16 +53,16 @@ impl TargetAddr {
                 buf.extend_from_slice(&[SOCKS5_ADDR_TYPE_IPV4]);
 
                 debug!("addr ip {:?}", (*addr.ip()).octets());
-                buf.extend_from_slice(&(addr.ip()).octets()); // ip
-                buf.extend_from_slice(&addr.port().to_be_bytes()); // port
+                buf.extend_from_slice(&(addr.ip()).octets()); // IP 地址。
+                buf.extend_from_slice(&addr.port().to_be_bytes()); // 端口。
             }
             TargetAddr::Ip(SocketAddr::V6(addr)) => {
                 debug!("TargetAddr::IpV6");
                 buf.extend_from_slice(&[consts::SOCKS5_ADDR_TYPE_IPV6]);
 
                 debug!("addr ip {:?}", (*addr.ip()).octets());
-                buf.extend_from_slice(&(addr.ip()).octets()); // ip
-                buf.extend_from_slice(&addr.port().to_be_bytes()); // port
+                buf.extend_from_slice(&(addr.ip()).octets()); // IP 地址。
+                buf.extend_from_slice(&addr.port().to_be_bytes()); // 端口。
             }
             TargetAddr::Domain(domain, port) => {
                 debug!("TargetAddr::Domain");
@@ -73,9 +70,9 @@ impl TargetAddr {
                     return Err(SocksError::ExceededMaxDomainLen(domain.len()).into());
                 }
                 buf.extend_from_slice(&[consts::SOCKS5_ADDR_TYPE_DOMAIN_NAME, domain.len() as u8]);
-                buf.extend_from_slice(domain.as_bytes()); // domain content
+                buf.extend_from_slice(domain.as_bytes()); // 域名内容。
                 buf.extend_from_slice(&port.to_be_bytes());
-                // port content (.to_be_bytes() convert from u16 to u8 type)
+                // 端口以两个大端字节编码。
             }
         }
         Ok(buf)
@@ -105,15 +102,15 @@ impl fmt::Display for TargetAddr {
     }
 }
 
-/// A trait for objects that can be converted to `TargetAddr`.
+/// 可转换为 SOCKS5 目标地址的接口。
 pub trait ToTargetAddr {
-    /// Converts the value of `self` to a `TargetAddr`.
+    /// 将当前值转换为目标地址。
     fn to_target_addr(&self) -> io::Result<TargetAddr>;
 }
 
 impl ToTargetAddr for (&str, u16) {
     fn to_target_addr(&self) -> io::Result<TargetAddr> {
-        // try to parse as an IP first
+        // 优先按 IP 字面量解析。
         if let Ok(addr) = self.0.parse::<Ipv4Addr>() {
             return (addr, self.1).to_target_addr();
         }
@@ -160,10 +157,10 @@ impl ToTargetAddr for (Ipv6Addr, u16) {
 pub enum Addr {
     V4([u8; 4]),
     V6([u8; 16]),
-    Domain(String), // Vec<[u8]> or Box<[u8]> or String ?
+    Domain(String),
 }
 
-/// This function is used by the client & the server
+/// 供客户端和服务端使用的目标地址编码。
 pub async fn read_address<T: AsyncRead + Unpin>(
     stream: &mut T,
     atyp: u8,
@@ -199,7 +196,7 @@ pub async fn read_address<T: AsyncRead + Unpin>(
                 .read_exact(&mut domain)
                 .await
                 .context(AddrError::DomainContentUnreadable)?;
-            // make sure the bytes are correct utf8 string
+            // 校验域名是有效的 UTF-8。
             let domain = String::from_utf8(domain).context(AddrError::Utf8)?;
 
             Addr::Domain(domain)
@@ -207,16 +204,16 @@ pub async fn read_address<T: AsyncRead + Unpin>(
         _ => return Err(anyhow::anyhow!(AddrError::IncorrectAddressType)),
     };
 
-    // Find port number
+    // 读取端口。
     let mut port = [0u8; 2];
     stream
         .read_exact(&mut port)
         .await
         .context(AddrError::PortNumberUnreadable)?;
-    // Convert (u8 * 2) into u16
+    // 将两个大端字节解码为 u16。
     let port = (port[0] as u16) << 8 | port[1] as u16;
 
-    // Merge ADDRESS + PORT into a TargetAddr
+    // 将地址与端口组合为目的地址。
     let addr: TargetAddr = match addr {
         Addr::V4([a, b, c, d]) => (Ipv4Addr::new(a, b, c, d), port).to_target_addr()?,
         Addr::V6(x) => (Ipv6Addr::from(x), port).to_target_addr()?,

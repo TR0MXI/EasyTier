@@ -22,7 +22,7 @@ mod wasi_host;
 
 pub mod xor;
 
-// The disabled backends keep the same error Interface as the AEAD backends.
+// 禁用的后端与 AEAD 后端共用错误接口。
 #[allow(dead_code)]
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -125,7 +125,7 @@ fn invalid_encryptor(algorithm: &str) -> Arc<dyn Encryptor> {
     })
 }
 
-#[allow(dead_code)] // Selected disabled backends call this in reduced profiles.
+#[allow(dead_code)] // 精简构建中未启用的后端通过此函数返回错误。
 fn unavailable_encryptor(algorithm: &str) -> Arc<dyn Encryptor> {
     Arc::new(UnsupportedCipher {
         algorithm: algorithm.to_owned(),
@@ -289,11 +289,7 @@ pub(super) fn effective_algorithm_uses_xor(algorithm: &str) -> bool {
     algorithm.parse() == Ok(EncryptionAlgorithm::Xor)
 }
 
-/// Create an encryptor based on the algorithm name.
-///
-/// Callers that accept user configuration validate it during construction.
-/// Protocol paths remain infallible here and receive an encryptor that returns
-/// an explicit error if a peer names an invalid or unavailable algorithm.
+/// 按算法名称创建加密器。接受用户配置的调用方在构建时校验名称。协议路径遇到无效或未启用的算法时，返回的加密器会在使用时报告具体错误。
 pub fn create_encryptor(
     algorithm: &str,
     key_128: [u8; 16],

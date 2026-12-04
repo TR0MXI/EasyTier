@@ -79,16 +79,22 @@ impl Drop for InflightCleanup {
     }
 }
 
+/// RPC 客户端缓存的对端能力和活动时间。
 #[derive(Debug, Clone, Default)]
 pub struct PeerInfo {
+    /// 对端的节点标识。
     pub peer_id: PeerId,
+    /// 协商出的压缩能力。
     pub compression_info: RpcCompressionInfo,
+    /// 最近一次与该节点通信的时间。
     pub last_active: Option<std::time::Instant>,
 }
 
 type InflightRequestTable = Arc<DashMap<InflightRequestKey, InflightRequest>>;
+/// 按节点索引的 RPC 对端缓存。
 pub type PeerInfoTable = Arc<DashMap<PeerId, PeerInfo>>;
 
+/// 关联请求、响应和超时的 RPC 客户端。
 pub struct Client {
     mpsc: Mutex<MpscTunnel<Box<dyn Tunnel>>>,
     transport: Mutex<Transport>,
@@ -105,6 +111,7 @@ impl Default for Client {
 }
 
 impl Client {
+    /// 创建 RPC 客户端。
     pub fn new() -> Self {
         let (ring_a, ring_b) = create_ring_tunnel_pair();
         Self {
@@ -117,6 +124,7 @@ impl Client {
         }
     }
 
+    /// 使用实例统计管理器创建客户端。
     pub fn new_with_stats_manager<T>(stats_manager: T) -> Self
     where
         T: RpcMetricsProvider,
@@ -126,20 +134,24 @@ impl Client {
         client
     }
 
+    /// 创建带指定指标接收器的客户端。
     pub fn new_with_metrics(metrics: ArcRpcMetrics) -> Self {
         let mut client = Self::new();
         client.metrics = Some(metrics);
         client
     }
 
+    /// 取得向客户端交付传输包的入口。
     pub fn get_transport_sink(&self) -> MpscTunnelSender {
         self.transport.lock().unwrap().get_sink()
     }
 
+    /// 取得客户端待发送的传输包流。
     pub fn get_transport_stream(&self) -> Pin<Box<dyn ZCPacketStream>> {
         self.transport.lock().unwrap().get_stream()
     }
 
+    /// 启动请求收发及超时处理。
     pub fn run(&self) {
         let mut tasks = self.tasks.lock().unwrap();
 
@@ -230,6 +242,7 @@ impl Client {
         });
     }
 
+    /// 取得绑定到目标和服务域的调用接口。
     pub fn scoped_client<F: RpcClientFactory>(
         &self,
         from_peer_id: PeerId,
@@ -428,6 +441,7 @@ impl Client {
         })
     }
 
+    /// 停止客户端后台任务。
     pub async fn stop(&self) {
         self.transport.lock().unwrap().close();
         let mut tasks = {

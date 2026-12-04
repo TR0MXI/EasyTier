@@ -7,35 +7,25 @@ use crate::packet::{ZCPacket, ZCPacketType};
 
 use super::socket::{HostOperationId, HostSocketRuntime};
 
-/// An owned raw IP packet crossing the Host packet seam.
-///
-/// The backing allocation and any core-private headroom stay opaque. Native
-/// adapters can move the packet without copying its payload, while ABI adapters
-/// can borrow [`Self::payload`] at the point where a copy is unavoidable.
+/// 在宿主边界移交所有权的原始 IP 包。核心管理底层缓冲区和首部预留空间。原生适配器可直接移动包，ABI 适配器可在复制前借用 [`Self::payload`]。
 pub struct HostPacket {
     inner: ZCPacket,
 }
 
 pub(crate) type HostPacketSender = mpsc::Sender<HostPacket>;
 
-/// The single bounded receive side for packets leaving a core instance.
-///
-/// Hosts own this receiver for the instance lifetime. Keeping the channel
-/// opaque prevents platform adapters from depending on core packet headers or
-/// replacing the bounded backpressure contract.
+/// 实例出站包的有界接收端。宿主在整个实例生命周期内持有它，队列保留核心的背压约束。
 pub struct HostPacketReceiver {
     receiver: mpsc::Receiver<HostPacket>,
 }
 
 impl HostPacketReceiver {
-    /// Wraps a Host-owned bounded packet channel.
-    ///
-    /// This is intended for native adapters that already receive owned
-    /// [`HostPacket`] values from an in-process packet sink.
+    /// 包装宿主自己的有界队列，用于从进程内包输出端接收具有所有权的 [`HostPacket`]。
     pub fn new(receiver: mpsc::Receiver<HostPacket>) -> Self {
         Self { receiver }
     }
 
+    /// 等待接收下一个 IP 数据包。
     pub async fn recv(&mut self) -> Option<HostPacket> {
         self.receiver.recv().await
     }
@@ -47,38 +37,35 @@ pub(crate) fn host_packet_channel() -> (HostPacketSender, HostPacketReceiver) {
 }
 
 impl HostPacket {
-    /// Copies raw IP bytes into core-owned packet storage.
-    ///
-    /// Native packet devices should use [`Self::from_tun_packet`] instead.
+    /// 将原始 IP 字节复制到核心缓冲区。原生 TUN 设备可用 [`Self::from_tun_packet`] 直接移交所有权。
     pub fn copy_from_payload(payload: &[u8]) -> Self {
         Self {
             inner: ZCPacket::new_with_payload(payload),
         }
     }
 
-    /// Moves a packet read from a native TUN adapter into the Host seam.
+    /// 接管从原生 TUN 设备读取的数据包。
     pub fn from_tun_packet(packet: ZCPacket) -> Self {
         debug_assert_eq!(packet.packet_type(), ZCPacketType::NIC);
         Self { inner: packet }
     }
 
+    /// 借用数据包的有效载荷。
     pub fn payload(&self) -> &[u8] {
         self.inner.payload()
     }
 
+    /// 返回有效载荷的字节数。
     pub fn len(&self) -> usize {
         self.inner.payload_len()
     }
 
+    /// 判断数据包是否为空。
     pub fn is_empty(&self) -> bool {
         self.inner.payload().is_empty()
     }
 
-    /// Moves a packet into a native TUN adapter without copying its payload.
-    ///
-    /// Core-private headers are cleared before the backing allocation crosses
-    /// the seam. The returned packet retains its original payload offset so the
-    /// native writer can reuse the existing headroom for packet-info framing.
+    /// 将包移交给原生 TUN 适配器。移交前清除核心首部并保留载荷偏移，写入方可以复用预留空间填充设备帧头。
     pub fn into_tun_packet(mut self) -> ZCPacket {
         let payload_offset = self.inner.payload_offset();
         self.inner.mut_inner()[..payload_offset].fill(0);
@@ -103,13 +90,10 @@ impl fmt::Debug for HostPacket {
     }
 }
 
-/// Receives owned IP packets leaving the EasyTier peer graph.
-///
-/// The host decides whether packets go to a TUN device, a Go callback, or a
-/// different packet backend. Core's internal packet headers remain hidden, and
-/// core never performs platform I/O directly.
+/// 接收从组网发出的 IP 包并接管其所有权。宿主决定将包交给 TUN、Go 回调或其他后端。
 #[async_trait]
 pub trait PacketSink: Send + Sync + 'static {
+    /// 将一个数据包写入宿主。
     async fn write_packet(&self, packet: HostPacket) -> anyhow::Result<()>;
 }
 
@@ -122,12 +106,13 @@ impl PacketSink for mpsc::Sender<Vec<u8>> {
     }
 }
 
-/// Ownership-preserving in-process adapter for native packet runtimes.
+/// 在原生进程内移交数据包所有权的队列适配器。
 pub struct HostPacketChannelSink {
     sender: mpsc::Sender<HostPacket>,
 }
 
 impl HostPacketChannelSink {
+    /// 将核心输出的数据包写入给定通道。
     pub fn new(sender: mpsc::Sender<HostPacket>) -> Self {
         Self { sender }
     }
@@ -143,28 +128,30 @@ impl PacketSink for HostPacketChannelSink {
     }
 }
 
+/// 宿主侧数据包输出端的句柄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HostPacketSinkHandle(pub u64);
 
-/// Mechanical packet egress below core's packet scheduling seam.
-///
-/// A successful `try_write_packet` owns a complete packet copy before it
-/// returns. `WouldBlock` has no side effects. Readiness operations only report
-/// that another admission attempt may succeed; they never accept a packet.
+/// 宿主数据包输出接口。`try_write_packet` 返回成功前必须完整接管包的副本，返回 `WouldBlock` 时不得产生副作用。可写通知只表示可以重试。
 pub trait HostPacketIo: Send + Sync + 'static {
+    /// 尝试立即写入一个完整数据包。
     fn try_write_packet(&self, handle: HostPacketSinkHandle, packet: &[u8]) -> io::Result<()>;
 
+    /// 提交等待输出端可写的操作。
     fn submit_write_ready(
         &self,
         handle: HostPacketSinkHandle,
         operation: HostOperationId,
     ) -> io::Result<()>;
 
+    /// 轮询并取回可写通知。
     fn take_write_ready(&self, operation: HostOperationId) -> Poll<io::Result<()>>;
 
+    /// 取消尚未取走的输出操作。
     fn cancel_operation(&self, operation: HostOperationId) -> io::Result<()>;
 }
 
+/// 将宿主写入能力适配为数据包输出接口。
 pub struct HostPacketSink<I>
 where
     I: HostPacketIo,
@@ -191,6 +178,7 @@ impl<I> HostPacketSink<I>
 where
     I: HostPacketIo,
 {
+    /// 创建通过指定宿主句柄提交数据包的输出端。
     pub fn new(runtime: HostSocketRuntime, io: Arc<I>, handle: HostPacketSinkHandle) -> Self {
         Self {
             runtime,

@@ -5,9 +5,7 @@ use anyhow::Context;
 use hickory_proto::rr::LowerName;
 use std::collections::BTreeMap;
 
-/// Resolves the default Magic DNS zone origin from `dns.domain`, falling back
-/// to the deprecated `flags.tld_dns_zone` patch when `dns.domain` is unset, and
-/// finally to [`DEFAULT_ET_DNS_ZONE`].
+/// 先使用 `dns.domain`，缺省时依次回退到旧配置 `flags.tld_dns_zone` 和 [`DEFAULT_ET_DNS_ZONE`]。
 #[allow(deprecated)]
 pub fn dns_domain(config: &impl ConfigLoader) -> anyhow::Result<LowerName> {
     let dns = config.get_dns();
@@ -22,7 +20,7 @@ pub fn dns_domain(config: &impl ConfigLoader) -> anyhow::Result<LowerName> {
     parse_origin(DEFAULT_ET_DNS_ZONE)
 }
 
-/// Compiles the complete contribution using shared configuration validation.
+/// 按共享配置的校验规则编译实例提供的完整 DNS 记录。
 pub fn configured_zones(dns: Option<&DnsConfig>) -> anyhow::Result<BTreeMap<LowerName, Vec<Zone>>> {
     let Some(dns) = dns else {
         return Ok(BTreeMap::new());
@@ -33,7 +31,7 @@ pub fn configured_zones(dns: Option<&DnsConfig>) -> anyhow::Result<BTreeMap<Lowe
         .collect())
 }
 
-/// Resolves contribution metadata without rewriting structured record input.
+/// 解析记录来源的元数据，保留用户输入的结构化记录。
 pub fn normalized_dns(config: &impl ConfigLoader) -> anyhow::Result<DnsConfig> {
     let dns = config.get_dns();
     if let Some(dns) = &dns {

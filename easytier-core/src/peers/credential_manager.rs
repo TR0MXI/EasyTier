@@ -25,7 +25,7 @@ fn current_unix_timestamp() -> i64 {
         .as_secs() as i64
 }
 
-/// A nonblank credential identifier without surrounding whitespace.
+/// 已去除首尾空白且非空的凭证标识。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 struct CredentialId(String);
@@ -69,24 +69,39 @@ impl std::fmt::Display for CredentialId {
     }
 }
 
+/// 签发受管凭证时的授权和有效期选项。
 #[derive(Debug, Clone)]
 pub struct CredentialCreateOptions {
+    /// 凭证允许加入的 ACL 组。
     pub groups: Vec<String>,
+    /// 是否允许持有者中继数据。
     pub allow_relay: bool,
+    /// 允许持有者通告的代理网段。
     pub allowed_proxy_cidrs: Vec<String>,
+    /// 凭证有效时长。
     pub ttl: Duration,
+    /// 用于管理和撤销的凭证标识。
     pub credential_id: Option<String>,
+    /// 是否允许凭证并发复用。
     pub reusable: bool,
 }
 
+/// 新增或更新凭证时的完整参数。
 #[derive(Debug, Clone)]
 pub struct CredentialUpsertOptions {
+    /// 用于管理和撤销的凭证标识。
     pub credential_id: String,
+    /// 认证使用的凭证密钥。
     pub credential_secret: String,
+    /// 凭证允许加入的 ACL 组。
     pub groups: Vec<String>,
+    /// 是否允许持有者中继数据。
     pub allow_relay: bool,
+    /// 允许持有者通告的代理网段。
     pub allowed_proxy_cidrs: Vec<String>,
+    /// 凭证过期的 Unix 时间戳。
     pub expiry_unix: i64,
+    /// 是否允许凭证并发复用。
     pub reusable: bool,
 }
 
@@ -218,30 +233,44 @@ impl CredentialEntry {
     }
 }
 
+/// 可供管理接口查询的凭证信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialInfo {
+    /// 用于管理和撤销的凭证标识。
     pub credential_id: String,
+    /// 凭证允许加入的 ACL 组。
     pub groups: Vec<String>,
+    /// 是否允许持有者中继数据。
     pub allow_relay: bool,
+    /// 凭证过期的 Unix 时间戳。
     pub expiry_unix: i64,
+    /// 允许持有者通告的代理网段。
     pub allowed_proxy_cidrs: Vec<String>,
+    /// 是否允许凭证并发复用。
     pub reusable: Option<bool>,
+    /// 凭证公钥的指纹。
     pub public_key_fingerprint: String,
 }
 
+/// 新签发的凭证及其密钥。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedCredential {
+    /// 用于管理和撤销的凭证标识。
     pub credential_id: String,
+    /// 交付给凭证持有者的密钥。
     pub secret: String,
+    /// 凭证过期的 Unix 时间戳。
     pub expiry_unix: i64,
+    /// 此次操作是否变更了凭证状态。
     pub changed: bool,
 }
 
+/// 持久化受管凭证的宿主接口。
 pub trait CredentialStorage: Send + Sync + 'static {
+    /// 加载已保存的凭证。
     fn load(&self) -> anyhow::Result<Option<String>>;
 
-    /// Atomically replaces the previously committed credential snapshot.
-    /// Returning an error must leave that snapshot readable.
+    /// 原子替换已提交的凭证快照。失败后必须仍可读取原快照。
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()>;
 }
 
@@ -259,7 +288,7 @@ pub(crate) struct CredentialManager {
     storage_load_error: Option<String>,
 }
 
-/// A validated managed credential replacement awaiting installation.
+/// 已验证且等待安装的受管凭证集合。
 #[cfg(feature = "web-client")]
 pub(crate) struct ManagedCredentialReplacement<'a> {
     manager: &'a CredentialManager,
@@ -282,7 +311,7 @@ impl Default for CredentialManager {
     }
 }
 
-/// Validate central network credentials, whose IDs must already be canonical.
+/// 验证中央网络下发的凭证，其标识须已归一化。
 #[cfg(any(feature = "management-rpc", feature = "browser-config"))]
 pub fn validate_canonical_managed_credential_set(
     credentials: &[crate::proto::api::manage::ManagedCredentialConfig],
@@ -668,10 +697,7 @@ impl CredentialManager {
         Ok(())
     }
 
-    /// Fallible checks for a managed credential replacement (secret parsing,
-    /// duplicate IDs/keys, conflicts with base/ephemeral credentials). Must
-    /// run before the candidate is persisted so a rejected patch never
-    /// reaches disk.
+    /// 持久化候选凭证前检查密钥格式、重复标识或公钥，以及与基础或临时凭证的冲突。
     #[cfg(feature = "web-client")]
     pub fn validate_managed_credentials(
         &self,
@@ -694,8 +720,7 @@ impl CredentialManager {
         })
     }
 
-    /// Installs a replacement whose IDs and public keys were reserved by
-    /// [`Self::validate_managed_credentials`].
+    /// 安装经 [`Self::validate_managed_credentials`] 验证且已预留标识和公钥的凭证集合。
     #[cfg(feature = "web-client")]
     pub fn install_managed_credentials(mut replacement: ManagedCredentialReplacement<'_>) -> bool {
         if !replacement.changed {
@@ -1434,7 +1459,7 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error, "credential public key is already registered");
-        // The rejected replacement must not have touched existing state.
+        // 拒绝替换后原有状态应保持有效。
         assert!(
             manager
                 .list_credentials()

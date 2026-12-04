@@ -157,7 +157,7 @@ fn core_instance_config_round_trips_as_normalized_json() {
     core.routes.ipv6 = Some("2001:db8::7/64".parse().unwrap());
     core.peer_policy.encryption_required = false;
     core.peer_policy.p2p_enabled = false;
-    let peer = crate::peers::peer_manager::PortablePeerManagerConfig::new(
+    let peer = crate::peers::peer_manager::PortablePeerManagerConfig::for_test(
         crate::config::peers::PeerRuntimeConfig {
             core,
             network_identity: crate::config::NetworkIdentity {
@@ -255,15 +255,17 @@ mod portable_runtime {
         config::runtime::CoreInstanceRuntimeConfig,
         config::{CoreConfig, NetworkIdentity, ProxyNetworkConfig, gateway::PortForwardConfig},
         connectivity::manual::{ManualConnectorHost, ManualInterfaceAddrs},
-        gateway::proxy::wrapped_transport::{
-            WrappedTransportEngine, WrappedTransportEngineStart, WrappedTransportEngines,
-            WrappedTransportRole,
-        },
         host::testkit::{TestDns, TestHost, TestTcpSocket},
         listener::transport::AcceptedTransport,
         peers::peer_manager::PortablePeerManagerConfig,
         proto::{common::StunInfo, peer_rpc::GetIpListResponse},
         socket::{SocketContext, udp::PreferredIpv6Source},
+    };
+
+    #[cfg(feature = "wrapped-transport")]
+    use crate::gateway::proxy::wrapped_transport::{
+        WrappedTransportEngine, WrappedTransportEngineStart, WrappedTransportEngines,
+        WrappedTransportRole,
     };
 
     #[cfg(feature = "proxy-packet")]
@@ -318,7 +320,7 @@ mod portable_runtime {
         let mut core = CoreConfig::default();
         core.node.network_name = network_name.to_owned();
         core.peer_policy.encryption_required = false;
-        let peer = PortablePeerManagerConfig::new(PeerRuntimeConfig {
+        let peer = PortablePeerManagerConfig::for_test(PeerRuntimeConfig {
             core,
             network_identity: NetworkIdentity {
                 network_name: network_name.to_owned(),
@@ -427,28 +429,25 @@ mod portable_runtime {
         adapters
     }
 
+    fn test_adapters(
+        listener: Option<Arc<dyn ExternalListenerFactory<AcceptedTransport<TestTcpSocket>>>>,
+    ) -> CoreHostAdapters<TestHost> {
+        let (packet_sink, _) = tokio::sync::mpsc::channel(16);
+        adapters(listener, Arc::new(packet_sink))
+    }
+
+    #[cfg(feature = "wrapped-transport")]
     fn build_with_engines(
         config: CoreInstanceConfig,
         engines: WrappedTransportEngines,
     ) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
-        build_with_engines_and_listener(config, engines, None)
-    }
-
-    fn build_with_engines_and_listener(
-        config: CoreInstanceConfig,
-        engines: WrappedTransportEngines,
-        external_listener_factory: Option<
-            Arc<dyn ExternalListenerFactory<AcceptedTransport<TestTcpSocket>>>,
-        >,
-    ) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let mut adapters = adapters(external_listener_factory, Arc::new(packet_sink));
+        let mut adapters = test_adapters(None);
         adapters.wrapped_transports = engines;
         CoreInstance::new(config, adapters)
     }
 
     fn build_instance(config: CoreInstanceConfig) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
-        build_with_engines(config, WrappedTransportEngines::default())
+        CoreInstance::new(config, test_adapters(None))
     }
 
     #[cfg(feature = "management")]
@@ -927,7 +926,7 @@ network_secret = "network-secret"
             (Some(true), vec![add], Some(vec![route])),
             (Some(true), vec![clear], Some(Vec::new())),
             (Some(false), Vec::new(), None),
-            // Released callers that omit the new mode keep their old behavior.
+            // 旧调用方省略模式时保留原行为。
             (None, vec![add], Some(vec![route])),
             (None, vec![clear], None),
         ] {
@@ -1552,7 +1551,10 @@ virtual_ip = "10.82.0.2/24"
             manager: &InstanceManager<StateTestFactory>,
             name: &str,
         ) -> Arc<CoreInstance<TestHost>> {
-            let config = TomlConfig::new_from_str(&format!("instance_name = \"{name}\"")).unwrap();
+            let config = TomlConfig::new_from_str(&format!(
+                "instance_name = \"{name}\"\n[flags]\nencryption_algorithm = \"xor\""
+            ))
+            .unwrap();
             manager.create(config, ()).unwrap()
         }
 
@@ -1781,8 +1783,7 @@ virtual_ip = "10.82.0.2/24"
             .build()
             .unwrap();
         caller.block_on(async {
-            // The instance executor is not driven here, so the dispatched stop
-            // cannot be polled before its caller is cancelled.
+            // 此处未驱动实例执行器，因此调用方取消时，派发的停止任务仍未被轮询。
             let mut stop = Box::pin(instance.stop());
             assert!(futures::poll!(&mut stop).is_pending());
             drop(stop);
@@ -2561,6 +2562,7 @@ virtual_ip = "10.82.0.2/24"
         drop(packet_plane);
     }
 
+    #[cfg(feature = "wrapped-transport")]
     #[derive(Default)]
     struct RecordingProxyService {
         start_calls: AtomicUsize,
@@ -2572,12 +2574,14 @@ virtual_ip = "10.82.0.2/24"
         >,
     }
 
+    #[cfg(feature = "wrapped-transport")]
     #[derive(Default)]
     struct ProxyStartGate {
         entered: Notify,
         release: Notify,
     }
 
+    #[cfg(feature = "wrapped-transport")]
     impl RecordingProxyService {
         fn blocking() -> (Arc<Self>, Arc<ProxyStartGate>) {
             let gate = Arc::new(ProxyStartGate::default());
@@ -2599,6 +2603,7 @@ virtual_ip = "10.82.0.2/24"
         }
     }
 
+    #[cfg(feature = "wrapped-transport")]
     #[async_trait]
     impl WrappedTransportEngine for RecordingProxyService {
         async fn prepare(&self, options: WrappedTransportEngineStart) -> anyhow::Result<()> {
@@ -2881,6 +2886,7 @@ virtual_ip = "10.82.0.2/24"
     }
 
     #[cfg(feature = "proxy-packet")]
+    #[cfg(feature = "wrapped-transport")]
     #[tokio::test]
     async fn runtime_core_instance_owns_connectivity_lifecycle() {
         let mut config = test_config("connectivity-lifecycle");
@@ -3428,6 +3434,7 @@ virtual_ip = "10.82.0.2/24"
         );
     }
 
+    #[cfg(feature = "wrapped-transport")]
     #[tokio::test]
     async fn runtime_core_instance_owns_the_transport_proxy_cidr_table() {
         let mut config = test_config("transport-proxy-cidr");
@@ -3704,8 +3711,7 @@ virtual_ip = "10.82.0.2/24"
                 .unwrap_err();
             assert!(error.to_string().contains("test host rejected TCP bind"));
             assert_eq!(host.active_tcp_listeners.load(Ordering::Relaxed), 0);
-            // Configuration publication precedes resource startup. Retrying the
-            // same update must activate the already published proxy network.
+            // 配置先于资源启动发布；重试同一更新时仍需激活已发布的代理网段。
             assert_eq!(instance.node_snapshot().await.proxy_networks.len(), 1);
             *host.reject_tcp_bind.lock().unwrap() = None;
             instance.update_runtime_config(updated).await.unwrap();
@@ -3886,6 +3892,7 @@ virtual_ip = "10.82.0.2/24"
         );
     }
 
+    #[cfg(feature = "wrapped-transport")]
     #[tokio::test]
     async fn stopping_while_transport_proxy_starts_rolls_back_once() {
         let mut config = test_config("blocking-transport-proxy");
@@ -3925,6 +3932,7 @@ virtual_ip = "10.82.0.2/24"
         assert_eq!(proxy.stop_calls.load(Ordering::Relaxed), 1);
     }
 
+    #[cfg(feature = "wrapped-transport")]
     #[tokio::test]
     async fn start_serializes_runtime_updates() {
         let mut config = test_config("serialized-start");
@@ -3967,6 +3975,7 @@ virtual_ip = "10.82.0.2/24"
         instance.stop().await;
     }
 
+    #[cfg(feature = "wrapped-transport")]
     #[tokio::test]
     async fn aborting_start_stops_partial_runtime() {
         let mut config = test_config("aborted-start");
@@ -4057,12 +4066,11 @@ virtual_ip = "10.82.0.2/24"
             false,
             SocketContext::default(),
         ));
-        let instance = build_with_engines_and_listener(
+        let instance = CoreInstance::new(
             config,
-            WrappedTransportEngines::default(),
-            Some(Arc::new(BlockingExternalListenerFactory {
+            test_adapters(Some(Arc::new(BlockingExternalListenerFactory {
                 state: state.clone(),
-            })),
+            }))),
         )
         .unwrap();
         let start_instance = instance.clone();
@@ -4138,10 +4146,9 @@ virtual_ip = "10.82.0.2/24"
             false,
             SocketContext::default(),
         ));
-        let instance = build_with_engines_and_listener(
+        let instance = CoreInstance::new(
             config,
-            WrappedTransportEngines::default(),
-            Some(Arc::new(ReadyExternalListenerFactory)),
+            test_adapters(Some(Arc::new(ReadyExternalListenerFactory))),
         )
         .unwrap();
 

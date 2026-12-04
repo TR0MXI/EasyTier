@@ -1,8 +1,4 @@
-//! Peer-flavored configuration data owned by the config layer.
-//!
-//! These types are pure serializable configuration snapshots. Normalization
-//! and derivation behavior that depends on peer-domain logic stays in
-//! `crate::peers`.
+//! 节点管理所需的可序列化配置快照。依赖节点运行状态的归一化和推导由 [`crate::peers`] 完成。
 
 use cidr::Ipv6Cidr;
 use easytier_proto::common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo};
@@ -14,17 +10,25 @@ use crate::proto::acl::{
 
 use super::{CoreConfig, NetworkIdentity};
 
+/// 用于构建节点 ACL 的规则及端口白名单。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AclRuleConfig {
+    /// 显式配置的访问控制规则。
     pub acl: Option<Acl>,
+    /// 允许访问的 TCP 端口范围。
     pub tcp_whitelist: Vec<String>,
+    /// 允许访问的 UDP 端口范围。
     pub udp_whitelist: Vec<String>,
+    /// 生成白名单规则使用的优先级。
     pub whitelist_priority: Option<u32>,
 }
 
+/// 已配置的两类传输端口白名单。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AclWhitelistSnapshot {
+    /// TCP 端口范围。
     pub tcp_ports: Vec<String>,
+    /// UDP 端口范围。
     pub udp_ports: Vec<String>,
 }
 
@@ -45,7 +49,7 @@ impl AclRuleConfig {
                 let range = spec
                     .parse::<AclPortRange>()
                     .map_err(|e| anyhow::anyhow!("{e}: {spec}"))?;
-                // Whitelist ranges are also reported back to management clients.
+                // 白名单范围也会返回管理客户端。
                 Ok(if spec.contains('-') {
                     spec.clone()
                 } else {
@@ -176,6 +180,7 @@ impl AclRuleConfig {
         config
     }
 
+    /// 合并白名单和显式规则，生成生效的 ACL。
     pub fn build(&self) -> anyhow::Result<Option<Acl>> {
         let mut config = self.clone();
         config.generate_acl_from_whitelists()?;
@@ -183,52 +188,75 @@ impl AclRuleConfig {
     }
 }
 
+/// 公网 IPv6 前缀提供方配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicIpv6ProviderConfig {
+    /// 是否启用前缀提供服务。
     pub provider_enabled: bool,
+    /// 显式配置的公网 IPv6 前缀。
     pub configured_prefix: Option<Ipv6Cidr>,
+    /// 宿主是否支持提供前缀。
     pub provider_supported: bool,
 }
 
 impl PublicIpv6ProviderConfig {
+    /// 判断是否应同步前缀分配状态。
     pub fn should_run_reconcile(self) -> bool {
         self.provider_enabled
     }
 }
 
+/// 构建节点管理器所需的运行配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRuntimeConfig {
+    /// 节点及网络的基础配置。
     pub core: CoreConfig,
+    /// 握手时使用的网络身份。
     pub network_identity: NetworkIdentity,
+    /// 当前 STUN 探测结果。
     pub stun_info: StunInfo,
+    /// 本节点通告的能力标志。
     pub feature_flags: PeerFeatureFlag,
+    /// 可选的安全模式配置。
     pub secure_mode: Option<SecureModeConfig>,
+    /// 宿主参与选路时使用的策略。
     pub host_routing: HostRoutingPolicy,
 }
 
+/// 由宿主决定的路由行为。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRoutingPolicy {
-    /// Route otherwise-unreachable external IPv4 traffic through this node and
-    /// keep self-delivered packets eligible for the host TUN/proxy path.
+    /// 将没有其他可用路由的外部 IPv4 流量送到本节点，使本地交付的包可进入宿主 TUN 或代理路径。
     pub local_exit_node_fallback: bool,
 }
 
-/// One normalized peer configuration version submitted by a host.
+/// 宿主一次提交的完整节点配置版本。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRuntimeSnapshot {
+    /// 当前节点的运行参数。
     pub runtime: PeerRuntimeConfig,
+    /// 通告给对端的 EasyTier 版本。
     pub easytier_version: String,
+    /// 倾向于避免中继数据流量。
     pub avoid_relay_data_preference: bool,
+    /// 与实例共享的协议及服务开关。
     pub flags: Flags,
+    /// 指定地址及可选公钥的固定节点。
     pub pinned_peers: Vec<(url::Url, Option<String>)>,
+    /// 本节点声明加入的身份组。
     pub peer_group_memberships: Vec<PeerGroupIdentity>,
+    /// ACL 所识别的组声明。
     pub acl_group_declarations: Vec<PeerGroupIdentity>,
+    /// 发布本地外部网络信息的间隔，单位为秒。
     pub ospf_update_my_foreign_network_interval_sec: u64,
+    /// 每个外部网络节点允许建立的最大直连数。
     pub max_direct_conns_per_peer_in_foreign_network: usize,
+    /// 是否使用 HMAC 密钥摘要。
     pub hmac_secret_digest: bool,
 }
 
 impl PeerRuntimeSnapshot {
+    /// 根据运行参数和功能标志建立节点配置快照。
     pub fn new(runtime: PeerRuntimeConfig, flags: Flags) -> Self {
         let avoid_relay_data_preference = runtime.feature_flags.avoid_relay_data;
         Self {
@@ -262,9 +290,12 @@ impl Default for PeerRuntimeSnapshot {
     }
 }
 
+/// 用于验证组成员身份的名称和密钥。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerGroupIdentity {
+    /// 身份组名称。
     pub group_name: String,
+    /// 验证组身份使用的共享密钥。
     pub group_secret: String,
 }
 

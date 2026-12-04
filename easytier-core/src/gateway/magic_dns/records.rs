@@ -6,27 +6,39 @@ use quanta::Instant;
 
 use crate::peers::peer_manager::PeerManagerCore;
 
+/// 节点通过路由信息公布的 DNS 数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MagicDnsRoute {
+    /// 节点公布的主机名。
     pub hostname: String,
+    /// 该节点的虚拟 IPv4 地址。
     pub ipv4_addr: Option<Ipv4Addr>,
 }
 
+/// 同一版本的 DNS 路由记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MagicDnsRouteSnapshot {
+    /// 快照对应的版本。
     pub revision: Instant,
+    /// 该版本包含的节点路由。
     pub routes: Vec<MagicDnsRouteAdvertisement>,
 }
 
+/// 供宿主发布的路由通告。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MagicDnsRouteAdvertisement {
+    /// 节点公布的主机名。
     pub hostname: String,
+    /// 该节点的虚拟 IPv4 地址。
     pub ipv4_addr: Option<crate::proto::common::Ipv4Inet>,
 }
 
+/// 提供节点名称和地址的路由数据源。
 #[async_trait]
 pub trait MagicDnsRouteSource: Send + Sync {
+    /// 读取当前记录快照。
     async fn snapshot(&self) -> MagicDnsRouteSnapshot;
+    /// 快照对应的版本。
     async fn revision(&self) -> Instant;
 }
 
@@ -72,13 +84,18 @@ impl MagicDnsRouteSource for PeerManagerCore {
     }
 }
 
+/// 向宿主发布路由记录的接口。
 #[async_trait]
 pub trait MagicDnsRoutePublisher: Send {
+    /// 建立记录发布会话。
     async fn handshake(&mut self) -> anyhow::Result<()>;
+    /// 为当前发布会话发送心跳。
     async fn heartbeat(&mut self) -> anyhow::Result<()>;
+    /// 发布新版本的路由记录。
     async fn publish(&mut self, snapshot: &MagicDnsRouteSnapshot) -> anyhow::Result<()>;
 }
 
+/// 运行路由通告的后台发布循环。
 pub async fn run_magic_dns_route_publisher<S, P>(
     source: &S,
     publisher: &mut P,
@@ -97,7 +114,7 @@ where
     }
 }
 
-/// One instance's contribution, owned by its long-lived publishing connection.
+/// 由一个实例的长期发布连接持有的 DNS 记录贡献。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MagicDnsClientRecord {
     pub source: Option<String>,
@@ -106,13 +123,17 @@ pub struct MagicDnsClientRecord {
     pub configured: BTreeMap<LowerName, Vec<super::Zone>>,
 }
 
+/// 供 DNS 应答使用的记录快照。
 #[derive(Debug, Clone, Default)]
 pub struct MagicDnsRecordSnapshot {
+    /// 当前客户端对应的 DNS 记录。
     pub clients: BTreeMap<String, MagicDnsClientRecord>,
+    /// 已配置的 DNS 区域。
     pub zones: BTreeMap<LowerName, Vec<MagicDnsRoute>>,
 }
 
 impl MagicDnsRecordSnapshot {
+    /// 根据客户端列表构建记录快照。
     pub fn from_clients(clients: BTreeMap<String, MagicDnsClientRecord>) -> Self {
         let mut zones: BTreeMap<LowerName, Vec<MagicDnsRoute>> = BTreeMap::new();
         for client in clients.values() {
@@ -124,6 +145,7 @@ impl MagicDnsRecordSnapshot {
         Self { clients, zones }
     }
 
+    /// 列出已配置的区域名称。
     pub fn configured_origins(&self) -> impl Iterator<Item = &LowerName> {
         self.clients
             .values()
@@ -131,14 +153,14 @@ impl MagicDnsRecordSnapshot {
     }
 }
 
+/// 保存可原子更新的 DNS 记录。
 #[derive(Debug, Default)]
 pub struct MagicDnsRecordStore {
     clients: Mutex<BTreeMap<String, MagicDnsClientRecord>>,
 }
 
 impl MagicDnsRecordStore {
-    /// Prepares a replacement without changing accepted state. The caller must
-    /// serialize preparation and commit with its authority application lock.
+    /// 准备替换记录而暂不发布。调用方须用权威记录更新锁串行执行准备和提交。
     pub fn replacement(
         &self,
         instance_id: String,
@@ -147,8 +169,7 @@ impl MagicDnsRecordStore {
         routes: Vec<MagicDnsRoute>,
         dns: crate::config::toml::DnsConfig,
     ) -> anyhow::Result<MagicDnsRecordSnapshot> {
-        // Released DNS clients omit the instance UUID and own their records
-        // through the publishing connection, as before static DNS support.
+        // 已发布的 DNS 客户端省略实例 UUID，仍由发布连接持有记录，与支持静态 DNS 之前一致。
         let instance_id = if instance_id.is_empty() {
             let source = source
                 .as_ref()
@@ -186,16 +207,19 @@ impl MagicDnsRecordStore {
         Ok(MagicDnsRecordSnapshot::from_clients(clients))
     }
 
+    /// 创建没有外部记录源的存储。
     pub fn without_source(&self, source: &str) -> MagicDnsRecordSnapshot {
         let mut clients = self.clients.lock().unwrap().clone();
         clients.retain(|_, client| client.source.as_deref() != Some(source));
         MagicDnsRecordSnapshot::from_clients(clients)
     }
 
+    /// 提交新的记录快照。
     pub fn commit(&self, snapshot: MagicDnsRecordSnapshot) {
         *self.clients.lock().unwrap() = snapshot.clients;
     }
 
+    /// 读取当前记录快照。
     pub fn snapshot(&self) -> MagicDnsRecordSnapshot {
         MagicDnsRecordSnapshot::from_clients(self.clients.lock().unwrap().clone())
     }

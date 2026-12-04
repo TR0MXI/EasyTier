@@ -5,22 +5,26 @@ use smoltcp::wire::{
     IPV4_HEADER_LEN, IpAddress, IpProtocol, Ipv4Packet, UDP_HEADER_LEN, UdpPacket,
 };
 
+/// 可参与转发的物理 IPv4 接口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PhysicalInterface {
     addr: Ipv4Addr,
     directed_broadcast: Ipv4Addr,
 }
 
+/// 包含非连续置位的 IPv4 掩码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NonContiguousIpv4Netmask(Ipv4Addr);
 
 impl NonContiguousIpv4Netmask {
+    /// 返回无法转换为前缀长度的掩码。
     pub fn netmask(self) -> Ipv4Addr {
         self.0
     }
 }
 
 impl PhysicalInterface {
+    /// 根据接口观测值筛选可转发的物理接口。
     pub fn from_observation(
         addr: Ipv4Addr,
         netmask: Option<Ipv4Addr>,
@@ -38,6 +42,7 @@ impl PhysicalInterface {
         Ok(Self::from_ip_and_prefix(addr, prefix))
     }
 
+    /// 根据地址和前缀计算可用的广播接口。
     pub fn from_ip_and_prefix(addr: Ipv4Addr, prefix: u8) -> Option<Self> {
         if should_ignore_interface_addr(addr) || prefix > 30 {
             return None;
@@ -49,15 +54,18 @@ impl PhysicalInterface {
         })
     }
 
+    /// 返回物理接口地址。
     pub fn address(&self) -> Ipv4Addr {
         self.addr
     }
 
+    /// 返回该接口的定向广播地址。
     pub fn directed_broadcast(&self) -> Ipv4Addr {
         self.directed_broadcast
     }
 }
 
+/// 将物理广播转入虚拟网络的配置。
 #[derive(Debug, Clone)]
 pub struct BroadcastRelayConfig {
     virtual_ipv4: Ipv4Inet,
@@ -65,6 +73,7 @@ pub struct BroadcastRelayConfig {
 }
 
 impl BroadcastRelayConfig {
+    /// 从虚拟地址和物理接口列表构建配置。
     pub fn new(virtual_ipv4: Ipv4Inet, physical_interfaces: Vec<PhysicalInterface>) -> Self {
         let mut eligible_interfaces = Vec::with_capacity(physical_interfaces.len());
         for interface in physical_interfaces {
@@ -81,10 +90,12 @@ impl BroadcastRelayConfig {
         }
     }
 
+    /// 返回虚拟接口的 IPv4 地址与前缀。
     pub fn virtual_ipv4(&self) -> &Ipv4Inet {
         &self.virtual_ipv4
     }
 
+    /// 列出可参与转发的物理接口。
     pub fn physical_interfaces(&self) -> &[PhysicalInterface] {
         &self.physical_interfaces
     }
@@ -107,24 +118,36 @@ impl BroadcastRelayConfig {
     }
 }
 
+/// 为覆盖网络转发准备好的广播包。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedPacket {
+    /// 规范化后的 IPv4 数据包。
     pub packet: Vec<u8>,
+    /// 转发目标地址。
     pub destination: Ipv4Addr,
 }
 
+/// 用于诊断的 UDP 报文摘要。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpPacketSummary {
+    /// 源 IPv4 地址。
     pub src: Ipv4Addr,
+    /// 目标 IPv4 地址。
     pub dst: Ipv4Addr,
+    /// UDP 源端口。
     pub src_port: u16,
+    /// UDP 目标端口。
     pub dst_port: u16,
+    /// IPv4 报文总长度。
     pub ip_len: usize,
+    /// UDP 首部声明的长度。
     pub udp_len: usize,
+    /// UDP 有效载荷长度。
     pub payload_len: usize,
 }
 
 impl UdpPacketSummary {
+    /// 从报文中解析 UDP 摘要。
     pub fn parse(packet: &[u8]) -> Option<Self> {
         if packet.len() < IPV4_HEADER_LEN {
             return None;
@@ -161,22 +184,35 @@ impl UdpPacketSummary {
     }
 }
 
+/// 拒绝转发捕获报文的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpBroadcastPacketRejection {
+    /// IPv4 首部无效。
     MalformedIpv4,
+    /// 报文不是 IPv4 UDP。
     NotUdpIpv4,
+    /// 报文为 IP 分片。
     Fragmented,
+    /// IPv4 长度无效。
     BadIpv4Length,
+    /// 源地址被过滤。
     IgnoredSource,
+    /// 报文已从虚拟接口产生。
     VirtualSourceDuplicate,
+    /// 源地址不属于可转发的物理接口。
     NonPhysicalSource,
+    /// 目的地址不符合广播转发条件。
     UnsupportedDestination,
+    /// 目的地址属于回环范围。
     LoopbackDestination,
+    /// UDP 首部不完整。
     MalformedUdp,
+    /// UDP 长度无效。
     BadUdpLength,
 }
 
 impl UdpBroadcastPacketRejection {
+    /// 返回可用于统计的拒绝原因。
     pub fn reason(self) -> &'static str {
         match self {
             Self::MalformedIpv4 => "malformed_ipv4",
@@ -286,6 +322,7 @@ fn parse_udp_broadcast(
     })
 }
 
+/// 检查广播包并将其改写为虚拟网可转发的报文。
 pub fn normalize_udp_broadcast_packet(
     packet: &[u8],
     config: &BroadcastRelayConfig,
@@ -323,6 +360,7 @@ pub fn normalize_udp_broadcast_packet(
     })
 }
 
+/// 广播转发的运行计数。
 #[derive(Clone)]
 pub struct UdpBroadcastRelayStats {
     packets_captured: crate::foundation::stats::CounterHandle,
@@ -346,18 +384,22 @@ impl UdpBroadcastRelayStats {
         }
     }
 
+    /// 记录捕获的数据包。
     pub fn record_captured(&self) {
         self.packets_captured.inc();
     }
 
+    /// 记录被忽略的数据包。
     pub fn record_ignored(&self) {
         self.packets_ignored.inc();
     }
 
+    /// 记录成功转发的数据包。
     pub fn record_forwarded(&self) {
         self.packets_forwarded.inc();
     }
 
+    /// 记录转发失败的数据包。
     pub fn record_forward_failed(&self) {
         self.packets_forward_failed.inc();
     }

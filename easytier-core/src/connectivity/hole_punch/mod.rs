@@ -6,16 +6,12 @@ use crate::tunnel::Tunnel;
 
 mod peer_adapters;
 pub(crate) mod policy;
+/// UDP 网关端口映射的建立、续约与释放。
 pub mod port_mapping;
 pub(crate) mod tcp;
 pub(crate) mod udp;
 
-/// Registration seam for hole-punch RPC services.
-///
-/// The engines build the proto-generated server wrapper around their RPC
-/// endpoint; the implementation owns the peer RPC registry and the network
-/// domain the service is registered under. Implemented only by the sealed
-/// peer adapter in `peer_adapters.rs`.
+/// 注册打洞 RPC 服务。引擎用 protobuf 生成的服务端包装端点，由节点适配器选择注册表和网络域。
 pub(crate) trait HolePunchRpcRegistry: Send + Sync + 'static {
     fn register_rpc_service<H>(&self, service: H)
     where

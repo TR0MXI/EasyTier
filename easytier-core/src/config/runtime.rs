@@ -1,4 +1,4 @@
-//! Atomic runtime configuration owned by one core instance.
+//! 单个实例持有的原子运行配置。
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -12,22 +12,33 @@ use super::{
     peers::{AclRuleConfig, PeerRuntimeSnapshot, PublicIpv6ProviderConfig},
 };
 
+/// 实例服务共享的运行配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreRuntimeConfig {
+    /// 访问控制规则及白名单。
     pub acl: AclRuleConfig,
+    /// 启用 IPv4 自动地址分配。
     pub dhcp_ipv4: bool,
+    /// IPv4 自动分配的候选子网。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhcp_ipv4_cidr: Option<Ipv4Cidr>,
+    /// 启用 IPv6 自动地址分配。
     #[serde(default)]
     pub dhcp_ipv6: bool,
+    /// IPv6 自动分配的候选子网。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhcp_ipv6_cidr: Option<Ipv6Cidr>,
+    /// 网关监听与转发规则。
     pub gateway: GatewayRuntimeConfig,
+    /// 显式配置的 IPv4 路由集合。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_routes: Option<BTreeSet<Ipv4Cidr>>,
+    /// 代理的转发和协议栈策略。
     pub proxy: ProxyRuntimeConfig,
+    /// 自动获取公网 IPv6 地址。
     #[serde(default)]
     pub public_ipv6_auto: bool,
+    /// 公网 IPv6 前缀提供方设置。
     pub public_ipv6_provider: PublicIpv6ProviderConfig,
 }
 
@@ -52,9 +63,12 @@ impl Default for CoreRuntimeConfig {
     }
 }
 
+/// 同一版本的服务配置和节点配置快照。
 #[derive(Debug, Clone)]
 pub struct CoreInstanceRuntimeConfig {
+    /// 实例服务的运行参数。
     pub services: CoreRuntimeConfig,
+    /// 节点使用的共享配置快照。
     pub peer: Arc<PeerRuntimeSnapshot>,
 }
 
@@ -65,14 +79,14 @@ struct CoreRuntimeConfigStoreInner {
     service_changes: tokio::sync::watch::Sender<u64>,
 }
 
-/// Atomic configuration authority shared by one core instance and its peer
-/// context. Readers always observe a complete submitted version.
+/// 实例与节点上下文共享的配置存储。读取者总能取得同一次提交的完整版本。
 #[derive(Clone)]
 pub struct CoreRuntimeConfigStore {
     inner: Arc<CoreRuntimeConfigStoreInner>,
 }
 
 impl CoreRuntimeConfigStore {
+    /// 组合服务配置和节点快照。
     pub fn new(services: CoreRuntimeConfig, peer: Arc<PeerRuntimeSnapshot>) -> Self {
         let (peer_changes, _) = tokio::sync::watch::channel(0);
         let (service_changes, _) = tokio::sync::watch::channel(0);
@@ -86,6 +100,7 @@ impl CoreRuntimeConfigStore {
         }
     }
 
+    /// 读取当前一致的实例配置快照。
     pub fn snapshot(&self) -> Arc<CoreInstanceRuntimeConfig> {
         self.inner.snapshot.load_full()
     }
@@ -95,6 +110,7 @@ impl CoreRuntimeConfigStore {
         read(&snapshot)
     }
 
+    /// 原子替换实例的运行配置。
     pub fn replace(&self, config: CoreInstanceRuntimeConfig) {
         let _update = self.inner.update.lock();
         self.inner.snapshot.store(Arc::new(config));
@@ -121,6 +137,7 @@ impl CoreRuntimeConfigStore {
         config
     }
 
+    /// 在保留节点配置的同时修改服务配置。
     pub fn update_services(&self, update: impl FnOnce(&mut CoreRuntimeConfig)) {
         let _update = self.inner.update.lock();
         let mut config = self.inner.snapshot.load_full().as_ref().clone();
@@ -131,6 +148,7 @@ impl CoreRuntimeConfigStore {
             .send_modify(|version| *version += 1);
     }
 
+    /// 发布新的节点快照。
     pub fn update_peer(&self, peer: Arc<PeerRuntimeSnapshot>) {
         let _update = self.inner.update.lock();
         let mut config = self.inner.snapshot.load_full().as_ref().clone();
@@ -147,10 +165,12 @@ impl CoreRuntimeConfigStore {
         self.inner.peer_changes.send_modify(|version| *version += 1);
     }
 
+    /// 订阅节点配置版本的变化。
     pub fn subscribe_peer_runtime_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.inner.peer_changes.subscribe()
     }
 
+    /// 订阅服务配置版本的变化。
     pub fn subscribe_service_runtime_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.inner.service_changes.subscribe()
     }

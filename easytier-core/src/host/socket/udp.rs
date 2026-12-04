@@ -12,14 +12,11 @@ use crate::socket::{
 
 use super::{HostOperationId, HostSocketHandle, HostSocketIo, HostSocketRuntime};
 
-/// Mechanical host UDP I/O below core's datagram scheduling seam.
+/// 宿主 UDP 收发接口。提交仅注册就绪等待。收到的数据报保留在宿主队列，直到来宾轮询 `take_recv`，取消等待不会取走它。
 ///
-/// Submit methods register readiness without performing the datagram I/O.
-/// Receive datagrams stay in a host-owned socket queue until `take_recv` is
-/// called from a guest poll, so canceling a waiter cannot consume a datagram.
-/// `try_send` must synchronously copy one complete datagram into a bounded host
-/// queue or return `WouldBlock`; it must never retain guest-memory borrows.
+/// `try_send` 须在返回前将完整数据报复制到有界队列，队满时返回 `WouldBlock`；不得保留来宾内存引用。
 pub trait HostUdpIo: HostSocketIo {
+    /// 提交接收一个 UDP 数据报的请求。
     fn submit_recv(
         &self,
         handle: HostSocketHandle,
@@ -27,8 +24,10 @@ pub trait HostUdpIo: HostSocketIo {
         capacity: usize,
     ) -> io::Result<()>;
 
+    /// 轮询并取回接收到的数据报。
     fn take_recv(&self, operation: HostOperationId) -> Poll<io::Result<UdpSocketDatagram>>;
 
+    /// 尝试立即发送一个数据报。
     fn try_send(
         &self,
         handle: HostSocketHandle,
@@ -37,15 +36,18 @@ pub trait HostUdpIo: HostSocketIo {
         meta: UdpSocketSendMeta,
     ) -> io::Result<()>;
 
+    /// 提交等待 UDP 套接字可写的请求。
     fn submit_send_ready(
         &self,
         handle: HostSocketHandle,
         operation: HostOperationId,
     ) -> io::Result<()>;
 
+    /// 轮询并取得可写通知。
     fn take_send_ready(&self, operation: HostOperationId) -> Poll<io::Result<()>>;
 }
 
+/// 由宿主操作驱动的 UDP 套接字。
 pub struct HostUdpSocket {
     runtime: HostSocketRuntime,
     io: Arc<dyn HostUdpIo>,
@@ -55,6 +57,7 @@ pub struct HostUdpSocket {
 }
 
 impl HostSocketRuntime {
+    /// 将宿主句柄包装为 UDP 套接字。
     pub fn udp_socket(
         &self,
         io: Arc<dyn HostUdpIo>,
@@ -64,6 +67,7 @@ impl HostSocketRuntime {
         self.udp_socket_with_context(io, handle, local_addr, SocketContext::default())
     }
 
+    /// 使用指定网络上下文包装 UDP 句柄。
     pub fn udp_socket_with_context(
         &self,
         io: Arc<dyn HostUdpIo>,
@@ -145,7 +149,7 @@ impl VirtualUdpSocket for HostUdpSocket {
     }
 
     fn prepare_session(&self) -> io::Result<()> {
-        // The bound host handle already provides datagram I/O for sessions.
+        // 已绑定的宿主句柄直接提供会话所需的数据报收发能力。
         Ok(())
     }
 
@@ -179,7 +183,7 @@ impl VirtualUdpSocket for HostUdpSocket {
     }
 
     async fn recv_datagram(&self, max_len: usize) -> io::Result<UdpSocketDatagram> {
-        // The host may truncate to the submitted capacity.
+        // 宿主可能按提交的缓冲区容量截断数据。
         let capacity = max_len.saturating_add(1).min(MAX_UDP_DATAGRAM_SIZE);
         loop {
             let datagram = self.receive(capacity).await?;

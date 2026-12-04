@@ -1,6 +1,4 @@
-//! Relay-network whitelist matching shared by the peer context and the
-//! foreign-network manager. Kept in the peers kernel so both can depend on it
-//! without depending on each other.
+//! 节点上下文和外部网络管理器共享的中继网络白名单匹配规则。
 
 pub(crate) fn check_network_in_relay_whitelist(
     relay_network_whitelist: &str,

@@ -230,8 +230,7 @@ impl RelayPeerMap {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
-        // Forwarded packets belong to the original sender's end-to-end session.
-        // Do not establish another session or encrypt them at this hop.
+        // 转发包属于原发送方的端到端会话，本跳直接转发已封装的数据。
         if msg
             .peer_manager_header()
             .is_some_and(|hdr| hdr.from_peer_id.get() != self.my_peer_id)
@@ -246,12 +245,11 @@ impl RelayPeerMap {
         if self.is_secure_mode_enabled() {
             match self.ensure_session(dst_peer_id, policy.clone()).await {
                 Ok(session) => {
-                    // Allocate sequence numbers only when each fragment reaches
-                    // the connection writer, including after pending flush.
+                    // 各分片到达连接写入端时才分配序号；清空待发送队列后同样如此。
                     msg.for_each_packet_mut(|packet| packet.peer_session = Some(session.clone()));
                 }
                 Err(_) => {
-                    // Handshake in progress, buffer the packet instead of dropping it
+                    // 握手进行中，暂存待发数据包。
                     self.buffer_pending_packet(dst_peer_id, msg, policy);
                     return Ok(());
                 }
@@ -269,7 +267,7 @@ impl RelayPeerMap {
             }
             entry.push((packet, policy.clone()));
         }
-        // silently drop when buffer is full
+        // 缓冲区已满时静默丢弃。
     }
 
     async fn flush_pending_packets(&self, dst_peer_id: PeerId, session: Arc<PeerSession>) {
@@ -370,7 +368,7 @@ impl RelayPeerMap {
             }
         }
 
-        // All attempts failed, drop buffered packets
+        // 所有尝试均失败，丢弃暂存包。
         self.pending_packets.remove(&dst_peer_id);
 
         Err(last_err
@@ -562,31 +560,25 @@ impl RelayPeerMap {
             .peer_manager_header()
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
         let ack_policy = if header.is_latency_first() || header.forward_counter > 0 {
-            // Older peers do not mark latency-first handshakes. A forwarded
-            // request must still avoid the stale direct-peer shortcut.
+            // 旧节点不会标记延迟优先握手，转发请求仍应绕过可能过期的直连捷径。
             NextHopPolicy::LeastCost
         } else {
             NextHopPolicy::LeastHop
         };
 
-        // Check for bidirectional handshake race condition.
-        // If we are also waiting for a RelayHandshakeAck from this peer,
-        // use deterministic rule: the peer with smaller peer_id becomes initiator.
+        // 双方同时等待中继握手确认时，按节点标识确定角色，由标识较小的一端发起。
         if self.pending_handshakes.contains_key(&remote_peer_id) {
-            // We have a pending handshake as initiator.
-            // If remote_peer_id < my_peer_id, remote should be initiator, we should be responder.
-            // Cancel our pending handshake and proceed as responder.
+            // 远端标识更小时，本地取消待确认的发起请求，切换为回应方。
             if remote_peer_id < self.my_peer_id {
                 tracing::debug!(
                     ?remote_peer_id,
                     my_peer_id = ?self.my_peer_id,
                     "bidirectional handshake race: yielding initiator role to smaller peer_id"
                 );
-                // Remove our pending handshake
+                // 移除本地待确认的握手。
                 self.pending_handshakes.remove(&remote_peer_id);
             } else {
-                // We have smaller peer_id, we should remain initiator.
-                // Ignore this RelayHandshake and let our initiator flow complete.
+                // 本地标识较小，继续担任发起方并忽略对端此次请求。
                 tracing::debug!(
                     ?remote_peer_id,
                     my_peer_id = ?self.my_peer_id,
@@ -628,7 +620,7 @@ impl RelayPeerMap {
             None
         };
 
-        // Verify initiator's static public key matches the expected key from route info
+        // 校验发起方的静态公钥与路由信息中预期的公钥一致。
         let expected_pubkey = self.get_remote_static_pubkey(remote_peer_id).await?;
         if remote_static != expected_pubkey {
             return Err(Error::RouteError(Some(format!(
@@ -681,7 +673,7 @@ impl RelayPeerMap {
         )
         .await?;
 
-        // Flush any packets buffered while waiting for the handshake to complete
+        // 发送握手期间暂存的包。
         self.flush_pending_packets(remote_peer_id, upsert.session)
             .await;
 
@@ -742,11 +734,7 @@ impl RelayPeerMap {
         self.states.contains_key(&peer_id)
     }
 
-    /// Remove relay-specific state for a specific peer.
-    /// This does NOT remove the session from PeerSessionStore, because the
-    /// session lifecycle is independent of any particular connection type
-    /// (relay or direct). The session may still be used by direct connections
-    /// or for fast reconnection (Join instead of Create).
+    /// 清除指定节点的中继状态。会话由 PeerSessionStore 单独持有，直连或使用 Join 快速重连时仍可复用。
     pub fn remove_peer(&self, peer_id: PeerId) {
         self.states.remove(&peer_id);
         self.pending_handshakes.remove(&peer_id);
@@ -821,6 +809,11 @@ mod tests {
             *self.remote.lock().unwrap() = Some(Arc::downgrade(remote));
         }
 
+        #[cfg(any(
+            feature = "aes-gcm",
+            feature = "ring-crypto",
+            feature = "openssl-crypto"
+        ))]
         fn pause_next_packet(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
             let (entered_tx, entered_rx) = oneshot::channel();
             let (resume_tx, resume_rx) = oneshot::channel();
@@ -1022,6 +1015,11 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
     #[tokio::test]
     async fn secure_relay_batches_established_sessions_but_bounds_pending_fragments() {
         let (relay_a, relay_b, transport_a, _transport_b) = relay_test_pair();
@@ -1045,8 +1043,7 @@ mod tests {
                     .collect(),
             );
             if pending {
-                // Preserve the existing per-packet pending limit while the
-                // handshake is unavailable, including its overflow behavior.
+                // 握手未完成时仍按单包计算缓冲上限，并沿用溢出处理。
                 let guard = relay_a.get_handshake_lock(2).lock_owned().await;
                 relay_a
                     .send_msg(batch, 2, NextHopPolicy::LeastCost)
@@ -1112,6 +1109,11 @@ mod tests {
         }
     }
 
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
     #[tokio::test]
     async fn concurrent_relay_batch_does_not_preallocate_the_replay_window() {
         for direct in [false, true] {
@@ -1129,8 +1131,7 @@ mod tests {
                     })
                     .collect(),
             );
-            // Pause before queue admission: the whole batch must still have
-            // no sequence numbers when another sender reaches the writer.
+            // 在入队前暂停整批数据，使另一发送方到达写入端时本批次仍未分配任何序号。
             let (entered, resume) = transport_a.pause_next_packet();
             let sender = relay_a.clone();
             let sending =
@@ -1145,8 +1146,7 @@ mod tests {
             let mut overtaking = ZCPacket::new_with_payload(b"overtaking");
             overtaking.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
             if direct {
-                // PeerConn's send filter uses this same store entry and only
-                // allocates its nonce immediately before an individual send.
+                // PeerConn 的发送过滤器使用同一会话记录，每次实际发送单个包前才分配 nonce。
                 let session = relay_a
                     .peer_session_store
                     .get(&SessionKey::new("test".to_owned(), 2))

@@ -8,6 +8,7 @@ use crate::proto::common::TunnelInfo;
 
 use super::{Tunnel, ZCPacketSink, ZCPacketStream};
 
+/// 根据指定接收流、发送端及端点信息组合的隧道。
 pub struct TunnelWrapper<R, W> {
     reader: Arc<Mutex<Option<R>>>,
     writer: Arc<Mutex<Option<W>>>,
@@ -16,10 +17,12 @@ pub struct TunnelWrapper<R, W> {
 }
 
 impl<R, W> TunnelWrapper<R, W> {
+    /// 从已有收发端构建隧道。
     pub fn new(reader: R, writer: W, info: Option<TunnelInfo>) -> Self {
         Self::new_with_associate_data(reader, writer, info, None)
     }
 
+    /// 构建在隧道生命周期内持有关联状态的包装器。
     pub fn new_with_associate_data(
         reader: R,
         writer: W,

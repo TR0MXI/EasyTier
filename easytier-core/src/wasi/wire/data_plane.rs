@@ -1,4 +1,4 @@
-//! Explicit big-endian wire records returned by data-plane guest exports.
+//! 编码数据面导出结果的大端序二进制记录。
 
 use std::{io, net::SocketAddr};
 

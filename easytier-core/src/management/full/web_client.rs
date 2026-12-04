@@ -31,7 +31,7 @@ use super::{ConfigFileStorage, DaemonGuard, InstanceManager, InstanceMutationHoo
 use super::{LoggerControl, register_management_rpc};
 
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-// Keep retry ownership in this loop when transport or protocol handshakes stall.
+// 传输或协议握手停滞时，由本循环继续负责重试。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const FEATURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 3_500;
@@ -102,7 +102,7 @@ async fn connect_config_server(
         .map_err(|_| anyhow::anyhow!("config-server connection timed out after {timeout:?}"))?
 }
 
-/// Normalized config-server endpoint and authentication token.
+/// 归一化后的配置服务器端点和认证令牌。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigServerEndpoint {
     connect_url: Url,
@@ -110,6 +110,7 @@ pub struct ConfigServerEndpoint {
 }
 
 impl ConfigServerEndpoint {
+    /// 解析用于连接 Web 管理服务的地址与令牌。
     pub fn parse(input: &str, supports_scheme: impl FnOnce(&Url) -> bool) -> anyhow::Result<Self> {
         let endpoint = Url::parse(input)
             .map_err(|error| anyhow::anyhow!("failed to parse config server URL: {error}"))?;
@@ -136,21 +137,30 @@ impl ConfigServerEndpoint {
         Ok(Self { connect_url, token })
     }
 
+    /// 管理服务器的连接地址。
     pub fn connect_url(&self) -> &Url {
         &self.connect_url
     }
 
+    /// 注册客户端使用的令牌。
     pub fn token(&self) -> &str {
         &self.token
     }
 }
 
+/// 向管理服务器注册时发送的设备配置。
 pub struct WebClientConfig {
+    /// 注册客户端使用的令牌。
     pub token: String,
+    /// 设备的持久标识。
     pub machine_id: uuid::Uuid,
+    /// 向服务端报告的主机名。
     pub hostname: String,
+    /// 设备操作系统名称。
     pub device_os: DeviceOsInfo,
+    /// 客户端的 EasyTier 版本。
     pub easytier_version: String,
+    /// 用于管理连接的安全模式配置。
     pub secure_mode: bool,
 }
 
@@ -232,7 +242,7 @@ struct WebClientController {
     runtime_id: uuid::Uuid,
 }
 
-/// Portable config-server client. Hosts only supply identity and adapters.
+/// 可移植的配置服务器客户端，宿主提供设备身份和平台适配器。
 pub struct WebClient<F> {
     _controller: Arc<WebClientController>,
     _tasks: AbortOnDropHandle<()>,
@@ -247,6 +257,7 @@ where
     F::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
     H: CoreInstanceHost,
 {
+    /// 使用设备配置创建 Web 管理客户端。
     pub fn new<T: TunnelDialer + 'static>(
         connector: T,
         config: WebClientConfig,
@@ -306,6 +317,7 @@ impl<F> WebClient<F> {
         }
     }
 
+    /// 判断客户端是否已连接到管理服务。
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }

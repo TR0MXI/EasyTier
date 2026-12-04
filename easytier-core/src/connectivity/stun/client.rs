@@ -1,4 +1,4 @@
-//! Portable STUN clients and NAT classification.
+//! STUN 客户端和 NAT 类型探测。
 
 use std::{
     collections::BTreeSet,
@@ -32,10 +32,12 @@ use crate::{
 use crate::packet::stun::{Attribute, ChangeRequest, tid_to_u32, u32_to_tid};
 use stun_codec::rfc5389::methods::BINDING;
 
+/// STUN 探测所需的套接字能力。
 pub trait StunSocketRuntime: VirtualUdpSocketFactory + VirtualTcpSocketFactory {}
 
 impl<T> StunSocketRuntime for T where T: VirtualUdpSocketFactory + VirtualTcpSocketFactory {}
 
+/// 解析 STUN 服务器地址所需的 DNS 能力。
 pub trait StunDnsRuntime: DnsResolver + DnsRecordResolver {}
 
 impl<T> StunDnsRuntime for T where T: DnsResolver + DnsRecordResolver {}
@@ -392,6 +394,7 @@ pub enum StunTransport {
     Tcp,
 }
 
+/// 一轮 NAT 探测收集到的映射结果。
 #[derive(Debug, Clone)]
 pub struct StunNatTypeDetectResult {
     transport: StunTransport,
@@ -517,6 +520,7 @@ impl StunNatTypeDetectResult {
         }
     }
 
+    /// 从服务器响应推断 NAT 类型。
     pub fn nat_type(&self) -> NatType {
         match self.transport {
             StunTransport::Udp => self.nat_type_udp(),
@@ -524,6 +528,7 @@ impl StunNatTypeDetectResult {
         }
     }
 
+    /// 列出探测到的公网地址。
     pub fn public_ips(&self) -> Vec<IpAddr> {
         self.stun_resps
             .iter()
@@ -533,6 +538,7 @@ impl StunNatTypeDetectResult {
             .collect()
     }
 
+    /// 收集能正常应答的 STUN 服务器地址。
     pub fn collect_available_stun_server(&self) -> Vec<SocketAddr> {
         let mut servers = Vec::new();
         for response in &self.stun_resps {
@@ -543,14 +549,17 @@ impl StunNatTypeDetectResult {
         servers
     }
 
+    /// 返回发起探测的本地地址。
     pub fn local_addr(&self) -> SocketAddr {
         self.source_addr
     }
 
+    /// 将另一轮探测结果合入当前结果。
     pub fn extend_result(&mut self, other: Self) {
         self.stun_resps.extend(other.stun_resps);
     }
 
+    /// 返回观测到的最小映射端口。
     pub fn min_port(&self) -> u16 {
         self.stun_resps
             .iter()
@@ -559,6 +568,7 @@ impl StunNatTypeDetectResult {
             .unwrap_or(0)
     }
 
+    /// 返回观测到的最大映射端口。
     pub fn max_port(&self) -> u16 {
         self.stun_resps
             .iter()
@@ -567,6 +577,7 @@ impl StunNatTypeDetectResult {
             .unwrap_or(u16::MAX)
     }
 
+    /// 返回可用于 NAT 判定的响应数。
     pub fn usable_stun_resp_count(&self) -> usize {
         self.stun_resps
             .iter()
@@ -575,6 +586,7 @@ impl StunNatTypeDetectResult {
     }
 }
 
+/// 通过 UDP 映射行为探测 NAT 类型。
 pub struct UdpNatTypeDetector<R, D: ?Sized> {
     runtime: Arc<R>,
     dns: Arc<D>,
@@ -588,6 +600,7 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
+    /// 使用指定宿主能力构建探测器。
     pub fn new(
         runtime: Arc<R>,
         dns: Arc<D>,
@@ -620,6 +633,7 @@ where
         udp_bind_request(socket, stun_server).await
     }
 
+    /// 发起探测并汇总 NAT 映射结果。
     pub async fn detect_nat_type(
         &self,
         source_port: u16,
@@ -635,6 +649,7 @@ where
         self.detect_nat_type_with_socket(socket).await
     }
 
+    /// 复用给定套接字探测 UDP 映射。
     #[tracing::instrument(skip(self, socket))]
     pub async fn detect_nat_type_with_socket(
         &self,
@@ -868,6 +883,7 @@ where
         .await
 }
 
+/// 通过 TCP 连接探测 NAT 映射。
 pub struct TcpNatTypeDetector<R, D: ?Sized> {
     runtime: Arc<R>,
     dns: Arc<D>,
@@ -881,6 +897,7 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
+    /// 使用指定宿主能力构建探测器。
     pub fn new(
         runtime: Arc<R>,
         dns: Arc<D>,
@@ -897,6 +914,7 @@ where
         }
     }
 
+    /// 发起探测并汇总 NAT 映射结果。
     #[tracing::instrument(skip(self))]
     pub async fn detect_nat_type(
         &self,

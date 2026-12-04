@@ -1,4 +1,4 @@
-//! Per-instance STUN state and background detection lifecycle.
+//! 每个实例的 STUN 状态及后台探测任务。
 
 use std::{
     collections::BTreeSet,
@@ -33,11 +33,16 @@ use super::client::{
     udp_bind_request,
 };
 
+/// 按传输协议及地址族配置的 STUN 服务器。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StunServerConfig {
+    /// 用于 IPv4 UDP 探测的服务器。
     pub udp_servers: Vec<String>,
+    /// 用于 IPv4 TCP 探测的服务器。
     pub tcp_servers: Vec<String>,
+    /// 用于 IPv6 UDP 探测的服务器。
     pub udp_v6_servers: Vec<String>,
+    /// 用于 IPv6 TCP 探测的服务器。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tcp_v6_servers: Vec<String>,
 }
@@ -53,27 +58,35 @@ impl Default for StunServerConfig {
     }
 }
 
+/// 查询映射信息和触发 STUN 更新的接口。
 #[async_trait]
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait StunInfoProvider: Send + Sync {
+    /// 读取最近一次收集的 STUN 信息。
     fn get_stun_info(&self) -> StunInfo;
 
+    /// 查询 UDP 端口的外部映射。
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
+    /// 查询 TCP 端口的外部映射。
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
+    /// 触发 STUN 信息更新。
     fn update_stun_info(&self);
 }
 
+/// 查询现有套接字外部映射的接口。
 #[async_trait]
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait StunSocketMapper<S>: StunInfoProvider + Send + Sync
 where
     S: VirtualUdpSocket,
 {
+    /// 通过指定 UDP 套接字探测映射。
     async fn get_udp_port_mapping_with_socket(&self, socket: Arc<S>) -> anyhow::Result<SocketAddr>;
 }
 
+/// 管理 STUN 探测任务和结果缓存。
 pub struct StunInfoCollector<R, D: ?Sized>
 where
     R: StunSocketRuntime,
@@ -101,6 +114,7 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
+    /// 使用指定服务器构建收集器。
     pub fn new(
         runtime: Arc<R>,
         dns: Arc<D>,
@@ -120,6 +134,7 @@ where
         )
     }
 
+    /// 为探测指定各类套接字上下文。
     pub fn new_with_socket_contexts(
         runtime: Arc<R>,
         dns: Arc<D>,
@@ -143,6 +158,7 @@ where
         )
     }
 
+    /// 根据分组服务器配置构建收集器。
     pub fn new_with_server_config(
         runtime: Arc<R>,
         dns: Arc<D>,
@@ -169,6 +185,7 @@ where
         }
     }
 
+    /// 使用内置服务器列表构建收集器。
     pub fn new_with_default_servers(
         runtime: Arc<R>,
         dns: Arc<D>,
@@ -182,6 +199,7 @@ where
         )
     }
 
+    /// 使用默认服务器和指定套接字上下文。
     pub fn new_with_default_servers_and_socket_contexts(
         runtime: Arc<R>,
         dns: Arc<D>,
@@ -197,26 +215,32 @@ where
         )
     }
 
+    /// 更新 IPv4 UDP 服务器列表。
     pub fn set_stun_servers(&self, stun_servers: Vec<String>) {
         *self.stun_servers.write().unwrap() = stun_servers;
     }
 
+    /// 更新 IPv6 UDP 服务器列表。
     pub fn set_stun_servers_v6(&self, stun_servers_v6: Vec<String>) {
         *self.stun_servers_v6.write().unwrap() = stun_servers_v6;
     }
 
+    /// 更新 TCP STUN 服务器列表。
     pub fn set_tcp_stun_servers(&self, stun_servers: Vec<String>) {
         *self.tcp_stun_servers.write().unwrap() = stun_servers;
     }
 
+    /// 返回默认 IPv4 UDP 服务器列表。
     pub fn get_default_servers() -> Vec<String> {
         StunServerConfig::default().udp_servers
     }
 
+    /// 返回默认 TCP 服务器列表。
     pub fn get_default_tcp_servers() -> Vec<String> {
         StunServerConfig::default().tcp_servers
     }
 
+    /// 返回默认 IPv6 服务器列表。
     pub fn get_default_servers_v6() -> Vec<String> {
         StunServerConfig::default().udp_v6_servers
     }

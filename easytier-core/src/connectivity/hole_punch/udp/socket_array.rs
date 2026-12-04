@@ -105,8 +105,7 @@ where
 
                     if let Some(mut punched) = tid_to_socket.get_mut(&tid) {
                         tracing::info!(?addr, ?tid, "got hole punching packet with interest tid");
-                        // Stop receiving and remove the candidate before handing it off.
-                        // The session reader owns all subsequent datagrams, including queued SYNs.
+                        // 移交候选前先停止接收并移出数组。后续数据报由会话读取任务处理，包括已入队的 SYN。
                         drop(socket_map_guard);
                         tracing::debug!(?local_addr, "udp socket recv loop end");
                         punched.push(PunchedUdpSocket {

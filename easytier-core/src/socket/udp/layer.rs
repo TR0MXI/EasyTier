@@ -42,10 +42,12 @@ use super::{
 
 pub(super) const UDP_SESSION_HOLE_PUNCH_PACKET_BODY_LEN: u16 = 32;
 
+/// 建立 UDP 会话时的初始化错误。
 #[derive(Debug, thiserror::Error)]
 #[error("failed to prepare UDP session socket: {0}")]
 pub struct UdpSessionSetupError(#[source] io::Error);
 
+/// 在共享套接字上分流 UDP 数据报的会话层。
 #[derive(Debug)]
 pub struct UdpSessionLayer<S, R = NoopUdpSessionStunResponder> {
     socket: Arc<S>,
@@ -81,6 +83,7 @@ impl<S> UdpSessionLayer<S>
 where
     S: VirtualUdpSocket,
 {
+    /// 根据已绑定的套接字创建会话层。
     pub fn new(socket: Arc<S>) -> Result<Self, UdpSessionSetupError> {
         Self::new_with_stun_responder(socket, Arc::new(NoopUdpSessionStunResponder))
     }
@@ -91,6 +94,7 @@ where
     S: VirtualUdpSocket,
     R: UdpSessionStunResponder<S>,
 {
+    /// 创建会处理 STUN 请求的会话层。
     pub fn new_with_stun_responder(
         socket: Arc<S>,
         stun_responder: Arc<R>,
@@ -135,22 +139,27 @@ where
         })
     }
 
+    /// 返回会话层绑定的本地地址。
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
+    /// 取得打洞探测的观测器注册表。
     pub fn hole_punch_observers(&self) -> UdpHolePunchObserverRegistry {
         self.hole_punch_observers.clone()
     }
 
+    /// 返回活动会话数。
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
     }
 
+    /// 返回按协议分类的活动会话数。
     pub fn active_classified_session_count(&self) -> usize {
         self.classified_sessions.len()
     }
 
+    /// 创建指定协议和对端的分类会话。
     pub fn open_classified_session(
         &self,
         protocol: UdpSessionProtocol,
@@ -188,6 +197,7 @@ where
         ))
     }
 
+    /// 主动建立 EasyTier UDP 会话。
     pub async fn connect(
         &self,
         remote_addr: SocketAddr,
@@ -262,8 +272,7 @@ where
         }
     }
 
-    /// Connect a dedicated layer and keep it alive with the session on success.
-    /// On failure the receive task has stopped before the candidate socket is reused.
+    /// 为拨号创建独立会话层，成功后由会话持有它。拨号失败时，先停止接收任务再复用候选套接字。
     pub(crate) async fn connect_owned(
         mut self,
         remote_addr: SocketAddr,
@@ -278,6 +287,7 @@ where
         }
     }
 
+    /// 等待新的 EasyTier UDP 会话。
     pub async fn accept(&self) -> io::Result<UdpSession> {
         let mut mux_accepted_rx = self.mux_accepted_rx.lock().await;
         mux_accepted_rx
@@ -301,12 +311,14 @@ where
             })
     }
 
+    /// 启用指定协议的入站会话。
     pub fn enable_classified_accept(&self, protocol: UdpSessionProtocol) -> io::Result<()> {
         let accept = self.classified_accept(protocol)?;
         accept.accept_enabled.store(true, Ordering::Relaxed);
         Ok(())
     }
 
+    /// 接收按协议识别的入站会话。
     pub async fn accept_classified_session(
         &self,
         protocol: UdpSessionProtocol,
@@ -315,8 +327,7 @@ where
         accept.accept_enabled.store(true, Ordering::Relaxed);
         let mut accepted_rx = accept.accepted_rx.lock().await;
         let mut shutdown = self.session_shutdown_tx.subscribe();
-        // The layer owns the classified senders, so recv() alone does not
-        // finish when the socket receive task fails.
+        // 分类后的发送端由会话层持有，套接字接收任务失败后，仅等待 recv() 不能保证退出。
         let session = tokio::select! {
             biased;
             _ = shutdown.wait_for(|closed| *closed) => None,
@@ -336,8 +347,7 @@ where
         conn_id: u32,
         magic: u64,
         control_rx: &mut mpsc::Receiver<UdpConnectControl>,
-        // On cancellation the receiver must drop before the pending guard, so an
-        // in-flight SACK either registers before cleanup or rolls itself back.
+        // 取消时先释放接收端，再释放待连接守卫，使并发抵达的 SACK 能在清理前完成登记，或自行回滚。
         mut sack_rx: watch::Receiver<Option<SocketAddr>>,
     ) -> Result<SocketAddr, UdpSessionConnectError> {
         let syn_packet = new_syn_packet(conn_id, magic).into_bytes();
@@ -420,7 +430,7 @@ impl PendingUdpSessionGuard<'_> {
     }
 
     fn disarm_keep_session(mut self) {
-        // The matching SACK already removed this attempt from pending_connects.
+        // 匹配的 SACK 已将本次尝试从 pending_connects 中移除。
         self.active = false;
     }
 }
@@ -1140,6 +1150,7 @@ fn dispatch_control_packet(
     }
 }
 
+/// 使用会话层发起 UDP 连接的拨号器。
 #[derive(Debug)]
 pub struct UdpSessionDialer<F> {
     factory: Arc<F>,
@@ -1149,6 +1160,7 @@ impl<F> UdpSessionDialer<F>
 where
     F: VirtualUdpSocketFactory,
 {
+    /// 使用指定的套接字工厂创建 UDP 会话拨号器。
     pub fn new(factory: Arc<F>) -> Self {
         Self { factory }
     }

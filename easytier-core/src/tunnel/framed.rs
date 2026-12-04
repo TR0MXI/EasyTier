@@ -20,8 +20,10 @@ use crate::{
     tunnel::{SinkError, SinkItem, StreamItem, TunnelError},
 };
 
+/// TCP 隧道缓冲分配使用的参考帧长。
 pub const TCP_MTU_BYTES: usize = 2000;
 
+/// 容量小于下限时，为后续数据预留至少 `max_size` 字节的可写空间。
 pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
     if buf.capacity() < min_size {
         buf.reserve(max_size);
@@ -29,6 +31,7 @@ pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
 }
 
 pin_project! {
+    /// 从异步字节流中取出带长度前缀的节点包。
     pub struct FramedReader<R> {
         #[pin]
         reader: R,
@@ -40,10 +43,12 @@ pin_project! {
 }
 
 impl<R> FramedReader<R> {
+    /// 从字节流读取帧，并限制单个数据包的大小。
     pub fn new(reader: R, max_packet_size: usize) -> Self {
         Self::new_with_associate_data(reader, max_packet_size, None)
     }
 
+    /// 创建携带关联状态的帧处理器。
     pub fn new_with_associate_data(
         reader: R,
         max_packet_size: usize,
@@ -58,6 +63,7 @@ impl<R> FramedReader<R> {
         }
     }
 
+    /// 从缓冲区提取一帧完整数据。
     pub fn extract_one_packet(
         buf: &mut BytesMut,
         max_packet_size: usize,
@@ -121,10 +127,13 @@ where
     }
 }
 
+/// 将节点包转换为传输字节的接口。
 pub trait ZCPacketToBytes {
+    /// 消费节点包并返回编码后的帧。
     fn zcpacket_into_bytes(&self, zc_packet: ZCPacket) -> Result<Bytes, TunnelError>;
 }
 
+/// 为 TCP 隧道添加长度首部的转换器。
 pub struct TcpZCPacketToBytes;
 
 impl ZCPacketToBytes for TcpZCPacketToBytes {
@@ -221,6 +230,7 @@ impl Buf for SendBufs {
 }
 
 pin_project! {
+    /// 编码节点包并将完整帧写入异步字节流。
     pub struct FramedWriter<W, C> {
         #[pin]
         writer: W,
@@ -237,10 +247,12 @@ impl<W, C> FramedWriter<W, C> {
 }
 
 impl<W> FramedWriter<W, TcpZCPacketToBytes> {
+    /// 创建向异步字节流写入帧的发送端。
     pub fn new(writer: W) -> Self {
         Self::new_with_associate_data(writer, None)
     }
 
+    /// 创建携带关联状态的帧处理器。
     pub fn new_with_associate_data(
         writer: W,
         associate_data: Option<Box<dyn Any + Send + 'static>>,
@@ -255,10 +267,12 @@ impl<W> FramedWriter<W, TcpZCPacketToBytes> {
 }
 
 impl<W, C: ZCPacketToBytes + Send + 'static> FramedWriter<W, C> {
+    /// 使用指定转换器创建写入端。
     pub fn new_with_converter(writer: W, converter: C) -> Self {
         Self::new_with_converter_and_associate_data(writer, converter, None)
     }
 
+    /// 创建带自定义转换器及关联状态的写入端。
     pub fn new_with_converter_and_associate_data(
         writer: W,
         converter: C,

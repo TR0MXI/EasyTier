@@ -43,7 +43,7 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
         if latency > 0 {
             0
         } else if conn.is_hole_punched() {
-            // Prefer regular connections until hole punching has a measured RTT.
+            // 打洞连接取得 RTT 样本前，优先使用普通连接。
             2
         } else {
             1
@@ -265,8 +265,7 @@ impl Peer {
             return Some(conn);
         }
 
-        // Unmeasured paths are usable for startup/recovery, but cannot outrank a
-        // measured path merely because their RTT is still zero.
+        // 启动或恢复时允许使用尚无测量值的路径，不能因其 RTT 初值为零而优先于已测量的路径。
         let selected = self
             .conns
             .iter()
@@ -291,7 +290,7 @@ impl Peer {
             return Some(conn);
         }
 
-        // Another sender may have bound this bucket while we waited to select a connection.
+        // 等待选择连接期间，其他发送方可能已绑定同一桶。
         let guard = self.default_conn_update_lock.lock();
         if let Some(conn) = active_conn() {
             return Some(conn);
@@ -309,7 +308,7 @@ impl Peer {
         }
     }
 
-    /// Returns the unsent packet only when no usable connection can be selected.
+    /// 仅在找不到可用连接时返回尚未发送的数据包。
     pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
         if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
             self.data_active.store(true, Ordering::Relaxed);
@@ -356,7 +355,7 @@ impl Peer {
     pub async fn list_peer_conns(&self) -> Vec<PeerConnInfo> {
         let mut conns = vec![];
         for conn in self.conns.iter() {
-            // do not lock here, otherwise it will cause dashmap deadlock
+            // 此处再次加锁可能造成 DashMap 死锁。
             conns.push(conn.clone());
         }
 
@@ -423,7 +422,7 @@ impl Peer {
     }
 }
 
-// pritn on drop
+// 析构时记录状态。
 impl Drop for Peer {
     fn drop(&mut self) {
         self.conns.retain(|_, conn| {
@@ -561,7 +560,7 @@ mod tests {
         assert!(peer.has_live_conns());
         peer.select_conn().unwrap();
 
-        // Cached availability must not wait for the connection map's shard lock.
+        // 读取缓存的可用性时无需等待连接映射的分片锁。
         let conn_guard = peer.conns.get_mut(&conn_id).unwrap();
         let check_peer = peer.clone();
         let check = tokio::task::spawn_blocking(move || check_peer.has_live_conns());
@@ -606,7 +605,7 @@ mod tests {
         if let Some(key) = flow_key {
             assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
         }
-        // Keep the stale cache entry so the result cannot depend on task ordering.
+        // 保留过期缓存项，使测试结果与任务调度顺序无关。
         peer.close_event_listener.abort();
         drop(old_server);
         crate::foundation::time::timeout(Duration::from_secs(1), async {
@@ -698,7 +697,7 @@ mod tests {
         let key = flow(1234);
         assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
         let (new, new_server) = add_connection(&peer, sender, Some(1_000)).await;
-        // A slow but open connection must keep its existing flow.
+        // 已打开的慢连接仍应保留其现有流。
         for _ in 0..15 {
             peer.conns
                 .get(&old)

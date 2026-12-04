@@ -12,8 +12,7 @@ pub(super) const RECEIVE_WINDOW: usize = 128;
 pub(super) const EQUATION_LIMIT: usize = 64;
 pub(super) const RECOVERY_LIFETIME: Duration = Duration::from_millis(200);
 
-/// Derive a nonzero coefficient independently for each position in a repair.
-/// These wrapping operations and constants are part of the wire format.
+/// 为修复帧中每个位置独立导出非零系数。回绕算术和常量均是线格式的一部分。
 pub(super) fn coefficient(repair: u32, index: usize) -> u8 {
     let mut value = ((repair as u64) << 32) | index as u64;
     value = value.wrapping_add(0x9e3779b97f4a7c15);
@@ -23,8 +22,7 @@ pub(super) fn coefficient(repair: u32, index: usize) -> u8 {
     (value % 255 + 1) as u8
 }
 
-/// Symbols contain a little-endian u16 peer length followed by the complete
-/// peer packet. Short symbols are implicitly padded with zeros.
+/// 符号由小端 u16 长度和一个完整节点包构成，较短的符号按末尾补零处理。
 pub(super) fn encode_repair<'a, I>(repair: u32, sources: I) -> Vec<u8>
 where
     I: IntoIterator<Item = &'a [u8]>,
@@ -79,7 +77,7 @@ impl Row {
     fn add_row(&mut self, factor: u8, row: &Row) {
         self.add_data(factor, &row.data);
         mul_slice_xor(factor, &row.coefficients, &mut self.coefficients);
-        // A combination must not extend the lifetime of its oldest evidence.
+        // 组合后证据的有效期以其中最早过期者为准。
         self.first = self.first.min(row.first);
     }
 
@@ -94,15 +92,13 @@ impl Row {
     }
 }
 
-/// Incremental reduced-row elimination with fixed metadata and lazy payloads.
-/// Column numbers are receive-window slots; a slot is never reused while a
-/// row still refers to its old, unknown source.
+/// 以固定元数据和按需分配的载荷执行增量行消元。列号对应接收窗口槽位，仍有行引用未知源符号时保留该槽位。
 pub(super) struct Decoder {
     max_symbol_len: usize,
     slots: Box<[Slot]>,
     rows: Vec<Row>,
     highest: Option<u64>,
-    // Eviction can leave an early deadline. Expiry refreshes it from surviving evidence.
+    // 逐出条目后，期限可能仍偏早；到期处理会根据剩余证据刷新期限。
     next_expiry: Option<Instant>,
     pending_recovered: bool,
 }
@@ -132,7 +128,7 @@ impl Decoder {
         self.rows.len()
     }
 
-    /// Payload allocations only; the fixed slot and row metadata is excluded.
+    /// 仅统计载荷分配，固定槽位和行元数据单独存储。
     #[cfg(test)]
     pub fn cached_bytes(&self) -> usize {
         self.slots
@@ -144,8 +140,7 @@ impl Decoder {
     }
 
     fn discard_slot(&mut self, slot: usize) {
-        // Clearing only this column would turn an equation containing an
-        // unknown, evicted symbol into a different (and incorrect) equation.
+        // 某列对应的符号若已被逐出且值未知，仅清空该列会改变方程，得到错误的恢复结果。
         self.rows.retain(|row| row.coefficients[slot] == 0);
         self.slots[slot] = Slot::default();
     }
@@ -165,8 +160,7 @@ impl Decoder {
             return true;
         };
         let minimum = id.saturating_sub((RECEIVE_WINDOW - 1) as u64);
-        // A full turn visits every ring slot; shorter advances visit only
-        // slots crossed by the high-water mark.
+        // 推进满一圈时遍历所有环形槽位，较短的推进只访问高水位越过的槽位。
         for offset in 0..(id - previous).min(RECEIVE_WINDOW as u64) {
             let slot = (previous + 1 + offset) as usize % RECEIVE_WINDOW;
             if self.slots[slot].id.is_some_and(|old| old < minimum) {
@@ -192,8 +186,7 @@ impl Decoder {
 
     fn invalid_equations(&mut self) {
         self.rows.clear();
-        // Original sources remain useful after a bad equation. Any values
-        // derived from equations may share the corrupt input.
+        // 方程损坏后，原始源符号仍然有效；由方程推导出的值则可能受到同一损坏输入的影响。
         for slot in &mut self.slots {
             if slot.symbol.as_ref().is_some_and(|symbol| !symbol.original) {
                 slot.symbol = None;
@@ -222,8 +215,7 @@ impl Decoder {
             let original = symbol.original;
             self.invalid_equations();
             if original {
-                // Conflicting originals make this ID unusable. Keep its
-                // tombstone so another equation cannot silently revive it.
+                // 冲突的原始符号使该标识不可再用，保留失效标记以免后续方程将其重新引入。
                 self.slots[slot].symbol = None;
                 self.slots[slot].expired = true;
                 return;
@@ -263,8 +255,7 @@ impl Decoder {
         {
             return;
         }
-        // A window containing expired evidence cannot resurrect old recovery
-        // work. Delivery deduplication outlives these decoder slots.
+        // 含有过期证据的窗口不能重新启动旧恢复过程；交付去重记录的寿命长于这些解码槽位。
         for id in first..=last {
             if self.slot(id, now).is_none() {
                 return;
@@ -305,8 +296,7 @@ impl Decoder {
                 Ok(())
             };
         };
-        // A replayed repair can predate every slot it references. Elimination
-        // and recovery can propagate this deadline to other rows and slots.
+        // 重放的修复帧可能早于其引用的所有槽位，消元和恢复会将它的过期时间传递给其他行和槽位。
         self.note_deadline(row.first + RECOVERY_LIFETIME);
         row.normalize(pivot);
         for existing in &mut self.rows {
@@ -337,9 +327,8 @@ impl Decoder {
         if self.rows.iter().all(|row| row.coefficients[slot] == 0) {
             return Ok(());
         }
-        // An arriving source may replace a pivot. Move rows out, substitute,
-        // and reinsert so collisions with later pivots are eliminated again.
-        // This uses fixed stack metadata, without cloning any symbol payload.
+        // 新源符号可能替代主元。移出相关行、代入并重新插入，以消除与后续主元的冲突。
+        // 此过程仅使用固定大小的栈上元数据，不复制符号载荷。
         let mut rows: [Option<Row>; EQUATION_LIMIT] = std::array::from_fn(|_| self.rows.pop());
         for row in rows.iter_mut().rev().filter_map(Option::take) {
             let mut row = row;
@@ -355,8 +344,7 @@ impl Decoder {
     }
 
     fn recover(&mut self) -> Result<(), ()> {
-        // The rows are reduced against every pivot, so a singleton's column
-        // already vanishes from all other rows. No recursive solve is needed.
+        // 各行已按所有主元约简，单元素行对应的列在其他行中均为零，无需递归求解。
         let mut index = 0;
         while index < self.rows.len() {
             let pivot = self.rows[index].pivot().unwrap();
@@ -384,8 +372,7 @@ impl Decoder {
         Ok(())
     }
 
-    /// The returned peer bytes borrow the cache; only the packet being handed
-    /// downstream needs a copy, never the complete coding window.
+    /// 返回借用缓存的节点包字节，交付下游时只需复制该包。
     pub fn take_recovered(&mut self) -> Option<(u64, &[u8], Instant)> {
         if !self.pending_recovered {
             return None;
@@ -399,7 +386,7 @@ impl Decoder {
                 return Some((slot.id.unwrap(), &symbol.data[2..], slot.first.unwrap()));
             }
         }
-        // Deletion/expiry/duplicate paths may leave a conservative true hint.
+        // 删除、过期或重复输入后，提示值可能暂时保守地保持为真。
         self.pending_recovered = false;
         None
     }

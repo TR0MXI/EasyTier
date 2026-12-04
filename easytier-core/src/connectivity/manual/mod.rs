@@ -1,3 +1,4 @@
+/// 手动配置端点的发现和解析。
 pub mod discovery;
 
 use std::{
@@ -49,7 +50,7 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
     matches!(scheme, "http" | "https" | "txt" | "srv")
 }
 
-/// Checks supported connector and discovery schemes without resolving the URL.
+/// 在解析端点前检查是否支持 URL 指定的拨号或发现协议。
 pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
     if ManualTransport::from_url(url).is_ok() || is_manual_endpoint_scheme(url.scheme()) {
         Ok(())
@@ -88,31 +89,41 @@ impl ManualTransport {
     }
 }
 
+/// 手动拨号可使用的接口地址。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualInterfaceAddrs {
+    /// 本机接口的 IPv4 地址。
     pub interface_ipv4s: Vec<Ipv4Addr>,
+    /// 本机接口的 IPv6 地址。
     pub interface_ipv6s: Vec<Ipv6Addr>,
+    /// 已知的公网 IPv6 地址。
     pub public_ipv6: Option<Ipv6Addr>,
 }
 
+/// 为手动连接提供拨号、接口和地址选择能力。
 #[async_trait]
 pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory {
+    /// 判断宿主是否支持指定隧道协议。
     fn supports_external_tunnel(&self, _scheme: &str) -> bool {
         false
     }
 
+    /// 尝试交由宿主拨号，未接管该协议时返回 `None`。
     async fn connect_external_tunnel(&self, _url: &Url) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
         Ok(None)
     }
 
+    /// 查询连接目标对应的本地源地址。
     async fn local_addr_for_remote(
         &self,
         remote_addr: SocketAddr,
         context: SocketContext,
     ) -> anyhow::Result<SocketAddr>;
 
+    /// 列出可用于拨号的接口地址。
     async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs>;
 
+    /// 尝试通过宿主建立到指定端点的字节流连接。
     async fn connect_byte_stream(
         &self,
         url: &Url,
@@ -121,10 +132,13 @@ pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory
     }
 }
 
+/// 宿主提供的扩展隧道拨号器。
 #[async_trait]
 pub trait ExternalTunnelConnector: Send + Sync + 'static {
+    /// 判断是否支持 URL 中的协议。
     fn supports_scheme(&self, scheme: &str) -> bool;
 
+    /// 建立指定端点的隧道连接。
     async fn connect(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>>;
 }
 
@@ -133,11 +147,7 @@ pub(crate) trait ManualEndpointResolver: Send + Sync + 'static {
     async fn resolve_endpoint(&self, url: &Url) -> anyhow::Result<Url>;
 }
 
-/// Connects one endpoint without owning peer-manager retry or admission policy.
-///
-/// This is intended for application protocols such as standalone RPC and the
-/// configuration client. The host creates transports, while core resolves the
-/// endpoint chain and upgrades the resulting socket or session into a tunnel.
+/// 为独立 RPC 和配置客户端连接单个端点。宿主建立底层传输，核心负责解析端点链并将套接字或会话升级为隧道。节点管理器单独管理重试和接入。
 pub struct ManualTunnelConnector<H>
 where
     H: ManualConnectorHost,
@@ -176,6 +186,7 @@ where
         self
     }
 
+    /// 建立指定端点的隧道连接。
     pub async fn connect(
         &self,
         requested_url: Url,
@@ -273,27 +284,42 @@ struct ResolvedManualEndpoint {
     tunnel_prefixes: Vec<String>,
 }
 
+/// 手动连接器的当前连接状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManualConnectorStatus {
+    /// 已建立隧道。
     Connected,
+    /// 当前没有连接。
     Disconnected,
+    /// 正在尝试连接。
     Connecting,
 }
 
+/// 手动端点及其状态的只读快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualConnectorSnapshot {
+    /// 配置的远端 URL。
     pub url: Url,
+    /// 采样时的连接状态。
     pub status: ManualConnectorStatus,
 }
 
+/// 手动连接器的重试及套接字选项。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualConnectorOptions {
+    /// 连接断开后的重试间隔。
     pub reconnect_interval: Duration,
+    /// 单次拨号超时。
     pub connect_timeout: Duration,
+    /// 解析发现端点的超时。
     pub endpoint_discovery_timeout: Duration,
+    /// 绑定到指定网络设备。
     pub bind_device: bool,
+    /// 允许绑定到接口地址。
     pub allow_interface_bind: bool,
+    /// TCP 连接的绑定选项。
     pub tcp_bind: TcpBindOptions,
+    /// UDP 连接的绑定选项。
     pub udp_bind: UdpBindOptions,
 }
 
@@ -362,7 +388,7 @@ struct ManualConnectorState {
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
-    // The same lock guards the retry schedule and transitions between the sets.
+    // 这把锁同时保护重试计划和集合间的状态迁移。
     state_lock: Mutex<BTreeMap<Url, RetryBackoff>>,
 }
 
@@ -1362,9 +1388,7 @@ mod tests {
 
     #[tokio::test]
     async fn manual_endpoint_resolution_follows_plain_http_redirects() {
-        // Mirrors a CDN domain alias: https://alias.example answers with a 308
-        // whose Location is another plain https URL, e.g. during a domain
-        // migration. The resolution loop must follow it to the final peer URL.
+        // 模拟域名迁移时 CDN 别名返回 308 的情形，解析循环应跟随另一个 HTTPS 地址直到取得最终节点地址。
         let endpoint = resolve_manual_endpoint(
             &PlainRedirectChainResolver,
             "https://alias.example/".parse().unwrap(),

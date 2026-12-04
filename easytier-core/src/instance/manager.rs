@@ -1,4 +1,4 @@
-//! Canonical process-level ownership and lifecycle for EasyTier instances.
+//! 进程级实例集合及其生命周期管理。
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -14,19 +14,19 @@ use std::{
 use dashmap::DashMap;
 use uuid::Uuid;
 
+#[cfg(any(test, feature = "web-client"))]
+use crate::config::toml::ConfigLoader as _;
 use crate::config::toml::TomlConfig;
 use crate::instance::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 use crate::process_runtime::CoreProcessRuntime;
 #[cfg(feature = "web-client")]
-use crate::{
-    config::toml::{ConfigLoader as _, ConfigSource},
-    management::network_instance_running_info,
-};
+use crate::{config::toml::ConfigSource, management::network_instance_running_info};
 #[cfg(feature = "web-client")]
 use easytier_proto::api::manage::NetworkInstanceRunningInfo;
 
-/// Stable identity required by the instance collection.
+/// 实例集合用于查找实例的稳定身份。
 pub trait ManagedInstance: Send + Sync + 'static {
+    /// 返回受管实例的 UUID。
     fn instance_id(&self) -> Uuid;
 }
 
@@ -39,12 +39,16 @@ where
     }
 }
 
-/// Host-specific construction seam for one complete instance record.
+/// 由宿主构建完整实例记录的工厂接口。
 pub trait InstanceFactory: Send + Sync + 'static {
+    /// 工厂创建的实例类型。
     type Instance: ManagedInstance;
+    /// 创建实例所需的宿主上下文。
     type CreateContext;
+    /// 工厂创建失败时返回的错误。
     type Error;
 
+    /// 使用给定上下文创建实例。
     fn create(
         &self,
         config: TomlConfig,
@@ -52,11 +56,16 @@ pub trait InstanceFactory: Send + Sync + 'static {
     ) -> Result<Arc<Self::Instance>, Self::Error>;
 }
 
-/// Error returned while constructing or registering an instance.
+/// 创建或注册实例时返回的错误。
 #[derive(Debug)]
 pub enum InstanceCreateError<E> {
+    /// 底层工厂创建实例失败。
     Factory(E),
-    AlreadyExists { instance_id: Uuid },
+    /// 同一标识的实例已注册。
+    AlreadyExists {
+        /// 已被占用的实例标识。
+        instance_id: Uuid,
+    },
 }
 
 impl<E> fmt::Display for InstanceCreateError<E>
@@ -75,27 +84,33 @@ where
 
 impl<E> Error for InstanceCreateError<E> where E: fmt::Debug + fmt::Display {}
 
-/// Supplies the process runtime used by every instance created by this
-/// factory.
+/// 提供此工厂创建的实例共用的进程运行时。
 pub trait ProcessRuntimeProvider: InstanceFactory {
+    /// 取得多个实例共享的进程运行时。
     fn process_runtime(&self) -> Arc<CoreProcessRuntime>;
 }
 
+/// 配置文件的权限标志集合。
 #[derive(Clone, Copy, Default)]
 pub struct ConfigFilePermission(u8);
 
 impl ConfigFilePermission {
+    /// 配置文件只读。
     pub const READ_ONLY: u8 = 1 << 0;
+    /// 禁止删除配置文件。
     pub const NO_DELETE: u8 = 1 << 1;
 
+    /// 添加指定权限标志。
     pub fn with_flag(self, flag: u8) -> Self {
         Self(self.0 | flag)
     }
 
+    /// 移除指定权限标志。
     pub fn remove_flag(self, flag: u8) -> Self {
         Self(self.0 & !flag)
     }
 
+    /// 检查指定标志是否生效。
     pub fn has_flag(&self, flag: u8) -> bool {
         self.0 & flag != 0
     }
@@ -141,13 +156,17 @@ impl fmt::Debug for ConfigFilePermission {
     }
 }
 
+/// 配置文件的位置和允许的修改操作。
 #[derive(Debug, Clone)]
 pub struct ConfigFileControl {
+    /// 配置文件路径。
     pub path: Option<PathBuf>,
+    /// 该文件的权限标志。
     pub permission: ConfigFilePermission,
 }
 
 impl ConfigFileControl {
+    /// 静态配置文件采用的控制策略。
     pub const STATIC_CONFIG: Self = Self {
         path: None,
         permission: ConfigFilePermission(
@@ -155,14 +174,17 @@ impl ConfigFileControl {
         ),
     };
 
+    /// 记录配置文件路径和该文件的读写权限。
     pub fn new(path: Option<PathBuf>, permission: ConfigFilePermission) -> Self {
         Self { path, permission }
     }
 
+    /// 判断配置是否只读。
     pub fn is_read_only(&self) -> bool {
         self.permission.has_flag(ConfigFilePermission::READ_ONLY)
     }
 
+    /// 设置配置的只读标志。
     pub fn set_read_only(&mut self, read_only: bool) {
         self.permission = if read_only {
             self.permission.with_flag(ConfigFilePermission::READ_ONLY)
@@ -171,10 +193,12 @@ impl ConfigFileControl {
         };
     }
 
+    /// 判断是否禁止删除配置。
     pub fn is_no_delete(&self) -> bool {
         self.permission.has_flag(ConfigFilePermission::NO_DELETE)
     }
 
+    /// 设置配置的禁止删除标志。
     pub fn set_no_delete(&mut self, no_delete: bool) {
         self.permission = if no_delete {
             self.permission.with_flag(ConfigFilePermission::NO_DELETE)
@@ -183,11 +207,13 @@ impl ConfigFileControl {
         };
     }
 
+    /// 判断调用方是否可以删除配置。
     pub fn is_deletable(&self) -> bool {
         !self.is_no_delete()
     }
 }
 
+/// 维持后台实例注册的守卫。
 pub struct DaemonGuard {
     guard: Option<Arc<()>>,
     notifier: Arc<tokio::sync::Notify>,
@@ -225,9 +251,7 @@ impl InstanceStateChanges {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
-            // Register the waiter before reading the generation: notify_waiters
-            // does not retain permits, so a change landing between the read
-            // and the await would otherwise be missed until the next change.
+            // 读取版本前先登记等待方。notify_waiters 不会保存许可，若先读版本再等待可能错过中间发生的变更。
             notified.as_mut().enable();
             let current = self.generation();
             if current != generation {
@@ -246,7 +270,7 @@ impl Drop for ActiveStopGuard {
     }
 }
 
-/// Owns all process-level Instance state and operations.
+/// 管理进程内的实例记录、配置和生命周期操作。
 pub struct InstanceManager<F: InstanceFactory> {
     factory: F,
     instances: Mutex<HashMap<Uuid, Arc<F::Instance>>>,
@@ -261,6 +285,7 @@ pub struct InstanceManager<F: InstanceFactory> {
 }
 
 impl<F: InstanceFactory> InstanceManager<F> {
+    /// 使用给定工厂和可选的 Tokio 运行时管理实例。
     pub fn new(factory: F, runtime_handle: Option<tokio::runtime::Handle>) -> Self {
         Self {
             factory,
@@ -276,11 +301,13 @@ impl<F: InstanceFactory> InstanceManager<F> {
         }
     }
 
+    /// 关联实例的配置文件路径。
     pub fn with_config_path(mut self, config_dir: Option<PathBuf>) -> Self {
         self.config_dir = config_dir;
         self
     }
 
+    /// 使用给定上下文创建实例。
     pub fn create(
         &self,
         config: TomlConfig,
@@ -326,20 +353,24 @@ impl<F: InstanceFactory> InstanceManager<F> {
             .remove(&instance_id)
     }
 
+    /// 读取配置文件控制信息。
     pub fn config_control(&self, instance_id: Uuid) -> Option<ConfigFileControl> {
         self.config_controls
             .get(&instance_id)
             .map(|control| control.clone())
     }
 
+    /// 取得串行化配置修改的锁。
     pub fn mutation_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         self.mutation_lock.clone()
     }
 
+    /// 获取配置文件所在目录。
     pub fn config_dir(&self) -> Option<&PathBuf> {
         self.config_dir.as_ref()
     }
 
+    /// 注册实例的守护任务。
     pub fn register_daemon(&self) -> DaemonGuard {
         DaemonGuard {
             guard: Some(self.daemon_guard.clone()),
@@ -359,6 +390,7 @@ impl<F: InstanceFactory> InstanceManager<F> {
 }
 
 impl<F: ProcessRuntimeProvider> InstanceManager<F> {
+    /// 取得多个实例共享的进程运行时。
     pub fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
         self.factory.process_runtime()
     }
@@ -370,6 +402,7 @@ where
     F::Error: fmt::Debug + fmt::Display + Send + Sync + 'static,
     H: CoreInstanceHost,
 {
+    /// 根据配置启动受管网络实例。
     pub fn run_network_instance(
         &self,
         config: TomlConfig,
@@ -399,6 +432,7 @@ where
         Ok(instance_id)
     }
 
+    /// 删除指定的网络实例。
     pub async fn delete_network_instances(
         &self,
         instance_ids: impl IntoIterator<Item = Uuid>,
@@ -438,6 +472,7 @@ where
         Ok(self.instance_ids())
     }
 
+    /// 保留指定实例并清理其余实例。
     pub async fn retain_network_instances(&self, retained: &[Uuid]) -> anyhow::Result<Vec<Uuid>> {
         let removed = self
             .list()
@@ -448,6 +483,7 @@ where
         self.delete_network_instances(removed).await
     }
 
+    /// 列出已注册的实例标识。
     pub fn instance_ids(&self) -> Vec<Uuid> {
         self.list()
             .into_iter()
@@ -455,6 +491,7 @@ where
             .collect()
     }
 
+    /// 列出启动或运行失败的实例标识。
     pub fn failed_instance_ids(&self) -> Vec<Uuid> {
         self.list()
             .into_iter()
@@ -468,20 +505,24 @@ where
             .collect()
     }
 
+    /// 按 UUID 查找实例。
     pub fn instance(&self, instance_id: Uuid) -> Option<Arc<CoreInstance<H>>> {
         self.get(instance_id)
     }
 
+    /// 获取受管实例集合。
     pub fn instances(&self) -> Vec<Arc<CoreInstance<H>>> {
         self.list()
     }
 
+    /// 向指定实例移交 TUN 文件描述符。
     pub fn attach_tun_fd(&self, instance_id: Uuid, fd: i32) -> anyhow::Result<()> {
         self.get(instance_id)
             .ok_or_else(|| anyhow::anyhow!("instance {instance_id} not found"))?
             .attach_tun_fd(fd)
     }
 
+    /// 获取实例数据面使用的执行器句柄。
     pub fn data_plane_runtime_handle(&self, instance_id: &Uuid) -> Option<tokio::runtime::Handle> {
         self.instance(*instance_id)?
             .runtime_handle()
@@ -489,6 +530,7 @@ where
             .or_else(|| tokio::runtime::Handle::try_current().ok())
     }
 
+    /// 等待受管实例结束。
     pub async fn wait(&self) {
         loop {
             let instance_running = self
@@ -504,24 +546,28 @@ where
         }
     }
 
+    /// 读取实例配置。
     #[cfg(feature = "web-client")]
     pub fn config(&self, instance_id: Uuid) -> Option<TomlConfig> {
         self.get(instance_id)
             .and_then(|instance| instance.toml_config())
     }
 
+    /// 查询实例的配置来源。
     #[cfg(feature = "web-client")]
     pub fn config_source(&self, instance_id: Uuid) -> Option<ConfigSource> {
         self.config(instance_id)
             .map(|config| config.get_network_config_source())
     }
 
+    /// 取得指定实例的网络运行信息。
     #[cfg(feature = "web-client")]
     pub async fn network_info(&self, instance_id: Uuid) -> Option<NetworkInstanceRunningInfo> {
         let instance = self.get(instance_id)?;
         network_instance_running_info(instance.as_ref()).await.ok()
     }
 
+    /// 异步汇总实例的网络运行信息。
     #[cfg(feature = "web-client")]
     pub async fn collect_network_infos(
         &self,
@@ -536,6 +582,7 @@ where
         Ok(result)
     }
 
+    /// 同步汇总实例的网络运行信息。
     #[cfg(feature = "web-client")]
     pub fn collect_network_infos_sync(
         &self,
@@ -546,6 +593,7 @@ where
             .block_on(self.collect_network_infos())
     }
 
+    /// 取得指定实例的数据面会话。
     #[cfg(feature = "proxy-smoltcp-stack")]
     pub fn data_plane_session(
         &self,
@@ -555,6 +603,7 @@ where
             .map(|instance| instance.data_plane_session())
     }
 
+    /// 通过指定实例发起 TCP 连接。
     #[cfg(feature = "proxy-smoltcp-stack")]
     pub async fn data_plane_tcp_connect(
         &self,
@@ -569,6 +618,7 @@ where
             .await?)
     }
 
+    /// 在指定实例上绑定 TCP 监听器。
     #[cfg(feature = "proxy-smoltcp-stack")]
     pub async fn data_plane_tcp_bind(
         &self,
@@ -583,6 +633,7 @@ where
             .await?)
     }
 
+    /// 在指定实例上绑定 UDP 套接字。
     #[cfg(feature = "proxy-smoltcp-stack")]
     pub async fn data_plane_udp_bind(
         &self,

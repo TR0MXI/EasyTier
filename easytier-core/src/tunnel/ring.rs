@@ -24,12 +24,16 @@ use crate::{
     tunnel::{SinkError, SinkItem, StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
 };
 
+/// 环形隧道队列的默认容量。
 pub const RING_TUNNEL_CAP: usize = RING_SOCKET_CAPACITY;
 
 type RingItem = SinkItem;
+/// 承载节点包的进程内环形套接字。
 pub type RingTunnelSocket = RingSocket<RingItem>;
+/// 环形发送队列的写入错误。
 pub type RingSinkSendError = RingSocketSendError<RingItem>;
 
+/// 将进程内环形端点适配为异步字节流。
 pub struct RingByteStream {
     receiver: RingSocketReceiver<RingItem>,
     sender: RingSocketSender<RingItem>,
@@ -37,6 +41,7 @@ pub struct RingByteStream {
 }
 
 impl RingByteStream {
+    /// 拆分环形套接字，将其包装为异步字节流。
     pub fn new(socket: Arc<RingTunnelSocket>) -> io::Result<Self> {
         let (receiver, sender) = socket
             .try_split()
@@ -110,17 +115,24 @@ impl AsyncWrite for RingByteStream {
     }
 }
 
+/// 查找或注册进程内监听端点时的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum RingTunnelRegistryError {
+    /// 监听标识已被占用。
     #[error("ring listener already registered: {0}")]
     AlreadyRegistered(RingSocketId),
+    /// 找不到指定监听端点。
     #[error("ring listener not found: {0}")]
     NotFound(RingSocketId),
+    /// 环形端点已关闭。
     #[error("ring listener closed: {0}")]
     Closed(RingSocketId),
+    /// 接受的端点标识与请求不匹配。
     #[error("ring listener {listener_id} received socket for {socket_id}")]
     SocketIdMismatch {
+        /// 用于查找监听端点的标识。
         listener_id: RingSocketId,
+        /// 套接字自身的端点标识。
         socket_id: RingSocketId,
     },
 }
@@ -187,13 +199,18 @@ impl RingTunnelRegistry {
     }
 }
 
+/// 监听器接受的进程内连接。
 pub struct AcceptedRingSocket {
+    /// 已连接的环形套接字。
     pub socket: Arc<RingTunnelSocket>,
+    /// 本地端点标识。
     pub local_id: RingSocketId,
+    /// 远端端点标识。
     pub remote_id: RingSocketId,
 }
 
 impl AcceptedRingSocket {
+    /// 将连接及其地址转换为隧道。
     pub fn into_tunnel(self) -> Box<dyn Tunnel> {
         Box::new(RingTunnel::new(
             self.socket,
@@ -202,13 +219,18 @@ impl AcceptedRingSocket {
     }
 }
 
+/// 主动拨号建立的进程内连接。
 pub struct DialedRingSocket {
+    /// 已连接的环形套接字。
     pub socket: Arc<RingTunnelSocket>,
+    /// 本地端点标识。
     pub local_id: RingSocketId,
+    /// 远端端点标识。
     pub remote_id: RingSocketId,
 }
 
 impl DialedRingSocket {
+    /// 将连接及其地址转换为隧道。
     pub fn into_tunnel(self) -> Box<dyn Tunnel> {
         Box::new(RingTunnel::new(
             self.socket,
@@ -217,6 +239,7 @@ impl DialedRingSocket {
     }
 }
 
+/// 按注册标识接受连接的环形监听器。
 pub struct RingTunnelSocketListener {
     registry: Arc<RingTunnelRegistry>,
     local_id: RingSocketId,
@@ -233,10 +256,12 @@ impl Debug for RingTunnelSocketListener {
 }
 
 impl RingTunnelSocketListener {
+    /// 本地端点标识。
     pub fn local_id(&self) -> RingSocketId {
         self.local_id
     }
 
+    /// 等待新的进程内连接。
     pub async fn accept(&mut self) -> Result<AcceptedRingSocket, RingTunnelRegistryError> {
         let conn = self
             .conn_receiver
@@ -289,12 +314,14 @@ impl Drop for RingTunnelSocketListener {
     }
 }
 
+/// 从环形队列接收节点包的异步流。
 pub struct RingStream {
     id: RingSocketId,
     inner: RingSocketReceiver<RingItem>,
 }
 
 impl RingStream {
+    /// 将环形队列的接收端包装为隧道包流。
     pub fn new(inner: RingSocketReceiver<RingItem>, id: RingSocketId) -> Self {
         Self { id, inner }
     }
@@ -317,20 +344,24 @@ impl Debug for RingStream {
     }
 }
 
+/// 向环形队列写入节点包的发送端。
 pub struct RingSink {
     id: RingSocketId,
     inner: RingSocketSender<RingItem>,
 }
 
 impl RingSink {
+    /// 将环形队列的发送端包装为隧道包输出端。
     pub fn new(inner: RingSocketSender<RingItem>, id: RingSocketId) -> Self {
         Self { id, inner }
     }
 
+    /// 尝试立即将包放入队列。
     pub fn try_send(&mut self, item: RingItem) -> Result<(), RingSinkSendError> {
         self.inner.try_send(item)
     }
 
+    /// 尝试写入包，可使用队列预留容量；队列已满或关闭时返回错误。
     pub fn force_send(&mut self, item: RingItem) -> Result<(), RingSinkSendError> {
         self.inner.force_send(item)
     }
@@ -380,26 +411,31 @@ impl Debug for RingSink {
     }
 }
 
+/// 创建一对互连的环形套接字。
 pub fn create_ring_socket_pair(capacity: usize) -> (Arc<RingTunnelSocket>, Arc<RingTunnelSocket>) {
     RingSocket::pair(capacity)
 }
 
+/// 取得环形套接字的接收流和发送端。
 pub fn split_ring_socket(socket: Arc<RingTunnelSocket>) -> (RingStream, RingSink) {
     let id = socket.id();
     let (recv, send) = socket.split();
     (RingStream::new(recv, id), RingSink::new(send, id))
 }
 
+/// 使用环形套接字传输节点包的隧道。
 pub struct RingTunnel {
     socket: Arc<RingTunnelSocket>,
     info: Option<TunnelInfo>,
 }
 
 impl RingTunnel {
+    /// 使用环形套接字和可选的连接信息创建隧道。
     pub fn new(socket: Arc<RingTunnelSocket>, info: Option<TunnelInfo>) -> Self {
         Self { socket, info }
     }
 
+    /// 已连接的环形套接字。
     pub fn socket(&self) -> Arc<RingTunnelSocket> {
         self.socket.clone()
     }
@@ -440,6 +476,7 @@ fn ring_url(id: RingSocketId) -> url::Url {
         .expect("ring socket id should form a valid URL")
 }
 
+/// 创建一对可相互收发包的隧道。
 pub fn create_ring_tunnel_pair() -> (Box<dyn Tunnel>, Box<dyn Tunnel>) {
     let (first, second) = create_ring_socket_pair(RING_TUNNEL_CAP);
     (

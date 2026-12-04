@@ -1,4 +1,4 @@
-//! Shared IP and transport-header parsing for packet consumers.
+//! 解析数据包的 IP 首部及传输层首部。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -22,7 +22,7 @@ pub(crate) struct ParsedIpPacket<'a> {
     pub transport_payload: &'a [u8],
     pub is_non_initial_fragment: bool,
     pub is_fragment: bool,
-    /// Whether the IP header and declared packet length fit in the input.
+    /// 检查输入是否包含完整 IP 首部及其声明的报文长度。
     pub has_valid_length: bool,
 }
 
@@ -77,8 +77,7 @@ fn parse_ipv6_packet(payload: &[u8]) -> Option<ParsedIpPacket<'_>> {
 
     let payload_len = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
 
-    // A valid base header still supplies the addresses needed for ACL rules,
-    // even when the upper-layer headers cannot be decoded.
+    // 上层首部无法解析时，仍可从有效的基本首部取得 ACL 需要的地址。
     let parsed = ParsedIpPacket {
         src_ip: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&payload[8..24]).ok()?)),
         dst_ip: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&payload[24..40]).ok()?)),
@@ -139,17 +138,15 @@ fn parse_ipv6_packet(payload: &[u8]) -> Option<ParsedIpPacket<'_>> {
                 let header = &payload[payload_offset..fragment_end];
                 let fragment_field = u16::from_be_bytes([header[2], header[3]]);
                 is_non_initial_fragment = fragment_field & 0xfff8 != 0;
-                // An atomic fragment has its complete transport header.
+                // 原子分片包含完整的传输层首部。
                 is_fragment = fragment_field & 0xfff9 != 0;
                 let next_protocol = header[0];
                 payload_offset = fragment_end;
 
                 protocol = next_protocol;
                 if is_non_initial_fragment {
-                    // Extension headers after the Fragment Header are only in the first
-                    // fragment. Do not interpret tail data as an extension header.
-                    // Only ICMPv6 tails can use the response records without a
-                    // transport header. Leave other tails to address/group ACLs.
+                    // 分片首部之后的扩展首部只在首片中出现，不能将尾片数据当作扩展首部。
+                    // 缺少传输层首部时，只有 ICMPv6 尾片可匹配响应记录，其他尾片仍按地址和组 ACL 处理。
                     if protocol != IP_PROTO_ICMPV6 {
                         protocol = IP_PROTO_UNSPECIFIED;
                     }

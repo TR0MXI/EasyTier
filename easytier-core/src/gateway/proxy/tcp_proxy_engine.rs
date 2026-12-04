@@ -38,22 +38,35 @@ impl TcpProxyMode {
     }
 }
 
+/// TCP 代理映射所处的连接阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpNatEntryState {
+    /// 已收到源端 SYN。
     SynReceived,
+    /// 正在连接目标端。
     ConnectingDst,
+    /// 目标端已连接。
     Connected,
+    /// 正在关闭源端连接。
     ClosingSrc,
+    /// 正在关闭目标端连接。
     ClosingDst,
+    /// 连接已关闭。
     Closed,
 }
 
+/// 一条 TCP 代理映射的只读状态。
 #[derive(Debug, Clone)]
 pub struct TcpNatEntrySnapshot {
+    /// 源端套接字地址。
     pub src: SocketAddr,
+    /// 原始目标地址。
     pub dst: SocketAddr,
+    /// 映射后的目标地址。
     pub mapped_dst: SocketAddr,
+    /// 创建映射的时间。
     pub start_time: u64,
+    /// 采样时的连接阶段。
     pub state: TcpNatEntryState,
 }
 

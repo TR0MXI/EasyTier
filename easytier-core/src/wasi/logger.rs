@@ -1,4 +1,4 @@
-//! Module-wide logging, initialized before any instance or WebClient is created.
+//! 在创建实例或 WebClient 前初始化 WASI 模块级日志。
 
 use std::{
     fmt::Write as _,
@@ -20,8 +20,7 @@ use tracing::{
     subscriber::Interest,
 };
 
-// These values also match api.logger.LogLevel. Keep the basic WASI logger
-// independent of the optional management protobuf API.
+// 取值与 api.logger.LogLevel 一致，使基础 WASI 日志可以独立于可选的管理 protobuf API 工作。
 const LEVELS: [LevelFilter; 6] = [
     LevelFilter::OFF,
     LevelFilter::ERROR,
@@ -71,7 +70,7 @@ impl<W: Write + Send + 'static> Subscriber for Logger<W> {
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
-        // The host can enable trace after a callsite has already been visited.
+        // 即使某个日志调用点已运行过，宿主仍可在之后启用跟踪级别。
         Some(LevelFilter::TRACE)
     }
 
@@ -98,7 +97,7 @@ impl<W: Write + Send + 'static> Subscriber for Logger<W> {
 
         let mut fields = Fields(String::new());
         event.record(&mut fields);
-        // A host logging sink may fail; that must not trap the guest runtime.
+        // 宿主日志输出可能失败，此类失败不应使客户机运行时触发陷阱。
         let _ = writeln!(
             self.writer.lock().unwrap(),
             "[{}] {}{}",
@@ -125,16 +124,14 @@ pub(super) fn init() {
     logger();
 }
 
-/// Sets the module-wide level without requiring an instance handle.
-/// Values 0..=5 mean off, error, warn, info, debug, and trace.
-/// Invalid values return -3 and leave the current level unchanged.
+/// 设置模块日志级别，无需实例句柄。0 至 5 依次为关闭、错误、警告、信息、调试和跟踪。无效值返回 -3 并保留原级别。
 #[cfg(target_os = "wasi")]
 #[unsafe(no_mangle)]
 pub extern "C" fn easytier_logger_set_level(level: u32) -> i32 {
     if logger().set_level(level) { 0 } else { -3 }
 }
 
-/// Returns the module-wide level using the same values as the setter.
+/// 以与设置接口相同的数值返回当前模块日志级别。
 #[cfg(target_os = "wasi")]
 #[unsafe(no_mangle)]
 pub extern "C" fn easytier_logger_level() -> u32 {

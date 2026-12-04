@@ -38,9 +38,7 @@ impl ParsedIpPacket<'_> {
             _ => return true,
         };
         if self.is_non_initial_fragment {
-            // Tails have no ICMP header. They may use an existing response record,
-            // but must not create one. A reverse request still needs an allowed
-            // first fragment before the destination can reassemble it.
+            // 尾片没有 ICMP 首部，可使用已有响应记录，但不能新建。反向请求的首片仍需获准，对端才可能完成重组。
             return is_in;
         }
         self.transport_payload.len() >= 8
@@ -90,15 +88,13 @@ impl OutboundAllowRecord {
     }
 }
 
-/// ACL filter that can be inserted into the packet processing pipeline
-/// Optimized with lock-free hot reloading via atomic processor replacement
+/// 可注册到包处理链中的 ACL 过滤器，通过原子替换处理器热更新规则。
 pub struct AclFilter {
-    // Use ArcSwap for lock-free atomic replacement during hot reload
+    // 使用 ArcSwap 在热加载期间原子替换处理器。
     acl_processor: ArcSwap<AclProcessor>,
     acl_enabled: Arc<AtomicBool>,
 
-    // Track allowed outbound packets and automatically allow their corresponding inbound response
-    // packets, even if they would normally be dropped by ACL rules
+    // 跟踪已放行的出站包，以便放行对应入站响应。
     outbound_allow_records: Arc<DashMap<OutboundAllowRecord, Instant>>,
     #[allow(dead_code)]
     clean_task: Mutex<Option<AbortOnDropHandle<()>>>,
@@ -136,9 +132,7 @@ impl AclFilter {
         }
     }
 
-    /// Hot reload ACL rules by creating a new processor instance
-    /// Preserves connection tracking and rate limiting state across reloads
-    /// Now lock-free and doesn't require &mut self!
+    /// 构建新处理器并原子切换规则，保留连接跟踪和限速状态。
     pub fn reload_rules(&self, acl_config: Option<&Acl>) {
         self.outbound_allow_records.clear();
 
@@ -147,11 +141,11 @@ impl AclFilter {
             return;
         };
 
-        // Get current processor to extract shared state
+        // 从当前处理器取得共享状态。
         let current_processor = self.acl_processor.load();
         let (conn_track, rate_limiters, stats) = current_processor.get_shared_state();
 
-        // Create new processor with preserved state
+        // 将共享状态交给新处理器。
         let new_processor = AclProcessor::new_with_shared_state(
             acl_config.clone(),
             Some(conn_track),
@@ -159,14 +153,14 @@ impl AclFilter {
             Some(stats),
         );
 
-        // Atomic replacement - this is completely lock-free!
+        // 原子发布新处理器。
         self.acl_processor.store(Arc::new(new_processor));
         self.acl_enabled.store(true, Ordering::Relaxed);
 
         tracing::info!("ACL rules hot reloaded with preserved state (lock-free)");
     }
 
-    /// Get current processor for processing packets
+    /// 取得处理本次数据包所用的规则快照。
     pub fn get_processor(&self) -> Arc<AclProcessor> {
         self.acl_processor.load_full()
     }
@@ -184,7 +178,7 @@ impl AclFilter {
         }
     }
 
-    /// Extract packet information for ACL processing
+    /// 提取 ACL 判定所需的包头信息。
     fn extract_packet_info(
         &self,
         packet: &ZCPacket,
@@ -222,7 +216,7 @@ impl AclFilter {
         ))
     }
 
-    /// Process ACL result and log if needed
+    /// 处理 ACL 判定结果，并按配置记录日志。
     pub fn handle_acl_result(
         &self,
         result: &AclResult,
@@ -249,7 +243,7 @@ impl AclFilter {
             );
         }
 
-        // Update global statistics in the ACL processor
+        // 更新处理器中的全局统计。
         match result.action {
             Action::Allow => {
                 processor.increment_stat(AclStatKey::PacketsAllowed);
@@ -277,7 +271,7 @@ impl AclFilter {
             }
         }
 
-        // Track total packets processed per chain
+        // 按链统计处理包数。
         processor.increment_stat(AclStatKey::from_chain_and_action(
             chain_type,
             AclStatType::Total,
@@ -305,7 +299,7 @@ impl AclFilter {
         }
     }
 
-    /// Common ACL processing logic
+    /// 执行节点和网卡共用的访问控制逻辑。
     pub fn process_packet_with_acl(
         &self,
         packet: &ZCPacket,
@@ -322,7 +316,6 @@ impl AclFilter {
             return true;
         }
 
-        // Extract packet information
         let (packet_info, can_use_allow_record) =
             match self.extract_packet_info(packet, is_in, route) {
                 Some(info) => info,
@@ -332,22 +325,19 @@ impl AclFilter {
                         if is_in { "inbound" } else { "outbound" },
                         packet.peer_manager_header()
                     );
-                    // allow all unknown packets
+                    // 放行未知包。
                     return true;
                 }
             };
 
         let chain_type = Self::classify_chain_type(is_in, &packet_info, my_ipv4, is_local_ipv6);
 
-        // Get current processor atomically
         let processor = self.get_processor();
 
-        // Process through ACL rules
         let acl_result = processor.process_packet(&packet_info, chain_type);
 
         self.handle_acl_result(&acl_result, &packet_info, chain_type, &processor);
 
-        // Check if packet should be allowed
         match acl_result.action {
             Action::Allow | Action::Noop => {
                 if matches!(chain_type, ChainType::Outbound) && can_use_allow_record {
@@ -575,8 +565,7 @@ mod tests {
         assert_eq!(chain, ChainType::Forward);
     }
 
-    // Include both an extension header and a Fragment Header in IPv6 packets.
-    // Offset zero uses an atomic fragment; IPv4 uses an unfragmented packet.
+    // IPv6 测试包同时包含扩展首部和分片首部，偏移为零表示原子分片；IPv4 使用未分片包。
     fn icmp_packet(ipv6: bool, message_type: u8, fragment_offset: u16) -> Vec<u8> {
         let mut packet = if ipv6 {
             let mut packet = vec![0u8; 64];
@@ -612,7 +601,7 @@ mod tests {
                 assert!(parsed.can_use_allow_record(is_in));
                 assert!(!parsed.can_use_allow_record(!is_in));
 
-                // The same checks apply to first fragments with more data pending.
+                // 后续还有数据的首片也须执行相同检查。
                 if ipv6 {
                     packet[51] |= 1;
                 } else {
@@ -643,7 +632,7 @@ mod tests {
             assert!(!parsed.can_use_allow_record(false));
             assert!(!parsed.can_use_allow_record(true));
 
-            // Tail bytes can look like a request, but are not an ICMP header.
+            // 尾片数据即使外观像请求，也不能作为 ICMP 首部解析。
             let packet = icmp_packet(ipv6, request, 1);
             let parsed = parse_ip_packet(&packet).unwrap();
             assert!(parsed.is_non_initial_fragment);
@@ -731,8 +720,7 @@ mod tests {
         assert_eq!((info.src_port, info.dst_port), (None, None));
         assert!(!can_use_allow_record);
 
-        // Unknown payloads still obey the chain policy, and cannot match a
-        // transport port rule using bytes that only happen to look like ports.
+        // 未知载荷仍须遵守链策略，不能把碰巧类似端口的字节用来匹配传输层规则。
         for action in [Action::Drop, Action::Allow] {
             filter.reload_rules(Some(&Acl {
                 acl_v1: Some(AclV1 {
@@ -779,11 +767,11 @@ mod tests {
                 assert_ipv6_unknown_payload_follows_acl(protocol, &vec![0; len]);
             }
         }
-        // The length field extends beyond the available option/AH header.
+        // 长度字段超出实际可用的选项或 AH 首部。
         for protocol in [IPV6_HOP_BY_HOP, IPV6_AUTHENTICATION] {
             assert_ipv6_unknown_payload_follows_acl(protocol, &[IP_PROTO_UDP, 2, 0, 0, 0, 0, 0, 0]);
         }
-        // A second Fragment Header must not reach the global parse-failure path.
+        // 第二个分片首部不应进入全局解析失败的处理分支。
         assert_ipv6_unknown_payload_follows_acl(
             IPV6_FRAGMENT,
             &[
@@ -805,7 +793,7 @@ mod tests {
                 2,
             ],
         );
-        // A valid extension header followed by a truncated transport header.
+        // 扩展首部有效，后续传输层首部被截断。
         for protocol in [IP_PROTO_TCP, IP_PROTO_UDP] {
             assert_ipv6_unknown_payload_follows_acl(
                 IPV6_HOP_BY_HOP,

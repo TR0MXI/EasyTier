@@ -8,12 +8,16 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
+/// 读取和修改进程日志级别的宿主接口。
 pub trait LoggerControl: Send + Sync + 'static {
+    /// 设置生效的日志级别。
     fn set_level(&self, level: &str) -> anyhow::Result<()>;
 
+    /// 读取当前日志级别。
     fn level(&self) -> String;
 }
 
+/// 表示宿主未提供日志控制能力。
 #[derive(Default)]
 pub struct UnsupportedLoggerControl;
 
@@ -27,17 +31,20 @@ impl LoggerControl for UnsupportedLoggerControl {
     }
 }
 
+/// 处理日志管理请求的 RPC 服务。
 #[derive(Clone)]
 pub struct LoggerManagementRpc {
     control: Arc<dyn LoggerControl>,
 }
 
 impl LoggerManagementRpc {
+    /// 使用宿主日志接口构建服务。
     pub fn new(control: Arc<dyn LoggerControl>) -> Self {
         Self { control }
     }
 }
 
+/// 返回级别对应的日志名称。
 pub fn log_level_name(level: LogLevel) -> &'static str {
     match level {
         LogLevel::Disabled => "off",
@@ -49,6 +56,7 @@ pub fn log_level_name(level: LogLevel) -> &'static str {
     }
 }
 
+/// 从名称解析日志级别。
 pub fn parse_log_level(level: &str) -> LogLevel {
     match level.to_ascii_lowercase().as_str() {
         "off" | "disabled" => LogLevel::Disabled,

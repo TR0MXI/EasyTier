@@ -1013,7 +1013,7 @@ mod tests {
         assert!(s.check_replay_for_test(1, 0, SecureDatagramDirection::AToB, now + 1));
 
         s.sync_root_key(root_key, 2, 2, true);
-        // Use the actual deadline so scheduling delays before sync do not affect the test.
+        // 使用实际截止时间，消除同步前调度延迟对测试的影响。
         let expires_at_ms = s.sync_rx_grace_expires_at_ms.load(Ordering::Relaxed);
         assert!(s.check_replay_for_test(2, 0, SecureDatagramDirection::AToB, expires_at_ms - 1));
         assert!(s.check_replay_for_test(0, 1, SecureDatagramDirection::AToB, expires_at_ms - 1));

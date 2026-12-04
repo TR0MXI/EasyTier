@@ -1,5 +1,4 @@
-//! Connection-local UDP erasure recovery. Original data is delivered without
-//! waiting for a coding batch; repair packets cover a bounded sliding window.
+//! 在单条 UDP 连接上恢复丢包。原始包直接交付，修复帧覆盖大小有界的滑动窗口。
 
 mod codec;
 mod io;
@@ -34,9 +33,7 @@ pub(crate) const FEATURE: &str = "udp-fec-v1";
 const ENABLED_FEATURE: &str = "udp-fec-enabled";
 const KCP_FEATURE: &str = "udp-fec-kcp";
 const QUIC_FEATURE: &str = "udp-fec-quic";
-// A passive endpoint and forwarded traffic need not use the local TUN MTU.
-// Bound the actual frame by the UDP session limit, not by the local MTU.
-// This is a datagram limit, not a guarantee about the underlay path MTU.
+// 被动端和转发流量不受本地 TUN MTU 限制，按 UDP 会话可接收的数据报上限校验；此值不保证底层路径的 MTU。
 const MAX_SYMBOL_SIZE: usize =
     MAX_UDP_SESSION_DATAGRAM_SIZE - UDP_TUNNEL_HEADER_SIZE - wire::REPAIR_HEADER_SIZE;
 const DELIVERY_WINDOW: usize = 1024;
@@ -172,8 +169,7 @@ impl PeerConnFec {
         Self {
             state: Mutex::new(State {
                 phase: Phase::Waiting,
-                // Every UDP connection can negotiate FEC, but ordinary
-                // connections do not allocate a decoder or delivery window.
+                // 所有 UDP 连接都可协商 FEC；未启用时无需分配解码器和交付窗口。
                 rx: None,
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
@@ -195,8 +191,7 @@ impl PeerConnFec {
         if state.phase != Phase::Waiting {
             return;
         }
-        // Capability is independent of policy. Either endpoint can request
-        // bidirectional protection, but an older peer must never see FEC frames.
+        // 任一端都可请求双向保护，只有双方都支持 FEC 才能发送封装帧。
         let supports = features.iter().any(|feature| feature == FEATURE);
         let requested = self
             .local_features
@@ -289,8 +284,7 @@ impl PeerConnFec {
         let result = match state.phase {
             Phase::Active => Self::decode(&mut state, packet, now),
             Phase::Waiting => {
-                // A datagram may overtake the last handshake packet. Keep a
-                // bounded queue while allowing handshake/control packets through.
+                // 数据报可能早于最后的握手包到达，暂存于有界队列，并继续放行握手和控制包。
                 if packet.tunnel_payload().len()
                     <= MAX_UDP_SESSION_DATAGRAM_SIZE - UDP_TUNNEL_HEADER_SIZE
                 {
@@ -377,7 +371,7 @@ impl PeerConnFec {
             if at + codec::RECOVERY_LIFETIME <= now {
                 continue;
             }
-            // The writer's deadline already covered this queued frame at its arrival time.
+            // 帧到达时，写入端已有的截止时间已覆盖其等待期。
             if let Some(packet) = Self::decode(&mut state, packet, at) {
                 return Some(packet);
             }

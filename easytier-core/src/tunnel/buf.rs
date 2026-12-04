@@ -3,18 +3,21 @@ use std::io::IoSlice;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+/// 按序保存多段缓冲区的集合。
 #[derive(Debug, Default)]
 pub struct BufList<T> {
     bufs: VecDeque<T>,
 }
 
 impl<T: Buf> BufList<T> {
+    /// 创建空缓冲区集合。
     pub fn new() -> BufList<T> {
         BufList {
             bufs: VecDeque::new(),
         }
     }
 
+    /// 向队尾追加一段缓冲区。
     #[inline(always)]
     pub fn push(&mut self, buf: T) {
         if buf.has_remaining() {
@@ -22,16 +25,19 @@ impl<T: Buf> BufList<T> {
         }
     }
 
+    /// 从队首取出一段缓冲区。
     #[inline(always)]
     pub fn pop(&mut self) -> Option<T> {
         self.bufs.pop_front()
     }
 
+    /// 返回集合中的缓冲区段数。
     #[inline(always)]
     pub fn len(&self) -> usize {
         self.bufs.len()
     }
 
+    /// 判断集合是否为空。
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.bufs.is_empty()
@@ -88,8 +94,7 @@ impl<T: Buf> Buf for BufList<T> {
 
     #[inline]
     fn copy_to_bytes(&mut self, len: usize) -> Bytes {
-        // Our inner buffer may have an optimized version of copy_to_bytes, and if the whole
-        // request can be fulfilled by the front buffer, we can take advantage.
+        // 如果队首缓冲区足以满足整次读取，直接使用底层可能已优化的 copy_to_bytes 实现。
         if let Some(front) = self.bufs.front_mut()
             && let rem = front.remaining()
             && len <= rem

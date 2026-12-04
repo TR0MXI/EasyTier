@@ -272,8 +272,7 @@ async fn udp_framed_data_can_overtake_plain_handshake_without_changing_the_parse
         let original = source(42, 80);
         let mut handshake = marker();
         handshake.mut_peer_manager_header().unwrap().packet_type = PacketType::HandShake as u8;
-        // Model reordering across the final handshake. While waiting, the FEC
-        // frame must be queued and the plain handshake must pass unchanged.
+        // 模拟末次握手时的乱序。等待协商期间暂存 FEC 帧，普通握手包原样通过。
         sink.send(wire::wrap_source(0, &original)).await.unwrap();
         sink.send(handshake.clone()).await.unwrap();
         assert_eq!(
@@ -295,7 +294,7 @@ async fn udp_framed_data_can_overtake_plain_handshake_without_changing_the_parse
         } else {
             assert!(fec.state.lock().rx.is_none());
         }
-        // A late plain handshake is still plain after activation or rejection.
+        // 协商成功或被拒绝后，迟到的普通握手包仍按普通包处理。
         sink.send(handshake.clone()).await.unwrap();
         assert_eq!(
             next(&mut stream).await.tunnel_payload(),
@@ -341,8 +340,7 @@ async fn udp_recovery_accepts_the_largest_symbol_that_fits_the_session() {
 #[tokio::test]
 async fn udp_continuous_sources_recover_losses_across_overlapping_windows() {
     let (left, right) = udp_pair().await;
-    // The first full batch has more losses than its two repairs can recover.
-    // Repairs covering the next batch must still include these older sources.
+    // 第一批丢失的包超过两份修复帧的恢复能力，覆盖下一批的修复帧仍须包含这些较早的源符号。
     let left = Box::new(TunnelWithFilter::new(left, DropSources(vec![0, 1, 2, 20])));
     let (left_io, left_fec) = active_io(left);
     let (mut right_io, right_fec) = active_io(right);
@@ -446,7 +444,7 @@ async fn udp_receive_cache_expires_while_downstream_stops_polling() {
         1
     );
 
-    // No receive polling is needed for the writer's maintenance timer.
+    // 不轮询接收端也应能驱动写入端的维护定时器。
     wait_until(|| {
         fec.state
             .lock()
@@ -479,14 +477,14 @@ fn writer_is_notified_when_receive_maintenance_must_run_sooner() {
     let frame = |id| wire::wrap_source(id, &source(1, 32));
 
     fec.receive(frame(0), later);
-    assert!(notified()); // First pre-handshake frame arms the timer.
+    assert!(notified()); // 首个握手前的帧启动定时器。
     fec.receive(frame(1), later);
     assert!(!notified());
     fec.set_remote_features(&[FEATURE.to_owned(), ENABLED_FEATURE.to_owned()]);
     assert!(notified());
     assert!(fec.take_received(later).is_some());
     assert!(fec.take_received(later).is_some());
-    assert!(!notified()); // Replay carries over the queued frames' deadline.
+    assert!(!notified()); // 重放已排队的帧时沿用其截止时间。
 
     fec.receive(frame(2), later);
     assert!(!notified());
@@ -496,7 +494,7 @@ fn writer_is_notified_when_receive_maintenance_must_run_sooner() {
     fec.expire(later + codec::RECOVERY_LIFETIME);
     assert!(fec.deadline().is_none());
     fec.receive(frame(4), later + codec::RECOVERY_LIFETIME);
-    assert!(notified()); // Idle connection acquires a deadline again.
+    assert!(notified()); // 空闲连接再次有数据时重新设置截止时间。
     fec.close();
     assert!(notified());
     fec.close();

@@ -32,15 +32,18 @@ const BYTE_STREAM_MAX_PACKET_SIZE: usize = 4096;
 const TCP_DEFAULT_PORT: u16 = protocol_default_port("tcp").expect("tcp must have a default port");
 const UDP_DEFAULT_PORT: u16 = protocol_default_port("udp").expect("udp must have a default port");
 
+/// 从原始传输创建隧道的拨号接口。
 #[async_trait]
 #[auto_impl::auto_impl(Box, Arc)]
 pub trait TunnelDialer: Send + Sync + 'static {
+    /// 连接远端并返回建立的隧道。
     async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>>;
 
+    /// 获取拨号器配置的远端 URL。
     fn remote_url(&self) -> Url;
 }
 
-/// Core-owned raw TCP Tunnel connector over an injected socket factory.
+/// 用宿主套接字工厂拨号原生 TCP 隧道。
 pub struct TcpTunnelDialer<F>
 where
     F: VirtualTcpSocketFactory,
@@ -56,6 +59,7 @@ impl<F> TcpTunnelDialer<F>
 where
     F: VirtualTcpSocketFactory,
 {
+    /// 创建连接远端地址的 TCP 拨号器。
     pub fn new(remote_url: Url, factory: Arc<F>, dns: Arc<dyn DnsResolver>) -> Self {
         Self {
             remote_url,
@@ -66,11 +70,13 @@ where
         }
     }
 
+    /// 限定拨号使用的 IP 版本。
     pub fn with_ip_version(mut self, ip_version: IpVersion) -> Self {
         self.ip_version = ip_version;
         self
     }
 
+    /// 设置本地套接字绑定策略。
     pub fn with_bind(mut self, bind: TcpBindOptions) -> Self {
         self.bind = bind;
         self
@@ -112,7 +118,7 @@ where
     }
 }
 
-/// Core-owned raw TCP Tunnel listener over an injected listener factory.
+/// 用宿主监听器工厂接收原生 TCP 隧道。
 pub struct TcpTunnelListener<F>
 where
     F: VirtualTcpListenerFactory,
@@ -124,6 +130,7 @@ impl<F> TcpTunnelListener<F>
 where
     F: VirtualTcpListenerFactory,
 {
+    /// 创建绑定本地地址的 TCP 监听器。
     pub fn new(local_addr: SocketAddr, factory: Arc<F>) -> Self {
         let bind = TcpBindOptions::default()
             .with_local_addr(Some(local_addr))
@@ -131,6 +138,7 @@ where
         Self::new_with_bind(local_addr, bind, factory)
     }
 
+    /// 使用显式绑定选项创建 TCP 监听器。
     pub fn new_with_bind(local_addr: SocketAddr, bind: TcpBindOptions, factory: Arc<F>) -> Self {
         Self {
             inner: TcpSocketListener::new_with_options(
@@ -187,7 +195,7 @@ where
     }
 }
 
-/// Core-owned raw UDP Tunnel connector over an injected socket factory.
+/// 用宿主套接字工厂拨号原生 UDP 隧道。
 pub struct UdpTunnelDialer<H>
 where
     H: VirtualUdpSocketFactory,
@@ -204,6 +212,7 @@ impl<H> UdpTunnelDialer<H>
 where
     H: VirtualUdpSocketFactory,
 {
+    /// 创建连接远端地址的 UDP 会话拨号器。
     pub fn new(remote_url: Url, host: Arc<H>, dns: Arc<dyn DnsResolver>) -> Self {
         Self {
             remote_url,
@@ -215,16 +224,19 @@ where
         }
     }
 
+    /// 限定拨号使用的 IP 版本。
     pub fn with_ip_version(mut self, ip_version: IpVersion) -> Self {
         self.ip_version = ip_version;
         self
     }
 
+    /// 指定拨号时可用的本地地址。
     pub fn with_bind_addrs(mut self, bind_addrs: Vec<SocketAddr>) -> Self {
         self.bind_addrs = bind_addrs;
         self
     }
 
+    /// 设置本地套接字绑定策略。
     pub fn with_bind(mut self, bind: UdpBindOptions) -> Self {
         self.bind = bind;
         self
@@ -267,7 +279,7 @@ where
     }
 }
 
-/// Core-owned raw UDP Tunnel listener over an injected socket factory.
+/// 用宿主套接字工厂接收原生 UDP 隧道。
 pub struct UdpTunnelListener<H>
 where
     H: VirtualUdpSocketFactory,
@@ -279,12 +291,14 @@ impl<H> UdpTunnelListener<H>
 where
     H: VirtualUdpSocketFactory,
 {
+    /// 创建绑定本地地址的 UDP 会话监听器。
     pub fn new(local_url: Url, local_addr: SocketAddr, host: Arc<H>) -> Self {
         Self {
             inner: UdpSessionSocketListener::new(local_url, local_addr, host),
         }
     }
 
+    /// 按给定的 UDP 会话监听请求创建监听器。
     pub fn new_with_request(
         local_url: Url,
         request: UdpSessionListenRequest,

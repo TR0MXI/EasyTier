@@ -228,7 +228,7 @@ fn elapsed_sources_and_repairs_cannot_revive_expired_ids() {
     decoder.source(0, &peers[0], now);
     decoder.repair(0, 2, 1, &repair(1, &peers), now);
     let later = now + RECOVERY_LIFETIME;
-    // Ingress must enforce expiry even if the caller has not run its timer.
+    // 接收数据时也要检查过期时间，即使调用方尚未触发定时器。
     decoder.source(0, &peers[0], later);
     decoder.repair(0, 2, 2, &repair(2, &peers), later);
     assert_eq!(decoder.active_symbols(), 0);

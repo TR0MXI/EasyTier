@@ -1,4 +1,4 @@
-//! Bounded flow bindings retained until idle or their connection closes.
+//! 有界的流与连接绑定，空闲或连接关闭时释放。
 
 use std::{
     collections::hash_map::RandomState,
@@ -41,8 +41,7 @@ impl FlowBinding {
             if now <= last {
                 return true;
             }
-            // Seal an expired binding before replacing it. A racing renewal either
-            // wins this CAS or observes EXPIRED, even if its clock sample is older.
+            // 替换过期绑定前先原子标记其失效。并发续约要么先取得绑定，要么观察到 EXPIRED，即使它使用了较早的时钟样本。
             let next = if now - last >= timeout {
                 Self::EXPIRED
             } else {
@@ -64,7 +63,7 @@ impl FlowBinding {
 #[derive(Default)]
 pub(super) struct FlowBindings {
     hash: RandomState,
-    // Only peers sending keyed traffic need a table.
+    // 仅在对端发送带流键的流量时才建立映射表。
     buckets: OnceLock<Box<SharedCollectorMap<usize, FlowBinding>>>,
 }
 
@@ -72,7 +71,7 @@ impl FlowBindings {
     pub const BUCKETS: usize = 4096;
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-    // Colliding flows share the binding until the bucket idles or its connection closes.
+    // 哈希冲突的流共用绑定，直至桶空闲过期或连接关闭。
     pub fn bucket(&self, key: FlowKey) -> usize {
         self.hash.hash_one(key) as usize % Self::BUCKETS
     }

@@ -5,7 +5,7 @@ use futures::StreamExt;
 use super::{SendCompletion, UdpSessionClose, UdpSessionCodec, UdpSessionOutbound};
 use crate::socket::{ring::RingSocketReceiver, udp::VirtualUdpSocket};
 
-// Limit one peer's work and bound the retained scratch space per busy session.
+// 限制每次为单个对端处理的工作量，以及每个繁忙会话保留的临时缓冲空间。
 const MAX_BATCH_PACKETS: usize = 4;
 const MAX_BATCH_BYTES: usize = 32 * 1024;
 
@@ -15,7 +15,7 @@ fn complete(completion: Option<SendCompletion>, result: io::Result<()>) {
     }
 }
 
-/// Ready datagrams from one session, each submitted with its own packet boundary.
+/// 同一会话中等待发送的一批数据报，各自保留报文边界。
 pub struct UdpSessionSendBurst<'a> {
     current: &'a mut UdpSessionOutbound,
     outgoing: &'a mut RingSocketReceiver<UdpSessionOutbound>,
@@ -34,9 +34,7 @@ impl UdpSessionSendBurst<'_> {
         check_datagram_sent(sent, bytes.len())
     }
 
-    /// Use inside a writable readiness callback. On WouldBlock, the same datagram
-    /// remains current when the callback is retried. Confirm each success before
-    /// attempting the next send. The writer completes the current packet on return.
+    /// 在可写回调中发送。遇到 `WouldBlock` 时保留当前数据报以便重试。每次成功后先确认再推进，回调返回时由写入器完成当前数据包。
     pub fn try_send_with(
         &mut self,
         mut send: impl FnMut(&[u8]) -> io::Result<()>,
@@ -102,8 +100,7 @@ impl SendBatch {
                 }
                 result => {
                     let err = result.err().unwrap_or_else(invalid_send_count);
-                    // A failed GSO submission covers the entire remaining batch. A failed
-                    // single covers only its own completion. Unattempted sends close normally.
+                    // GSO 提交失败涉及批次中所有剩余项，单包失败只影响自身。未尝试的发送按正常关闭处理。
                     let count = if segmented { self.completions.len() } else { 1 };
                     let err = Arc::new(err);
                     for completion in self.completions.drain(..count) {

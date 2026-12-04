@@ -29,7 +29,7 @@ impl Drop for PeerReceiveQueue {
 }
 
 pub(super) struct PeerDataWorkers {
-    // Peers may connect before the manager starts its packet pipeline.
+    // 对端可能在管理器启动收包链前建连。
     delivery: watch::Sender<Option<Arc<LocalPacketDelivery>>>,
     closed: CancellationToken,
     tasks: TaskTracker,
@@ -59,7 +59,7 @@ impl PeerDataWorkers {
         let closed = self.closed.child_token();
         let worker_closed = closed.clone();
         let mut ready = self.delivery.subscribe();
-        // Register before checking cancellation so a concurrent stop can await this worker.
+        // 先登记工作任务再检查取消状态，确保并发停止能够等待其退出。
         let task = self.tasks.token();
         if !closed.is_cancelled() {
             tokio::spawn(async move {
@@ -100,7 +100,7 @@ impl PeerDataWorkers {
     }
 }
 
-/// Connection identity is fixed at handshake. Only packet-dependent checks run on receive.
+/// 握手时确定连接身份。接收数据时只执行依赖当前包的检查。
 pub(super) struct DirectPeerData {
     pub(super) sender: mpsc::Sender<ZCPacket>,
     local_id: PeerId,
@@ -135,7 +135,7 @@ impl DirectPeerData {
             && header.from_peer_id.get() == self.remote_id
             && header.forward_counter == 1
             && batch_len == 1
-            // Relay ciphertext must stay ordered with its handshake on the general queue.
+            // 中继密文与对应握手包必须在通用队列中保持顺序。
             && !(self.secure_mode && header.is_encrypted())
     }
 }

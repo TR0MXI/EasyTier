@@ -13,18 +13,25 @@ use crate::packet::{
 
 use super::{session::UdpSessionProtocol, virtual_socket::PreferredIpv6Source};
 
+/// UDP 会话报文的解析错误。
 #[derive(Debug, thiserror::Error)]
 pub enum UdpSessionPacketError {
+    /// 报文不足以容纳首部。
     #[error("udp packet size too small: {datagram_size:?}, packet: {packet:?}")]
     TooSmall {
+        /// 实际收到的数据报长度。
         datagram_size: usize,
+        /// 发生解析错误的原始数据包。
         packet: BytesMut,
     },
     #[error(
         "udp packet payload len not match: header len: {header_len:?}, real len: {datagram_size:?}"
     )]
+    /// 声明的载荷长度与实际不符。
     PayloadLenMismatch {
+        /// 首部记录的长度。
         header_len: usize,
+        /// 实际收到的数据报长度。
         datagram_size: usize,
     },
 }
@@ -45,6 +52,7 @@ where
     ret
 }
 
+/// 构造请求建立会话的 SYN 包。
 pub fn new_syn_packet(conn_id: u32, magic: u64) -> ZCPacket {
     new_udp_packet(
         |header| {
@@ -56,6 +64,7 @@ pub fn new_syn_packet(conn_id: u32, magic: u64) -> ZCPacket {
     )
 }
 
+/// 构造确认会话的 SACK 包。
 pub fn new_sack_packet(conn_id: u32, magic: u64) -> ZCPacket {
     new_udp_packet(
         |header| {
@@ -89,6 +98,7 @@ pub(super) fn udp_session_payload_len(payload_len: usize) -> io::Result<u16> {
     })
 }
 
+/// 构造携带 IPv6 目标的打洞控制包。
 pub fn new_v6_hole_punch_packet(
     dst: &SocketAddrV6,
     preferred_src: Option<PreferredIpv6Source>,
@@ -112,6 +122,7 @@ pub fn new_v6_hole_punch_packet(
     )
 }
 
+/// 构造携带 IPv4 目标的打洞控制包。
 pub fn new_v4_hole_punch_packet(dst: &SocketAddrV4) -> ZCPacket {
     let mut body = V4HolePunchPacket::default();
     body.dst_ipv4.copy_from_slice(&dst.ip().octets());
@@ -128,12 +139,14 @@ pub fn new_v4_hole_punch_packet(dst: &SocketAddrV4) -> ZCPacket {
     )
 }
 
+/// 读取 IPv4 打洞包中的目标地址。
 pub fn extract_dst_addr_from_v4_hole_punch_packet(buf: &[u8]) -> Option<SocketAddrV4> {
     let body = V4HolePunchPacket::ref_from_prefix(buf).ok()?.0;
     let ip = Ipv4Addr::from(body.dst_ipv4);
     Some(SocketAddrV4::new(ip, body.dst_port.get()))
 }
 
+/// 解析 IPv6 打洞包中的目标和首选源地址。
 pub fn extract_v6_hole_punch_packet(
     buf: &[u8],
 ) -> Option<(SocketAddrV6, Option<PreferredIpv6Source>)> {
@@ -150,6 +163,7 @@ pub fn extract_v6_hole_punch_packet(
     ))
 }
 
+/// 识别 STUN 数据报。
 pub fn is_stun_packet(data: &[u8]) -> bool {
     data.len() >= UDP_TUNNEL_HEADER_SIZE
         && data[4..8] == [0x21, 0x12, 0xA4, 0x42]
@@ -256,6 +270,7 @@ fn parse_quic_varint(data: &[u8]) -> Option<(u64, usize)> {
     Some((value, len))
 }
 
+/// 从 QUIC Initial 中提取目的连接标识。
 pub fn parse_quic_initial_dcid(data: &[u8]) -> Option<Vec<u8>> {
     const QUIC_INITIAL_HEADER_FORM_AND_FIXED_BIT: u8 = 0xC0;
     const QUIC_LONG_PACKET_TYPE_MASK: u8 = 0x30;
@@ -375,6 +390,7 @@ pub(super) fn classify_udp_datagram(datagram: BytesMut) -> UdpDatagramClassifica
     }
 }
 
+/// 解析 EasyTier UDP 会话首部和载荷。
 pub fn parse_udp_session_datagram(
     buf: BytesMut,
     allow_stun: bool,

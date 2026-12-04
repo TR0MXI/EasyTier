@@ -4,11 +4,13 @@ use anyhow::Context;
 use cidr::{Cidr, Family, Ipv4Cidr, Ipv6Cidr};
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-/// DHCP enablement and an optional subnet used before peers advertise one.
+/// 指定是否自动分配地址，以及其他节点尚未通告子网时使用的候选子网。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum DhcpConfig<C = Ipv4Cidr> {
+    /// 按开关决定是否自动分配地址。
     Enabled(bool),
+    /// 启用自动分配，并指定候选子网。
     Cidr(C),
 }
 
@@ -19,10 +21,12 @@ impl<C> Default for DhcpConfig<C> {
 }
 
 impl<C: Cidr> DhcpConfig<C> {
+    /// 判断是否启用自动地址分配。
     pub fn enabled(self) -> bool {
         !matches!(self, Self::Enabled(false))
     }
 
+    /// 返回显式配置的子网。
     pub fn cidr(self) -> Option<C> {
         match self {
             Self::Enabled(_) => None,
@@ -30,6 +34,7 @@ impl<C: Cidr> DhcpConfig<C> {
         }
     }
 
+    /// 解析 CIDR，并验证子网能容纳可分配的主机地址。
     pub fn from_cidr(value: &str) -> anyhow::Result<Self> {
         let cidr: C = value
             .parse()
@@ -86,8 +91,7 @@ impl<'de, C: Cidr> Deserialize<'de> for DhcpConfig<C> {
     }
 }
 
-// Only overlay unicast subnets are eligible for automatic assignment. Keep at
-// least two candidates after reserving the subnet endpoints.
+// 仅为虚拟单播子网自动分配地址；排除子网首尾地址后至少要有两个候选。
 pub(crate) fn valid_ipv6_subnet(subnet: Ipv6Cidr) -> bool {
     let first = subnet.first_address().segments()[0];
     subnet.network_length() <= 126

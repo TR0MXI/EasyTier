@@ -26,6 +26,7 @@ struct WasiUdpRecvBuffer {
     metadata: [u8; UDP_METADATA_LEN],
 }
 
+/// 将 UDP 数据报收发转换为 WASI 宿主操作的适配器。
 #[derive(Default)]
 pub struct WasiHostUdpIo {
     recv_buffers: Mutex<HashMap<HostOperationId, WasiUdpRecvBuffer>>,

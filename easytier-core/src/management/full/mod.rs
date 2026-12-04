@@ -13,6 +13,7 @@ mod logger_rpc;
 #[cfg(feature = "management")]
 pub(super) mod packet_proxy;
 mod process_rpc;
+/// 通过管理 RPC 操作远端实例及持久化配置。
 #[cfg(feature = "management")]
 pub mod remote_client;
 mod web_client;
@@ -60,6 +61,7 @@ pub use web_client::{ConfigServerEndpoint, WebClient, WebClientConfig};
 #[cfg(feature = "management")]
 pub use super::instance_rpc::full::call_instance_json_rpc;
 
+/// 从 RPC 表示解析配置来源。
 pub fn config_source_from_rpc(source: i32) -> Option<ConfigSource> {
     match easytier_proto::api::manage::ConfigSource::try_from(source).ok() {
         Some(easytier_proto::api::manage::ConfigSource::Web) => Some(ConfigSource::Web),
@@ -68,6 +70,7 @@ pub fn config_source_from_rpc(source: i32) -> Option<ConfigSource> {
     }
 }
 
+/// 将运行时配置来源编码为 RPC 值。
 pub fn config_source_to_rpc(source: ConfigSource) -> i32 {
     match source {
         ConfigSource::User => easytier_proto::api::manage::ConfigSource::User as i32,
@@ -75,7 +78,7 @@ pub fn config_source_to_rpc(source: ConfigSource) -> i32 {
     }
 }
 
-/// Registers the complete process-level management surface once.
+/// 为整个进程注册完整的管理服务。
 #[cfg(feature = "management")]
 pub fn register_management_rpc<F, H>(
     instances: Arc<InstanceManager<F>>,
@@ -96,7 +99,7 @@ pub fn register_management_rpc<F, H>(
     );
 }
 
-/// Registers the compact reverse-RPC surface required by easytier-web.
+/// 注册 easytier-web 所需的精简反向 RPC 服务。
 #[cfg(any(not(feature = "management"), test))]
 pub(crate) fn register_web_client_rpc<F, H>(
     instances: Arc<InstanceManager<F>>,
@@ -119,6 +122,7 @@ pub(crate) fn register_web_client_rpc<F, H>(
     );
 }
 
+/// 调用管理接口并返回 JSON RPC 结果。
 #[cfg(feature = "management")]
 pub async fn call_management_json_rpc<F, H>(
     manager: &Arc<InstanceManager<F>>,

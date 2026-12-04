@@ -1,9 +1,10 @@
-//! UDP socket resources exposed by the data plane.
+//! 数据面提供的 UDP 套接字。
 
 use std::{net::SocketAddr, sync::Arc};
 
 use super::{DataPlaneIoGuard, DataPlaneLease, DataPlaneUdpIo, FlowData, FlowLease};
 
+/// 覆盖网络数据面的 UDP 套接字。
 pub struct DataPlaneUdpSocket {
     pub(super) socket: Arc<DataPlaneUdpIo>,
     pub(super) _bind_flow: FlowLease<FlowData>,
@@ -13,10 +14,12 @@ pub struct DataPlaneUdpSocket {
 }
 
 impl DataPlaneUdpSocket {
+    /// 返回实际绑定的本地地址。
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
+    /// 向指定端点发送数据报。
     pub async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, std::io::Error> {
         self.generation
             .ensure_open()
@@ -28,6 +31,7 @@ impl DataPlaneUdpSocket {
         }
     }
 
+    /// 接收数据报并取得发送方地址。
     pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), std::io::Error> {
         self.generation
             .ensure_open()

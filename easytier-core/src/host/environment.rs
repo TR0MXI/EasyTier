@@ -1,4 +1,4 @@
-//! Host-operation bridge for connector environment queries.
+//! 将连接环境查询交给宿主执行。
 
 use std::{io, net::SocketAddr, sync::Arc, task::Poll};
 
@@ -6,17 +6,11 @@ use crate::socket::SocketContext;
 
 use super::socket::{HostOperationId, HostSocketRuntime};
 
-/// Mechanical asynchronous environment operations below connector policy.
+/// 底层网络环境的异步查询。提交成功后宿主持有全部输入，提交失败时清理状态。取回结果为 `Pending` 时保留操作，为 `Ready` 时消费结果。取消操作须幂等，并清理尚未取回的结果。
 ///
-/// Submit calls must take ownership of their complete input before returning
-/// and must leave no operation state when they return an error. A `Pending`
-/// take retains the operation; a `Ready` take consumes both successful and
-/// failed results. Cancellation must remove pending and completed-but-unread
-/// state and is idempotent for an already-absent operation.
-/// Source-address probes describe the underlay route: if VPN bypass is active,
-/// protect the probe socket before connect/source-address selection. Protection
-/// acknowledgement belongs inside this host operation, not a later guest call.
+/// 源地址探测反映底层路由。启用 VPN 绕行时，宿主须在连接和选源地址前完成套接字保护并确认成功。
 pub trait HostConnectorEnvironmentIo: Send + Sync + 'static {
+    /// 提交访问目标所用源地址的查询。
     fn submit_local_addr_for_remote(
         &self,
         operation: HostOperationId,
@@ -24,11 +18,13 @@ pub trait HostConnectorEnvironmentIo: Send + Sync + 'static {
         context: &SocketContext,
     ) -> io::Result<()>;
 
+    /// 轮询并取得源地址查询结果。
     fn take_local_addr_for_remote(
         &self,
         operation: HostOperationId,
     ) -> Poll<io::Result<SocketAddr>>;
 
+    /// 取消尚未取走的宿主查询。
     fn cancel_operation(&self, operation: HostOperationId) -> io::Result<()>;
 }
 

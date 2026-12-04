@@ -1,21 +1,26 @@
-//! Versioned application intent. This is not a claim about a running VPN/TUN.
+//! 带版本的应用期望配置，记录希望运行的实例。
 use std::collections::HashSet;
 use std::sync::Mutex;
 
 use super::application_client::{ConfigRepository, StoredConfig};
 
+/// 可持久化的应用配置快照。
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApplicationSnapshot {
+    /// 快照格式的版本号。
     pub schema_version: u32,
+    /// 快照包含的网络配置。
     pub configs: Vec<StoredConfig>,
+    /// 期望启用的实例标识。
     pub desired_enabled: Vec<String>,
-    /// Preserve the complete backend profile, including config-server credentials.
-    /// Unknown and non-local modes must not be silently interpreted as local mode.
+    /// 保留完整后端配置及配置服务器凭证。未知模式和非本地模式均须保留其语义。
     pub profile: serde_json::Value,
+    /// 当前选中的网络。
     pub selected_network: Option<String>,
 }
 
 impl ApplicationSnapshot {
+    /// 检查快照格式及内容。
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.schema_version == 1,
@@ -43,13 +48,15 @@ impl ApplicationSnapshot {
     }
 }
 
-/// Backends must atomically commit and protect the complete payload (it contains secrets).
-/// Missing data is `None`; unreadable data must be an error, not `None`.
+/// 后端须原子提交并保护含有密钥的完整内容。缺失返回 `None`，读取失败应返回错误。
 pub trait SnapshotBackend: Send + Sync {
+    /// 读取并校验快照。
     fn read(&self) -> anyhow::Result<Option<String>>;
+    /// 写入应用快照。
     fn write(&self, payload: &str) -> anyhow::Result<()>;
 }
 
+/// 以快照为单位持久化配置的仓库。
 pub struct SnapshotRepository<B: SnapshotBackend> {
     backend: B,
     state: Mutex<RepositoryState>,
@@ -57,13 +64,12 @@ pub struct SnapshotRepository<B: SnapshotBackend> {
 
 struct RepositoryState {
     snapshot: ApplicationSnapshot,
-    // A failed write is not proof that rename/commit did not occur.
+    // 写入报错时不能断定重命名或提交一定未完成。
     needs_refresh: bool,
 }
 
 impl<B: SnapshotBackend> SnapshotRepository<B> {
-    /// Opens the committed snapshot, or imports legacy UI data on first use.
-    /// Returns `None` when both are absent. Corruption and unknown versions are errors.
+    /// 打开已提交的快照，首次使用时可导入旧界面配置。两者均缺失时返回 `None`；损坏或版本未知时返回错误。
     pub fn open(backend: B, legacy: Option<ApplicationSnapshot>) -> anyhow::Result<Option<Self>> {
         let snapshot = if let Some(raw) = backend.read()? {
             let existing: ApplicationSnapshot = serde_json::from_str(&raw)
@@ -101,6 +107,7 @@ impl<B: SnapshotBackend> SnapshotRepository<B> {
         Ok(())
     }
 
+    /// 取得当前快照。
     pub fn snapshot(&self) -> anyhow::Result<ApplicationSnapshot> {
         let mut state = self.state.lock().unwrap();
         self.refresh(&mut state)?;
@@ -122,6 +129,7 @@ impl<B: SnapshotBackend> SnapshotRepository<B> {
         Ok(())
     }
 
+    /// 保存应用的选择和启用偏好。
     pub fn save_preferences(
         &self,
         profile: serde_json::Value,

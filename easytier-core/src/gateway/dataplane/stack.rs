@@ -1,4 +1,4 @@
-//! smoltcp stack generation and its peer-packet bridge.
+//! 管理各代 smoltcp 协议栈以及与节点数据包的桥接。
 
 use std::{
     net::IpAddr,
@@ -35,7 +35,7 @@ impl SmoltcpPlane {
     ) -> Self {
         let mut forward_tasks = JoinSet::new();
         let mut capabilities = smoltcp::phy::DeviceCapabilities::default();
-        // Fragment offsets are expressed in eight-byte units.
+        // 分片偏移以 8 字节为单位。
         capabilities.max_transmission_unit = 1284;
         capabilities.medium = smoltcp::phy::Medium::Ip;
         let (device, stack_sink, mut stack_stream) =
@@ -77,8 +77,7 @@ impl SmoltcpPlane {
             tracing::debug!("smoltcp-to-peer bridge stopped");
         });
 
-        // A fixed seed replays IP IDs after the last consumer closes and the
-        // stack is recreated, potentially reusing a remote shallow-cache route.
+        // 末个使用方关闭后会重建网络栈；固定种子将重复分配先前的 IP 标识，可能命中对端缓存的旧路由。
         let interface_config = Self::interface_config(rand::random());
         let net = Net::new(
             device,

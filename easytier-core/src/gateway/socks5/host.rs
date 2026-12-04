@@ -17,7 +17,7 @@ use super::{
     server::{Socks5ServerRuntime, Socks5UdpAssociation},
 };
 
-/// Portable SOCKS command runtime backed exclusively by host capabilities.
+/// 通过宿主网络能力执行 SOCKS 命令。
 pub(crate) struct HostSocks5ServerRuntime<H>
 where
     H: VirtualUdpSocketFactory,
@@ -52,7 +52,7 @@ where
                         SocksError::Other(error.context(AddrError::DNSResolutionFailed))
                     })?
                     .into_iter()
-                    // The TCP data plane only routes IPv4. Preserve its reply for IPv6-only targets.
+                    // TCP 数据面只路由 IPv4，保留其对纯 IPv6 目标的错误响应。
                     .min_by_key(IpAddr::is_ipv6)
                     .ok_or_else(|| {
                         SocksError::Other(anyhow::Error::new(AddrError::Custom(format!(

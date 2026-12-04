@@ -60,7 +60,7 @@ pub(super) fn decompress(
             return Ok(ctx_entry.decompress(data, len)?);
         }
 
-        // Raw RPC payloads carry no peer header with the original length.
+        // 原始 RPC 载荷不含记录原始长度的节点首部。
         for capacity in [2, 4, 8, 16]
             .map(|factor| data.len().saturating_mul(factor))
             .into_iter()

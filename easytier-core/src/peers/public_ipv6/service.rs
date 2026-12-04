@@ -1,6 +1,4 @@
-//! Lease-driven public IPv6 service: the lease allocator, the per-instance
-//! service driving acquisition/renewal, and the RPC server serving lease
-//! requests from client peers.
+//! 公网 IPv6 租约分配、实例的获取和续约流程，以及处理客户端租约请求的 RPC 服务。
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -32,8 +30,7 @@ use super::{
     PublicIpv6PeerRouteInfo, PublicIpv6RouteControl, PublicIpv6Runtime, PublicIpv6SyncTrigger,
 };
 
-// Use a longer lease with an early renew window to reduce steady-state RPC
-// churn while preserving enough margin for transient provider failures.
+// 延长租期并提前续租，减少稳定运行时的 RPC，同时保留应对提供方暂时故障的时间。
 static PUBLIC_IPV6_LEASE_TTL: Duration = Duration::from_secs(120);
 static PUBLIC_IPV6_RENEW_INTERVAL: Duration = Duration::from_secs(40);
 
@@ -247,9 +244,7 @@ impl PublicIpv6Service {
             false
         };
 
-        // When client state changed, publish_current_client_lease() mutated the
-        // local peer info synchronously, so the pre-update snapshot is stale for
-        // this node's own entry.  Re-fetch to avoid reconciling against old data.
+        // 发布当前客户端租约会同步更新本地节点信息，因此需要重新获取快照再协调状态。
         if client_changed {
             self.reconcile_runtime();
         } else {
@@ -274,8 +269,7 @@ impl PublicIpv6Service {
             false
         };
         if state_changed {
-            // publish_self_public_ipv6_lease mutated the local peer info above,
-            // so the snapshot passed in is stale for this node.
+            // 上一步发布租约已修改本地节点信息，传入快照里的本节点记录已过期。
             self.reconcile_runtime();
         }
         peer_info_changed

@@ -209,8 +209,7 @@ pub fn traffic_kind(packet_type: u8) -> TrafficKind {
 }
 
 pub fn is_relay_data_packet_type(packet_type: u8) -> bool {
-    // Relay handshakes are control-plane setup; payload data is blocked by its
-    // original packet type after the session exists.
+    // 中继握手属于控制面。建立会话后，仍按原包类型执行数据面的阻断策略。
     traffic_kind(packet_type) == TrafficKind::Data
         || packet_type == PacketType::ForeignNetworkPacket as u8
 }

@@ -1,8 +1,8 @@
-//! Route trait surface shared by the peer domain, plus the OSPF route
-//! implementation and the graph algorithms backing it.
+//! 节点路由接口、OSPF 实现及路径计算所用的图算法。
 
 pub(crate) mod graph_algo;
-pub(crate) mod peer_ospf_route;
+mod ospf;
+pub(crate) use ospf::PeerRoute;
 mod route_peer_wire;
 
 use cidr::Ipv6Inet;
@@ -100,10 +100,10 @@ pub trait Route {
 
     async fn list_routes(&self) -> Vec<CoreRoute>;
 
-    // TODO: rewrite route management, remove this
+    // TODO：重构路由管理时移除此接口。
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr>;
 
-    // TODO: rewrite route management, remove this
+    // TODO：重构路由管理时移除此接口。
     async fn list_proxy_cidrs_v6(&self) -> BTreeSet<Ipv6Cidr>;
 
     async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {
@@ -152,8 +152,7 @@ pub trait Route {
         Default::default()
     }
 
-    // my peer id in foreign network is different from the one in local network
-    // this function is used to get the peer id in local network
+    // 本节点在外部网络与本地网络使用不同的标识，此处取得本地网络中的标识。
     async fn get_origin_my_peer_id(
         &self,
         _network_name: &str,
@@ -206,12 +205,12 @@ impl Route for DisabledRoute {
         panic!("mock route")
     }
 
-    // TODO: rewrite route management, remove this
+    // TODO：重构路由管理时移除此接口。
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr> {
         unimplemented!()
     }
 
-    // TODO: rewrite route management, remove this
+    // TODO：重构路由管理时移除此接口。
     async fn list_proxy_cidrs_v6(&self) -> BTreeSet<Ipv6Cidr> {
         unimplemented!()
     }

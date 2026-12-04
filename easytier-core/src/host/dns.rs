@@ -6,13 +6,17 @@ use crate::socket::SocketContext;
 
 use super::socket::{HostOperationId, HostSocketRuntime};
 
+/// 携带网络上下文的 DNS 查询。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsQuery {
+    /// 待解析的主机名称。
     pub host: String,
+    /// 查询使用的套接字上下文。
     pub context: SocketContext,
 }
 
 impl DnsQuery {
+    /// 根据主机名和网络上下文构造查询。
     pub fn new(host: impl Into<String>, context: SocketContext) -> Self {
         Self {
             host: host.into(),
@@ -21,52 +25,63 @@ impl DnsQuery {
     }
 }
 
+/// 将主机名解析为地址的宿主接口。
 #[async_trait]
 pub trait DnsResolver: Send + Sync + 'static {
+    /// 查询主机名对应的地址。
     async fn resolve(&self, query: DnsQuery) -> anyhow::Result<Vec<IpAddr>>;
 }
 
+/// DNS SRV 记录中的服务端点。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsSrvRecord {
+    /// 端点选择优先级。
     pub priority: u16,
+    /// 同优先级端点的相对权重。
     pub weight: u16,
+    /// 服务监听端口。
     pub port: u16,
+    /// 提供服务的主机名。
     pub target: String,
 }
 
-/// Resolves non-address DNS records used by EasyTier endpoint discovery.
+/// 查询端点发现所需的 TXT 和 SRV 等 DNS 记录。
 #[async_trait]
 pub trait DnsRecordResolver: Send + Sync + 'static {
+    /// 查询 TXT 记录。
     async fn resolve_txt(&self, query: DnsQuery) -> anyhow::Result<String>;
 
+    /// 查询 SRV 服务记录。
     async fn resolve_srv(&self, query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>>;
 }
 
-/// Mechanical asynchronous DNS below core's resolver seam.
+/// 宿主提供的异步 DNS 操作。提交后立即返回；取回的结果拥有其数据，取消时清理等待中和已完成但尚未取回的状态。
 ///
-/// Submit methods must return without waiting for DNS. Completion methods own
-/// their returned data and must not retain guest-memory borrows. Cancellation
-/// removes pending or completed-but-unobserved operation state.
-/// When the host uses VPN bypass, every underlying DNS socket (including TCP
-/// fallback) must be protected before sending queries. A system resolver is only
-/// suitable if the host can guarantee equivalent routing; errors must not fall
-/// back to unprotected DNS traffic.
+/// 启用 VPN 绕行时，所有 DNS 套接字都须在查询前完成保护，包括 TCP 回退。系统解析器须提供等效路由保证，保护失败应返回错误。
 pub trait HostDnsIo: Send + Sync + 'static {
+    /// 提交主机地址解析请求。
     fn submit_resolve(&self, operation: HostOperationId, query: &DnsQuery) -> io::Result<()>;
 
+    /// 轮询并取回地址解析结果。
     fn take_resolve(&self, operation: HostOperationId) -> Poll<io::Result<Vec<IpAddr>>>;
 
+    /// 提交 TXT 查询。
     fn submit_txt(&self, operation: HostOperationId, query: &DnsQuery) -> io::Result<()>;
 
+    /// 轮询并取回 TXT 记录。
     fn take_txt(&self, operation: HostOperationId) -> Poll<io::Result<String>>;
 
+    /// 提交 SRV 查询。
     fn submit_srv(&self, operation: HostOperationId, query: &DnsQuery) -> io::Result<()>;
 
+    /// 轮询并取回 SRV 记录。
     fn take_srv(&self, operation: HostOperationId) -> Poll<io::Result<Vec<DnsSrvRecord>>>;
 
+    /// 取消查询并释放操作状态。
     fn cancel_operation(&self, operation: HostOperationId) -> io::Result<()>;
 }
 
+/// 将宿主的异步操作适配为 DNS 解析器。
 pub struct HostDnsResolver<D>
 where
     D: HostDnsIo,
@@ -91,6 +106,7 @@ impl<D> HostDnsResolver<D>
 where
     D: HostDnsIo,
 {
+    /// 使用宿主运行时和 DNS 后端创建解析器。
     pub fn new(runtime: HostSocketRuntime, io: Arc<D>) -> Self {
         Self { runtime, io }
     }

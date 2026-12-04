@@ -64,25 +64,34 @@ pub(crate) enum PeerContextEvent {
 
 pub(crate) type PeerContextEventSubscriber = tokio::sync::broadcast::Receiver<PeerContextEvent>;
 
-/// Normalized product and host inputs used to derive one peer runtime version.
-///
-/// The host owns platform-specific normalization of node, route, identity, and
-/// capability values. Peer policy remains derived in core from the submitted
-/// flags and ACL.
+/// 用于生成节点运行版本的产品配置和宿主输入。宿主归一化平台相关的节点、路由、身份和能力，核心根据标志和 ACL 推导节点策略。
 #[derive(Debug, Clone)]
 pub struct PeerRuntimeSnapshotInput {
+    /// 本地节点配置。
     pub node: NodeConfig,
+    /// 虚拟地址和对外通告的路由。
     pub routes: RouteConfig,
+    /// 当前网络的认证身份。
     pub network_identity: NetworkIdentity,
+    /// STUN 探测状态。
     pub stun_info: StunInfo,
+    /// 协议和服务功能开关。
     pub flags: Flags,
+    /// 节点认证使用的安全模式参数。
     pub secure_mode: Option<SecureModeConfig>,
+    /// 宿主的地址选择和转发策略。
     pub host_routing: HostRoutingPolicy,
+    /// 访问控制配置。
     pub acl: Option<Acl>,
+    /// 向邻居通告的软件版本。
     pub easytier_version: String,
+    /// 固定连接的端点和公钥。
     pub pinned_peers: Vec<(url::Url, Option<String>)>,
+    /// 本地外部网络信息的 OSPF 更新间隔，单位为秒。
     pub ospf_update_my_foreign_network_interval_sec: u64,
+    /// 外部网络中每个对端的直连上限。
     pub max_direct_conns_per_peer_in_foreign_network: usize,
+    /// 是否使用 HMAC 密钥摘要。
     pub hmac_secret_digest: bool,
 }
 
@@ -118,6 +127,7 @@ impl PeerTrafficLimits {
 }
 
 impl PeerRuntimeSnapshot {
+    /// 从宿主输入构建节点上下文配置。
     pub fn from_host_input(input: PeerRuntimeSnapshotInput) -> Self {
         let PeerRuntimeSnapshotInput {
             node,
@@ -227,7 +237,7 @@ fn peer_acl_groups(acl: Option<&Acl>) -> (Vec<PeerGroupIdentity>, Vec<PeerGroupI
     (declarations, memberships)
 }
 
-/// Supplies the instance's current STUN observation.
+/// 提供实例最近观测到的 STUN 信息。
 pub(crate) trait PeerStunInfoSource: Send + Sync {
     fn stun_info(&self) -> StunInfo {
         StunInfo::default()
@@ -236,7 +246,7 @@ pub(crate) trait PeerStunInfoSource: Send + Sync {
 
 impl PeerStunInfoSource for () {}
 
-/// Supplies public-IPv6 state observed or leased by the host.
+/// 提供宿主观测或租用的公网 IPv6 状态。
 pub(crate) trait PeerPublicIpv6State: Send + Sync {
     fn public_ipv6_lease_contains(&self, _ip: &std::net::Ipv6Addr) -> bool {
         false
@@ -253,16 +263,14 @@ pub(crate) trait PeerPublicIpv6State: Send + Sync {
 
 impl PeerPublicIpv6State for () {}
 
-/// Host adapters used to assemble the core-owned peer context. Each field stays
-/// narrow so peer modules cannot reach unrelated host state after construction.
+/// 组装核心节点上下文所需的宿主接口，每个字段仅提供对应的能力。
 pub(crate) struct CorePeerContextAdapters {
     pub stun_info_source: Option<Arc<dyn PeerStunInfoSource>>,
     pub events: Arc<dyn CoreEventSink>,
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
 }
 
-/// Peer context backed by one core-owned submitted snapshot and its instance
-/// runtime resources.
+/// 由实例运行资源和已提交的配置快照驱动的节点上下文。
 pub(crate) struct CorePeerContext {
     config: CoreRuntimeConfigStore,
     avoid_relay_data_preference: AtomicBool,
@@ -291,9 +299,7 @@ impl CorePeerContext {
         )
     }
 
-    /// Builds a foreign-network context that contributes to the same
-    /// instance-level metrics registry while retaining independent identity,
-    /// credential, trusted-key, event, and limiter state.
+    /// 创建外部网络的节点上下文。它与原实例共享指标注册表，身份、凭证、受信公钥、事件和限速状态各自独立。
     pub fn new_foreign(
         config: CoreRuntimeConfigStore,
         adapters: CorePeerContextAdapters,
@@ -388,10 +394,12 @@ struct CoreLimiterState {
     stopped: bool,
 }
 
-/// Source of a trusted public key propagated by the OSPF route layer.
+/// 标识 OSPF 路由层传播的受信任公钥来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustedKeySource {
+    /// 由 OSPF 发布的节点身份。
     OspfNode,
+    /// 由 OSPF 发布的凭证身份。
     OspfCredential,
 }
 
@@ -497,11 +505,7 @@ impl Default for TrustedKeyMapManager {
     }
 }
 
-/// Runtime dependency interface for the peers module.
-///
-/// `PeerContext` is intentionally scoped to `easytier-core::peers`; other core
-/// modules should depend on their own narrow DTOs or traits instead of treating
-/// this as a core-wide global context.
+/// 节点域运行所需的上下文。其他模块通过各自的配置和接口获取依赖。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PeerPacketPolicy {
     pub(crate) disable_relay_data: bool,

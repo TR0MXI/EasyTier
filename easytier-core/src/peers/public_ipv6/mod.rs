@@ -1,3 +1,4 @@
+/// 公网 IPv6 前缀提供服务及宿主平台适配。
 pub mod provider;
 pub(crate) mod service;
 
@@ -16,6 +17,7 @@ use crate::{
 };
 
 impl PublicIpv6ProviderConfig {
+    /// 检查当前宿主能否应用提供方配置。
     pub fn validate(self) -> Result<(), PublicIpv6ProviderConfigError> {
         if !self.provider_enabled {
             return Ok(());
@@ -32,15 +34,18 @@ impl PublicIpv6ProviderConfig {
     }
 }
 
+/// 公网 IPv6 提供方配置错误。
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PublicIpv6ProviderConfigError {
     #[error(
         "the provider feature requires Linux; run without --ipv6-public-addr-provider on this node, or move the provider role to a Linux node. client mode (--ipv6-public-addr-auto) works on all platforms"
     )]
+    /// 宿主不支持前缀提供服务。
     UnsupportedProvider,
     #[error(
         "the prefix {0} is not a valid global unicast IPv6 prefix; it must be a routable address range, not a private, link-local, or multicast address"
     )]
+    /// 所配置的公网前缀无效。
     InvalidPrefix(Ipv6Cidr),
 }
 
@@ -88,6 +93,7 @@ pub(crate) fn resolve_public_ipv6_provider(
     }
 }
 
+/// 判断前缀是否属于可全局路由的 IPv6 地址范围。
 pub fn is_global_routable_public_ipv6_prefix(prefix: Ipv6Cidr) -> bool {
     let addr = prefix.first_address();
     !addr.is_loopback()
@@ -117,8 +123,10 @@ pub(crate) trait PublicIpv6SyncTrigger: Send + Sync {
     fn sync_now(&self, reason: &str);
 }
 
+/// 为公网 IPv6 租约提供地址操作的宿主。
 #[async_trait::async_trait]
 pub trait PublicIpv6Host: Send + Sync {
+    /// 收集分配时必须排除的公网地址。
     async fn collect_reserved_public_ipv6_addrs(&self, prefix: Ipv6Cidr) -> HashSet<Ipv6Addr>;
 }
 
@@ -141,6 +149,7 @@ pub(crate) trait PublicIpv6Runtime: Send + Sync {
     fn public_ipv6_routes_changed(&self, added: Vec<Ipv6Inet>, removed: Vec<Ipv6Inet>);
 }
 
+/// 维护公网 IPv6 租约和路由的运行时。
 pub struct CorePublicIpv6Runtime {
     config: CoreRuntimeConfigStore,
     host: Arc<dyn PublicIpv6Host>,
@@ -150,6 +159,7 @@ pub struct CorePublicIpv6Runtime {
 }
 
 impl CorePublicIpv6Runtime {
+    /// 创建公网地址运行时。
     pub fn new(
         config: CoreRuntimeConfigStore,
         host: Arc<dyn PublicIpv6Host>,
@@ -164,6 +174,7 @@ impl CorePublicIpv6Runtime {
         })
     }
 
+    /// 设置当前提供方可分配的前缀。
     pub fn set_provider_prefix(&self, prefix: Option<Ipv6Cidr>) -> bool {
         let mut current = self.provider_prefix.lock().unwrap();
         if *current == prefix {

@@ -17,9 +17,11 @@ use crate::{
     tunnel::Tunnel,
 };
 
+/// 在独立 RPC 服务接收连接时执行的回调。
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc, Box)]
 pub trait RpcServerHook: Send + Sync {
+    /// 接受新客户端时配置此次 RPC 会话。
     async fn on_new_client(
         &self,
         tunnel_info: Option<TunnelInfo>,
@@ -27,6 +29,7 @@ pub trait RpcServerHook: Send + Sync {
         Ok(tunnel_info)
     }
 
+    /// 在客户端断开时通知宿主。
     async fn on_client_disconnected(&self, _tunnel_info: Option<TunnelInfo>) {}
 }
 
@@ -36,10 +39,11 @@ impl RpcServerHook for DefaultHook {}
 
 struct BoundListener<L, G> {
     listener: L,
-    // Release protection only after the listener has been dropped.
+    // 监听器释放后才能撤销保护。
     _guard: G,
 }
 
+/// 运行在独立监听端点上的 RPC 服务端。
 pub struct StandAloneServer<L> {
     registry: Arc<ServiceRegistry>,
     listener: Option<L>,
@@ -53,6 +57,7 @@ impl<L> StandAloneServer<L>
 where
     L: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
 {
+    /// 创建独立 RPC 端点。
     pub fn new(listener: L) -> Self {
         Self {
             registry: Arc::new(ServiceRegistry::new()),
@@ -64,14 +69,17 @@ where
         }
     }
 
+    /// 设置等待 RPC 数据的超时。
     pub fn set_rx_timeout(&mut self, timeout: Option<Duration>) {
         self.rx_timeout = timeout;
     }
 
+    /// 安装服务端连接回调。
     pub fn set_hook(&mut self, hook: Arc<dyn RpcServerHook>) {
         self.hook = Some(hook);
     }
 
+    /// 取得服务端的 RPC 注册表。
     pub fn registry(&self) -> &ServiceRegistry {
         &self.registry
     }
@@ -153,6 +161,7 @@ where
         }
     }
 
+    /// 运行监听并处理新连接。
     pub async fn serve(&mut self) -> Result<(), Error> {
         self.serve_with_bound_listener((), |_| Ok(())).await
     }
@@ -211,18 +220,21 @@ where
         Ok(())
     }
 
+    /// 取得正在处理连接的服务端。
     pub fn inflight_server(&self) -> u32 {
         self.inflight_server
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
+/// 通过独立隧道调用 RPC 的客户端。
 pub struct StandAloneClient<C: TunnelDialer> {
     connector: C,
     client: Option<BidirectRpcManager>,
 }
 
 impl<C: TunnelDialer> StandAloneClient<C> {
+    /// 创建独立 RPC 端点。
     pub fn new(connector: C) -> Self {
         Self {
             connector,
@@ -239,6 +251,7 @@ impl<C: TunnelDialer> StandAloneClient<C> {
         })?)
     }
 
+    /// 创建限定到目标服务的调用客户端。
     pub async fn scoped_client<F: RpcClientFactory>(
         &mut self,
         domain_name: String,
@@ -263,6 +276,7 @@ impl<C: TunnelDialer> StandAloneClient<C> {
             .scoped_client::<F>(1, 1, domain_name))
     }
 
+    /// 等待后台任务结束。
     pub async fn wait(&mut self) {
         if let Some(client) = self.client.take() {
             client.wait().await;

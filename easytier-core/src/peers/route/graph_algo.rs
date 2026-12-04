@@ -7,15 +7,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::{collections::BinaryHeap, hash::Hash};
 
-/// `MinScored<K, T>` holds a score `K` and a scored object `T` in
-/// a pair for use with a `BinaryHeap`.
-///
-/// `MinScored` compares in reverse order by the score, so that we can
-/// use `BinaryHeap` as a min-heap to extract the score-value pair with the
-/// least score.
-///
-/// **Note:** `MinScored` implements a total order (`Ord`), so that it is
-/// possible to use float types as scores.
+/// 将分值与对象配对，并按分值逆序实现全序比较，使 `BinaryHeap` 可以先取最低分项。支持浮点分值。
 #[derive(Copy, Clone, Debug)]
 pub struct MinScored<K, T>(pub K, pub T);
 
@@ -47,10 +39,10 @@ impl<K: PartialOrd, T> Ord for MinScored<K, T> {
         } else if a > b {
             Ordering::Less
         } else if a.ne(a) && b.ne(b) {
-            // these are the NaN cases
+            // 任一分数为 NaN 时进入以下分支。
             Ordering::Equal
         } else if a.ne(a) {
-            // Order NaN less, so that it is last in the MinScore order
+            // 将 NaN 排在较小一侧，使其在 MinScore 顺序中最后取出。
             Ordering::Less
         } else {
             Ordering::Greater
@@ -170,7 +162,7 @@ mod tests {
 
         assert_eq!(first_hop[&b], (b, 1));
         assert_eq!(first_hop[&c], (c, 1));
-        assert_eq!(first_hop[&d], (b, 2)); // d is reached via b
-        assert_eq!(first_hop[&e], (b, 3)); // e is reached via d
+        assert_eq!(first_hop[&d], (b, 2)); // 经过 b 到达 d。
+        assert_eq!(first_hop[&e], (b, 3)); // 经过 d 到达 e。
     }
 }

@@ -1,4 +1,4 @@
-//! Versioned, serialized inputs accepted by the WASI instance lifecycle ABI.
+//! WASI 实例生命周期接口接收的版本化序列化配置。
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,7 @@ pub(crate) const WASI_CORE_INSTANCE_CONFIG_VERSION: u32 =
 #[cfg(all(target_os = "wasi", feature = "management"))]
 pub(crate) const WASI_WEB_CLIENT_CONFIG_VERSION: u32 = crate::wasi::abi::WEB_CLIENT_CONFIG_VERSION;
 
-/// Versioned payload accepted by host-driven instance frontends.
+/// 宿主驱动的实例前端使用的版本化输入。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WasiCoreInstanceCreateConfig {
     pub version: u32,

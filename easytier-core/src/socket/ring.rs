@@ -9,36 +9,42 @@ use async_ringbuf::{AsyncHeapCons, AsyncHeapProd, AsyncHeapRb, traits::*};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use uuid::Uuid;
 
+/// 环形套接字队列的默认容量。
 pub const RING_SOCKET_CAPACITY: usize = 128;
 const RING_SOCKET_RESERVED_CAPACITY: usize = 4;
 
+/// 区分进程内套接字端点的 UUID。
 pub type RingSocketId = Uuid;
 
+/// 环形套接字的状态错误。
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum RingSocketError {
+    /// 该端点已经拆分。
     #[error("ring socket already split")]
     AlreadySplit,
+    /// 对端已关闭。
     #[error("ring socket closed")]
     Closed,
+    /// 队列容量已用完。
     #[error("ring socket full")]
     Full,
 }
 
+/// 携带未发送元素的写入错误。
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum RingSocketSendError<T> {
+    /// 对端已关闭。
     #[error("ring socket closed")]
     Closed(T),
+    /// 队列容量已用完。
     #[error("ring socket full")]
     Full(T),
 }
 
+/// 从环形队列读取的元素或错误。
 pub type RingSocketStreamItem<T> = Result<T, RingSocketError>;
 
-/// An in-process socket primitive.
-///
-/// `RingSocket` is intentionally below `Tunnel`: it contains no tunnel schema,
-/// no peer metadata, and no `TunnelInfo`. The core ring tunnel Module wraps it
-/// into a `Tunnel` when a peer connection needs one.
+/// 进程内通信的环形套接字。需要节点连接时，由 Ring 隧道层包装该端点并提供协议元数据。
 pub struct RingSocket<T> {
     id: RingSocketId,
     parts: Mutex<Option<RingSocketParts<T>>>,
@@ -50,10 +56,12 @@ struct RingSocketParts<T> {
 }
 
 impl<T> RingSocket<T> {
+    /// 创建指定容量的互连端点对。
     pub fn pair(capacity: usize) -> (Arc<Self>, Arc<Self>) {
         Self::pair_with_ids(Uuid::new_v4(), Uuid::new_v4(), capacity)
     }
 
+    /// 使用指定端点标识创建互连端点对。
     pub fn pair_with_ids(
         first_id: RingSocketId,
         second_id: RingSocketId,
@@ -83,14 +91,17 @@ impl<T> RingSocket<T> {
         )
     }
 
+    /// 返回本端标识。
     pub fn id(&self) -> RingSocketId {
         self.id
     }
 
+    /// 取得端点的接收端和发送端。
     pub fn split(&self) -> (RingSocketReceiver<T>, RingSocketSender<T>) {
         self.try_split().expect("RingSocket can only be split once")
     }
 
+    /// 尝试拆分端点，重复拆分时返回错误。
     pub fn try_split(
         &self,
     ) -> Result<(RingSocketReceiver<T>, RingSocketSender<T>), RingSocketError> {
@@ -122,6 +133,7 @@ impl<T> Debug for RingSocket<T> {
     }
 }
 
+/// 从环形队列中读取元素的接收端。
 pub struct RingSocketReceiver<T> {
     id: RingSocketId,
     recv: AsyncHeapCons<T>,
@@ -162,12 +174,14 @@ impl<T> Debug for RingSocketReceiver<T> {
     }
 }
 
+/// 将元素写入环形队列的发送端。
 pub struct RingSocketSender<T> {
     id: RingSocketId,
     send: AsyncHeapProd<T>,
 }
 
 impl<T> RingSocketSender<T> {
+    /// 尝试立即入队，队满时返回原元素。
     pub fn try_send(&mut self, item: T) -> Result<(), RingSocketSendError<T>> {
         if self.send.is_closed() {
             return Err(RingSocketSendError::Closed(item));
@@ -187,6 +201,7 @@ impl<T> RingSocketSender<T> {
         })
     }
 
+    /// 尝试写入元素，可使用队列预留容量；队列已满或关闭时返回错误。
     pub fn force_send(&mut self, item: T) -> Result<(), RingSocketSendError<T>> {
         if self.send.is_closed() {
             return Err(RingSocketSendError::Closed(item));

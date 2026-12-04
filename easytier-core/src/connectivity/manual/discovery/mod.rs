@@ -10,14 +10,22 @@ mod implementation;
 #[cfg(feature = "endpoint-discovery")]
 pub(crate) use implementation::CoreManualEndpointResolver;
 
+/// 从 HTTP 和 DNS 发现手动连接端点的参数。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualEndpointDiscoveryConfig {
+    /// HTTP 请求发送的用户代理标识。
     pub user_agent: String,
+    /// 用于选择端点的网络名称。
     pub network_name: String,
+    /// 单次 HTTP 发现的超时。
     pub http_timeout: Duration,
+    /// HTTP 连接允许使用的 IP 版本。
     pub http_ip_version: IpVersion,
+    /// HTTP 客户端的 TCP 绑定选项。
     pub http_tcp_bind: TcpBindOptions,
+    /// 查询 DNS 记录使用的网络上下文。
     pub dns_record_context: SocketContext,
+    /// 查询 SRV 记录时使用的协议列表。
     pub srv_protocols: Vec<String>,
 }
 

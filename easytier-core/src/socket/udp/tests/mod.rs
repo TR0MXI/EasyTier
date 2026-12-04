@@ -531,7 +531,7 @@ fn udp_session_setup_failure_precedes_reader_start() {
             unreachable!()
         }
     }
-    // No Tokio runtime: spawning the session reader before checking setup would panic.
+    // 此处没有 Tokio 运行时，须先校验初始化条件再派发会话读取任务。
     assert!(UdpSessionLayer::new(Arc::new(UnavailableSocket)).is_err());
 }
 
@@ -801,8 +801,7 @@ impl VirtualUdpSocket for AutoSackVirtualUdpSocket {
         segment_size: Option<usize>,
     ) -> io::Result<usize> {
         assert!(segment_size.is_none());
-        // Only the session entry point receives SYNs. Raw probes and Identity
-        // traffic use send_to and cannot establish a connection in this mock.
+        // 模拟宿主只有会话入口接收 SYN；原始探测和 Identity 流量使用 send_to，不会触发建连。
         self.sent.lock().unwrap().push((data.to_vec(), addr));
         if let Ok(packet) = parse_udp_session_datagram(BytesMut::from(data), false) {
             let header = packet.udp_tunnel_header().unwrap();
@@ -1609,7 +1608,7 @@ async fn cancelled_connect_preserves_replacement_after_sack() {
     );
     assert!(layer.pending_connects.is_empty());
 
-    // Reuse both keys before the original connect future resumes.
+    // 在原连接任务恢复前复用两个键。
     let replacement = create_udp_session_rings();
     layer
         .sessions
@@ -1834,7 +1833,7 @@ async fn delayed_sack_send_failure_preserves_replacement() {
         &new_syn_packet(key.conn_id, 1),
         shutdown.subscribe(),
     );
-    // The spawned SACK resend runs after we yield this current-thread runtime.
+    // 当前线程运行时让出执行权后，派发的 SACK 重发任务才会执行。
     let (replacement, _shutdown) = create_test_easy_tier_mux_session(socket, key, sessions.clone());
     let mut buf = [0; 16];
     tokio::time::timeout(Duration::from_secs(1), closed.changed())
@@ -2438,7 +2437,7 @@ async fn classified_accept_observes_receive_failure_before_and_during_wait() {
             ));
             let layer = UdpSessionLayer::new(socket).unwrap();
             if failed_before_accept {
-                // The mux sender closes when the receive task has exited.
+                // 接收任务退出时，多路复用发送端关闭。
                 assert!(
                     tokio::time::timeout(Duration::from_secs(1), layer.accept())
                         .await

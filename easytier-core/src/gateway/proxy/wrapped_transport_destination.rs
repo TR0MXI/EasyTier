@@ -87,6 +87,7 @@ struct AcceptedDestination {
     stream: WrappedTransportAcceptedStream,
 }
 
+/// 向目标侧代理交付封装连接的入口。
 #[derive(Clone)]
 pub struct WrappedTransportDestinationIngress {
     transport: WrappedTransportKind,
@@ -94,6 +95,7 @@ pub struct WrappedTransportDestinationIngress {
 }
 
 impl WrappedTransportDestinationIngress {
+    /// 提交已接受的封装连接。
     pub async fn submit(&self, stream: WrappedTransportAcceptedStream) -> anyhow::Result<()> {
         self.accepted
             .send(AcceptedDestination {

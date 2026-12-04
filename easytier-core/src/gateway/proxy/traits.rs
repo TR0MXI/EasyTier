@@ -72,6 +72,7 @@ pub(crate) trait UdpProxyRuntime: ProxyRuntimeInfo {
     fn maintain_socket_capacity(&self);
 }
 
+/// TCP 代理可双向异步读写的流。
 pub trait TcpProxyStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T> TcpProxyStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}

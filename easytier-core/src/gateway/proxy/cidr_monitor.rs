@@ -66,10 +66,14 @@ impl ProxyCidrMonitorRuntime {
     }
 }
 
+/// 一次代理网段更新的差异。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProxyCidrDiff {
+    /// 更新后生效的网段。
     pub current: BTreeSet<Ipv4Cidr>,
+    /// 新加入的网段。
     pub added: Vec<Ipv4Cidr>,
+    /// 已撤销的网段。
     pub removed: Vec<Ipv4Cidr>,
 }
 

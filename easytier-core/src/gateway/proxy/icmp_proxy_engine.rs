@@ -527,10 +527,7 @@ mod tests {
             reply.set_msg_type(Icmpv4Message::EchoReply);
             reply.fill_checksum();
             ipv4.set_src_addr(destination);
-            // Raw sockets may return a buffer with bytes beyond the IPv4 total
-            // length. The native implementation composes from the received
-            // buffer length, so keep that case covered without changing the
-            // existing in-place composer in this refactor.
+            // 原始套接字的缓冲区可能超过 IPv4 总长度。原生实现按收到的缓冲区长度组包，测试也要覆盖这种输入。
             ipv4.set_total_len(1220);
             ipv4.fill_checksum();
         }

@@ -30,13 +30,19 @@ use crate::{
 
 use super::{Digest, Error, server::PeerCenterServer};
 
+/// 节点中心获取本地拓扑和 RPC 能力所需的接口。
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
+    /// 读取节点及其连接信息。
     async fn list_peers(&self) -> PeerInfoForGlobalMap;
+    /// 返回本地节点标识。
     fn my_peer_id(&self) -> PeerId;
+    /// 返回所属网络名称。
     fn network_name(&self) -> String;
+    /// 取得节点间 RPC 管理器。
     fn get_rpc_mgr(&self) -> Weak<PeerRpcManager>;
+    /// 列出当前路由。
     async fn list_routes(&self) -> Vec<CoreRoute>;
 }
 
@@ -70,7 +76,7 @@ impl PeerCenterBase {
         if peers.is_empty() {
             return None;
         }
-        // find peer with alphabetical smallest id.
+        // 选择标识排序最小的节点。
         let mut min_peer = peer_mgr.my_peer_id();
         for peer in peers
             .iter()
@@ -165,6 +171,7 @@ impl PeerCenterBase {
     }
 }
 
+/// 节点中心对外提供的服务。
 #[derive(Clone)]
 pub struct PeerCenterInstanceService {
     global_peer_map: Arc<RwLock<GlobalPeerMap>>,
@@ -196,6 +203,7 @@ impl PeerCenterRpc for PeerCenterInstanceService {
     }
 }
 
+/// 维护实例的全局拓扑视图。
 pub struct PeerCenterInstance {
     peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
 
@@ -206,6 +214,7 @@ pub struct PeerCenterInstance {
 }
 
 impl PeerCenterInstance {
+    /// 创建节点中心实例。
     pub fn new(peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>) -> Self {
         PeerCenterInstance {
             peer_mgr: peer_mgr.clone(),
@@ -216,6 +225,7 @@ impl PeerCenterInstance {
         }
     }
 
+    /// 获取全局节点连接图快照。
     pub fn global_peer_map_snapshot(&self) -> GetGlobalPeerMapResponse {
         GetGlobalPeerMapResponse {
             global_peer_map: self.global_peer_map.read().unwrap().map.clone(),
@@ -223,12 +233,14 @@ impl PeerCenterInstance {
         }
     }
 
+    /// 启动节点中心及其同步任务。
     pub async fn init(&self) {
         self.client.init().await.unwrap();
         self.init_get_global_info_job().await;
         self.init_report_peers_job().await;
     }
 
+    /// 停止节点中心服务。
     pub async fn stop(&self) {
         self.client.stop().await;
     }
@@ -277,7 +289,7 @@ impl PeerCenterInstance {
                 };
 
                 if resp == GetGlobalPeerMapResponse::default() {
-                    // digest match, no need to update
+                    // 摘要相同，无须更新。
                     return Ok(15000);
                 }
 
@@ -324,10 +336,7 @@ impl PeerCenterInstance {
                 let peer_list = peers.direct_peers.keys().copied().collect();
                 let job_ctx = &ctx.job_ctx;
 
-                // only report when:
-                // 1. center peer changed
-                // 2. last report time is more than 60 seconds
-                // 3. peers changed
+                // 中心节点变化、距上次报告超过 60 秒或节点集合发生变化时才报告。
                 if ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
                     && job_ctx.last_report_time.load().elapsed().as_secs() < 60
                     && *job_ctx.last_report_peers.lock().await == peer_list
@@ -358,6 +367,7 @@ impl PeerCenterInstance {
             .await;
     }
 
+    /// 取得节点中心的 RPC 服务。
     pub fn get_rpc_service(&self) -> PeerCenterInstanceService {
         PeerCenterInstanceService {
             global_peer_map: self.global_peer_map.clone(),
@@ -365,6 +375,7 @@ impl PeerCenterInstance {
         }
     }
 
+    /// 取得根据全局拓扑计算的链路代价。
     pub fn get_cost_calculator(&self) -> RouteCostCalculator {
         struct RouteCostCalculatorImpl {
             global_peer_map: Arc<RwLock<GlobalPeerMap>>,

@@ -1,8 +1,4 @@
-//! Tokio time facade.
-//!
-//! Native builds use Tokio directly. WASI builds use the deadline-tracking
-//! implementation in [`crate::wasi::time`] so an external runtime can drive
-//! the guest without polling.
+//! 统一的 Tokio 时间接口。原生平台直接使用 Tokio，WASI 记录截止时间供宿主按需推进入站计时任务。
 
 #[cfg(not(any(test, target_os = "wasi")))]
 pub use tokio::time::{Duration, Instant, Interval, error, interval, sleep, sleep_until, timeout};

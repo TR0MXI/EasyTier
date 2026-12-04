@@ -15,12 +15,16 @@ use super::{
     UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
 };
 
+/// UDP 监听端点接收的会话种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UdpSessionAcceptKind {
+    /// 按 EasyTier 复用协议接收。
     EasyTierMux,
+    /// 按指定协议分类接收。
     Classified(UdpSessionProtocol),
 }
 
+/// 按监听类型接收下一个 UDP 会话。
 pub async fn accept_udp_session<S, R>(
     layer: &Arc<UdpSessionLayer<S, R>>,
     accept_kind: UdpSessionAcceptKind,
@@ -39,6 +43,7 @@ where
 
 type Layer<F> = UdpSessionLayer<<F as VirtualUdpSocketFactory>::Socket, F>;
 
+/// 将 UDP 会话层适配为核心监听端点。
 pub struct UdpSessionSocketListener<F>
 where
     F: VirtualUdpSocketFactory,
@@ -56,6 +61,7 @@ impl<F> UdpSessionSocketListener<F>
 where
     F: VirtualUdpSocketFactory,
 {
+    /// 创建 UDP 会话监听器。
     pub fn new(url: Url, local_addr: SocketAddr, factory: Arc<F>) -> Self {
         let request = UdpSessionListenRequest::new(
             UdpBindOptions::port_bound_listener(local_addr).with_only_v6(true),
@@ -63,6 +69,7 @@ where
         Self::new_with_request(url, request, UdpSessionAcceptKind::EasyTierMux, factory)
     }
 
+    /// 使用完整绑定请求创建监听器。
     pub fn new_with_request(
         url: Url,
         request: UdpSessionListenRequest,
@@ -86,6 +93,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("udp session listener is not started"))
     }
 
+    /// 接收下一个已建立的 UDP 会话。
     pub async fn accept_session(&self) -> anyhow::Result<UdpSession> {
         let layer = self.layer()?;
         let mut session = accept_udp_session(&layer, self.accept_kind).await?;

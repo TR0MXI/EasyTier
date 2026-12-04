@@ -1,0 +1,600 @@
+//! 网卡出站和代理流量的目的节点选择、封装与转发。
+
+use anyhow::Context as _;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+};
+use tokio::sync::RwLock;
+
+use super::{
+    PeerManagerTrafficCounters, RecentTrafficTracker, get_next_hop_policy,
+    pipeline::NicPacketPipeline, should_mark_recent_traffic_for_fanout,
+};
+use crate::{
+    config::{PeerId, peers::HostRoutingPolicy},
+    packet::{
+        CompressorAlgo, PacketType, ZCPacket,
+        compressor::{Compressor as _, DefaultCompressor},
+    },
+    peers::{
+        acl::AclFilter,
+        conn::peer_map::PeerMap,
+        context::{ArcPeerContext, PeerPacketPolicy},
+        error::Error,
+        foreign_network::client::ForeignNetworkClient,
+        relay_peer_map::RelayPeerMap,
+        route::ArcRoute,
+        traffic_metrics::TrafficMetricRecorder,
+    },
+    proto::core_peer::peer::Route as CoreRoute,
+    tunnel::{TunnelError, encrypt::Encryptor},
+};
+
+pub(super) async fn try_compress_and_encrypt(
+    compress_algo: CompressorAlgo,
+    encryptor: &Arc<dyn Encryptor + 'static>,
+    msg: &mut ZCPacket,
+    secure_mode_enabled: bool,
+) -> Result<(), Error> {
+    let compressor = DefaultCompressor {};
+    compressor
+        .compress(msg, compress_algo)
+        .await
+        .with_context(|| "compress failed")?;
+    if !secure_mode_enabled {
+        encryptor.encrypt(msg).with_context(|| "encrypt failed")?;
+    }
+    Ok(())
+}
+
+pub(super) struct PeerOutboundPacketRouter {
+    my_peer_id: PeerId,
+    context: ArcPeerContext,
+    host_routing: HostRoutingPolicy,
+    peers: Arc<PeerMap>,
+    route: ArcRoute,
+    foreign_network_client: Arc<ForeignNetworkClient>,
+    relay_peer_map: Arc<RelayPeerMap>,
+    nic_packet_process_pipeline: NicPacketPipeline,
+    encryptor: Arc<dyn Encryptor>,
+    data_compress_algo: CompressorAlgo,
+    pub(super) exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+    recent_traffic: RecentTrafficTracker,
+    traffic_metrics: Arc<TrafficMetricRecorder>,
+    acl_filter: Arc<AclFilter>,
+    is_secure_mode_enabled: bool,
+    counters: PeerManagerTrafficCounters,
+}
+
+impl PeerOutboundPacketRouter {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        my_peer_id: PeerId,
+        context: ArcPeerContext,
+        peers: Arc<PeerMap>,
+        route: ArcRoute,
+        foreign_network_client: Arc<ForeignNetworkClient>,
+        relay_peer_map: Arc<RelayPeerMap>,
+        nic_packet_process_pipeline: NicPacketPipeline,
+        encryptor: Arc<dyn Encryptor>,
+        data_compress_algo: CompressorAlgo,
+        exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+        recent_traffic: RecentTrafficTracker,
+        traffic_metrics: Arc<TrafficMetricRecorder>,
+        acl_filter: Arc<AclFilter>,
+        is_secure_mode_enabled: bool,
+        counters: PeerManagerTrafficCounters,
+    ) -> Self {
+        let host_routing = context.host_routing_policy();
+        Self {
+            my_peer_id,
+            context,
+            host_routing,
+            peers,
+            route,
+            foreign_network_client,
+            relay_peer_map,
+            nic_packet_process_pipeline,
+            encryptor,
+            data_compress_algo,
+            exit_nodes,
+            recent_traffic,
+            traffic_metrics,
+            acl_filter,
+            is_secure_mode_enabled,
+            counters,
+        }
+    }
+
+    fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
+        if let Some(peer) = self.peers.get_peer_by_id(peer_id) {
+            peer.has_directly_connected_conn()
+        } else {
+            self.foreign_network_client.get_peer_map().has_peer(peer_id)
+        }
+    }
+
+    fn mark_recent_traffic_with_policy(
+        &self,
+        dst_peer_id: PeerId,
+        packet_policy: PeerPacketPolicy,
+    ) {
+        self.recent_traffic.mark(
+            dst_peer_id,
+            packet_policy.disable_p2p,
+            packet_policy.lazy_p2p,
+            |peer_id| self.has_directly_connected_conn(peer_id),
+        );
+    }
+
+    async fn run_nic_packet_process_pipeline(&self, mut data: ZCPacket) -> Option<ZCPacket> {
+        // 本地网卡发出的包也要经过 ACL；拒绝时立即结束处理。
+        if !self.acl_filter.process_packet_with_acl(
+            &data,
+            false,
+            None,
+            |_| false,
+            self.route.as_ref(),
+        ) {
+            return None;
+        }
+
+        let pipelines = self.nic_packet_process_pipeline.load_full();
+        for pipeline in pipelines.iter().rev() {
+            if let Some(filter) = pipeline.filter_if_active() {
+                data = filter.try_process_packet_from_nic(data).await?;
+            }
+        }
+
+        Some(data)
+    }
+
+    fn check_p2p_only_before_send(
+        &self,
+        dst_peer_id: PeerId,
+        packet_policy: PeerPacketPolicy,
+    ) -> Result<(), Error> {
+        if packet_policy.p2p_only && !self.peers.has_peer(dst_peer_id) {
+            return Err(Error::RouteError(None));
+        }
+        Ok(())
+    }
+
+    async fn check_allow_wrapped_proxy_to_dst(
+        &self,
+        dst_ip: &IpAddr,
+        dst_allows_input: impl Fn(crate::proto::common::PeerFeatureFlag) -> bool,
+        next_hop_disables_relay: impl Fn(crate::proto::common::PeerFeatureFlag) -> bool,
+    ) -> bool {
+        let Some(dst_peer_id) = self.route.get_peer_id_by_ip(dst_ip).await else {
+            return false;
+        };
+        let Some(peer_info) = self.route.get_peer_info(dst_peer_id).await else {
+            return false;
+        };
+
+        if !peer_info
+            .feature_flag
+            .map(dst_allows_input)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+
+        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
+        let Some(next_hop_id) = self
+            .route
+            .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
+            .await
+        else {
+            return false;
+        };
+
+        if next_hop_id == dst_peer_id {
+            return true;
+        }
+
+        let Some(next_hop_info) = self.route.get_peer_info(next_hop_id).await else {
+            return false;
+        };
+
+        !next_hop_info
+            .feature_flag
+            .map(next_hop_disables_relay)
+            .unwrap_or(false)
+    }
+
+    pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
+        self.check_allow_wrapped_proxy_to_dst(
+            dst_ip,
+            |feature_flag| feature_flag.kcp_input,
+            |feature_flag| feature_flag.no_relay_kcp,
+        )
+        .await
+    }
+
+    pub async fn check_allow_quic_to_dst(&self, dst_ip: &IpAddr) -> bool {
+        self.check_allow_wrapped_proxy_to_dst(
+            dst_ip,
+            |feature_flag| feature_flag.quic_input,
+            |feature_flag| feature_flag.no_relay_quic,
+        )
+        .await
+    }
+
+    pub async fn send_msg_for_proxy(
+        &self,
+        mut msg: ZCPacket,
+        dst_peer_id: PeerId,
+    ) -> Result<(), Error> {
+        let packet_policy = self.context.packet_policy();
+        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+        self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+        if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
+            msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
+        }
+
+        self.counters
+            .compress_tx_bytes_before
+            .add(msg.buf_len() as u64);
+
+        try_compress_and_encrypt(
+            self.data_compress_algo,
+            &self.encryptor,
+            &mut msg,
+            self.is_secure_mode_enabled,
+        )
+        .await?;
+
+        self.counters
+            .compress_tx_bytes_after
+            .add(msg.buf_len() as u64);
+
+        let msg_len = msg.buf_len() as u64;
+        let result = send_msg_internal(
+            self.peers.as_ref(),
+            &self.foreign_network_client,
+            &self.relay_peer_map,
+            Some(&self.traffic_metrics),
+            msg,
+            dst_peer_id,
+            packet_policy.p2p_only,
+        )
+        .await;
+        if result.is_ok() {
+            self.counters.self_tx_bytes.add(msg_len);
+            self.counters.self_tx_packets.inc();
+        }
+        result
+    }
+
+    pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
+        match addr {
+            IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(ipv4_addr).await,
+            IpAddr::V6(ipv6_addr) => self.get_msg_dst_peer_ipv6(ipv6_addr).await,
+        }
+    }
+
+    pub(super) fn is_all_peers_broadcast_ipv4(&self, ipv4_addr: &Ipv4Addr) -> bool {
+        ipv4_addr.is_broadcast()
+            || ipv4_addr.is_multicast()
+            || self.context.ipv4().is_some_and(|local| {
+                local.network_length() < 31 && *ipv4_addr == local.last_address()
+            })
+    }
+
+    fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
+        let network_length = self
+            .context
+            .ipv6()
+            .map(|x| x.network_length())
+            .unwrap_or(64);
+        let ipv6_inet = cidr::Ipv6Inet::new(*ipv6_addr, network_length).unwrap();
+        ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
+    }
+
+    pub(super) fn select_ipv4_broadcast_peers<'a>(
+        routes: impl IntoIterator<Item = &'a CoreRoute>,
+        my_peer_id: PeerId,
+    ) -> Vec<PeerId> {
+        routes
+            .into_iter()
+            .filter_map(|route| {
+                (route.peer_id != my_peer_id && route.ipv4_addr.is_some()).then_some(route.peer_id)
+            })
+            .collect()
+    }
+
+    pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
+        let mut is_exit_node = false;
+        let mut dst_peers = vec![];
+        if self.is_all_peers_broadcast_ipv4(ipv4_addr) {
+            dst_peers.extend(Self::select_ipv4_broadcast_peers(
+                &self.peers.list_route_infos().await,
+                self.my_peer_id,
+            ));
+        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr).await {
+            dst_peers.push(peer_id);
+        } else if !self
+            .context
+            .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
+        {
+            for exit_node in self.exit_nodes.read().await.iter() {
+                let IpAddr::V4(exit_node) = exit_node else {
+                    continue;
+                };
+                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await {
+                    dst_peers.push(peer_id);
+                    is_exit_node = true;
+                    break;
+                }
+            }
+        }
+        if self.host_routing.local_exit_node_fallback
+            && dst_peers.is_empty()
+            && !self
+                .context
+                .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
+        {
+            tracing::trace!(
+                %ipv4_addr,
+                "no peer route for external IPv4; use local exit-node fallback"
+            );
+            dst_peers.push(self.my_peer_id);
+            is_exit_node = true;
+        }
+        (dst_peers, is_exit_node)
+    }
+
+    pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
+        let mut is_exit_node = false;
+        let mut dst_peers = vec![];
+        if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
+            dst_peers.extend(self.peers.list_routes().await.iter().map(|x| *x.key()));
+        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr).await {
+            dst_peers.push(peer_id);
+        } else if !ipv6_addr.is_unicast_link_local()
+            && let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id().await
+        {
+            dst_peers.push(peer_id);
+        } else if !ipv6_addr.is_unicast_link_local() {
+            // 链路本地地址只能在本链路转发。
+            for exit_node in self.exit_nodes.read().await.iter() {
+                let IpAddr::V6(exit_node) = exit_node else {
+                    continue;
+                };
+                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
+                    dst_peers.push(peer_id);
+                    is_exit_node = true;
+                    break;
+                }
+            }
+        }
+
+        (dst_peers, is_exit_node)
+    }
+
+    pub async fn send_msg_by_ip(
+        &self,
+        mut msg: ZCPacket,
+        mut ip_addr: IpAddr,
+        not_send_to_self: bool,
+    ) -> Result<(), Error> {
+        tracing::trace!(
+            "do send_msg in peer manager, msg: {:?}, ip_addr: {}",
+            msg,
+            ip_addr
+        );
+
+        msg.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Data as u8);
+        let filters_registered = !self.nic_packet_process_pipeline.load().is_empty();
+        let Some(mut msg) = self.run_nic_packet_process_pipeline(msg).await else {
+            return Ok(());
+        };
+
+        if filters_registered
+            && let Ok(meta) = crate::instance::packet_io::parse_ip_packet(msg.payload())
+            && meta.destination != ip_addr
+        {
+            tracing::trace!(
+                original_dst = %ip_addr,
+                new_dst = %meta.destination,
+                "destination rewritten by nic packet filter"
+            );
+            ip_addr = meta.destination;
+        }
+
+        msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
+
+        let packet_policy = self.context.packet_policy();
+        let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
+        if cur_to_peer_id != 0 {
+            self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
+            return send_msg_internal(
+                self.peers.as_ref(),
+                &self.foreign_network_client,
+                &self.relay_peer_map,
+                Some(&self.traffic_metrics),
+                msg,
+                cur_to_peer_id,
+                packet_policy.p2p_only,
+            )
+            .await;
+        }
+
+        let (dst_peers, is_exit_node) = match ip_addr {
+            IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(&ipv4_addr).await,
+            IpAddr::V6(ipv6_addr) => self.get_msg_dst_peer_ipv6(&ipv6_addr).await,
+        };
+
+        if dst_peers.is_empty() {
+            tracing::info!("no peer id for ip: {}", ip_addr);
+            return Ok(());
+        }
+
+        self.counters
+            .compress_tx_bytes_before
+            .add(msg.buf_len() as u64);
+
+        try_compress_and_encrypt(
+            self.data_compress_algo,
+            &self.encryptor,
+            &mut msg,
+            self.is_secure_mode_enabled,
+        )
+        .await?;
+
+        self.counters
+            .compress_tx_bytes_after
+            .add(msg.buf_len() as u64);
+
+        msg.mut_peer_manager_header()
+            .unwrap()
+            .set_latency_first(packet_policy.latency_first)
+            .set_exit_node(is_exit_node);
+
+        let mut errs: Vec<Error> = vec![];
+        let mut msg = Some(msg);
+        let total_dst_peers = dst_peers.len();
+        let should_mark_recent_traffic = should_mark_recent_traffic_for_fanout(total_dst_peers);
+        for (i, peer_id) in dst_peers.iter().enumerate() {
+            if should_mark_recent_traffic {
+                self.mark_recent_traffic_with_policy(*peer_id, packet_policy);
+            }
+            if let Err(e) = self.check_p2p_only_before_send(*peer_id, packet_policy) {
+                errs.push(e);
+                continue;
+            }
+
+            let mut msg = if i == total_dst_peers - 1 {
+                msg.take().unwrap()
+            } else {
+                msg.clone().unwrap()
+            };
+
+            let hdr = msg.mut_peer_manager_header().unwrap();
+            hdr.to_peer_id.set(*peer_id);
+
+            if !self.host_routing.local_exit_node_fallback
+                && not_send_to_self
+                && *peer_id == self.my_peer_id
+                && !self.context.is_ip_local_virtual_ip(&ip_addr)
+            {
+                // 代理回送到本节点时，若目的地址并非本节点的虚拟 IP，仍需保留防环标志。
+                hdr.set_not_send_to_tun(true);
+                hdr.set_no_proxy(true);
+            }
+
+            self.counters.self_tx_bytes.add(msg.buf_len() as u64);
+            self.counters.self_tx_packets.inc();
+
+            if let Err(e) = send_msg_internal(
+                self.peers.as_ref(),
+                &self.foreign_network_client,
+                &self.relay_peer_map,
+                Some(&self.traffic_metrics),
+                msg,
+                *peer_id,
+                packet_policy.p2p_only,
+            )
+            .await
+            {
+                errs.push(e);
+            }
+        }
+
+        tracing::trace!(?dst_peers, "do send_msg in peer manager done");
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            tracing::error!(?errs, "send_msg has error");
+            if errs
+                .iter()
+                .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
+            {
+                // 即使多个目的队列同时已满，也要让调用方能区分拥塞与致命发送错误。
+                Err(TunnelError::BufferFull.into())
+            } else {
+                Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
+            }
+        }
+    }
+}
+
+pub(crate) async fn send_msg_internal(
+    peers: &PeerMap,
+    foreign_network_client: &Arc<ForeignNetworkClient>,
+    relay_peer_map: &Arc<RelayPeerMap>,
+    direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
+    msg: ZCPacket,
+    dst_peer_id: PeerId,
+    p2p_only: bool,
+) -> Result<(), Error> {
+    let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
+    let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
+    let packet_type = msg.peer_manager_header().unwrap().packet_type;
+    let msg_len = msg.batch_buf_len() as u64;
+    let packet_count = msg.batch_len() as u64;
+    let latency_first_gateway = if is_latency_first {
+        peers
+            .get_gateway_peer_id(dst_peer_id, policy.clone())
+            .await
+            .filter(|gateway| *gateway != dst_peer_id)
+    } else {
+        None
+    };
+    let send_result = async {
+        if let Some(gateway) = latency_first_gateway
+            && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
+        {
+            return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
+        }
+        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+            match peer.try_send_msg(msg).await? {
+                None => return Ok(()),
+                Some(_) if p2p_only => {
+                    return Err(Error::PeerNoConnectionError(dst_peer_id));
+                }
+                Some(msg) => msg,
+            }
+        } else {
+            msg
+        };
+        if peers.is_self(dst_peer_id) {
+            peers.send_msg_directly(msg, dst_peer_id).await
+        } else if foreign_network_client.has_next_hop(dst_peer_id) {
+            foreign_network_client.send_msg(msg, dst_peer_id).await
+        } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
+            if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
+                relay_peer_map.send_msg(msg, dst_peer_id, policy).await
+            } else {
+                tracing::warn!(
+                    ?gateway,
+                    ?dst_peer_id,
+                    "cannot send msg to peer through gateway"
+                );
+                Err(Error::RouteError(None))
+            }
+        } else if foreign_network_client.has_next_hop(dst_peer_id) {
+            // 常规转发已成功时跳过外部网络查询。
+            foreign_network_client.send_msg(msg, dst_peer_id).await
+        } else {
+            tracing::debug!(?dst_peer_id, "no gateway for peer");
+            Err(Error::RouteError(None))
+        }
+    }
+    .await;
+
+    if send_result.is_ok()
+        && let Some(metrics) = direct_tx_metrics
+    {
+        metrics
+            .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
+            .await;
+    }
+
+    send_result
+}

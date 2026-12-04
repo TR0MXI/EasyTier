@@ -1,4 +1,4 @@
-//! Host port-forward adapter backed by the data-plane runtime.
+//! 使用数据面运行时提供端口转发的宿主适配器。
 
 use std::{
     collections::HashMap,
@@ -43,9 +43,7 @@ use crate::{
 
 const MAX_UDP_PAYLOAD_SIZE: usize = 65_507;
 const TCP_PORT_FORWARD_REBIND_DELAY: Duration = Duration::from_millis(100);
-// A remote flow owns roughly 320 KiB of smoltcp and response buffers.
-// Keep the per-instance worst case near 80 MiB instead of allowing a
-// source-port flood to grow the WASM heap without bound.
+// 每条远端流的 smoltcp 和响应缓冲区约占 320 KiB。将每实例上限控制在约 80 MiB，限制源端口持续变化时的 WASM 堆占用。
 const MAX_ACTIVE_UDP_CLIENTS: usize = 256;
 
 #[derive(Debug, Eq, PartialEq, Hash, Clone)]
@@ -107,8 +105,7 @@ enum PortForwardSocket<H: VirtualTcpListenerFactory + VirtualUdpSocketFactory> {
     Udp(Arc<<H as VirtualUdpSocketFactory>::Socket>),
 }
 
-/// Bound additions stay private until persistence and validation have succeeded.
-/// Dropping a prepared update leaves every existing listener and target intact.
+/// 新绑定的监听器在持久化和校验成功后才发布。丢弃准备好的更新时保留原有监听器及其目标。
 pub(crate) struct PreparedPortForwards<H>
 where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
@@ -117,7 +114,7 @@ where
     configs: HashMap<(String, SocketAddr), PortForwardConfig>,
     sockets: Vec<(PortForwardConfig, PortForwardSocket<H>)>,
     consumer_lease: Option<DataPlaneConsumerLease>,
-    // Release prepared sockets before allowing another update to bind them.
+    // 允许下一次更新绑定端口前先释放已准备的套接字。
     operation: OwnedMutexGuard<()>,
 }
 
@@ -125,9 +122,7 @@ impl<H> PreparedPortForwards<H>
 where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
 {
-    /// All fallible work is complete. Publish targets and start the bound sockets
-    /// without yielding, then retain the operation lock until removals release
-    /// their sockets, even if the caller stops waiting for this cleanup.
+    /// 发布转发目标并启动已绑定的套接字，期间不会让出执行权。即使调用方停止等待，操作锁仍持有到被移除的套接字全部释放。
     pub(crate) fn commit(self) -> JoinHandle<()> {
         let Self {
             adapter,
@@ -292,8 +287,7 @@ where
         if let Some(runtime) = &self.runtime_handle {
             let adapter = self.clone();
             let cfgs = cfgs.to_vec();
-            // Binding must happen on the instance executor, including reloads
-            // reached through management config patches.
+            // 始终在实例执行器上绑定套接字，包括管理接口触发的重载。
             return AbortOnDropHandle::new(
                 runtime.spawn(async move { adapter.prepare_on_runtime(&cfgs).await }),
             )
@@ -560,9 +554,7 @@ where
                             continue;
                         };
                         let UdpClientReservation { slot, admission } = reservation;
-                        // Commit uses this same lock when replacing the target
-                        // and removing its flows. Do not publish an old flow
-                        // after either operation, including after an async open.
+                        // 提交阶段用同一把锁替换目的地址并移除关联流。异步打开返回后仍须保证旧流不会重新发布。
                         let current = task_config.lock().unwrap();
                         if *current != forward || cancel.is_cancelled() {
                             continue;
@@ -656,8 +648,7 @@ where
             listener.cancel.cancel();
             listener.task.abort();
         }
-        // First stop publishers, then remove response handles. The trackers
-        // include responses whose handles the reaper/eviction already dropped.
+        // 先停止发布再移除响应句柄；跟踪器也包括已被清理或逐出句柄的响应任务。
         let mut trackers = Vec::new();
         for (_, listener) in listeners {
             let _ = listener.task.await;
@@ -756,7 +747,7 @@ async fn reserve_udp_client_slot<H>(
 where
     H: VirtualUdpSocketFactory,
 {
-    // Keep eviction, permit handoff, and publication in one critical section.
+    // 在同一临界区完成逐出、许可移交和发布。
     let admission = select! {
         biased;
         _ = cancel.cancelled() => return None,
@@ -1107,8 +1098,7 @@ mod tests {
         response_tasks.insert(replacement.clone(), pending_response_task(replacement_slot));
         drop(admission_guard);
 
-        // Release the test's permit reference and wait for the full eviction;
-        // the client and response-task entries are removed separately.
+        // 释放测试持有的许可并等待逐出完成，客户端记录和响应任务是分别移除的。
         drop(replacement_client);
         let second_slot = tokio::time::timeout(Duration::from_secs(1), second)
             .await

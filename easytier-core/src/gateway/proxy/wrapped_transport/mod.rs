@@ -38,9 +38,12 @@ pub use engine_api::{WrappedTransportEngine, WrappedTransportEngineStart};
 pub use packet_plane::WrappedTransportDestinationIngress;
 use packet_plane::{WrappedTransportPacketPlane, WrappedTransportPacketState};
 
+/// 封装传输代理启用的方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WrappedTransportDirections {
+    /// 启用发起连接的一侧。
     pub source: bool,
+    /// 启用接受连接的一侧。
     pub destination: bool,
 }
 
@@ -50,34 +53,48 @@ impl WrappedTransportDirections {
     }
 }
 
+/// 代理采用的封装协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WrappedTransportKind {
+    /// 使用 KCP 承载。
     Kcp,
+    /// 使用 QUIC 承载。
     Quic,
 }
 
+/// 数据报的协议端角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WrappedTransportRole {
+    /// 发起代理连接的一侧。
     Source,
+    /// 接收代理连接的一侧。
     Destination,
 }
 
+/// 节点间传送的封装协议数据报。
 #[derive(Debug, Clone)]
 pub struct WrappedTransportDatagram {
+    /// 数据报所属的封装协议。
     pub transport: WrappedTransportKind,
+    /// 产生或接收数据报的角色。
     pub role: WrappedTransportRole,
+    /// 通信节点标识。
     pub peer_id: u32,
+    /// 封装协议的载荷缓冲区。
     pub buffer: WrappedTransportDatagramBuffer,
 }
 
+/// 保存封装数据报载荷的缓冲区。
 #[derive(Debug, Clone)]
 pub struct WrappedTransportDatagramBuffer(ZCPacket);
 
 impl WrappedTransportDatagramBuffer {
+    /// 复制给定载荷构造缓冲区。
     pub fn copy_from_payload(payload: &[u8]) -> Self {
         Self(ZCPacket::new_with_payload(payload))
     }
 
+    /// 接管已有数据包缓冲区。
     pub fn from_packet_buffer(buffer: BytesMut, packet_type: ZCPacketType) -> Self {
         Self(ZCPacket::new_from_buf(buffer, packet_type))
     }
@@ -95,9 +112,12 @@ impl WrappedTransportDatagram {
     }
 }
 
+/// 实例可用的封装协议引擎。
 #[derive(Default)]
 pub struct WrappedTransportEngines {
+    /// KCP 协议引擎。
     pub kcp: Option<Arc<dyn WrappedTransportEngine>>,
+    /// QUIC 协议引擎。
     pub quic: Option<Arc<dyn WrappedTransportEngine>>,
 }
 
@@ -748,7 +768,7 @@ mod tests {
         let (packet_tx, _packet_rx) = crate::host::packet::host_packet_channel();
         Arc::new(
             PeerManagerCore::new_portable_for_test(
-                PortablePeerManagerConfig::new(PeerRuntimeConfig {
+                PortablePeerManagerConfig::for_test(PeerRuntimeConfig {
                     core: CoreConfig {
                         node: NodeConfig {
                             peer_id: Some(1),
