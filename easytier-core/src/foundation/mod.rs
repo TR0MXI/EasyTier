@@ -10,6 +10,7 @@ pub mod expiring_set;
     all(feature = "management-rpc", target_os = "wasi")
 ))]
 pub(crate) mod operation_broker;
+pub(crate) mod shared_collector_map;
 pub mod stats;
 pub(crate) mod task;
 pub(crate) mod time;

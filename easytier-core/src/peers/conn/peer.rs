@@ -9,7 +9,7 @@ use std::{
 use arc_swap::ArcSwapOption;
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashSet;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use tokio::{select, sync::mpsc};
 
@@ -68,7 +68,7 @@ pub struct Peer {
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
     default_conn_update_lock: Arc<Mutex<()>>,
-    flow_bindings: Mutex<FlowBindings>,
+    flow_bindings: FlowBindings,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     peer_public_key: Arc<RwLock<Option<Vec<u8>>>>,
@@ -96,7 +96,6 @@ impl Peer {
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
         let data_active = Arc::new(AtomicBool::new(false));
-        let flow_bindings = Mutex::new(FlowBindings::default());
 
         let conns_copy = conns.clone();
         let shutdown_notifier_copy = shutdown_notifier.clone();
@@ -189,7 +188,7 @@ impl Peer {
             shutdown_notifier,
             default_conn,
             default_conn_update_lock,
-            flow_bindings,
+            flow_bindings: FlowBindings::default(),
             data_active,
             peer_identity_type,
             peer_public_key,
@@ -256,7 +255,10 @@ impl Peer {
     }
 
     fn select_conn(&self) -> Option<ArcPeerConn> {
-        let _update_guard = self.default_conn_update_lock.lock();
+        self.select_conn_locked(&self.default_conn_update_lock.lock())
+    }
+
+    fn select_conn_locked(&self, _guard: &MutexGuard<'_, ()>) -> Option<ArcPeerConn> {
         if let Some(conn) = self.default_conn.load_full()
             && !conn.is_closed()
         {
@@ -279,24 +281,24 @@ impl Peer {
     }
 
     fn select_flow_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
-        let mut flows = self.flow_bindings.lock();
-        let bucket = flows.bucket(key);
-        if let Some(binding) = flows.buckets.get_mut(&bucket)
-            && binding.last_active.elapsed() < FlowBindings::IDLE_TIMEOUT
-        {
-            let bound = self
-                .conns
-                .get(&binding.conn_id)
-                .map(|conn| conn.value().clone());
-            if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
-                binding.last_active = Instant::now();
-                return Some(conn);
-            }
+        let bucket = self.flow_bindings.bucket(key);
+        let active_conn = || {
+            let id = self.flow_bindings.active_conn(bucket)?;
+            let conn = self.conns.get(&id)?;
+            (!conn.is_closed()).then(|| conn.value().clone())
+        };
+        if let Some(conn) = active_conn() {
+            return Some(conn);
         }
-        let conn = self.select_conn()?;
-        // A collision joins the bucket's active binding rather than evicting an
-        // existing flow. This bounds memory without migrating flows under load.
-        flows.bind(bucket, conn.get_conn_id(), Instant::now());
+
+        // Another sender may have bound this bucket while we waited to select a connection.
+        let guard = self.default_conn_update_lock.lock();
+        if let Some(conn) = active_conn() {
+            return Some(conn);
+        }
+        let conn = self.select_conn_locked(&guard)?;
+        self.flow_bindings
+            .bind(bucket, conn.get_conn_id(), Instant::now());
         Some(conn)
     }
 
@@ -681,7 +683,7 @@ mod tests {
     }
 
     fn distinct_flow(peer: &Peer, existing: FlowKey) -> FlowKey {
-        let flows = peer.flow_bindings.lock();
+        let flows = &peer.flow_bindings;
         (1..=u16::MAX)
             .map(flow)
             .find(|key| flows.bucket(*key) != flows.bucket(existing))
@@ -738,21 +740,13 @@ mod tests {
         assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
         let (new, _new_server) = add_connection(&peer, sender, Some(1_000)).await;
         peer.default_conn.store(None);
-        // Activity renews the idle timeout even across repeated intervals.
-        for _ in 0..2 {
-            {
-                let mut flows = peer.flow_bindings.lock();
-                let bucket = flows.bucket(key);
-                flows.buckets.get_mut(&bucket).unwrap().last_active -=
-                    FlowBindings::IDLE_TIMEOUT - Duration::from_secs(1);
-            }
-            assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
-        }
-        {
-            let mut flows = peer.flow_bindings.lock();
-            let bucket = flows.bucket(key);
-            flows.buckets.get_mut(&bucket).unwrap().last_active -= FlowBindings::IDLE_TIMEOUT;
-        }
+        let bucket = peer.flow_bindings.bucket(key);
+        let almost_idle = FlowBindings::IDLE_TIMEOUT - Duration::from_secs(1);
+        peer.flow_bindings
+            .bind(bucket, old, Instant::now() - almost_idle);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        peer.flow_bindings
+            .bind(bucket, old, Instant::now() - FlowBindings::IDLE_TIMEOUT);
         assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), new);
         peer.close_peer_conn(&new).await.unwrap();
         crate::foundation::time::timeout(Duration::from_secs(1), async {
@@ -776,7 +770,7 @@ mod tests {
                 old
             );
         }
-        assert!(peer.flow_bindings.lock().buckets.len() <= FlowBindings::BUCKETS);
+        assert!(peer.flow_bindings.len() <= FlowBindings::BUCKETS);
         let (_new, _new_server) = add_connection(&peer, sender, Some(1_000)).await;
         peer.default_conn.store(None);
         for port in 1..=u16::MAX {

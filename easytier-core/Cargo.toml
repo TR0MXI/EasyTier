@@ -128,6 +128,7 @@ lzokay-native = { version = "0.2.1", optional = true }
 openssl = { version = "0.10.82", features = ["vendored"], optional = true }
 optionize.workspace = true
 ordered_hash_map = "0.6.2"
+papaya.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 petgraph = "0.8.3"
@@ -142,6 +143,7 @@ reed-solomon-erasure = "6.0.0"
 ring = { workspace = true, optional = true }
 rustls = { workspace = true, features = ["ring", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.7.1", optional = true }
+seize.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
