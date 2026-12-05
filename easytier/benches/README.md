@@ -88,3 +88,37 @@ comes from paired runs, so it can differ from the ratio of the two columns.
 | `udp_nat_64` | 69.0 | 64.5 | −4.33% |
 | `udp_nat_1200` | 94.0 | 76.0 | −19.68% |
 | `smoltcp_echo` | 24,157.5 | 24,093.5 | −0.14% |
+
+### Core reorganization baseline
+
+Reference commit `f176322f`, Apple M5, macOS arm64, Rust 1.95.0. Release test binaries use thin LTO, one codegen unit and `proxy-smoltcp-stack`. Results are medians across six process runs, each with nine timed samples.
+
+| Workload | Baseline (ns/op) |
+| --- | ---: |
+| txt_resolver | 561.0 |
+| proxy_ring | 13912.0 |
+| udp_nat_64 | 84.0 |
+| udp_nat_1200 | 104.5 |
+| smoltcp_echo | 26219.0 |
+| inbound_0 | 43.0 |
+| inbound_2 | 108.0 |
+| inbound_6 | 219.5 |
+| nic_outbound | 12767.0 |
+| relay_encrypt_64 | 108.0 |
+| relay_encrypt_1200 | 304.5 |
+
+| Baseline operation | Result |
+| --- | ---: |
+| Clean native `cargo build -p easytier-core --timings`, dev debug info disabled | 44.18 s |
+| Same build after touching Core's lib.rs | 6.25 s |
+| Native `--release --no-default-features` rlib | 43,920,152 bytes |
+| Native `--release --no-default-features` dylib | 16,720 bytes |
+| WASI build, raw | 7,822,458 bytes |
+| WASI build, optimized go_host guest (Binaryen 131) | 6,953,980 bytes |
+
+The five-package CI nextest selection with `--features full --profile ci
+--no-fail-fast` ran 1613 tests on this unprivileged Mac. 1609 passed, four
+failed opening the TUN device with permission denied, and seven were skipped.
+The four failures were `test_magic_dns_runner`, `test_magic_dns_server_instance`,
+`saturated_forwarding_keeps_tun_dns_available_and_shutdown_cancels_replies`,
+and `tun_test`.
