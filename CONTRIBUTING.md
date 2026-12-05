@@ -119,7 +119,7 @@ Build artifacts: `target/[target-triple]/release/`
 script/build-wasi-core.sh
 ```
 
-This builds the `easytier-core` Go-host profile for `wasm32-wasip1`, then
+This builds the `easytier-wasi` guest for the Go host on `wasm32-wasip1`, then
 optimizes it with the pinned official Binaryen release. Binaryen is downloaded
 once into `target/binaryen/` and verified by SHA-256; set `WASM_OPT` to use an
 existing matching binary.

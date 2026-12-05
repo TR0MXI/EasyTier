@@ -1,6 +1,6 @@
 # EasyTier Go
 
-`easytier-go` runs the `wasm32-wasip1` build of `easytier-core` in a
+`easytier-go` runs the `wasm32-wasip1` guest built by `easytier-wasi` in a
 pure-Go process through wazero. EasyTier remains the source and producer of the
 embedded WASM; this repository adapts Go host capabilities to the ABI exported
 and imported by that artifact.

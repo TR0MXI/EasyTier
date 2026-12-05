@@ -235,10 +235,30 @@ dropped. The direct-dispatch comparison uses the worker cache as its parent.
 
 The native column uses `cargo build -p easytier-core --release --no-default-features`.
 The guest columns use the Go-host feature set in `script/build-wasi-core.sh`
-and Binaryen 131. Sizes are bytes. The stage-four artifacts were collected before incorporating the worker cache.
+and Binaryen 131. Sizes are bytes. The split-crate guest in this table was
+built before the worker cache was integrated.
 
 | Snapshot | Minimal native rlib | Raw WASI guest | Optimized Go guest |
 | --- | ---: | ---: | ---: |
 | Baseline `f176322f` | 43,920,152 | 7,822,458 | 6,953,980 |
 | Stage two | 44,042,752 | 7,826,497 | 6,957,848 |
 | Stage four, first gateway assembly | 44,163,880 | 7,826,106 | 6,957,416 |
+| Split management and WASI crates | 39,190,664 | 9,456,846 | 8,345,109 |
+
+All four raw guests and all four optimized guests have the same 43 imports,
+53 exports and function signatures. The exported memory starts at 28 pages
+in the first three snapshots and at 26 in the split guest, with no declared
+maximum in any snapshot. The split reduced the native rlib by 4,729,488 bytes
+and increased the optimized guest by 1,391,129 bytes relative to baseline.
+
+In the raw baseline guest, 12,161 functions occupy a 7,032,296-byte code
+section. The split guest has 11,009 functions and an 8,800,897-byte code
+section. The data section shrank from 761,956 to 630,046 bytes. Cargo's
+normal-dependency feature sets for the WASI target match across all third-party
+packages in the baseline and current workspace.
+
+The Go host suite ran against a temporary copy embedding that split guest.
+Its only failure on this Mac was `TestPublicConfigUsesCoreUDPPortForwardForMaximumPayload`.
+The original baseline guest reproduced the same `write: message too long`
+at the host socket. The test sends 65,507 bytes and the host's
+`net.inet.udp.maxdgram` was 9,216.

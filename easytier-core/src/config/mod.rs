@@ -14,6 +14,7 @@ pub mod runtime;
 pub mod toml;
 
 pub use dhcp::DhcpConfig;
+#[cfg(any(test, feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
 pub(crate) use identity::digest_is_empty;
