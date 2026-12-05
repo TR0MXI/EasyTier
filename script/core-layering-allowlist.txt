@@ -1,3 +1,2 @@
 # Each line allows one existing reverse dependency. Remove it when the dependency disappears.
-instance management
 packet peers

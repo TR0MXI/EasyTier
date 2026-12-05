@@ -27,8 +27,9 @@ use crate::{
 
 use super::{
     ConfigFileControl, ConfigFilePermission, InstanceManager, config_source_from_rpc,
-    config_source_to_rpc, network_instance_running_info,
+    config_source_to_rpc,
 };
+use crate::instance::network_instance_running_info;
 
 /// 在进程级实例变更前后执行的宿主回调。
 #[async_trait::async_trait]

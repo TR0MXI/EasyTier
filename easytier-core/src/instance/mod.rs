@@ -51,6 +51,10 @@ mod management_extension;
 #[cfg(feature = "web-client")]
 mod management_state;
 pub mod manager;
+#[cfg(feature = "web-client")]
+mod running_info;
+#[cfg(feature = "web-client")]
+pub use running_info::network_instance_running_info;
 mod packet_io;
 mod packet_plane;
 #[cfg(feature = "proxy-packet")]

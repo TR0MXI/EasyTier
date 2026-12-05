@@ -5682,7 +5682,7 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
     )
     .await;
     for (index, inst) in insts.iter().enumerate() {
-        let info = easytier_core::management::network_instance_running_info(
+        let info = easytier_core::instance::network_instance_running_info(
             inst.get_core_instance().as_ref(),
         )
         .await

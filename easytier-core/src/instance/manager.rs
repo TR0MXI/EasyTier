@@ -20,7 +20,7 @@ use crate::config::toml::TomlConfig;
 use crate::instance::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 use crate::process_runtime::CoreProcessRuntime;
 #[cfg(feature = "web-client")]
-use crate::{config::toml::ConfigSource, management::network_instance_running_info};
+use crate::{config::toml::ConfigSource, instance::network_instance_running_info};
 #[cfg(feature = "web-client")]
 use easytier_proto::api::manage::NetworkInstanceRunningInfo;
 
