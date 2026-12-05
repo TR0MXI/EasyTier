@@ -4,11 +4,11 @@ mod admission;
 mod recent_traffic;
 use admission::PeerConnectionAdmission;
 use recent_traffic::{RecentTrafficTracker, should_mark_recent_traffic_for_fanout};
-pub(super) mod inbound;
+mod inbound;
 mod maintenance;
 mod outbound;
+use super::pipeline;
 pub(crate) use outbound::PeerPacketIo;
-mod pipeline;
 mod policy;
 mod rpc_transport;
 mod snapshots;
@@ -17,7 +17,6 @@ use rpc_transport::RpcTransport;
 use outbound::PeerPacketEncoding;
 #[cfg(test)]
 pub(crate) use outbound::send_msg_internal;
-pub(crate) use pipeline::PipelineRegistrationGuard;
 use pipeline::{PeerPacketPipeline, PipelineEntry};
 
 #[cfg(test)]
@@ -672,7 +671,7 @@ impl PeerManagerCore {
         let exit_nodes = binding
             .exit_nodes
             .unwrap_or_else(|| Arc::new(RwLock::new(exit_nodes)));
-        let relay_peer_map = super::relay_peer_map::new_relay_peer_map(
+        let relay_peer_map = super::foreign_network::relay_transport::new_relay_peer_map(
             peers.clone(),
             Some(foreign_network_client.clone()),
             context.clone(),

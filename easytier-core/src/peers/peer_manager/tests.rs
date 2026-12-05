@@ -1,5 +1,5 @@
 use super::admission::check_resolved_remote_addr_not_from_virtual_network;
-use super::inbound::{is_relay_data_zc_packet, process_peer_packet, should_drop_relay_data};
+use super::inbound::{is_relay_data_zc_packet, should_drop_relay_data};
 use crate::{
     config::{PeerConnId, PeerConnectionOrigin},
     peers::error::Error,
@@ -16,6 +16,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::*;
+use crate::peers::local_delivery::process_peer_packet;
 use crate::peers::{context::PeerStunInfoSource, public_ipv6::CorePublicIpv6Runtime};
 use crate::{
     config::EncryptionAlgorithm,

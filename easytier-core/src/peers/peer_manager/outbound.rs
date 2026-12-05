@@ -1,7 +1,7 @@
 //! 网卡出站和代理流量的目的节点选择、封装与转发。
 
 #[cfg(test)]
-use super::{BoxNicPacketFilter, PipelineEntry, pipeline};
+use super::{BoxNicPacketFilter, PipelineEntry};
 use super::{PeerManagerCore, PeerPacketBinding};
 use crate::{foundation::task::ExternalTaskSignal, host::packet::HostPacketSender};
 use anyhow::Context as _;
@@ -14,7 +14,8 @@ use tokio::sync::RwLock;
 
 use super::{
     PeerManagerTrafficCounters, RecentTrafficTracker, get_next_hop_policy,
-    pipeline::NicPacketPipeline, should_mark_recent_traffic_for_fanout,
+    pipeline::{self, NicPacketPipeline},
+    should_mark_recent_traffic_for_fanout,
 };
 use crate::{
     config::{PeerId, peers::HostRoutingPolicy},
@@ -83,7 +84,7 @@ impl PeerPacketIo {
     pub(crate) fn register_peer_filter(
         &self,
         filter: Arc<dyn crate::peers::PeerPacketFilter + Send + Sync>,
-    ) -> super::PipelineRegistrationGuard {
+    ) -> pipeline::PipelineRegistrationGuard {
         super::pipeline::register(&self.peer_packet_process_pipeline, filter)
     }
 
@@ -91,7 +92,7 @@ impl PeerPacketIo {
     pub(crate) fn register_nic_filter(
         &self,
         filter: Arc<dyn crate::peers::NicPacketFilter + Send + Sync>,
-    ) -> super::PipelineRegistrationGuard {
+    ) -> pipeline::PipelineRegistrationGuard {
         super::pipeline::register(&self.nic_packet_process_pipeline, filter)
     }
 

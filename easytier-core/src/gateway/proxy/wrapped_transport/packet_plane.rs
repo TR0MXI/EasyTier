@@ -23,7 +23,7 @@ use crate::{
     },
     host::connector::{DirectConnectorHost, TcpHolePunchHost},
     packet::ZCPacket,
-    peers::peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
+    peers::{peer_manager::PeerPacketIo, pipeline::PipelineRegistrationGuard},
     socket::SocketContext,
 };
 

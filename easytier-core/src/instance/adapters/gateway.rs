@@ -6,9 +6,8 @@ mod packet_proxy {
         gateway::proxy::peer::{DatagramPeer, PeerFilterRegistry},
         packet::ZCPacket,
         peers::{
-            PeerPacketFilter,
-            error::Error,
-            peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
+            PeerPacketFilter, error::Error, peer_manager::PeerPacketIo,
+            pipeline::PipelineRegistrationGuard,
         },
     };
     use std::sync::Arc;

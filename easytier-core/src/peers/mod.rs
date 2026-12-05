@@ -9,7 +9,10 @@ pub use context::TrustedKeySource;
 pub mod credential_manager;
 /// 节点连接与路由错误。
 pub mod error;
+mod fec_metrics;
 pub(crate) mod foreign_network;
+mod local_delivery;
+pub(crate) mod pipeline;
 pub use foreign_network::{
     ForeignNetworkEntryInfo, ForeignNetworkPeerInfo, ForeignNetworkTrustedKeyInfo,
     PUBLIC_SERVER_HOSTNAME_PREFIX,

@@ -18,11 +18,9 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::{
-    foundation::{
-        stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
-        time::Instant,
-    },
+    foundation::time::Instant,
     packet::{PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket},
+    peers::fec_metrics::PeerConnFecMetrics,
     proto::{common::Flags, core_peer::peer::PeerConnFecStats},
     socket::udp::MAX_UDP_SESSION_DATAGRAM_SIZE,
 };
@@ -114,36 +112,6 @@ impl State {
                     .map(|(at, _)| *at + codec::RECOVERY_LIFETIME),
             )
             .min()
-    }
-}
-
-pub(crate) struct PeerConnFecMetrics {
-    tx_sources: CounterHandle,
-    tx_source_bytes: CounterHandle,
-    tx_repairs: CounterHandle,
-    tx_repair_bytes: CounterHandle,
-    rx_sources: CounterHandle,
-    rx_source_bytes: CounterHandle,
-    rx_repairs: CounterHandle,
-    rx_repair_bytes: CounterHandle,
-    recovered: CounterHandle,
-}
-
-impl PeerConnFecMetrics {
-    pub(crate) fn new(stats_manager: &StatsManager, network_name: String) -> Self {
-        let labels = LabelSet::new().with_label_type(LabelType::NetworkName(network_name));
-        let counter = |name| stats_manager.get_counter(name, labels.clone());
-        Self {
-            tx_sources: counter(MetricName::UdpFecSourcePacketsTx),
-            tx_source_bytes: counter(MetricName::UdpFecSourceBytesTx),
-            tx_repairs: counter(MetricName::UdpFecRepairPacketsTx),
-            tx_repair_bytes: counter(MetricName::UdpFecRepairBytesTx),
-            rx_sources: counter(MetricName::UdpFecSourcePacketsRx),
-            rx_source_bytes: counter(MetricName::UdpFecSourceBytesRx),
-            rx_repairs: counter(MetricName::UdpFecRepairPacketsRx),
-            rx_repair_bytes: counter(MetricName::UdpFecRepairBytesRx),
-            recovered: counter(MetricName::UdpFecPacketsRecovered),
-        }
     }
 }
 

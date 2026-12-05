@@ -7,7 +7,7 @@ lower layers, sockets depend on packet and foundation, and host connectors use
 sockets and tunnels. Peer routing and connection establishment are separate
 domains above RPC. Listeners compose protocol upgrades. Gateways use peers
 and listeners. The instance assembles these services with the process runtime.
-The checker also rejects cycles between child modules of connectivity and
+The checker also rejects cycles between child modules of peers, connectivity and
 gateway. To run it locally, install `script/core-layering-requirements.txt`
 in a Python 3.9+ environment.
 

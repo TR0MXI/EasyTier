@@ -5,28 +5,25 @@ use std::sync::Arc;
 use super::{
     PeerManagerCore,
     outbound::{PeerPacketEncoding, send_msg_internal},
-    pipeline::{PeerPacketPipeline, PeerPipelineEntry},
 };
 use crate::{
     config::PeerId,
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     packet::{
         PacketType, ZCPacket,
-        compressor::{Compressor as _, DefaultCompressor},
         traffic::{TrafficKind, is_relay_data_packet_type, traffic_kind},
     },
     peers::{
-        PacketRecvChanReceiver, PeerPacketFilterResult, PeerPacketIngress,
-        acl::AclFilter,
+        PacketRecvChanReceiver, PeerPacketIngress,
         conn::peer_map::PeerMap,
         context::{ArcPeerContext, PeerContext},
         foreign_network::{ForeignNetworkManager, client::ForeignNetworkClient},
+        local_delivery::LocalPacketDelivery,
         recv_packet_envelope_from_chan,
         relay_peer_map::RelayPeerMap,
-        route::{ArcRoute, NextHopPolicy},
+        route::NextHopPolicy,
         traffic_metrics::TrafficMetricRecorder,
     },
-    tunnel::encrypt::Encryptor,
 };
 
 impl PeerManagerCore {
@@ -90,19 +87,6 @@ struct PeerPacketRouterCounters {
     forward_control_tx_bytes: CounterHandle,
     compress_tx_bytes_before: CounterHandle,
     compress_tx_bytes_after: CounterHandle,
-}
-
-pub(in crate::peers) struct LocalPacketDelivery {
-    decryptor: Option<Arc<dyn Encryptor>>,
-    pipeline: PeerPacketPipeline,
-    acl_filter: Arc<AclFilter>,
-    context: ArcPeerContext,
-    route: ArcRoute,
-    traffic_metrics: Arc<TrafficMetricRecorder>,
-    self_rx_bytes: CounterHandle,
-    self_rx_packets: CounterHandle,
-    compress_rx_bytes_before: CounterHandle,
-    compress_rx_bytes_after: CounterHandle,
 }
 
 struct PeerPacketRouter {
@@ -281,71 +265,6 @@ impl PeerPacketRouter {
         }
 
         self.local.deliver(ret, wire_len).await;
-    }
-}
-
-impl LocalPacketDelivery {
-    pub(in crate::peers) async fn deliver(&self, mut ret: ZCPacket, buf_len: usize) {
-        let header = ret.peer_manager_header().unwrap();
-        let packet_type = header.packet_type;
-        let from_peer_id = header.from_peer_id.get();
-        if let Some(decryptor) = &self.decryptor
-            && let Err(err) = decryptor.decrypt(&mut ret)
-        {
-            tracing::error!(?err, "decrypt failed");
-            return;
-        }
-        self.self_rx_bytes.add(buf_len as u64);
-        self.self_rx_packets.inc();
-        self.traffic_metrics
-            .record_rx(from_peer_id, packet_type, buf_len as u64)
-            .await;
-        self.compress_rx_bytes_before.add(buf_len as u64);
-
-        let compressor = DefaultCompressor {};
-        if let Err(e) = compressor.decompress(&mut ret).await {
-            tracing::error!(?e, "decompress failed");
-            return;
-        }
-
-        self.compress_rx_bytes_after.add(ret.buf_len() as u64);
-
-        if !self.acl_filter.process_packet_with_acl(
-            &ret,
-            true,
-            self.context.ipv4().map(|x| x.address()),
-            |dst| self.context.is_ip_local_ipv6(&dst),
-            self.route.as_ref(),
-        ) {
-            return;
-        }
-
-        tracing::trace!(?ret, "try_process_packet_from_peer");
-        let pipelines = self.pipeline.load_full();
-        process_peer_packet(&pipelines, ret).await;
-    }
-}
-
-pub(super) async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) {
-    let mut first = Some((packet, pipelines.len()));
-    // 单包路径不分配此队列。
-    let mut pending = Vec::new();
-    'packets: while let Some((mut packet, next)) = first.take().or_else(|| pending.pop()) {
-        for (index, pipeline) in pipelines[..next].iter().enumerate().rev() {
-            let Some(filter) = pipeline.filter_if_active() else {
-                continue;
-            };
-            match filter.try_process_packet_from_peer(packet).await {
-                PeerPacketFilterResult::Consumed => continue 'packets,
-                PeerPacketFilterResult::Pass(next) => packet = next,
-                PeerPacketFilterResult::PassBatch(packets) => {
-                    // 每个包从产生它的过滤器之后继续处理。
-                    pending.extend(packets.into_iter().rev().map(|packet| (packet, index)));
-                    continue 'packets;
-                }
-            }
-        }
-        tracing::error!(?packet, "unhandled packet");
     }
 }
 

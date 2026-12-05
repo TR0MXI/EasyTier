@@ -91,7 +91,7 @@ def scan(src=SRC):
             if owner and dest and owner[0] != dest[0]:
                 edge = owner[0], dest[0]
             elif (len(owner) >= 2 and len(dest) >= 2 and owner[:2] != dest[:2]
-                  and owner[0] == dest[0] and owner[0] in ("connectivity", "gateway")):
+                  and owner[0] == dest[0] and owner[0] in ("connectivity", "gateway", "peers")):
                 edge = "::".join(owner[:2]), "::".join(dest[:2])
             else:
                 return

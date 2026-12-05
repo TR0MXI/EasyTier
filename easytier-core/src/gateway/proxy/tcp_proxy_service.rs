@@ -1,4 +1,4 @@
-use crate::peers::peer_manager::{PeerPacketIo, PipelineRegistrationGuard};
+use crate::peers::{peer_manager::PeerPacketIo, pipeline::PipelineRegistrationGuard};
 use std::future::Future;
 use std::sync::{Arc, Weak, atomic::Ordering};
 use std::time::Duration;

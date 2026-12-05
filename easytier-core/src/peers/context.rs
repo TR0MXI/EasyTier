@@ -37,8 +37,8 @@ use crate::{
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
-        conn::fec::PeerConnFecMetrics,
         credential_manager::{CredentialManager, CredentialStorage},
+        fec_metrics::PeerConnFecMetrics,
         util::shrink_dashmap,
         whitelist::check_network_in_relay_whitelist,
     },

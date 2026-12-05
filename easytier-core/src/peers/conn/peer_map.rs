@@ -510,10 +510,10 @@ mod tests {
         peers::{
             conn::peer_session::PeerSessionStore,
             foreign_network::client::ForeignNetworkClient,
+            foreign_network::relay_transport::new_relay_peer_map,
             packet_recv_chan_with_capacity,
             peer_manager::send_msg_internal,
             recv_packet_envelope_from_chan,
-            relay_peer_map::new_relay_peer_map,
             route::{Route, RouteInterfaceBox},
             test_support::NoopPeerContext,
         },

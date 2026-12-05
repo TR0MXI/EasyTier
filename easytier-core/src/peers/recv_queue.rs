@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::{PeerPacketIngress, peer_manager::inbound::LocalPacketDelivery};
+use super::{PeerPacketIngress, local_delivery::LocalPacketDelivery};
 use crate::config::PeerConnectionOrigin;
 use crate::{
     config::PeerId,

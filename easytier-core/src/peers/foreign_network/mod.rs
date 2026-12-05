@@ -1,6 +1,7 @@
 //! 管理外部网络的注册记录，以及连接这些网络的客户端。
 
 pub(crate) mod client;
+pub(super) mod relay_transport;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -460,7 +461,7 @@ impl ForeignNetworkEntry {
                 }
             },
         ));
-        let relay_peer_map = super::relay_peer_map::new_relay_peer_map(
+        let relay_peer_map = relay_transport::new_relay_peer_map(
             peer_map.clone(),
             None,
             peer_context.clone(),
