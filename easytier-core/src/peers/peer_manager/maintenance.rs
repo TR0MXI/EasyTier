@@ -1,5 +1,7 @@
 //! 与节点管理器共同启停的会话、凭证和流量回收任务。
+use super::{PeerManagerCore, init_packet_process_pipeline};
 use super::{RecentTrafficTracker, close_untrusted_credential_peers};
+use crate::peers::error::Error;
 use crate::peers::{
     conn::{peer_map::PeerMap, peer_session::PeerSessionStore},
     context::ArcPeerContext,
@@ -131,5 +133,88 @@ impl PeerMaintenanceTasks {
                 }
             }
         });
+    }
+}
+
+impl PeerManagerCore {
+    pub(crate) async fn withdraw_routes_before_stop(&self) -> bool {
+        let Some(route) = self.route_algo_inst.ospf_route() else {
+            return true;
+        };
+        route.withdraw_self_conn_info().await
+    }
+
+    /// 等待节点管理任务退出。
+    pub async fn wait(&self) {
+        while !self.tasks.lock().is_empty() {
+            crate::foundation::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    pub(crate) async fn stop(&self) {
+        self.data_workers.close();
+        let mut tasks = {
+            let mut task_slot = self.tasks.lock();
+            std::mem::replace(&mut *task_slot, JoinSet::new())
+        };
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        self.data_workers.wait_for_workers().await;
+        self.foreign_network_manager.stop().await;
+        self.route.close().await;
+        self.peer_rpc_mgr.stop().await;
+        self.context.stop().await;
+        self.context.stats_manager().stop_cleanup_task().await;
+        self.acl_filter.stop_cleanup_task().await;
+    }
+
+    pub(crate) async fn clear_resources(&self) {
+        self.stop().await;
+        self.foreign_network_client.stop();
+        self.peers.clear_resources().await;
+        self.foreign_network_client
+            .get_peer_map()
+            .clear_resources()
+            .await;
+        self.packet_io
+            .peer_packet_process_pipeline
+            .store(Arc::new(Vec::new()));
+        self.packet_io
+            .nic_packet_process_pipeline
+            .store(Arc::new(Vec::new()));
+
+        self.peer_rpc_mgr.rpc_server().registry().unregister_all();
+    }
+
+    pub(crate) async fn run(&self) -> Result<(), Error> {
+        self.context.stats_manager().start_cleanup_task();
+
+        if let Some(route) = self.route_algo_inst.ospf_route() {
+            self.add_route(route).await;
+        }
+
+        init_packet_process_pipeline(
+            &self.packet_io.peer_packet_process_pipeline,
+            self.packet_io.nic_channel.clone(),
+            self.peer_rpc_tspt.packet_sender(),
+        )
+        .await;
+        self.peer_rpc_mgr.run();
+
+        self.start_peer_recv();
+        PeerMaintenanceTasks {
+            peer_map: self.peers.clone(),
+            relay_peer_map: self.relay_peer_map.clone(),
+            recent_traffic: self.recent_traffic.clone(),
+            foreign_network_client: self.foreign_network_client.clone(),
+            peer_session_store: self.peer_session_store.clone(),
+            context: self.context.clone(),
+            traffic_metrics: self.traffic_metrics.clone(),
+        }
+        .spawn_into(&self.tasks);
+
+        self.foreign_network_client.run().await;
+
+        Ok(())
     }
 }

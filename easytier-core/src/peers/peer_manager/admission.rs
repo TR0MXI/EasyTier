@@ -1,4 +1,5 @@
 //! 握手完成后的节点准入、外部网络分派和连接关闭。
+use super::PeerManagerCore;
 use super::{RecentTrafficTracker, random_peer_id};
 use crate::{
     config::{NetworkIdentity, PeerConnId, PeerConnectionOrigin, PeerId},
@@ -315,5 +316,89 @@ impl PeerConnectionAdmission {
 
         tracing::info!("add tunnel as server done");
         Ok((peer_id, conn_id))
+    }
+}
+
+impl PeerManagerCore {
+    pub(crate) fn is_client_url_alive(&self, url: &Url) -> bool {
+        self.peers.is_client_url_alive(url) || self.foreign_network_client.is_client_url_alive(url)
+    }
+
+    /// 判断节点是否存在直接连接。
+    pub fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
+        if let Some(peer) = self.peers.get_peer_by_id(peer_id) {
+            peer.has_directly_connected_conn()
+        } else {
+            self.foreign_network_client.get_peer_map().has_peer(peer_id)
+        }
+    }
+
+    /// 将已拨通的隧道作为客户端接入。
+    pub async fn add_client_tunnel(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.add_client_tunnel_with_peer_id_hint(tunnel, PeerConnectionOrigin::Manual, None)
+            .await
+    }
+
+    pub(crate) async fn add_client_tunnel_with_peer_id_hint(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.peer_connection_admission
+            .add_client_tunnel_with_peer_id_hint(tunnel, origin, peer_id_hint)
+            .await
+    }
+
+    pub(crate) async fn add_attached_ring_client_tunnel(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.add_client_tunnel_with_peer_id_hint(tunnel, PeerConnectionOrigin::Attached, None)
+            .await
+    }
+
+    /// 将已接受的隧道作为服务端接入。
+    pub async fn add_tunnel_as_server(&self, tunnel: Box<dyn Tunnel>) -> Result<(), Error> {
+        self.add_tunnel_as_server_with_origin(tunnel, PeerConnectionOrigin::Listener)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn add_tunnel_as_server_with_origin(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.peer_connection_admission
+            .add_tunnel_as_server_with_origin(tunnel, origin)
+            .await
+    }
+
+    pub(crate) async fn add_attached_ring_tunnel_as_server(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.add_tunnel_as_server_with_origin(tunnel, PeerConnectionOrigin::Attached)
+            .await
+    }
+
+    /// 关闭指定节点的一条连接。
+    pub async fn close_peer_conn(
+        &self,
+        peer_id: PeerId,
+        conn_id: &PeerConnId,
+    ) -> Result<(), Error> {
+        close_peer_conn(
+            self.peers.as_ref(),
+            &self.foreign_network_client,
+            &self.foreign_network_manager,
+            peer_id,
+            conn_id,
+        )
+        .await
     }
 }

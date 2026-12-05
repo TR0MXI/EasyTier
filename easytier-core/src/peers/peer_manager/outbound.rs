@@ -1,6 +1,11 @@
 //! 网卡出站和代理流量的目的节点选择、封装与转发。
 
+#[cfg(test)]
+use super::{BoxNicPacketFilter, PipelineEntry, pipeline};
+use super::{PeerManagerCore, PeerPacketBinding};
+use crate::{foundation::task::ExternalTaskSignal, host::packet::HostPacketSender};
 use anyhow::Context as _;
+use quanta::Instant;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
@@ -587,4 +592,89 @@ pub(crate) async fn send_msg_internal(
     }
 
     send_result
+}
+
+impl PeerManagerCore {
+    /// 判断指定时刻是否仍有近期流量需求。
+    pub fn has_recent_traffic(&self, peer_id: PeerId, now: Instant) -> bool {
+        self.recent_traffic.has(peer_id, now, |peer_id| {
+            self.has_directly_connected_conn(peer_id)
+        })
+    }
+
+    /// 取得唤醒按需直连任务的信号。
+    pub fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+        self.recent_traffic.p2p_demand_notify()
+    }
+
+    #[cfg(test)]
+    /// 注册处理网卡出站包的过滤器，新注册的过滤器优先执行。
+    pub async fn add_nic_packet_process_pipeline(&self, pipeline: BoxNicPacketFilter) {
+        pipeline::append(
+            &self.packet_io.nic_packet_process_pipeline,
+            PipelineEntry::permanent(Arc::from(pipeline)),
+        );
+    }
+
+    /// 向代理指定的节点发送数据包。
+    #[cfg(test)]
+    pub async fn send_msg_for_proxy(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+    ) -> Result<(), Error> {
+        self.packet_io.send_msg_for_proxy(msg, dst_peer_id).await
+    }
+
+    /// 查询目标 IP 对应的目的节点，并返回是否经出口节点转发。
+    #[cfg(test)]
+    pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
+        self.packet_io.get_msg_dst_peer(addr).await
+    }
+
+    /// 查询目标 IPv4 对应的目的节点，并返回是否经出口节点转发。
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
+        self.packet_io.get_msg_dst_peer_ipv4(ipv4_addr).await
+    }
+
+    #[cfg(test)]
+    /// 查询目标 IPv6 对应的目的节点，并返回是否经出口节点转发。
+    pub async fn get_msg_dst_peer_ipv6(
+        &self,
+        ipv6_addr: &std::net::Ipv6Addr,
+    ) -> (Vec<PeerId>, bool) {
+        self.packet_io.get_msg_dst_peer_ipv6(ipv6_addr).await
+    }
+
+    /// 根据 IP 地址选路并发送包。
+    pub async fn send_msg_by_ip(
+        &self,
+        msg: ZCPacket,
+        ip_addr: IpAddr,
+        not_send_to_self: bool,
+    ) -> Result<(), Error> {
+        self.packet_io
+            .send_msg_by_ip(msg, ip_addr, not_send_to_self)
+            .await
+    }
+
+    /// 替换出口节点地址列表。
+    pub async fn update_exit_nodes(&self, exit_nodes: Vec<IpAddr>) {
+        *self.packet_io.exit_nodes.write().await = exit_nodes;
+    }
+
+    pub(crate) fn attached_packet_binding(
+        &self,
+        nic_channel: HostPacketSender,
+    ) -> PeerPacketBinding {
+        PeerPacketBinding {
+            nic_channel,
+            exit_nodes: Some(self.packet_io.exit_nodes.clone()),
+        }
+    }
+
+    pub(crate) fn packet_io(&self) -> Arc<PeerPacketIo> {
+        self.packet_io.clone()
+    }
 }

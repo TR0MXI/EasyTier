@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::{BoxPeerPacketFilter, PipelineEntry, pipeline};
 use std::sync::Arc;
 
 use super::{
@@ -480,5 +482,21 @@ async fn try_handle_foreign_network_packet(
             MetricName::TrafficPacketsForeignForwardForwarded,
         );
         Err(packet)
+    }
+}
+
+impl PeerManagerCore {
+    #[cfg(test)]
+    /// 注册处理对端来包的过滤器，新注册的过滤器优先执行。
+    pub async fn add_packet_process_pipeline(&self, pipeline: BoxPeerPacketFilter) {
+        pipeline::append(
+            &self.packet_io.peer_packet_process_pipeline,
+            PipelineEntry::permanent(Arc::from(pipeline)),
+        );
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn local_packet_sender(&self) -> crate::peers::PacketRecvChan {
+        self.peers.local_packet_sender()
     }
 }
