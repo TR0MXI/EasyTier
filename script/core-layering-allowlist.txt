@@ -1,0 +1,16 @@
+# Each line allows one existing reverse dependency. Remove it when the dependency disappears.
+connectivity peers
+connectivity process_runtime
+foundation wasi
+gateway connectivity
+gateway process_runtime
+gateway wasi
+instance management
+packet peers
+peers connectivity
+peers gateway
+peers listener
+rpc connectivity
+tunnel host
+tunnel peers
+tunnel wasi
