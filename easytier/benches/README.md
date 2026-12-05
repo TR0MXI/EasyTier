@@ -231,6 +231,32 @@ The default synchronous predicate increased time by 15.53% with six matching
 filters. Ring delivery time increased by 0.61%. The predicate candidate was
 dropped. The direct-dispatch comparison uses the worker cache as its parent.
 
+### Integrated Core versus the original baseline
+
+The instrumented baseline at `f176322f` and the split Core with the worker
+cache ran 12 alternating pairs on the same Mac at background priority, with
+one test thread and no concurrent project build. Each binary ran the same 11
+workloads. The registration-order regression test was added after the release
+build started, so it is verified separately. Production sources were identical
+to the integrated working tree at measurement time.
+
+| Workload | Baseline (ns/op) | Integrated Core (ns/op) | Median paired change |
+| --- | ---: | ---: | ---: |
+| `txt_resolver` | 2524.5 | 2463.5 | -2.87% |
+| `proxy_ring` | 26899.0 | 27451.0 | +1.60% |
+| `udp_nat_64` | 413.5 | 419.5 | -2.10% |
+| `udp_nat_1200` | 503.0 | 512.0 | +1.27% |
+| `smoltcp_echo` | 44969.0 | 44582.5 | -0.02% |
+| `inbound_0` | 225.0 | 194.5 | -13.16% |
+| `inbound_2` | 501.0 | 447.0 | -0.71% |
+| `inbound_6` | 1065.0 | 1063.5 | +0.05% |
+| `nic_outbound` | 22742.5 | 22902.0 | +0.59% |
+| `relay_encrypt_64` | 628.0 | 638.0 | +1.34% |
+| `relay_encrypt_1200` | 1544.0 | 1571.0 | +1.15% |
+
+All workloads met the 5% gate. The zero-filter inbound path had the largest
+reduction. Each percentage describes that workload at background priority.
+
 ### Native library and Go guest sizes
 
 The native column uses `cargo build -p easytier-core --release --no-default-features`.
@@ -262,3 +288,11 @@ Its only failure on this Mac was `TestPublicConfigUsesCoreUDPPortForwardForMaxim
 The original baseline guest reproduced the same `write: message too long`
 at the host socket. The test sends 65,507 bytes and the host's
 `net.inet.udp.maxdgram` was 9,216.
+
+On Linux, the Go workflow regenerated the guest and Go bindings from the
+checkout and passed the Go suite with that guest, including the maximum
+datagram test. The JavaScript host workflow built the browser and Cloudflare
+guests and passed the runtime and host suites. Both runs used commit
+`b771655360ae43b1565fd23718d0b16dcfea71c0` of the review stack.
+[Go host run](https://github.com/TR0MXI/EasyTier/actions/runs/47516273377)
+and [JavaScript host run](https://github.com/TR0MXI/EasyTier/actions/runs/47516275579).
