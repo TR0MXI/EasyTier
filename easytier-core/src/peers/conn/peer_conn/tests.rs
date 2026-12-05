@@ -6,6 +6,27 @@ use crate::{
 };
 use futures::FutureExt;
 
+#[test]
+fn noise_msg3_secret_digest_accepts_only_empty_or_full_length() {
+    assert_eq!(
+        PeerConn::noise_secret_digest_from_msg3(&[]).unwrap(),
+        NetworkSecretDigest::default()
+    );
+    assert_eq!(
+        PeerConn::noise_secret_digest_from_msg3(&[7; 32]).unwrap(),
+        [7; 32]
+    );
+
+    for digest_len in [1, 31, 33, 64] {
+        let ret = PeerConn::noise_secret_digest_from_msg3(&vec![7; digest_len]);
+        assert!(
+            matches!(&ret, Err(Error::WaitRespError(message))
+                if message.contains("invalid network secret digest length")),
+            "digest_len={digest_len}, ret={ret:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
     use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};

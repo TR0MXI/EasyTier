@@ -421,7 +421,7 @@ impl PeerConn {
             a_conn_id_echo: Some(a_conn_id.into()),
             b_conn_id_echo: msg2_pb.b_conn_id,
             secret_proof_32,
-            secret_digest: secret_digest.clone(),
+            secret_digest: secret_digest.to_vec(),
         };
         self.send_noise_msg(
             msg3_pb,
@@ -507,6 +507,22 @@ impl PeerConn {
             secret_digest,
             client_secret_proof: None,
             remote_features: msg2_pb.features,
+        })
+    }
+
+    /// 将旧节点省略的摘要归一为全零值，其余摘要必须为完整长度。
+    pub(super) fn noise_secret_digest_from_msg3(
+        digest: &[u8],
+    ) -> Result<NetworkSecretDigest, Error> {
+        if digest.is_empty() {
+            return Ok(NetworkSecretDigest::default());
+        }
+
+        NetworkSecretDigest::try_from(digest).map_err(|_| {
+            Error::WaitRespError(format!(
+                "invalid network secret digest length: {}",
+                digest.len()
+            ))
         })
     }
 
@@ -677,6 +693,7 @@ impl PeerConn {
                 "noise msg3 b_conn_id mismatch".to_owned(),
             ));
         }
+        let secret_digest = Self::noise_secret_digest_from_msg3(&msg3_pb.secret_digest)?;
 
         let remote_static = hs
             .get_remote_static()
@@ -719,7 +736,7 @@ impl PeerConn {
             secure_auth_level,
             peer_identity_type,
             remote_network_name,
-            secret_digest: msg3_pb.secret_digest,
+            secret_digest,
             client_secret_proof: msg3_pb.secret_proof_32.as_ref().map(|p| SecretProof {
                 challenge: handshake_hash_for_proof,
                 proof: p.clone(),
@@ -737,7 +754,7 @@ impl PeerConn {
             network_name: noise.remote_network_name.clone(),
 
             features: noise.remote_features.clone(),
-            network_secret_digest: noise.secret_digest.clone(),
+            network_secret_digest: noise.secret_digest.to_vec(),
         }
     }
 

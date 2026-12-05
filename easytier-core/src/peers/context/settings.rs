@@ -148,7 +148,7 @@ impl PeerSettings {
         secret_proof_from_secret(secret, challenge)
     }
 
-    pub(crate) fn secret_digest(&self, network_identity: &NetworkIdentity) -> Vec<u8> {
+    pub(crate) fn secret_digest(&self, network_identity: &NetworkIdentity) -> NetworkSecretDigest {
         let snapshot = self.snapshot();
         if snapshot.hmac_secret_digest {
             snapshot
@@ -157,13 +157,10 @@ impl PeerSettings {
                 .network_secret
                 .as_deref()
                 .and_then(|secret| secret_proof_from_secret(secret, b"digest"))
-                .map(|mac| mac.finalize().into_bytes().to_vec())
+                .map(|mac| mac.finalize().into_bytes().into())
                 .unwrap_or_default()
         } else {
-            network_identity
-                .secret_digest()
-                .unwrap_or_default()
-                .to_vec()
+            network_identity.secret_digest().unwrap_or_default()
         }
     }
 

@@ -103,7 +103,7 @@ struct NoiseHandshakeResult {
     peer_identity_type: PeerIdentityType,
     remote_network_name: String,
 
-    secret_digest: Vec<u8>,
+    secret_digest: NetworkSecretDigest,
 
     // 外部网络管理器将质询发给已获准的节点，并用其返回的证明校验身份。
     client_secret_proof: Option<SecretProof>,
