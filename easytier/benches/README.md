@@ -230,3 +230,15 @@ queue drains, so idle workers can release unregistered services.
 The default synchronous predicate increased time by 15.53% with six matching
 filters. Ring delivery time increased by 0.61%. The predicate candidate was
 dropped. The direct-dispatch comparison uses the worker cache as its parent.
+
+### Native library and Go guest sizes
+
+The native column uses `cargo build -p easytier-core --release --no-default-features`.
+The guest columns use the Go-host feature set in `script/build-wasi-core.sh`
+and Binaryen 131. Sizes are bytes. The stage-four artifacts were collected before incorporating the worker cache.
+
+| Snapshot | Minimal native rlib | Raw WASI guest | Optimized Go guest |
+| --- | ---: | ---: | ---: |
+| Baseline `f176322f` | 43,920,152 | 7,822,458 | 6,953,980 |
+| Stage two | 44,042,752 | 7,826,497 | 6,957,848 |
+| Stage four, first gateway assembly | 44,163,880 | 7,826,106 | 6,957,416 |
