@@ -155,3 +155,16 @@ gave the following results.
 | relay_encrypt_1200 | 236.5 | 238.0 | +0.42% |
 
 The recorded stage-two incremental Core build took 15.68 s. The stage-zero run after touching lib.rs took 6.25 s.
+
+### Inbound profile
+
+Seven runs of the two-instance ring workload sent 300,000 ICMP packets each.
+On macOS, `sample PID 2 1` began after the first timed batch, using a release
+build with symbols, thin LTO and a one-millisecond sampling interval. Of 9,882
+samples on the single runtime thread, 7,315 were parked. Local delivery
+appeared in 272 stacks, including 209 in the filter loop and its callees.
+Subtracting direct children in the call trees gives 52 samples in the loop
+itself (19.1% of local delivery and 2.0% of unparked runtime samples). The
+other 157 include the filters' own work. Background compilation was active
+during sampling. The profile justifies testing the worker cache, header
+predicates and direct dispatch independently.
