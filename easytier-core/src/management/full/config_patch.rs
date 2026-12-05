@@ -57,16 +57,12 @@ where
             // 端口转发需要先预留宿主资源，再持久化并一并发布资源和读回配置。绑定或持久化失败后原规则仍须可用。
             let normalized = validate_candidate(instance, &candidate)?;
             let runtime = runtime_config_from_normalized(&normalized);
-            #[cfg(feature = "proxy-smoltcp-stack")]
             let prepared = instance.prepare_port_forwards(&runtime).await?;
             persist_candidate_if_changed(instance, &config, &candidate, persistence).await?;
             instance
-                .commit_runtime_config_under_operation(
-                    runtime,
-                    #[cfg(feature = "proxy-smoltcp-stack")]
-                    prepared,
-                    || config.replace_from_snapshot(&candidate),
-                )
+                .commit_runtime_config_under_operation(runtime, prepared, || {
+                    config.replace_from_snapshot(&candidate)
+                })
                 .await?;
         }
 

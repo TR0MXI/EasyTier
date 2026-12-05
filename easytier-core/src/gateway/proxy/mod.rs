@@ -1,5 +1,6 @@
 /// 监视并发布代理网段变化。
 pub mod cidr_monitor;
+#[cfg(any(test, feature = "proxy-packet"))]
 pub(crate) mod cidr_table;
 /// 宿主 ICMP 套接字接口。
 pub mod icmp_host;

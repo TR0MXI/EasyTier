@@ -2921,18 +2921,22 @@ encryption_algorithm = "xor""#,
             final_config.peer.runtime.core.node.hostname.as_deref(),
             Some(node.hostname.as_str())
         );
+        assert!(matches!(node.hostname.as_str(), "full" | "peer"));
+        #[cfg(feature = "proxy-packet")]
         match node.hostname.as_str() {
             "full" => assert_eq!(
                 instance
                     .gateway
-                    .proxy_cidr_table
+                    .packet_proxy
+                    .cidrs
                     .lookup_v4("198.51.100.42".parse().unwrap()),
                 Some("192.0.2.42".parse().unwrap())
             ),
             "peer" => assert_eq!(
                 instance
                     .gateway
-                    .proxy_cidr_table
+                    .packet_proxy
+                    .cidrs
                     .lookup_v4("10.20.30.42".parse().unwrap()),
                 Some("203.0.113.42".parse().unwrap())
             ),

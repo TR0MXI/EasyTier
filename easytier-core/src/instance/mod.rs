@@ -77,7 +77,6 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-#[cfg(feature = "public-ipv6-provider")]
 use crate::peers::public_ipv6::provider::PublicIpv6ProviderRuntime;
 use crate::{
     config::{
@@ -95,10 +94,8 @@ use crate::{
     host::packet::{HostPacketReceiver, host_packet_channel},
     listener::plan::ListenerRuntimeConfig,
     peers::{
-        context::CorePeerContextAdapters,
-        peer_center::instance::PeerCenterInstance,
+        context::CorePeerContextAdapters, peer_center::instance::PeerCenterInstance,
         peer_manager::PeerManagerCore,
-        public_ipv6::{CorePublicIpv6Runtime, PublicIpv6Host},
     },
 };
 pub use config::CoreInstanceHostConfig;
@@ -236,8 +233,6 @@ struct ServiceContext<'a, H: CoreInstanceHost> {
     events: &'a Arc<dyn CoreEventSink>,
     peers: &'a Arc<PeerManagerCore>,
     config: &'a CoreRuntimeConfigStore,
-    #[cfg(feature = "proxy-smoltcp-stack")]
-    executor: Option<tokio::runtime::Handle>,
 }
 
 /// 持有一个实例的节点与连接运行时。每个实例只启动一次，停止后应创建新实例以重新组网。
@@ -260,7 +255,6 @@ where
     packet_egress: Arc<dyn PacketEgressHost>,
     packet_receiver: Mutex<Option<HostPacketReceiver>>,
     peer_center: Arc<PeerCenterInstance>,
-    #[cfg(feature = "public-ipv6-provider")]
     public_ipv6_provider: PublicIpv6ProviderRuntime,
     runtime_config: CoreRuntimeConfigStore,
     #[cfg(feature = "test-utils")]
@@ -303,21 +297,11 @@ where
             Arc::new(config.peer.snapshot.clone()),
         );
         let events = adapters.events.clone();
-        #[cfg(feature = "public-ipv6-provider")]
-        let public_ipv6_host: Arc<dyn PublicIpv6Host> = adapters
-            .public_ipv6_host
-            .take()
-            .unwrap_or_else(|| Arc::new(()));
-        #[cfg(not(feature = "public-ipv6-provider"))]
-        let public_ipv6_host: Arc<dyn PublicIpv6Host> = Arc::new(());
-        #[cfg(feature = "public-ipv6-provider")]
-        let public_ipv6_events = events.clone();
-        #[cfg(not(feature = "public-ipv6-provider"))]
-        let public_ipv6_events: Arc<dyn CoreEventSink> = Arc::new(());
-        let public_ipv6_runtime = CorePublicIpv6Runtime::new(
-            runtime_config.clone(),
-            public_ipv6_host,
-            public_ipv6_events,
+        let (public_ipv6_runtime, public_ipv6_provider) = PublicIpv6ProviderRuntime::assemble(
+            &runtime_config,
+            adapters.public_ipv6_host,
+            adapters.public_ipv6_provider,
+            &events,
         );
         let bootstrap = ConnectivityBootstrap::new(
             &adapters.platform,
@@ -334,7 +318,7 @@ where
                 credential_storage: adapters.credential_storage.take(),
             },
             packet_tx,
-            public_ipv6_runtime.clone(),
+            public_ipv6_runtime,
             bootstrap.foreign_registrar(&adapters.platform.host),
         )?);
         let services = ServiceContext {
@@ -342,17 +326,13 @@ where
             events: &events,
             peers: &peer_manager,
             config: &runtime_config,
-            #[cfg(feature = "proxy-smoltcp-stack")]
-            executor: adapters.instance_runtime.runtime_handle(),
         };
         let gateway = GatewayRuntime::new(
             &services,
             adapters.gateway,
-            #[cfg(feature = "proxy-packet")]
+            adapters.instance_runtime.as_ref(),
             &config.connectivity,
-            #[cfg(feature = "proxy-packet")]
             &bootstrap.running_listeners,
-            #[cfg(feature = "vpn-portal")]
             config.vpn_portal,
         )?;
         let connectivity = ConnectivityRuntime::new(
@@ -362,12 +342,6 @@ where
             config.connectivity,
         )?;
         let peer_center = Arc::new(PeerCenterInstance::new(peer_manager.clone()));
-        #[cfg(feature = "public-ipv6-provider")]
-        let public_ipv6_provider = PublicIpv6ProviderRuntime::new(
-            adapters.public_ipv6_provider,
-            runtime_config.clone(),
-            public_ipv6_runtime,
-        );
         let packet_plane = Arc::new(CorePacketPlane::new(
             peer_manager.clone(),
             runtime_config.clone(),
@@ -390,7 +364,6 @@ where
             packet_egress: adapters.packet_egress,
             packet_receiver: Mutex::new(Some(packet_rx)),
             peer_center,
-            #[cfg(feature = "public-ipv6-provider")]
             public_ipv6_provider,
             runtime_config,
             #[cfg(feature = "test-utils")]
@@ -436,34 +409,22 @@ where
             anyhow::bail!("runtime config cannot update while instance is stopping or stopped");
         }
         self.validate_runtime_config_capabilities(&config)?;
-        #[cfg(feature = "proxy-smoltcp-stack")]
         let prepared = self.prepare_port_forwards(&config).await?;
-        self.commit_runtime_config_under_operation(
-            config,
-            #[cfg(feature = "proxy-smoltcp-stack")]
-            prepared,
-            || (),
-        )
-        .await
+        self.commit_runtime_config_under_operation(config, prepared, || ())
+            .await
     }
 
-    #[cfg(feature = "proxy-smoltcp-stack")]
     pub(crate) async fn prepare_port_forwards(
         &self,
         config: &CoreInstanceRuntimeConfig,
-    ) -> anyhow::Result<Option<crate::gateway::PreparedPortForwards<H>>> {
-        self.gateway
-            .port_forward_adapter
-            .prepare(&config.services.gateway.port_forwards)
-            .await
+    ) -> anyhow::Result<gateway::PortForwardUpdate<H>> {
+        self.gateway.stack.prepare(config).await
     }
 
     pub(crate) async fn commit_runtime_config_under_operation(
         &self,
         config: CoreInstanceRuntimeConfig,
-        #[cfg(feature = "proxy-smoltcp-stack")] prepared: Option<
-            crate::gateway::PreparedPortForwards<H>,
-        >,
+        prepared: gateway::PortForwardUpdate<H>,
         commit_config: impl FnOnce(),
     ) -> anyhow::Result<()> {
         #[cfg(feature = "test-utils")]
@@ -471,10 +432,7 @@ where
         let (published, cleanup) = self
             .peer_manager
             .update_runtime_config_with(config, || {
-                #[cfg(feature = "proxy-smoltcp-stack")]
-                let cleanup = prepared.map(|prepared| prepared.commit());
-                #[cfg(not(feature = "proxy-smoltcp-stack"))]
-                let cleanup: Option<tokio::task::JoinHandle<()>> = None;
+                let cleanup = prepared.commit();
                 commit_config();
                 cleanup
             })
@@ -483,15 +441,15 @@ where
         if reload_acl {
             self.acl_reload_count.fetch_add(1, Ordering::Relaxed);
         }
-        self.gateway.update_proxy_cidrs(&published);
+        self.gateway.packet_proxy.update_proxy_cidrs(&published);
         if let Some(cleanup) = cleanup {
             let _ = cleanup.await;
         }
-        #[cfg(feature = "proxy-packet")]
-        if self.state() == CoreInstanceState::Running && self.gateway.startup_plan.packet_proxy {
+        if self.state() == CoreInstanceState::Running {
             // 运行中的实例可能在此获得首个代理网段。与初次启动一样，从已发布配置创建资源。
             self.gateway
-                .start_packet_proxy(&self.runtime_config, self.runtime_handle())
+                .packet_proxy
+                .start(&self.runtime_config, self.instance_runtime.as_ref())
                 .await?;
         }
         Ok(())
@@ -502,7 +460,6 @@ where
         config: &CoreInstanceRuntimeConfig,
     ) -> anyhow::Result<()> {
         build_capabilities::validate_runtime(config)?;
-        #[cfg(feature = "vpn-portal")]
         self.gateway.vpn_portal.validate_runtime_config(config)?;
         Ok(())
     }
