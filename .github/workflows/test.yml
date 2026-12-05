@@ -37,6 +37,15 @@ jobs:
 
       - run: node --test .github/scripts/*.test.js
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: python -m pip install -r script/core-layering-requirements.txt
+
+      - name: Check Core module dependencies
+        run: python script/check-core-layering.py
+
   pre_job:
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
