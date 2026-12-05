@@ -1541,3 +1541,51 @@ async fn bench_nic_outbound() {
         }
     }
 }
+
+#[tokio::test]
+async fn builtin_delivery_keeps_its_registration_priority() {
+    struct Capture(tokio::sync::mpsc::UnboundedSender<u8>);
+
+    #[async_trait::async_trait]
+    impl PeerPacketFilter for Capture {
+        async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+            self.0.send(packet.payload()[0]).unwrap();
+            PeerPacketFilterResult::Consumed
+        }
+    }
+
+    let config = PeerNetworkConfig::for_test(portable_runtime_config("builtin-priority"));
+    let (nic, mut nic_rx) = host_packet_channel();
+    let core = PeerManagerCore::new_portable_for_test(config, nic.clone()).unwrap();
+    let pipeline = &core.packet_io.peer_packet_process_pipeline;
+    let (first, mut first_rx) = mpsc::unbounded_channel();
+    let _first = core
+        .packet_io
+        .register_peer_filter(Arc::new(Capture(first)));
+    let (rpc, mut rpc_rx) = mpsc::unbounded_channel();
+    init_packet_process_pipeline(pipeline, nic, rpc).await;
+    let (last, mut last_rx) = mpsc::unbounded_channel();
+    let last = core.packet_io.register_peer_filter(Arc::new(Capture(last)));
+    let make = |kind, seq| {
+        let mut packet = ZCPacket::new_with_payload(&[seq]);
+        packet.fill_peer_manager_hdr(1, 2, kind as u8);
+        packet
+    };
+
+    process_peer_packet(&pipeline.load_full(), make(PacketType::Data, 1)).await;
+    assert_eq!(last_rx.try_recv().unwrap(), 1);
+    last.close();
+    process_peer_packet(&pipeline.load_full(), make(PacketType::Data, 2)).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), nic_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload(),
+        &[2]
+    );
+    process_peer_packet(&pipeline.load_full(), make(PacketType::RpcReq, 3)).await;
+    assert_eq!(rpc_rx.try_recv().unwrap().payload(), &[3]);
+    process_peer_packet(&pipeline.load_full(), make(PacketType::HandShake, 4)).await;
+    assert_eq!(first_rx.try_recv().unwrap(), 4);
+}
