@@ -53,7 +53,6 @@ where
     }
 
     async fn start_components(&self) -> anyhow::Result<()> {
-        #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.validate_before_start().await?;
         self.peer_manager
             .get_route()
@@ -70,7 +69,6 @@ where
         self.packet_egress.start(packet_receiver).await?;
         self.peer_manager.run().await.map_err(anyhow::Error::from)?;
         self.connectivity.start_dialers();
-        #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.start().await;
 
         let dhcp_host = self.instance_runtime.prepare(self.packet_plane()).await?;
@@ -97,9 +95,7 @@ where
             );
         }
 
-        #[cfg(feature = "vpn-portal")]
         self.gateway.vpn_portal.stop().await;
-        #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.stop().await;
         self.gateway.stop_address_services().await;
         self.connectivity.stop_listening().await;

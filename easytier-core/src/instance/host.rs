@@ -133,15 +133,12 @@ impl<H: CoreInstanceHost> Default for ConnectivityAdapters<H> {
 #[derive(Default)]
 pub struct GatewayAdapters {
     /// 实例使用的封装传输引擎。
-    #[cfg(feature = "wrapped-transport")]
     pub wrapped_transports: super::gateway::wrapped::Engines,
     /// 提供 ICMP 代理套接字的宿主。
-    #[cfg(feature = "proxy-packet")]
     pub icmp_proxy_host: super::gateway::packet_proxy::IcmpHost,
     /// 启用代理网段变化监视。
     pub proxy_cidr_monitor_enabled: crate::gateway::proxy::cidr_monitor::MonitorSetting,
     /// 可选的 VPN 入口配置。
-    #[cfg(feature = "vpn-portal")]
     pub vpn_portal: super::gateway::portal::Host,
 }
 

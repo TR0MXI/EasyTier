@@ -16,7 +16,9 @@ in a Python 3.9+ environment.
 `instance::CoreInstance` owns the lifecycle lock, the packet plane, and the shared
 configuration store. Its connectivity runtime owns inbound listeners, dialers,
 and hole punching. Its gateway runtime owns DHCP, packet proxies, portal
-sessions, and forwarding services. Lifecycle orchestration starts listeners
+sessions, and forwarding services. Each optional gateway has a service-local
+enabled or zero-sized disabled implementation. Instance lifecycle code calls
+the same interface for both configurations. Lifecycle orchestration starts listeners
 before peers, prepares host resources before starting gateways, and waits for
 route withdrawal before tearing down transports. A stopped instance is single-use.
 
