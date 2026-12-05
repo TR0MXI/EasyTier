@@ -212,3 +212,21 @@ series.
 The worker cache reduced the zero, two and six-filter pipeline times
 by 7.11%, 3.00% and 4.27%. Workers release their cached entry list when their
 queue drains, so idle workers can release unregistered services.
+
+| Workload | Header predicate (3.4) |
+| --- | ---: |
+| `txt_resolver` | +5.25% |
+| `proxy_ring` | +0.61% |
+| `udp_nat_64` | +3.61% |
+| `udp_nat_1200` | -0.20% |
+| `smoltcp_echo` | +0.11% |
+| `inbound_0` | +4.59% |
+| `inbound_2` | +5.81% |
+| `inbound_6` | +15.53% |
+| `nic_outbound` | +0.89% |
+| `relay_encrypt_64` | +9.95% |
+| `relay_encrypt_1200` | +7.57% |
+
+The default synchronous predicate increased time by 15.53% with six matching
+filters. Ring delivery time increased by 0.61%. The predicate candidate was
+dropped. The direct-dispatch comparison uses the worker cache as its parent.
