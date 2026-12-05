@@ -1484,16 +1484,16 @@ async fn bench_inbound_pipeline() {
     let mut packet = ZCPacket::new_with_payload(&[0; 64]);
     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
     for count in [0, 2, 6] {
-        let pipeline = ArcSwap::from_pointee(
+        let pipeline = Arc::new(ArcSwap::from_pointee(
             (0..count)
                 .map(|_| PeerPipelineEntry::permanent(Arc::new(Pass)))
                 .collect::<Vec<_>>(),
-        );
+        ));
+        let mut worker = crate::peers::local_delivery::WorkerPipeline::new(&pipeline);
         for sample in 0..10 {
             let start = std::time::Instant::now();
             for _ in 0..20_000 {
-                let snapshot = pipeline.load_full();
-                process_peer_packet(&snapshot, std::hint::black_box(packet.clone())).await;
+                process_peer_packet(worker.entries(), std::hint::black_box(packet.clone())).await;
             }
             if sample > 0 {
                 println!("inbound_{count}_ns {}", start.elapsed().as_nanos() / 20_000);

@@ -3,7 +3,10 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::{PeerPacketIngress, local_delivery::LocalPacketDelivery};
+use super::{
+    PeerPacketIngress,
+    local_delivery::{LocalPacketDelivery, WorkerPipeline},
+};
 use crate::config::PeerConnectionOrigin;
 use crate::{
     config::PeerId,
@@ -74,9 +77,13 @@ impl PeerDataWorkers {
                             value.as_ref().unwrap().clone()
                         };
                         drop(ready);
+                        let mut pipeline = WorkerPipeline::new(&delivery.pipeline);
                         while let Some(packet) = receiver.recv().await {
                             let wire_len = packet.buf_len();
-                            delivery.deliver(packet, wire_len).await;
+                            delivery.deliver(packet, wire_len, &mut pipeline).await;
+                            if receiver.is_empty() {
+                                pipeline.release();
+                            }
                         }
                     })
                     .await;

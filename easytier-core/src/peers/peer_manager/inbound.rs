@@ -18,7 +18,7 @@ use crate::{
         conn::peer_map::PeerMap,
         context::PeerSettings,
         foreign_network::{ForeignNetworkManager, client::ForeignNetworkClient},
-        local_delivery::LocalPacketDelivery,
+        local_delivery::{LocalPacketDelivery, WorkerPipeline},
         recv_packet_envelope_from_chan,
         relay_peer_map::RelayPeerMap,
         route::NextHopPolicy,
@@ -111,13 +111,22 @@ struct PeerPacketRouter {
 
 impl PeerPacketRouter {
     async fn run(self, mut packet_recv: PacketRecvChanReceiver) {
+        let mut pipeline = WorkerPipeline::new(&self.local.pipeline);
         while let Ok(envelope) = recv_packet_envelope_from_chan(&mut packet_recv).await {
             let (packet, ingress) = envelope.into_parts();
-            self.handle_packet(packet, ingress).await;
+            self.handle_packet(packet, ingress, &mut pipeline).await;
+            if packet_recv.0.is_empty() {
+                pipeline.release();
+            }
         }
     }
 
-    async fn handle_packet(&self, mut ret: ZCPacket, ingress: PeerPacketIngress) {
+    async fn handle_packet(
+        &self,
+        mut ret: ZCPacket,
+        ingress: PeerPacketIngress,
+        pipeline: &mut WorkerPipeline<'_>,
+    ) {
         let Some(header) = ret.peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet, skip");
             return;
@@ -148,7 +157,7 @@ impl PeerPacketRouter {
         }
         if to_peer_id == self.my_peer_id {
             for packet in ret.into_batch() {
-                self.handle_local_packet(packet).await;
+                self.handle_local_packet(packet, pipeline).await;
             }
             return;
         }
@@ -244,7 +253,7 @@ impl PeerPacketRouter {
         }
     }
 
-    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+    async fn handle_local_packet(&self, mut ret: ZCPacket, pipeline: &mut WorkerPipeline<'_>) {
         let wire_len = ret.buf_len();
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
@@ -269,7 +278,7 @@ impl PeerPacketRouter {
             }
         }
 
-        self.local.deliver(ret, wire_len).await;
+        self.local.deliver(ret, wire_len, pipeline).await;
     }
 }
 

@@ -15,7 +15,36 @@ use crate::{
     },
     tunnel::encrypt::Encryptor,
 };
+use arc_swap::cache::Cache;
 use std::sync::Arc;
+
+type PipelineCache<'a> =
+    Cache<&'a arc_swap::ArcSwap<Vec<PeerPipelineEntry>>, Arc<Vec<PeerPipelineEntry>>>;
+
+pub(super) struct WorkerPipeline<'a> {
+    pipeline: &'a PeerPacketPipeline,
+    cached: Option<PipelineCache<'a>>,
+}
+
+impl<'a> WorkerPipeline<'a> {
+    pub(super) fn new(pipeline: &'a PeerPacketPipeline) -> Self {
+        Self {
+            pipeline,
+            cached: None,
+        }
+    }
+
+    pub(super) fn entries(&mut self) -> &[PeerPipelineEntry] {
+        self.cached
+            .get_or_insert_with(|| Cache::new(self.pipeline.as_ref()))
+            .load()
+    }
+
+    // 空闲队列及时释放已注销服务。连续收包时只检查发布的指针。
+    pub(super) fn release(&mut self) {
+        self.cached = None;
+    }
+}
 
 pub(super) struct LocalPacketDelivery {
     pub(super) decryptor: Option<Arc<dyn Encryptor>>,
@@ -31,7 +60,12 @@ pub(super) struct LocalPacketDelivery {
 }
 
 impl LocalPacketDelivery {
-    pub(super) async fn deliver(&self, mut ret: ZCPacket, buf_len: usize) {
+    pub(super) async fn deliver(
+        &self,
+        mut ret: ZCPacket,
+        buf_len: usize,
+        worker: &mut WorkerPipeline<'_>,
+    ) {
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
         let from_peer_id = header.from_peer_id.get();
@@ -67,8 +101,7 @@ impl LocalPacketDelivery {
         }
 
         tracing::trace!(?ret, "try_process_packet_from_peer");
-        let pipelines = self.pipeline.load_full();
-        process_peer_packet(&pipelines, ret).await;
+        process_peer_packet(worker.entries(), ret).await;
     }
 }
 

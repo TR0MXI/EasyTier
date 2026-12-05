@@ -194,3 +194,21 @@ rounds.
 
 Removing the empty OSPF filter reduced ring delivery time by 3.59% in this
 series.
+
+| Workload | Worker cache (3.3) |
+| --- | ---: |
+| `txt_resolver` | -0.58% |
+| `proxy_ring` | -0.85% |
+| `udp_nat_64` | -1.44% |
+| `udp_nat_1200` | +0.30% |
+| `smoltcp_echo` | +0.76% |
+| `inbound_0` | -7.11% |
+| `inbound_2` | -3.00% |
+| `inbound_6` | -4.27% |
+| `nic_outbound` | -0.98% |
+| `relay_encrypt_64` | -3.23% |
+| `relay_encrypt_1200` | +0.21% |
+
+The worker cache reduced the zero, two and six-filter pipeline times
+by 7.11%, 3.00% and 4.27%. Workers release their cached entry list when their
+queue drains, so idle workers can release unregistered services.
