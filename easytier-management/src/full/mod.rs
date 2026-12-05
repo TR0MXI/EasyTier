@@ -50,7 +50,7 @@ pub use process_rpc::{
     ConfigFileStorage, InstanceMutationHooks, InstanceMutationResult, ProcessManagement,
     ProcessManagementRpc, UnsupportedConfigFileStorage,
 };
-#[cfg(target_os = "wasi")]
+#[cfg(feature = "bound-instance")]
 pub use web_client::WebClientBackend;
 pub use web_client::{ConfigServerEndpoint, WebClient, WebClientConfig};
 

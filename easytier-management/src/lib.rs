@@ -2,7 +2,7 @@
 
 #![deny(missing_docs, clippy::too_many_arguments)]
 
-#[cfg(all(feature = "management-server", any(test, target_os = "wasi")))]
+#[cfg(all(feature = "management-server", any(test, feature = "bound-instance")))]
 mod forwarded_rpc;
 #[cfg(feature = "web-client")]
 mod full;
@@ -17,16 +17,16 @@ use easytier_core::{
     instance::{CoreInstance, CoreInstanceHost, manager::InstanceFactory},
     rpc::service_registry::ServiceRegistry,
 };
-#[cfg(all(feature = "management-server", target_os = "wasi"))]
+#[cfg(all(feature = "management-server", feature = "bound-instance"))]
 use easytier_proto::api::config::ConfigRpcServer;
 use easytier_proto::api::instance::{ConnectorManageRpcServer, PeerManageRpcServer};
 
 use easytier_core::instance::manager::{
     ConfigFileControl, ConfigFilePermission, DaemonGuard, InstanceManager,
 };
-#[cfg(all(feature = "management-server", target_os = "wasi"))]
+#[cfg(all(feature = "management-server", feature = "bound-instance"))]
 pub use forwarded_rpc::{ManagementRpcForwarder, register_forwarded_instance_management_rpc};
-#[cfg(all(feature = "management-server", target_os = "wasi"))]
+#[cfg(all(feature = "management-server", feature = "bound-instance"))]
 pub use full::WebClientBackend;
 #[cfg(all(feature = "web-client", test))]
 pub(crate) use full::register_web_client_rpc;
@@ -66,7 +66,7 @@ pub fn register_read_only_management_rpc<F, H>(
     registry.register(ConnectorManageRpcServer::new(rpc), "");
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(feature = "bound-instance")]
 /// 将管理服务限制在此实例，并在处理请求时校验其选择器。
 pub fn register_bound_management_rpc<H>(instance: Arc<CoreInstance<H>>, registry: &ServiceRegistry)
 where

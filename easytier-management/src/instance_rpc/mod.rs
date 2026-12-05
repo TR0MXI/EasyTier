@@ -87,7 +87,7 @@ where
     }
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(feature = "bound-instance")]
 pub(super) struct BoundInstanceResolver<H>
 where
     H: CoreInstanceHost,
@@ -95,7 +95,7 @@ where
     instance: Arc<CoreInstance<H>>,
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(feature = "bound-instance")]
 impl<H> Clone for BoundInstanceResolver<H>
 where
     H: CoreInstanceHost,
@@ -107,7 +107,7 @@ where
     }
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(feature = "bound-instance")]
 impl<H> ReadOnlyInstanceResolver for BoundInstanceResolver<H>
 where
     H: CoreInstanceHost,
@@ -197,7 +197,7 @@ where
     }
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(feature = "bound-instance")]
 pub(super) fn bound_rpc<H>(
     instance: Arc<CoreInstance<H>>,
 ) -> ResolvedInstanceManagementRpc<BoundInstanceResolver<H>>
@@ -211,11 +211,11 @@ where
     }
 }
 
-#[cfg(all(feature = "web-client", target_os = "wasi"))]
+#[cfg(all(feature = "web-client", feature = "bound-instance"))]
 struct InMemoryConfigPatchPersistence;
 
 #[async_trait::async_trait]
-#[cfg(all(feature = "web-client", target_os = "wasi"))]
+#[cfg(all(feature = "web-client", feature = "bound-instance"))]
 impl ConfigPatchPersistence for InMemoryConfigPatchPersistence {
     async fn persist(&self, _instance_id: uuid::Uuid, _config: &TomlConfig) -> anyhow::Result<()> {
         Ok(())
@@ -346,7 +346,7 @@ mod config_patch_persistence_tests {
     }
 }
 
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(any(test, feature = "bound-instance"))]
 fn validate_bound_identifier(
     identifier: Option<&easytier_proto::api::instance::InstanceIdentifier>,
     instance_id: uuid::Uuid,

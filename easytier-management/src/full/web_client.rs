@@ -283,7 +283,7 @@ where
     }
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(feature = "bound-instance")]
 impl WebClient<()> {
     /// 以指定的服务后端和拨号器启动客户端。
     pub fn with_backend<T: TunnelDialer + 'static>(
