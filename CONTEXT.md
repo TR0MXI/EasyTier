@@ -102,6 +102,15 @@ configuration patch serialization, persistence ordering, service reservation and
 credential notifications. Callers use `CoreInstance::apply_config_patch`.
 `instance::manager::InstanceManager` owns the process-level instance map.
 
+### Management and WASI extraction trial
+
+Compiling a trial workspace with both modules moved out of Core revealed
+33 diagnostics in the full management build and four in the minimal WASI
+build. Management needs a complete configuration patch operation, running
+instance lookups and state-change observation. The guest needs the socket
+operation driver, virtual clock and encoded RPC session. The browser config
+generator also consumes the Core cdylib for wasm-bindgen exports.
+
 ## Operation broker
 
 An operation broker owns the lifecycle of asynchronous work submitted by an

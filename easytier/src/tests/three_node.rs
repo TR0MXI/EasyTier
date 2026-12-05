@@ -3544,7 +3544,7 @@ async fn assert_peer_admission_blocked(inst: &Instance, url: url::Url) {
                     target,
                     Vec::new(),
                     easytier_core::socket::udp::UdpBindOptions::direct_connect(),
-                    easytier_core::connectivity::transport::UdpSessionMode::EasyTierMux,
+                    easytier_core::socket::udp::UdpSessionMode::EasyTierMux,
                 )
                 .await?,
             ),

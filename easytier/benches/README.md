@@ -293,3 +293,8 @@ guests and passed the runtime and host suites. Both runs used commit
 `b771655360ae43b1565fd23718d0b16dcfea71c0` of the review stack.
 [Go host run](https://github.com/TR0MXI/EasyTier/actions/runs/47516273377)
 and [JavaScript host run](https://github.com/TR0MXI/EasyTier/actions/runs/47516275579).
+
+The Linux nextest archive ran 2,182 tests successfully and skipped 12.
+The same workflow passed workspace Clippy, the native and Core feature
+sweeps, the standalone management tests, the WASI checks and the
+wasm-pack configuration generator build. [Linux validation](https://github.com/TR0MXI/EasyTier/actions/runs/47515733178).
