@@ -7,13 +7,13 @@ use crate::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, ProcessRuntimeProvider},
     },
-    process_runtime::{CoreProcessRuntime, ProtectedTcpPortLease},
+    process_runtime::CoreProcessRuntime,
     proto::rpc_types::error::Error,
     rpc::{
         service_registry::ServiceRegistry,
         standalone::{RpcServerHook, StandAloneServer},
     },
-    socket::SocketListener,
+    socket::{SocketListener, tcp::ProtectedTcpPortLease},
     tunnel::Tunnel,
 };
 

@@ -25,7 +25,6 @@ use crate::{
     },
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::{connector::DirectConnectorHost, dns::DnsResolver},
-    process_runtime::ProtectedTcpPortRegistry,
     proto::{
         common::Void,
         peer_rpc::{
@@ -36,7 +35,7 @@ use crate::{
     },
     socket::{
         IpVersion, SocketContext,
-        tcp::{TcpBindOptions, TcpSocketPurpose},
+        tcp::{ProtectedTcpPortRegistry, TcpBindOptions, TcpSocketPurpose},
         udp::{
             UdpBindOptions, UdpSessionMode, VirtualUdpSocket, VirtualUdpSocketFactory,
             send_v4_hole_punch_control_packet, send_v6_hole_punch_control_packet,

@@ -206,7 +206,8 @@ mod abi {
             CoreInstanceState,
             manager::{InstanceFactory, ManagedInstance},
         },
-        process_runtime::{CoreProcessRuntime, ProtectedTcpPortLease},
+        process_runtime::CoreProcessRuntime,
+        socket::tcp::ProtectedTcpPortLease,
         wasi::runtime_driver::{RuntimeDriveOutcome, RuntimeDriver},
     };
 

@@ -16,8 +16,7 @@ use crate::{
     host::connector::{DirectConnectorHost, TcpHolePunchHost},
     listener::RunningListenerRegistry,
     peers::peer_manager::PeerPacketIo,
-    process_runtime::ProtectedTcpPortRegistry,
-    socket::{IpVersion, SocketContext, udp::UdpBindOptions},
+    socket::{IpVersion, SocketContext, tcp::ProtectedTcpPortRegistry, udp::UdpBindOptions},
     tunnel::protocol::protocol_uses_udp,
 };
 

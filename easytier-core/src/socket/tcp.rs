@@ -837,3 +837,6 @@ mod tests {
         assert_eq!(binds[1].bind.local_addr, Some(bound_addr));
     }
 }
+
+mod protected_ports;
+pub(crate) use protected_ports::{ProtectedTcpPortLease, ProtectedTcpPortRegistry};
