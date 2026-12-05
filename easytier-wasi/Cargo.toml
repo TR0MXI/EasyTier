@@ -4,13 +4,12 @@ description = "EasyTier WASI guest runtime and host ABI."
 version = "2.7.2"
 edition.workspace = true
 rust-version.workspace = true
-license-file = "../../../LICENSE"
+license-file = "../LICENSE"
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
 
 [lib]
-path = "mod.rs"
 crate-type = ["cdylib"]
 
 [features]

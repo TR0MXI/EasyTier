@@ -102,7 +102,7 @@ mod instance_config_tests {
     use easytier_core::{config::toml::ConfigLoader as _, instance::CoreInstanceConfig};
     #[test]
     fn wasi_create_config_uses_shared_toml() {
-        let fixture = include_bytes!("../../testdata/wasi_core_instance_create.json");
+        let fixture = include_bytes!("../testdata/wasi_core_instance_create.json");
         let mut create =
             serde_json::from_slice::<crate::schema::WasiCoreInstanceCreateConfig>(fixture).unwrap();
         create.validate().unwrap();

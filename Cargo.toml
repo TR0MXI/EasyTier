@@ -10,7 +10,7 @@ members = [
   "easytier-contrib/easytier-uptime",
   "easytier-core",
   "easytier-management",
-  "easytier-core/src/wasi",
+  "easytier-wasi",
   "easytier-gui/src-tauri",
   "easytier-proto",
   "libs/*",
