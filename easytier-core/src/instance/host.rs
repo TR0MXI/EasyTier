@@ -15,7 +15,6 @@ use crate::gateway::vpn_portal::PortalHost;
 use crate::peers::public_ipv6::{PublicIpv6Host, provider::PublicIpv6ProviderPlatform};
 use crate::{
     connectivity::{
-        direct::DirectConnectorHost,
         hole_punch::port_mapping::UdpPortMappingPlatform,
         manual::ManualEndpointResolver,
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrader},
@@ -23,7 +22,7 @@ use crate::{
     },
     events::CoreEventSink,
     gateway::dhcp::DhcpHost,
-    host::packet::PacketSink,
+    host::{connector::DirectConnectorHost, packet::PacketSink},
     listener::{
         ExternalListenerFactory, HostListenerRegistration,
         transport::{AcceptedTransport, HostAcceptedTcpSocket},

@@ -4,7 +4,7 @@ pub mod discovery;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -21,21 +21,27 @@ use url::Url;
 
 use crate::tunnel::ring::RingTunnelRegistry;
 use crate::{
-    connectivity::peer::{ManagedIpv6Lookup, ManualConnectorPeer},
     connectivity::{
-        protocol::{ClientProtocolUpgrader, ProtocolTransport, protocol_transport},
-        transport::{self, ConnectedByteStream, ConnectedTransport, UdpSessionMode},
+        peer::{ManagedIpv6Lookup, ManualConnectorPeer},
+        protocol::ClientProtocolUpgrader,
+        transport::{self, ConnectedTransport},
     },
     events::{CoreEvent, CoreEventSink},
     foundation::time,
-    host::dns::{DnsQuery, DnsResolver},
+    host::{
+        connector::ManualConnectorHost,
+        dns::{DnsQuery, DnsResolver},
+    },
     proto::common::TunnelInfo,
     socket::{
         IpVersion, SocketContext,
         tcp::{TcpBindOptions, TcpSocketPurpose, VirtualTcpSocketFactory},
-        udp::{UdpBindOptions, VirtualUdpSocketFactory},
+        udp::{UdpBindOptions, UdpSessionMode},
     },
-    tunnel::{SplitTunnel, Tunnel, TunnelError},
+    tunnel::{
+        SplitTunnel, Tunnel, TunnelError,
+        protocol::{ProtocolTransport, protocol_transport},
+    },
 };
 
 const MANUAL_PREFLIGHT_DEFAULT_PORT: u16 = 1000;
@@ -43,7 +49,7 @@ const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 
 fn manual_default_port(url: &Url) -> u16 {
-    crate::connectivity::protocol::protocol_default_port(url.scheme()).unwrap_or(11010)
+    crate::tunnel::protocol::protocol_default_port(url.scheme()).unwrap_or(11010)
 }
 
 fn is_manual_endpoint_scheme(scheme: &str) -> bool {
@@ -86,49 +92,6 @@ impl ManualTransport {
             self,
             Self::Tcp(TcpSocketPurpose::FakeTcp) | Self::ByteStream
         )
-    }
-}
-
-/// 手动拨号可使用的接口地址。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManualInterfaceAddrs {
-    /// 本机接口的 IPv4 地址。
-    pub interface_ipv4s: Vec<Ipv4Addr>,
-    /// 本机接口的 IPv6 地址。
-    pub interface_ipv6s: Vec<Ipv6Addr>,
-    /// 已知的公网 IPv6 地址。
-    pub public_ipv6: Option<Ipv6Addr>,
-}
-
-/// 为手动连接提供拨号、接口和地址选择能力。
-#[async_trait]
-pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory {
-    /// 判断宿主是否支持指定隧道协议。
-    fn supports_external_tunnel(&self, _scheme: &str) -> bool {
-        false
-    }
-
-    /// 尝试交由宿主拨号，未接管该协议时返回 `None`。
-    async fn connect_external_tunnel(&self, _url: &Url) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
-        Ok(None)
-    }
-
-    /// 查询连接目标对应的本地源地址。
-    async fn local_addr_for_remote(
-        &self,
-        remote_addr: SocketAddr,
-        context: SocketContext,
-    ) -> anyhow::Result<SocketAddr>;
-
-    /// 列出可用于拨号的接口地址。
-    async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs>;
-
-    /// 尝试通过宿主建立到指定端点的字节流连接。
-    async fn connect_byte_stream(
-        &self,
-        url: &Url,
-    ) -> anyhow::Result<ConnectedByteStream<<Self as VirtualTcpSocketFactory>::Socket>> {
-        anyhow::bail!("host does not support external byte stream: {url}")
     }
 }
 
@@ -1160,7 +1123,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{net::Ipv6Addr, sync::Mutex};
 
     use crate::socket::udp::UdpSessionProtocol;
 
@@ -1561,7 +1524,7 @@ mod tests {
 
         let addrs = resolve_url_addrs(
             &url,
-            crate::connectivity::protocol::protocol_default_port("tcp").unwrap(),
+            crate::tunnel::protocol::protocol_default_port("tcp").unwrap(),
             SocketContext::default()
                 .with_ip_version(IpVersion::V6)
                 .with_socket_mark(Some(7)),

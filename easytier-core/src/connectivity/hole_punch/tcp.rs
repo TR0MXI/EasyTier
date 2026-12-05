@@ -48,9 +48,7 @@ use crate::{
     },
 };
 
-pub trait TcpHolePunchHost: VirtualTcpListenerFactory + VirtualTcpSocketFactory {}
-
-impl<T> TcpHolePunchHost for T where T: VirtualTcpListenerFactory + VirtualTcpSocketFactory {}
+use crate::host::connector::TcpHolePunchHost;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpHolePunchAdmission {

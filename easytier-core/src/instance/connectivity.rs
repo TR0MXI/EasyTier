@@ -14,16 +14,16 @@ use crate::{
 };
 use crate::{
     connectivity::{
-        direct::{
-            DirectConnectorAdapters, DirectConnectorHost, DirectConnectorManager,
-            DirectConnectorRpcHandler,
-        },
+        direct::{DirectConnectorAdapters, DirectConnectorManager, DirectConnectorRpcHandler},
         hole_punch::udp::CoreUdpHolePunchService,
         manual::{ManualConnectorManager, discovery::default_endpoint_resolver},
         protocol::{CoreClientProtocolConfig, CoreClientProtocolUpgrader},
         stun::{StunInfoCollector, StunInfoProvider, StunSocketMapper},
     },
-    host::dns::{DnsRecordResolver, DnsResolver},
+    host::{
+        connector::DirectConnectorHost,
+        dns::{DnsRecordResolver, DnsResolver},
+    },
     listener::{
         AcceptedSocketHandler, RunningListenerRegistry,
         plan::prepare_listener_plan,

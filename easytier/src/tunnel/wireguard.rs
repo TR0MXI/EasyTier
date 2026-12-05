@@ -776,9 +776,11 @@ pub mod tests {
         tunnel::protocol::runtime_client_protocol_upgrader,
     };
     use easytier_core::{
-        connectivity::transport::{ConnectedTransport, UdpSessionMode, connect_udp},
-        socket::SocketListener,
-        socket::udp::{UdpBindOptions, UdpSessionProtocol},
+        connectivity::transport::{ConnectedTransport, connect_udp},
+        socket::{
+            SocketListener,
+            udp::{UdpBindOptions, UdpSessionMode, UdpSessionProtocol},
+        },
     };
 
     fn test_wg_config() -> WgConfig {

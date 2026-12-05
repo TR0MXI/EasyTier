@@ -15,9 +15,9 @@ pub(crate) mod encrypt;
 pub mod filter;
 /// 从字节流读取和写入隧道帧。
 pub mod framed;
-pub mod host_tunnel;
 /// 基于异步消息队列的隧道。
 pub mod mpsc;
+pub mod protocol;
 /// 进程内环形队列隧道。
 pub mod ring;
 pub(crate) mod secure_datagram;

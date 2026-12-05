@@ -241,8 +241,9 @@ mod portable_runtime {
     #[cfg(feature = "proxy-smoltcp-stack")]
     use crate::config::gateway::PortForwardConfig;
     use crate::{
-        connectivity::direct::DirectConnectorHost, gateway::dhcp::DhcpHost,
-        host::packet::PacketSink, process_runtime::CoreProcessRuntime,
+        gateway::dhcp::DhcpHost,
+        host::{connector::DirectConnectorHost, packet::PacketSink},
+        process_runtime::CoreProcessRuntime,
     };
     use std::{
         net::{IpAddr, Ipv6Addr, SocketAddr},
@@ -261,12 +262,16 @@ mod portable_runtime {
 
     use super::*;
     use crate::{
-        config::peers::PeerNetworkConfig,
-        config::peers::{HostRoutingPolicy, PeerRuntimeConfig},
-        config::runtime::CoreInstanceRuntimeConfig,
-        config::{CoreConfig, NetworkIdentity, ProxyNetworkConfig},
-        connectivity::manual::{ManualConnectorHost, ManualEndpointResolver, ManualInterfaceAddrs},
-        host::testkit::{TestDns, TestHost, TestTcpSocket},
+        config::{
+            CoreConfig, NetworkIdentity, ProxyNetworkConfig,
+            peers::{HostRoutingPolicy, PeerNetworkConfig, PeerRuntimeConfig},
+            runtime::CoreInstanceRuntimeConfig,
+        },
+        connectivity::manual::ManualEndpointResolver,
+        host::{
+            connector::{ManualConnectorHost, ManualInterfaceAddrs},
+            testkit::{TestDns, TestHost, TestTcpSocket},
+        },
         listener::transport::AcceptedTransport,
         proto::{common::StunInfo, peer_rpc::GetIpListResponse},
         socket::{SocketContext, udp::PreferredIpv6Source},

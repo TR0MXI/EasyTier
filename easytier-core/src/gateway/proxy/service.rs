@@ -12,14 +12,13 @@ use tokio::sync::Mutex;
 
 use crate::{
     config::runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
-    connectivity::{
-        direct::DirectConnectorHost, hole_punch::tcp::TcpHolePunchHost, protocol::protocol_uses_udp,
-    },
     foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
+    host::connector::{DirectConnectorHost, TcpHolePunchHost},
     listener::RunningListenerRegistry,
     peers::peer_manager::PeerPacketIo,
     process_runtime::ProtectedTcpPortRegistry,
     socket::{IpVersion, SocketContext, udp::UdpBindOptions},
+    tunnel::protocol::protocol_uses_udp,
 };
 
 use super::{

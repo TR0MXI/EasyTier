@@ -665,15 +665,14 @@ mod tests {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
     use easytier_core::{
-        connectivity::{
-            protocol::ServerProtocolAdmissionController,
-            transport::{UdpSessionMode, connect_udp},
-        },
+        connectivity::{protocol::ServerProtocolAdmissionController, transport::connect_udp},
         packet::ZCPacket,
-        socket::SocketListener,
-        socket::udp::{
-            UdpBindOptions, UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionProtocol,
-            UdpSessionSocket, VirtualUdpSocket,
+        socket::{
+            SocketListener,
+            udp::{
+                UdpBindOptions, UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionMode,
+                UdpSessionProtocol, UdpSessionSocket, VirtualUdpSocket,
+            },
         },
     };
     use futures::{SinkExt, StreamExt};

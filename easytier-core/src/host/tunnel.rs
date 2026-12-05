@@ -31,3 +31,6 @@ pub trait HostTunnelIo: HostSocketIo {
     /// 轮询并取得隧道发送结果。
     fn take_send(&self, operation: HostOperationId) -> Poll<io::Result<()>>;
 }
+
+mod adapter;
+pub use adapter::new_host_tunnel;

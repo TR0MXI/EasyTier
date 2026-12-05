@@ -221,7 +221,7 @@ impl ExternalTunnelConnector for WasiHostTunnelConnector {
             )
             .await?;
         let local_url = url::Url::parse(&format!("{}://0.0.0.0:0", url.scheme()))?;
-        Ok(crate::tunnel::host_tunnel::new_host_tunnel(
+        Ok(crate::host::tunnel::new_host_tunnel(
             self.runtime.clone(),
             self.io.clone(),
             handle,
@@ -294,7 +294,7 @@ impl WasiHostTunnelIngress {
             ..
         } = metadata;
         self.queue.enqueue_with(|| {
-            crate::tunnel::host_tunnel::new_host_tunnel(
+            crate::host::tunnel::new_host_tunnel(
                 self.runtime.clone(),
                 self.io.clone(),
                 handle,

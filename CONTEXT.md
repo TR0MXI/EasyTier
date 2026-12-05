@@ -16,6 +16,10 @@ sessions, and forwarding services. Lifecycle orchestration starts listeners
 before peers, prepares host resources before starting gateways, and waits for
 route withdrawal before tearing down transports. A stopped instance is single-use.
 
+`host::connector` defines the host capabilities for manual connections, direct
+connections and TCP hole punching. `tunnel::protocol` maps URL schemes to
+transport types and default ports.
+
 Hosts create `CoreHostAdapters`, supply transport policy and discovery through
 `adapters.connectivity`, and configure optional gateway engines through
 `adapters.gateway`. A full-connectivity instance uses the same injected STUN
@@ -27,7 +31,7 @@ methods for diagnostics.
 The concrete peer manager stays inside the crate. `config::peers::PeerNetworkConfig`
 describes its inputs. Read-only node and connection snapshots live in `peers`.
 Connectivity declares its peer capabilities in `connectivity::peer`.
-Implementations in `peers::peer_manager::connectivity` translate these operations
+Implementations in `instance::adapters::connectivity` translate these operations
 to route snapshots, authenticated tunnel admission and network-scoped RPC.
 The portal requests attached sessions through its own network interface.
 The packet module owns strict IP datagram validation used by both the host

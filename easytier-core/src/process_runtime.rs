@@ -13,15 +13,16 @@ use std::{
 use crate::{
     connectivity::{
         manual::{
-            ManualConnectorHost, ManualConnectorOptions, ManualEndpointResolver,
-            ManualTunnelConnector,
+            ManualConnectorOptions, ManualEndpointResolver, ManualTunnelConnector,
             discovery::{ManualEndpointDiscoveryConfig, default_endpoint_resolver},
         },
         protocol::ClientProtocolUpgrader,
     },
-    host::dns::{DnsRecordResolver, DnsResolver},
-    socket::SocketListener,
-    socket::{ring::RingSocketId, tcp::VirtualTcpSocketFactory},
+    host::{
+        connector::ManualConnectorHost,
+        dns::{DnsRecordResolver, DnsResolver},
+    },
+    socket::{SocketListener, ring::RingSocketId, tcp::VirtualTcpSocketFactory},
     tunnel::{Tunnel, ring::RingTunnelRegistry},
 };
 
@@ -155,11 +156,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        connectivity::{
-            manual::ManualInterfaceAddrs,
-            protocol::{CoreClientProtocolConfig, CoreClientProtocolUpgrader},
+        connectivity::protocol::{CoreClientProtocolConfig, CoreClientProtocolUpgrader},
+        host::{
+            connector::ManualInterfaceAddrs,
+            dns::{DnsQuery, DnsRecordResolver, DnsSrvRecord},
         },
-        host::dns::{DnsQuery, DnsRecordResolver, DnsSrvRecord},
         packet::ZCPacket,
         socket::{
             IpVersion, NetNamespace, SocketContext,

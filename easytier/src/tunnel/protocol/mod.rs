@@ -330,12 +330,14 @@ mod tests {
             socket::udp::new_runtime_udp_session_listener,
         };
         use easytier_core::{
-            connectivity::transport::{UdpSessionMode, connect_udp},
+            connectivity::transport::connect_udp,
             packet::ZCPacket,
-            socket::SocketListener,
-            socket::udp::{
-                UdpBindOptions, UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionProtocol,
-                VirtualUdpSocket,
+            socket::{
+                SocketListener,
+                udp::{
+                    UdpBindOptions, UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionMode,
+                    UdpSessionProtocol, VirtualUdpSocket,
+                },
             },
         };
         use futures::{SinkExt, StreamExt};
@@ -406,15 +408,14 @@ mod tests {
             socket::udp::new_runtime_udp_session_listener,
         };
         use easytier_core::{
-            connectivity::{
-                protocol::ServerProtocolAdmissionController,
-                transport::{UdpSessionMode, connect_udp},
-            },
+            connectivity::{protocol::ServerProtocolAdmissionController, transport::connect_udp},
             packet::ZCPacket,
-            socket::SocketListener,
-            socket::udp::{
-                UdpBindOptions, UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionProtocol,
-                VirtualUdpSocket,
+            socket::{
+                SocketListener,
+                udp::{
+                    UdpBindOptions, UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionMode,
+                    UdpSessionProtocol, VirtualUdpSocket,
+                },
             },
         };
         use futures::{SinkExt, StreamExt};

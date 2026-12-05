@@ -7,9 +7,9 @@ use url::Url;
 use crate::{
     connectivity::{
         manual::resolve_url_addrs,
-        transport::{self, ConnectedByteStream, ConnectedUdpSession, UdpSessionMode},
+        transport::{self, ConnectedUdpSession},
     },
-    host::dns::DnsResolver,
+    host::{connector::ConnectedByteStream, dns::DnsResolver},
     proto::common::TunnelInfo,
     socket::{
         IpVersion, ListenerConnectionCounter, SocketListener,
@@ -20,13 +20,13 @@ use crate::{
         },
         udp::{
             UdpBindOptions, UdpSession, UdpSessionAcceptKind, UdpSessionListenRequest,
-            UdpSessionSocket, UdpSessionSocketListener, VirtualUdpSocketFactory,
+            UdpSessionMode, UdpSessionSocket, UdpSessionSocketListener, VirtualUdpSocketFactory,
         },
     },
     tunnel::{Tunnel, TunnelError, tcp::TcpTunnelUpgrader, udp::UdpTunnelUpgrader},
 };
 
-use super::protocol_default_port;
+use crate::tunnel::protocol::protocol_default_port;
 
 const BYTE_STREAM_MAX_PACKET_SIZE: usize = 4096;
 const TCP_DEFAULT_PORT: u16 = protocol_default_port("tcp").expect("tcp must have a default port");

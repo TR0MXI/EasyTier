@@ -12,3 +12,5 @@ pub mod socket;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod tunnel;
+
+pub mod connector;

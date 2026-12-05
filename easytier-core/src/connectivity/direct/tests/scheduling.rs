@@ -9,14 +9,17 @@ use std::{
 
 use super::super::*;
 use crate::{
-    config::peers::PeerNetworkConfig,
-    config::peers::PeerRuntimeSnapshot,
-    connectivity::{NoLocalListeners, manual::ManualInterfaceAddrs, stun::StunInfoCollector},
+    config::peers::{PeerNetworkConfig, PeerRuntimeSnapshot},
+    connectivity::{NoLocalListeners, stun::StunInfoCollector},
     host::{
+        connector::{ManualConnectorHost, ManualInterfaceAddrs},
         packet::host_packet_channel,
         testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
     },
-    socket::tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
+    socket::{
+        tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
+        udp::PreferredIpv6Source,
+    },
     tunnel::ring::create_ring_tunnel_pair,
 };
 

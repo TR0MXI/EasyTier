@@ -1,12 +1,11 @@
+use crate::socket::udp::UdpSessionMode;
 use std::{net::SocketAddr, sync::Arc};
 
 use futures::stream::FuturesUnordered;
 
 use crate::socket::{
     IpVersion,
-    udp::{
-        UdpBindOptions, UdpSession, UdpSessionLayer, UdpSessionProtocol, VirtualUdpSocketFactory,
-    },
+    udp::{UdpBindOptions, UdpSession, UdpSessionLayer, VirtualUdpSocketFactory},
 };
 
 use super::first_success;
@@ -38,15 +37,6 @@ impl ConnectedUdpSession {
     pub fn into_parts(self) -> (UdpSession, Box<dyn Send + Sync>) {
         (self.session, self.keep_alive)
     }
-}
-
-/// UDP 会话的分流方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UdpSessionMode {
-    /// 使用 EasyTier 的 UDP 复用协议。
-    EasyTierMux,
-    /// 按数据报特征识别上层协议。
-    Classified(UdpSessionProtocol),
 }
 
 /// 通过宿主套接字建立 UDP 会话。

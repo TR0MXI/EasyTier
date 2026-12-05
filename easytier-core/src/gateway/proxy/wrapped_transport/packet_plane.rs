@@ -6,8 +6,6 @@ use std::{
 use async_trait::async_trait;
 
 use crate::{
-    connectivity::direct::DirectConnectorHost,
-    connectivity::hole_punch::tcp::TcpHolePunchHost,
     gateway::proxy::{
         cidr_table::ProxyCidrTable,
         service::{CoreProxyRuntime, ProxyNetwork},
@@ -23,6 +21,7 @@ use crate::{
             WrappedTransportDestinationModule,
         },
     },
+    host::connector::{DirectConnectorHost, TcpHolePunchHost},
     packet::ZCPacket,
     peers::peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
     socket::SocketContext,

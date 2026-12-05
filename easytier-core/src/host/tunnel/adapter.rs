@@ -14,7 +14,7 @@ use crate::{
     proto::common::TunnelInfo,
 };
 
-use super::{Tunnel, TunnelError, wrapper::TunnelWrapper};
+use crate::tunnel::{Tunnel, TunnelError, wrapper::TunnelWrapper};
 
 struct HostTunnelResource {
     io: Arc<dyn HostTunnelIo>,

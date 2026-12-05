@@ -10,15 +10,13 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    connectivity::{
-        protocol::{ProtocolTransport, ServerProtocolUpgrader, protocol_transport},
-        transport::UdpSessionMode,
-    },
+    connectivity::protocol::ServerProtocolUpgrader,
     socket::{
         SocketContext,
         tcp::{TcpBindOptions, TcpListenOptions},
-        udp::{UdpBindOptions, UdpSessionAcceptKind, UdpSessionListenRequest},
+        udp::{UdpBindOptions, UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionMode},
     },
+    tunnel::protocol::{ProtocolTransport, protocol_transport},
 };
 
 use super::{
@@ -362,7 +360,7 @@ pub(crate) fn ring_listener_url(self_id: uuid::Uuid) -> Url {
 }
 
 pub(crate) fn listener_default_port(scheme: &str) -> Option<u16> {
-    crate::connectivity::protocol::protocol_default_port(scheme)
+    crate::tunnel::protocol::protocol_default_port(scheme)
 }
 
 pub(crate) fn listener_url_bind_device(url: &Url) -> Option<String> {

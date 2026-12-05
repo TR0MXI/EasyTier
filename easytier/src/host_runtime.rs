@@ -5,8 +5,11 @@ use std::{
 
 use async_trait::async_trait;
 use easytier_core::{
-    connectivity::{composite::ConnectorRuntime, transport::ConnectedByteStream},
-    host::dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord},
+    connectivity::composite::ConnectorRuntime,
+    host::{
+        connector::ConnectedByteStream,
+        dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord},
+    },
     socket::{
         SocketContext,
         tcp::{

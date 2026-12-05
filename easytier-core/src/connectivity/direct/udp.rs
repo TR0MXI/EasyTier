@@ -3,19 +3,18 @@ use std::{net::SocketAddr, sync::Arc};
 use url::Url;
 
 use crate::{
-    connectivity::peer::ManagedIpv6Lookup,
     connectivity::{
-        manual::{ManualConnectorHost, resolve_remote_addr},
-        transport::ConnectedUdpSession,
+        manual::resolve_remote_addr, peer::ManagedIpv6Lookup, transport::ConnectedUdpSession,
     },
-    host::dns::DnsResolver,
+    host::{connector::ManualConnectorHost, dns::DnsResolver},
     socket::{
         IpVersion, SocketContext,
         udp::{UdpBindOptions, UdpSessionLayer, VirtualUdpSocketFactory},
     },
 };
 
-use super::{DirectConnectorHost, mapped_listener_port};
+use super::mapped_listener_port;
+use crate::host::connector::DirectConnectorHost;
 
 pub(super) async fn bind_public_ipv6<H: ManualConnectorHost>(
     managed_ipv6: &impl ManagedIpv6Lookup,
