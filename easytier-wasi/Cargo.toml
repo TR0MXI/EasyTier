@@ -19,6 +19,7 @@ management-rpc = ["dep:easytier-management", "easytier-management/bound-instance
 management-server = ["management-rpc", "easytier-management/management-server"]
 wasm-host-tunnel = []
 wasm-host-tunnel-outbound = ["wasm-host-tunnel"]
+browser-config = ["easytier-core/browser-config", "dep:wasm-bindgen"]
 aes-gcm = ["easytier-core/aes-gcm"]
 tcp-hole-punch = ["easytier-core/tcp-hole-punch"]
 wasi-crypto-offload = ["easytier-core/wasi-crypto-offload"]
@@ -42,3 +43,6 @@ tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util
 
 [dev-dependencies]
 easytier-core = { workspace = true, features = ["test-utils"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen = { version = "0.2.130", optional = true }

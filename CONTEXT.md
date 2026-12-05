@@ -78,7 +78,7 @@ Core services. Core owns configuration writes, credential state and the RPC
 service registry. The WASI guest selects bound-instance registration when
 management RPC is enabled.
 
-The WASI guest builds as a dedicated cdylib from `easytier-wasi`. It uses
+Core builds as an rlib. The WASI guest and browser configuration generator build as a cdylib from `easytier-wasi`. The WASI guest uses
 Core for instance operations and `easytier-management` for bound-instance RPC.
 
 ### Management and WASI extraction trial

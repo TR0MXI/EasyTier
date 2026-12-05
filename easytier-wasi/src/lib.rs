@@ -31,3 +31,10 @@ pub(crate) mod wire;
     )
 ))]
 mod listener_queue;
+
+#[cfg(all(
+    feature = "browser-config",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+mod browser_config;

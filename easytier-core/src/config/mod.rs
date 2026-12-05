@@ -2,12 +2,6 @@
 
 #[cfg(any(feature = "web-client", feature = "browser-config"))]
 pub mod api_input;
-#[cfg(all(
-    feature = "browser-config",
-    target_arch = "wasm32",
-    target_os = "unknown"
-))]
-mod browser;
 mod dhcp;
 pub mod dns;
 mod encryption;

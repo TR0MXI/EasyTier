@@ -2902,7 +2902,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "wasm-bindgen",
  "wildmatch",
  "x25519-dalek 3.0.0",
  "zerocopy 0.8.66",
@@ -3165,6 +3164,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "wasm-bindgen",
 ]
 
 [[package]]

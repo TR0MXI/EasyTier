@@ -10,9 +10,6 @@ keywords = ["easytier", "network", "p2p", "vpn"]
 categories = ["network-programming"]
 license-file = "../LICENSE"
 
-[package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
-
 [package.metadata.cargo-machete]
 ignored = [
   # Enable browser entropy backends for transitive rand/snow/AEAD dependencies.
@@ -51,8 +48,6 @@ extended-services = [
 ]
 # LZO 包压缩。
 lzo = ["dep:lzokay-native"]
-# 管理服务器和扩展网关服务。
-management = ["management-server", "extended-services"]
 # 管理服务所需的宿主接口、JSON-RPC 模型和配置诊断。
 management-server = ["easytier-proto/json-rpc", "rich-config-errors", "web-client"]
 # 生成管理 RPC 消息及服务接口。
@@ -97,10 +92,6 @@ vpn-portal = []
 # so the guest must not link a software backend: ring would emit env.ring_core_* imports
 # that the host module cannot provide.
 wasi-crypto-offload = []
-# 接收宿主交给实例的消息隧道。
-wasm-host-tunnel = []
-# 通过宿主主动连接消息隧道。
-wasm-host-tunnel-outbound = ["wasm-host-tunnel"]
 # 管理客户端所需的配置写入和管理 RPC。
 web-client = ["config-write", "management-rpc"]
 # 通过组网承载宿主提供的封装传输引擎。
@@ -109,7 +100,7 @@ wrapped-transport = []
 zstd = ["dep:zstd"]
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 aes-gcm = { version = "0.11.1", optional = true }
@@ -206,7 +197,6 @@ getrandom-03 = { package = "getrandom", version = "0.3.4", features = ["wasm_js"
 getrandom-04 = { package = "getrandom", version = "0.4.3", features = ["wasm_js"] }
 ring = { workspace = true, features = ["wasm32_unknown_unknown_js"], optional = true }
 uuid = { workspace = true, features = ["js"] }
-wasm-bindgen = "0.2.130"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { workspace = true, features = ["net"] }
