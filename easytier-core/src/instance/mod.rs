@@ -31,6 +31,7 @@
 //! }
 //! ```
 
+mod adapters;
 mod build_capabilities;
 mod connectivity;
 mod gateway;

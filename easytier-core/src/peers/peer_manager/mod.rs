@@ -1,11 +1,9 @@
 //! 协调节点连接和路由，并将入站、出站数据包交给各自的处理路径。
 
 mod admission;
-mod connectivity;
 mod recent_traffic;
 use admission::{PeerConnectionAdmission, close_peer_conn};
 use recent_traffic::{RecentTrafficTracker, should_mark_recent_traffic_for_fanout};
-mod gateway;
 pub(super) mod inbound;
 mod maintenance;
 mod outbound;
@@ -14,8 +12,6 @@ mod pipeline;
 use maintenance::PeerMaintenanceTasks;
 mod rpc_transport;
 use rpc_transport::RpcTransport;
-#[cfg(any(feature = "vpn-portal", test))]
-mod portal;
 
 use outbound::PeerPacketEncoding;
 #[cfg(test)]
@@ -1099,6 +1095,15 @@ impl PeerManagerCore {
 
     pub(crate) fn dns_route_identity(&self) -> (String, Option<crate::proto::common::Ipv4Inet>) {
         (self.context.hostname(), self.context.ipv4().map(Into::into))
+    }
+
+    pub(crate) fn is_client_url_alive(&self, url: &Url) -> bool {
+        self.peers.is_client_url_alive(url) || self.foreign_network_client.is_client_url_alive(url)
+    }
+
+    #[cfg(any(feature = "vpn-portal", test))]
+    pub(crate) fn runtime_config_store(&self) -> CoreRuntimeConfigStore {
+        self.runtime_config.clone()
     }
 
     /// 读取当前点对点连接策略。

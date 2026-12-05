@@ -1,7 +1,7 @@
 //! 为 VPN 入口提供创建附属节点和查询通告的能力。
-use super::PeerManagerCore;
 use crate::gateway::vpn_portal::{PortalClientConfig, PortalDelivery, PortalPeerSession};
 use crate::peers::attached::{AttachedPeerConfig, AttachedPeerRuntime};
+use crate::peers::peer_manager::PeerManagerCore;
 use std::sync::Arc;
 
 impl crate::gateway::vpn_portal::PortalNetwork for PeerManagerCore {
@@ -26,7 +26,7 @@ impl crate::gateway::vpn_portal::PortalNetwork for PeerManagerCore {
             groups: client.groups.clone(),
             identity_private_key: key,
         };
-        let store = self.runtime_config.clone();
+        let store = self.runtime_config_store();
         AttachedPeerRuntime::connect(self, store, config).await
     }
 }

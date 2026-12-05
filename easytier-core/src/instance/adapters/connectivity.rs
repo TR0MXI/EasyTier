@@ -1,6 +1,5 @@
 //! 将本地节点的路由、连接与 RPC 适配为各连接器消费的接口。
 
-use crate::peers::context::PeerContext;
 use std::{
     net::{IpAddr, Ipv6Addr},
     sync::Arc,
@@ -208,11 +207,10 @@ impl ConnectorRpcRegistry for PeerManagerCore {
 
 impl ManagedIpv6Lookup for PeerManagerCore {
     async fn is_easytier_managed_ipv6(&self, ip: &Ipv6Addr) -> bool {
-        if self.context.is_ip_local_ipv6(ip) {
+        if self.is_local_virtual_ip(&IpAddr::V6(*ip)) {
             return true;
         }
-        self.route
-            .list_public_ipv6_routes()
+        self.list_public_ipv6_routes()
             .await
             .iter()
             .any(|route| route.address() == *ip)
@@ -221,7 +219,7 @@ impl ManagedIpv6Lookup for PeerManagerCore {
 
 impl ManualConnectorPeer for PeerManagerCore {
     fn is_client_url_alive(&self, url: &Url) -> bool {
-        self.peers.is_client_url_alive(url) || self.foreign_network_client.is_client_url_alive(url)
+        PeerManagerCore::is_client_url_alive(self, url)
     }
 
     async fn admit_manual_tunnel(

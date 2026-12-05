@@ -45,7 +45,7 @@ mod packet_proxy {
             self.my_peer_id()
         }
         fn nic_sender(&self) -> &HostPacketSender {
-            &self.nic_channel
+            PeerPacketIo::nic_sender(self)
         }
         #[cfg(feature = "proxy-smoltcp-stack")]
         async fn send_stack_packet(
@@ -58,11 +58,11 @@ mod packet_proxy {
     }
 }
 
-use super::PeerManagerCore;
 use crate::gateway::{
     dhcp::{DhcpRouteSnapshot, DhcpRouteSource},
     magic_dns::{MagicDnsRouteSnapshot, MagicDnsRouteSource, magic_dns_route_snapshot},
 };
+use crate::peers::peer_manager::PeerManagerCore;
 use async_trait::async_trait;
 use cidr::Ipv6Inet;
 use quanta::Instant;

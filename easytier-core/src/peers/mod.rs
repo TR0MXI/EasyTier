@@ -1,5 +1,4 @@
 pub(crate) mod acl;
-pub(crate) mod admission;
 #[cfg(any(feature = "vpn-portal", test))]
 pub(crate) mod attached;
 pub(crate) mod conn;

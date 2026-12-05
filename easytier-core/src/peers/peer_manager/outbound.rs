@@ -90,6 +90,11 @@ impl PeerPacketIo {
         super::pipeline::register(&self.nic_packet_process_pipeline, filter)
     }
 
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn nic_sender(&self) -> &crate::host::packet::HostPacketSender {
+        &self.nic_channel
+    }
+
     pub(crate) fn my_peer_id(&self) -> PeerId {
         self.my_peer_id
     }

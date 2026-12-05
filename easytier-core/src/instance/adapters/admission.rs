@@ -12,7 +12,7 @@ use crate::{
     tunnel::Tunnel,
 };
 
-use super::peer_manager::PeerManagerCore;
+use crate::peers::peer_manager::PeerManagerCore;
 
 pub(crate) struct PeerAcceptedTunnelHandler {
     peer_manager: Weak<PeerManagerCore>,
