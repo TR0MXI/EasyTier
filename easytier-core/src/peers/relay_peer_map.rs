@@ -686,7 +686,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        peers::conn::peer_conn::PeerSessionTunnelFilter,
+        peers::conn::peer_conn::session_filter::PeerSessionTunnelFilter,
         peers::context::{ArcPeerContext, NetworkIdentity, PeerContext},
         proto::common::{Flags, SecureModeConfig},
         tunnel::filter::TunnelFilter,
