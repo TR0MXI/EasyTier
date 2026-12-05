@@ -245,8 +245,7 @@ where
     }
 }
 
-type CoreTcpProxy<H> =
-    TcpProxyService<PeerPacketIo, CoreProxyRuntime<H>, H, TcpSocketProxyConnector<H>>;
+type CoreTcpProxy<H> = TcpProxyService<CoreProxyRuntime<H>, H, TcpSocketProxyConnector<H>>;
 type CoreUdpProxyRuntime<H> = UdpSocketProxyRuntime<H, CoreProxyRuntime<H>>;
 type CoreUdpProxy<H> = UdpProxyService<PeerPacketIo, CoreUdpProxyRuntime<H>>;
 type CoreIcmpProxy<H> = IcmpProxyService<PeerPacketIo, CoreIcmpProxyRuntime<H>>;

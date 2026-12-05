@@ -1,4 +1,4 @@
-use super::peer::TcpProxyPeer;
+use crate::peers::peer_manager::{PeerPacketIo, PipelineRegistrationGuard};
 use std::future::Future;
 use std::sync::{Arc, Weak, atomic::Ordering};
 use std::time::Duration;
@@ -45,20 +45,19 @@ fn spawn_tcp_proxy_task(
 }
 
 pub struct TcpProxyService<
-    P: TcpProxyPeer,
     R: TcpProxyRuntime + 'static,
     F: VirtualTcpListenerFactory,
     C: TcpProxyDestinationConnector,
 > {
-    packets: Arc<P>,
+    packets: Arc<PeerPacketIo>,
     runtime: Arc<R>,
     listener_factory: Arc<F>,
     socket_context: SocketContext,
     connector: Arc<C>,
     engine: Arc<TcpProxyEngine>,
     mode: TcpProxyMode,
-    peer_pipeline_guard: Mutex<Option<P::Registration>>,
-    nic_pipeline_guard: Mutex<Option<P::Registration>>,
+    peer_pipeline_guard: Mutex<Option<PipelineRegistrationGuard>>,
+    nic_pipeline_guard: Mutex<Option<PipelineRegistrationGuard>>,
     kernel_listener: Mutex<Option<Arc<F::Listener>>>,
     #[cfg(feature = "proxy-smoltcp-stack")]
     smoltcp_stack: Mutex<Option<Arc<SmolTcpStack>>>,
@@ -66,15 +65,11 @@ pub struct TcpProxyService<
     lifecycle: AtomicU64,
 }
 
-impl<
-    P: TcpProxyPeer,
-    R: TcpProxyRuntime + 'static,
-    F: VirtualTcpListenerFactory,
-    C: TcpProxyDestinationConnector,
-> TcpProxyService<P, R, F, C>
+impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDestinationConnector>
+    TcpProxyService<R, F, C>
 {
     pub fn new_with_socket_context(
-        packets: Arc<P>,
+        packets: Arc<PeerPacketIo>,
         runtime: Arc<R>,
         listener_factory: Arc<F>,
         connector: Arc<C>,
@@ -286,7 +281,7 @@ impl<
                     break;
                 };
                 service
-                    .handle_accept(generation, socket_addr, Box::new(src_stream))
+                    .handle_accept(generation, socket_addr, src_stream)
                     .await;
             }
         });
@@ -318,7 +313,7 @@ impl<
                     }
                 };
                 let packet = ZCPacket::new_with_payload(&data);
-                if let Err(err) = packets.send_stack_packet(packet, dst).await {
+                if let Err(err) = packets.send_msg_by_ip(packet, dst, false).await {
                     tracing::error!(?err, "send to peer failed in smoltcp sender");
                 }
             }
@@ -514,12 +509,8 @@ async fn copy_bidirectional(
     Ok(())
 }
 
-impl<
-    P: TcpProxyPeer,
-    R: TcpProxyRuntime + 'static,
-    F: VirtualTcpListenerFactory,
-    C: TcpProxyDestinationConnector,
-> Drop for TcpProxyService<P, R, F, C>
+impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDestinationConnector>
+    Drop for TcpProxyService<R, F, C>
 {
     fn drop(&mut self) {
         self.stop();
@@ -527,21 +518,16 @@ impl<
 }
 
 struct TcpProxyServiceFilter<
-    P: TcpProxyPeer,
     R: TcpProxyRuntime + 'static,
     F: VirtualTcpListenerFactory,
     C: TcpProxyDestinationConnector,
 > {
-    service: Weak<TcpProxyService<P, R, F, C>>,
+    service: Weak<TcpProxyService<R, F, C>>,
 }
 
 #[async_trait::async_trait]
-impl<
-    P: TcpProxyPeer,
-    R: TcpProxyRuntime + 'static,
-    F: VirtualTcpListenerFactory,
-    C: TcpProxyDestinationConnector,
-> PeerPacketFilter for TcpProxyServiceFilter<P, R, F, C>
+impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDestinationConnector>
+    PeerPacketFilter for TcpProxyServiceFilter<R, F, C>
 {
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let Some(service) = self.service.upgrade() else {
@@ -552,12 +538,8 @@ impl<
 }
 
 #[async_trait::async_trait]
-impl<
-    P: TcpProxyPeer,
-    R: TcpProxyRuntime + 'static,
-    F: VirtualTcpListenerFactory,
-    C: TcpProxyDestinationConnector,
-> NicPacketFilter for TcpProxyServiceFilter<P, R, F, C>
+impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDestinationConnector>
+    NicPacketFilter for TcpProxyServiceFilter<R, F, C>
 {
     async fn try_process_packet_from_nic(&self, mut packet: ZCPacket) -> Option<ZCPacket> {
         if let Some(service) = self.service.upgrade() {

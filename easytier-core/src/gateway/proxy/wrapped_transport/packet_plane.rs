@@ -111,7 +111,7 @@ impl TcpProxyDestinationConnector for WrappedTransportSourceConnector {
 }
 
 type WrappedTransportSourceService<H> =
-    TcpProxyService<PeerPacketIo, CoreProxyRuntime<H>, H, WrappedTransportSourceConnector>;
+    TcpProxyService<CoreProxyRuntime<H>, H, WrappedTransportSourceConnector>;
 
 pub(super) struct WrappedTransportSource<H>
 where

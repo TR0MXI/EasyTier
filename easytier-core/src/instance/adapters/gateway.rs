@@ -3,11 +3,10 @@
 mod packet_proxy {
     use crate::{
         config::PeerId,
-        gateway::proxy::peer::{DatagramPeer, PeerFilterRegistry, TcpProxyPeer},
-        host::packet::HostPacketSender,
+        gateway::proxy::peer::{DatagramPeer, PeerFilterRegistry},
         packet::ZCPacket,
         peers::{
-            NicPacketFilter, PeerPacketFilter,
+            PeerPacketFilter,
             error::Error,
             peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
         },
@@ -31,29 +30,6 @@ mod packet_proxy {
             destination: PeerId,
         ) -> Result<(), Error> {
             self.send_msg_for_proxy(packet, destination).await
-        }
-    }
-
-    impl TcpProxyPeer for PeerPacketIo {
-        fn register_nic_filter(
-            &self,
-            filter: Arc<dyn NicPacketFilter + Send + Sync>,
-        ) -> Self::Registration {
-            self.register_nic_filter(filter)
-        }
-        fn my_peer_id(&self) -> PeerId {
-            self.my_peer_id()
-        }
-        fn nic_sender(&self) -> &HostPacketSender {
-            PeerPacketIo::nic_sender(self)
-        }
-        #[cfg(feature = "proxy-smoltcp-stack")]
-        async fn send_stack_packet(
-            &self,
-            packet: ZCPacket,
-            destination: std::net::IpAddr,
-        ) -> Result<(), Error> {
-            self.send_msg_by_ip(packet, destination, false).await
         }
     }
 }
