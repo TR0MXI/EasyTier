@@ -1430,3 +1430,73 @@ fn ipv4_broadcast_peer_selection_skips_peers_without_ipv4() {
         vec![1]
     );
 }
+
+#[tokio::test]
+#[ignore = "release performance baseline"]
+async fn bench_inbound_pipeline() {
+    use super::pipeline::PeerPipelineEntry;
+
+    struct Pass;
+    #[async_trait::async_trait]
+    impl PeerPacketFilter for Pass {}
+
+    let mut packet = ZCPacket::new_with_payload(&[0; 64]);
+    packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+    for count in [0, 2, 6] {
+        let pipeline = ArcSwap::from_pointee(
+            (0..count)
+                .map(|_| PeerPipelineEntry::permanent(Arc::new(Pass)))
+                .collect::<Vec<_>>(),
+        );
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..20_000 {
+                let snapshot = pipeline.load_full();
+                process_peer_packet(&snapshot, std::hint::black_box(packet.clone())).await;
+            }
+            if sample > 0 {
+                println!("inbound_{count}_ns {}", start.elapsed().as_nanos() / 20_000);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "release performance baseline"]
+async fn bench_nic_outbound() {
+    let mut runtime = portable_runtime_config("nic-benchmark");
+    runtime.host_routing.local_exit_node_fallback = true;
+    let mut config = PeerNetworkConfig::for_test(runtime);
+    config.snapshot.flags.enable_encryption = false;
+    let sender = build_portable_config_for_test(config).unwrap();
+    // 在本节点转发队列处读取，计入成功出站的工作，避免计入对端入站处理。
+    let mut queue = sender.packet_recv.lock().take().unwrap();
+    let dst: IpAddr = "192.0.2.1".parse().unwrap();
+    let mut bytes = [0u8; 64];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&64u16.to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 253;
+    set_packet_destination(&mut bytes, dst);
+    let packet = ZCPacket::new_with_payload(&bytes);
+    for sample in 0..10 {
+        let start = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 0..2000 {
+                sender
+                    .send_msg_by_ip(packet.clone(), dst, false)
+                    .await
+                    .unwrap();
+                let received = crate::peers::recv_packet_from_chan(&mut queue)
+                    .await
+                    .unwrap();
+                assert_eq!(received.payload(), &bytes);
+            }
+        })
+        .await
+        .unwrap();
+        if sample > 0 {
+            println!("nic_outbound_ns {}", start.elapsed().as_nanos() / 2000);
+        }
+    }
+}

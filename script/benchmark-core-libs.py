@@ -8,7 +8,8 @@ import re
 import statistics
 import subprocess
 
-METRICS = ("txt_resolver", "proxy_ring", "udp_nat_64", "udp_nat_1200", "smoltcp_echo")
+METRICS = ("txt_resolver", "proxy_ring", "udp_nat_64", "udp_nat_1200", "smoltcp_echo",
+           "inbound_0", "inbound_2", "inbound_6", "nic_outbound", "relay_encrypt_64", "relay_encrypt_1200")
 
 
 def measure(binary):

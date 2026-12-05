@@ -1824,6 +1824,48 @@ mod tests {
         feature = "ring-crypto"
     ))]
     #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_relay_encryption() {
+        let session = Arc::new(PeerSession::new(
+            3,
+            [7; 32],
+            0,
+            0,
+            "aes-gcm".to_owned(),
+            "aes-gcm".to_owned(),
+            None,
+        ));
+        let filter = PeerSessionTunnelFilter::new_with_peer(1, true);
+        filter.set_peer_id(2);
+        println!("zc_packet_bytes {}", std::mem::size_of::<ZCPacket>());
+        for size in [64, 1200] {
+            let mut template = ZCPacket::new_with_payload(&vec![0; size]);
+            template.fill_peer_manager_hdr(1, 3, PacketType::Data as u8);
+            for sample in 0..10 {
+                let start = std::time::Instant::now();
+                for _ in 0..10_000 {
+                    let mut packet = template.clone();
+                    packet.peer_session = Some(session.clone());
+                    let encrypted = filter.before_send(std::hint::black_box(packet)).unwrap();
+                    assert!(encrypted.peer_manager_header().unwrap().is_encrypted());
+                    std::hint::black_box(encrypted);
+                }
+                if sample > 0 {
+                    println!(
+                        "relay_encrypt_{size}_ns {}",
+                        start.elapsed().as_nanos() / 10_000
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
+    #[test]
     fn relay_session_is_consumed_once_and_invalid_sessions_fail_closed() {
         let session = Arc::new(PeerSession::new(
             2,

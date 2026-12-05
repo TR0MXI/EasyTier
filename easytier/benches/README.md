@@ -66,6 +66,9 @@ latency on each workload. Run on an idle machine.
 | `proxy_ring` | Deliver an ICMP packet from one running Core instance through a ring tunnel to the other instance's proxy host. |
 | `udp_nat_64`, `udp_nat_1200` | Construct and classify an outbound NAT datagram and return its 64- or 1200-byte payload. |
 | `smoltcp_echo` | Inject a 1200-byte IPv4 datagram, receive and echo it on a smoltcp UDP socket, then check the complete reply payload. |
+| `inbound_0`, `inbound_2`, `inbound_6` | Load a pipeline snapshot and pass a 64-byte packet through zero, two or six async peer filters. |
+| `nic_outbound` | Route a 64-byte IPv4 datagram through the local exit-node fallback and verify delivery at the peer ingress queue. |
+| `relay_encrypt_64`, `relay_encrypt_1200` | Attach a negotiated AES-GCM session and encrypt a 64- or 1200-byte packet at the connection writer. The test also prints `size_of::<ZCPacket>()`. |
 
 These workloads measure local latency. Separate pointer-identity tests cover
 unfragmented UDP forwarding and smoltcp ingress buffer ownership.
