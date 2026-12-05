@@ -1,6 +1,6 @@
 use super::admission::check_resolved_remote_addr_not_from_virtual_network;
 use super::inbound::{is_relay_data_zc_packet, process_peer_packet, should_drop_relay_data};
-use crate::peers::{PeerPacketIngress, traffic_metrics::is_relay_data_packet_type};
+use crate::{packet::traffic::is_relay_data_packet_type, peers::PeerPacketIngress};
 use crate::{peers::conn::peer_conn::PeerConn, proto::common::Url as ProtoUrl};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},

@@ -50,15 +50,15 @@ use super::{
     public_ipv6::{DisabledPublicIpv6Runtime, PublicIpv6Runtime},
     relay_peer_map::RelayPeerMap,
     route::{NextHopPolicy, PeerRoute, Route, RouteInterface},
-    traffic_metrics::{
-        TrafficKind, TrafficMetricRecorder, data_packet_payload_len, is_relay_data_packet_type,
-        traffic_kind,
-    },
+    traffic_metrics::{TrafficMetricRecorder, data_packet_payload_len},
     util::shrink_dashmap,
     whitelist::check_network_in_relay_whitelist,
 };
-use crate::config::PeerConnId;
 use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap};
+use crate::{
+    config::PeerConnId,
+    packet::traffic::{TrafficKind, is_relay_data_packet_type, traffic_kind},
+};
 
 /// 公共服务器生成的主机名前缀。
 pub const PUBLIC_SERVER_HOSTNAME_PREFIX: &str = "PublicServer_";

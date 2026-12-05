@@ -711,3 +711,5 @@ mod tests {
         assert!(packet.mut_wg_tunnel_header().is_none());
     }
 }
+
+pub(crate) mod traffic;

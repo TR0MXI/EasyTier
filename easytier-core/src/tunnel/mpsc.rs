@@ -18,8 +18,10 @@ use tokio::{
 
 use crate::{
     foundation::time::{Instant, timeout},
-    packet::{PacketType, ZCPacket},
-    peers::traffic_metrics::{TrafficKind, traffic_kind},
+    packet::{
+        PacketType, ZCPacket,
+        traffic::{TrafficKind, traffic_kind},
+    },
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
 };

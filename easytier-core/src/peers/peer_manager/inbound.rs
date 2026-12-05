@@ -11,6 +11,7 @@ use crate::{
     packet::{
         PacketType, ZCPacket,
         compressor::{Compressor as _, DefaultCompressor},
+        traffic::{TrafficKind, is_relay_data_packet_type, traffic_kind},
     },
     peers::{
         PacketRecvChanReceiver, PeerPacketFilterResult, PeerPacketIngress,
@@ -21,9 +22,7 @@ use crate::{
         recv_packet_envelope_from_chan,
         relay_peer_map::RelayPeerMap,
         route::{ArcRoute, NextHopPolicy},
-        traffic_metrics::{
-            TrafficKind, TrafficMetricRecorder, is_relay_data_packet_type, traffic_kind,
-        },
+        traffic_metrics::TrafficMetricRecorder,
     },
     tunnel::encrypt::Encryptor,
 };
