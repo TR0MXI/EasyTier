@@ -1,6 +1,4 @@
 # Each line allows one existing reverse dependency. Remove it when the dependency disappears.
-foundation wasi
-gateway wasi
 instance management
 packet peers
 tunnel wasi

@@ -4,9 +4,15 @@
 pub use tokio::time::{Duration, Instant, Interval, error, interval, sleep, sleep_until, timeout};
 
 #[cfg(any(test, target_os = "wasi"))]
-pub use crate::wasi::time::{
+mod virtual_clock;
+#[cfg(any(test, target_os = "wasi"))]
+pub use virtual_clock::{
     Duration, Instant, Interval, error, interval, sleep, sleep_until, timeout,
 };
 
+#[cfg(all(any(test, target_os = "wasi"), feature = "proxy-smoltcp-stack"))]
+pub(crate) use virtual_clock::Sleep;
 #[cfg(target_os = "wasi")]
-pub(crate) use crate::wasi::time::{clear_domain, enter_domain, next_deadline_millis};
+pub(crate) use virtual_clock::clear_domain;
+#[cfg(any(test, target_os = "wasi"))]
+pub(crate) use virtual_clock::{enter_domain, next_deadline_millis};

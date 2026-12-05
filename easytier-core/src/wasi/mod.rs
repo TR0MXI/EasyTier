@@ -15,8 +15,6 @@ pub(crate) mod runtime;
 pub(crate) mod runtime_driver;
 #[cfg(any(test, target_os = "wasi"))]
 pub(crate) mod schema;
-#[cfg(any(test, target_os = "wasi"))]
-pub(crate) mod time;
 #[cfg(all(target_os = "wasi", feature = "management-server"))]
 pub(crate) mod web_client;
 #[cfg(any(test, target_os = "wasi"))]

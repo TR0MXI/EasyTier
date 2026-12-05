@@ -108,7 +108,7 @@ mod tests {
     use tokio::{runtime::Builder, sync::Notify, time::Duration};
 
     use super::{RuntimeDriveOutcome, RuntimeDriver};
-    use crate::wasi::time::{enter_domain, next_deadline_millis};
+    use crate::foundation::time::{enter_domain, next_deadline_millis};
 
     fn runtime(driver: &RuntimeDriver) -> tokio::runtime::Runtime {
         let park_driver = driver.clone();
