@@ -1,6 +1,18 @@
 //! 读取本地身份、节点连接、路由和流量快照。
-use super::*;
+use super::PeerManagerCore;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::config::PeerId;
 use crate::peers::context::PeerStunInfoSource;
+use crate::{
+    foundation::stats::StatsManager,
+    peers::{NodeSnapshot, PeerSnapshot, foreign_network::ForeignNetworkEntryInfo},
+    proto::{
+        core_peer::peer::{ListPublicIpv6InfoResponse, Route as CoreRoute},
+        peer_rpc::{GetIpListResponse, RouteForeignNetworkInfos, RouteForeignNetworkSummary},
+    },
+};
+use std::{collections::BTreeSet, sync::Arc};
+use url::Url;
 
 impl PeerManagerCore {
     /// 获取实例共享的指标管理器。
