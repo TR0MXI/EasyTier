@@ -1,0 +1,570 @@
+//! 管理邻居同步任务并处理入站路由 RPC。
+
+use super::*;
+
+pub(super) struct ReceivedPeerInfos {
+    pub(super) decoded: Vec<RoutePeerInfo>,
+    pub(super) raw: Vec<RawRoutePeerInfo>,
+}
+
+#[derive(Clone)]
+pub(super) struct RouteSessionManager {
+    pub(super) service_impl: Weak<PeerRouteServiceImpl>,
+    pub(super) peer_rpc: Weak<PeerRpcManager>,
+
+    sync_now_broadcast: tokio::sync::broadcast::Sender<()>,
+}
+
+impl Debug for RouteSessionManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouteSessionManager")
+            .field("dump_sessions", &self.dump_sessions())
+            .finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl OspfRouteRpc for RouteSessionManager {
+    type Controller = BaseController;
+    async fn sync_route_info(
+        &self,
+        ctrl: BaseController,
+        request: SyncRouteInfoRequest,
+    ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
+        let from_peer_id = request.my_peer_id;
+        let from_session_id = request.my_session_id;
+        let is_initiator = request.is_initiator;
+        let peer_infos = request.peer_infos.map(|x| x.items);
+        let conn_info = request.conn_info;
+        let foreign_network = request.foreign_network_infos;
+        let peer_infos = if let Some(decoded) = peer_infos {
+            let raw_input = ctrl.get_raw_input().ok_or_else(|| {
+                rpc_types::error::Error::MalformatRpcPacket(
+                    "OSPF route request is missing raw protobuf input".to_owned(),
+                )
+            })?;
+            let r = extract_route_peer_infos(&raw_input).map_err(anyhow::Error::new)?;
+            let raw_matches_decoded = r.len() == decoded.len()
+                && r.iter().zip(&decoded).all(|(raw, decoded)| {
+                    RoutePeerInfo::decode(raw.clone())
+                        .map(|raw_decoded| raw_decoded.peer_id == decoded.peer_id)
+                        .unwrap_or(false)
+                });
+            if !raw_matches_decoded {
+                return Err(rpc_types::error::Error::MalformatRpcPacket(
+                    "raw and decoded OSPF RoutePeerInfo values do not match".to_owned(),
+                ));
+            }
+            Some(ReceivedPeerInfos { decoded, raw: r })
+        } else {
+            None
+        };
+
+        let ret = self
+            .do_sync_route_info(
+                from_peer_id,
+                from_session_id,
+                is_initiator,
+                peer_infos,
+                conn_info,
+                foreign_network,
+            )
+            .await;
+
+        Ok(match ret {
+            Ok(v) => v,
+            Err(e) => SyncRouteInfoResponse {
+                error: Some(e as i32),
+                ..Default::default()
+            },
+        })
+    }
+}
+
+impl RouteSessionManager {
+    pub(super) fn new(
+        service_impl: Arc<PeerRouteServiceImpl>,
+        peer_rpc: Arc<PeerRpcManager>,
+    ) -> Self {
+        RouteSessionManager {
+            service_impl: Arc::downgrade(&service_impl),
+            peer_rpc: Arc::downgrade(&peer_rpc),
+
+            sync_now_broadcast: tokio::sync::broadcast::channel(100).0,
+        }
+    }
+
+    async fn session_task(
+        peer_rpc: Weak<PeerRpcManager>,
+        service_impl: Weak<PeerRouteServiceImpl>,
+        dst_peer_id: PeerId,
+        mut sync_now: tokio::sync::broadcast::Receiver<()>,
+    ) {
+        const RETRY_BASE_MS: u64 = 50;
+        const RETRY_MAX_MS: u64 = 5000;
+
+        let mut last_sync = Instant::now();
+        let mut last_clean_dst_saved_map = Instant::now();
+        // 跨外层迭代保留重试间隔，防止连接反复断开时退避时间持续归零。
+        let mut retry_delay_ms = RETRY_BASE_MS;
+        loop {
+            loop {
+                let Some(service_impl) = service_impl.clone().upgrade() else {
+                    return;
+                };
+
+                let Some(peer_rpc) = peer_rpc.clone().upgrade() else {
+                    return;
+                };
+
+                // 本地担任发起方时，需要确保对端仍持有会话。
+                let sync_as_initiator = if last_sync.elapsed().as_secs() > 10 {
+                    last_sync = Instant::now();
+                    true
+                } else {
+                    false
+                };
+
+                if service_impl
+                    .sync_route_with_peer(dst_peer_id, peer_rpc.clone(), sync_as_initiator)
+                    .await
+                {
+                    if last_clean_dst_saved_map.elapsed().as_secs() > 60 {
+                        last_clean_dst_saved_map = Instant::now();
+                        service_impl.clean_dst_saved_map(dst_peer_id);
+                    }
+                    // 同步成功后逐步缩短退避时间。保留部分退避可避免连接抖动时反复以 50 毫秒间隔重试。
+                    retry_delay_ms = (retry_delay_ms / 2).max(RETRY_BASE_MS);
+                    break;
+                }
+
+                drop(service_impl);
+                drop(peer_rpc);
+
+                crate::foundation::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+                retry_delay_ms = (retry_delay_ms * 2).min(RETRY_MAX_MS);
+            }
+
+            sync_now = sync_now.resubscribe();
+
+            select! {
+                _ = crate::foundation::time::sleep(Duration::from_secs(1)) => {}
+                ret = sync_now.recv() => if let Err(e) = ret {
+                    tracing::debug!(?e, "session_task sync_now recv failed, ospf route may exit");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn stop_session(&self, peer_id: PeerId) -> Result<(), Error> {
+        tracing::warn!(?peer_id, "stop ospf sync session");
+        let Some(service_impl) = self.service_impl.upgrade() else {
+            return Err(Error::Stopped);
+        };
+        service_impl.remove_session(peer_id);
+        Ok(())
+    }
+
+    fn start_session_task(&self, session: &SyncRouteSession) {
+        if !session.task.is_running() {
+            session.task.set_task(tokio::spawn(Self::session_task(
+                self.peer_rpc.clone(),
+                self.service_impl.clone(),
+                session.dst_peer_id,
+                self.sync_now_broadcast.subscribe(),
+            )));
+        }
+    }
+
+    pub(super) fn get_or_start_session(
+        &self,
+        peer_id: PeerId,
+    ) -> Result<Arc<SyncRouteSession>, Error> {
+        let Some(service_impl) = self.service_impl.upgrade() else {
+            return Err(Error::Stopped);
+        };
+        if service_impl.stopped.load(Ordering::Acquire) {
+            return Err(Error::Stopped);
+        }
+
+        tracing::info!(?service_impl.my_peer_id, ?peer_id, "start ospf sync session");
+
+        let session = service_impl.get_or_create_session(peer_id);
+        self.start_session_task(&session);
+        Ok(session)
+    }
+
+    pub(super) async fn maintain_sessions(&self, service_impl: Arc<PeerRouteServiceImpl>) -> bool {
+        let mut cur_dst_peer_id_to_initiate = None;
+        let mut next_sleep_ms = 0;
+        loop {
+            let mut recv = self.sync_now_broadcast.subscribe();
+            select! {
+                _ = crate::foundation::time::sleep(Duration::from_millis(next_sleep_ms)) => {}
+                _ = recv.recv() => {}
+            }
+
+            let interface_snapshot = service_impl.interface_peer_snapshot().await;
+            let peers = &interface_snapshot.peers;
+            let session_peers = self.list_session_peer_set();
+            for peer_id in session_peers.iter() {
+                if !peers.contains(peer_id) {
+                    if Some(*peer_id) == cur_dst_peer_id_to_initiate {
+                        cur_dst_peer_id_to_initiate = None;
+                    }
+                    let _ = self.stop_session(*peer_id);
+                }
+            }
+
+            // 回应方可能长期没有新数据。若对端重启并另选发起对象，本地须清除过期角色，使其重新参与选举。
+            for peer_id in session_peers.iter() {
+                if let Some(session) = service_impl.get_session(*peer_id)
+                    && session.clear_stale_dst_initiator()
+                {
+                    tracing::warn!(
+                        ?peer_id,
+                        my_peer_id = ?service_impl.my_peer_id,
+                        "initiator route sync liveness timeout, clearing stale initiator role"
+                    );
+                }
+            }
+
+            // 查找未担任发起方的节点。
+            let mut initiator_candidates = Vec::new();
+            for peer_id in peers.iter().copied() {
+                // 按直连认证级别筛选会话候选。凭证节点只向管理节点发起会话，管理节点也只向其他管理节点发起会话。
+                let identity_type = interface_snapshot
+                    .identity_types
+                    .get(&peer_id)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(PeerIdentityType::Admin);
+                if matches!(identity_type, PeerIdentityType::Credential) {
+                    continue;
+                }
+
+                let Some(session) = service_impl.get_session(peer_id) else {
+                    initiator_candidates.push(peer_id);
+                    continue;
+                };
+
+                if !session.dst_is_initiator.load(Ordering::Relaxed) {
+                    initiator_candidates.push(peer_id);
+                }
+            }
+
+            if initiator_candidates.is_empty() {
+                next_sleep_ms = 1000;
+                continue;
+            }
+
+            let mut new_initiator_dst = None;
+            // 优先选择 STUN 类型为 NoPAT 或 OpenInternet 的节点。
+            for peer_id in initiator_candidates.iter() {
+                let Some(nat_type) = service_impl.route_table.get_udp_nat_type(*peer_id) else {
+                    continue;
+                };
+                if nat_type == NatType::NoPat || nat_type == NatType::OpenInternet {
+                    new_initiator_dst = Some(*peer_id);
+                    break;
+                }
+            }
+            if new_initiator_dst.is_none() {
+                new_initiator_dst = Some(*initiator_candidates.first().unwrap());
+            }
+
+            if new_initiator_dst != cur_dst_peer_id_to_initiate {
+                tracing::warn!(
+                    "new_initiator: {:?}, prev: {:?}, my_id: {:?}",
+                    new_initiator_dst,
+                    cur_dst_peer_id_to_initiate,
+                    service_impl.my_peer_id
+                );
+                // 更新原会话的发起方标志。
+                if let Some(cur_peer_id_to_initiate) = cur_dst_peer_id_to_initiate
+                    && let Some(session) = service_impl.get_session(cur_peer_id_to_initiate)
+                {
+                    session.update_initiator_flag(false);
+                }
+
+                cur_dst_peer_id_to_initiate = new_initiator_dst;
+                // 更新新会话的发起方标志。
+                let Ok(session) = self.get_or_start_session(new_initiator_dst.unwrap()) else {
+                    tracing::warn!("get_or_start_session failed");
+                    continue;
+                };
+                session.update_initiator_flag(true);
+                self.sync_now("update_initiator_flag");
+            }
+
+            // 清理两端都不再担任发起方的会话。
+            for peer_id in session_peers.iter() {
+                if let Some(session) = service_impl.get_session(*peer_id) {
+                    if (session.dst_is_initiator.load(Ordering::Relaxed)
+                        || session.we_are_initiator.load(Ordering::Relaxed)
+                        || session.need_sync_initiator_info.load(Ordering::Relaxed))
+                        && session.task.is_running()
+                    {
+                        continue;
+                    }
+                    let _ = self.stop_session(*peer_id);
+                }
+            }
+
+            next_sleep_ms = 1000;
+        }
+    }
+
+    fn list_session_peer_set(&self) -> BTreeSet<PeerId> {
+        let Some(service_impl) = self.service_impl.upgrade() else {
+            return BTreeSet::new();
+        };
+
+        service_impl.list_session_peers().into_iter().collect()
+    }
+
+    fn dump_sessions(&self) -> Result<String, Error> {
+        let Some(service_impl) = self.service_impl.upgrade() else {
+            return Err(Error::Stopped);
+        };
+
+        let mut ret = format!("my_peer_id: {:?}\n", service_impl.my_peer_id);
+        for item in service_impl.sessions.iter() {
+            ret += format!(
+                "    session: {}, {}\n",
+                item.key(),
+                item.value().short_debug_string()
+            )
+            .as_str();
+        }
+
+        Ok(ret.to_string())
+    }
+
+    pub(super) fn sync_now(&self, reason: &str) {
+        let ret = self.sync_now_broadcast.send(());
+        tracing::debug!(?ret, ?reason, "sync_now_broadcast.send");
+    }
+
+    fn extract_credential_peer_info(
+        &self,
+        from_peer_id: PeerId,
+        peer_infos: &[RoutePeerInfo],
+        raw_peer_infos: &[RawRoutePeerInfo],
+        credential: &TrustedCredentialPubkey,
+    ) -> Option<(RoutePeerInfo, RawRoutePeerInfo)> {
+        let info_idx = peer_infos.iter().position(|p| p.peer_id == from_peer_id)?;
+        let mut info = peer_infos[info_idx].clone();
+        let raw_info = raw_peer_infos[info_idx].clone();
+        let allowed_cidrs = &credential.allowed_proxy_cidrs;
+        // 仅保留凭证允许发布的代理网段。
+        if !allowed_cidrs.is_empty() {
+            info.proxy_cidrs.retain(|cidr| {
+                allowed_cidrs
+                    .iter()
+                    .any(|allowed| cidr_is_subset_str(cidr, allowed))
+            });
+        } else {
+            // 凭证未授予任何网段时清空代理网段。
+            info.proxy_cidrs.clear();
+        }
+        SyncedRouteInfo::mark_credential_peer(&mut info, true);
+        let raw_info = patch_credential_route_peer_info(&raw_info, &info.proxy_cidrs).ok()?;
+        Some((info, raw_info))
+    }
+
+    pub(super) async fn do_sync_route_info(
+        &self,
+        from_peer_id: PeerId,
+        from_session_id: SessionId,
+        is_initiator: bool,
+        peer_infos: Option<ReceivedPeerInfos>,
+        conn_info: Option<crate::proto::peer_rpc::sync_route_info_request::ConnInfo>,
+        foreign_network: Option<RouteForeignNetworkInfos>,
+    ) -> Result<SyncRouteInfoResponse, Error> {
+        let Some(service_impl) = self.service_impl.upgrade() else {
+            return Err(Error::Stopped);
+        };
+        let _session_operation = service_impl.session_operation.read().await;
+        if service_impl.stopped.load(Ordering::Acquire) {
+            return Err(Error::Stopped);
+        }
+
+        let my_peer_id = service_impl.my_peer_id;
+        let session = if let Some(session) = service_impl.get_session(from_peer_id) {
+            session
+        } else if is_initiator {
+            self.get_or_start_session(from_peer_id)?
+        } else {
+            tracing::debug!(
+                ?from_peer_id,
+                "ignore stale route sync from non-initiator without a session"
+            );
+            return Err(Error::Stopped);
+        };
+
+        let from_identity_type = service_impl
+            .get_peer_identity_type_from_interface(from_peer_id)
+            .await
+            .unwrap_or(PeerIdentityType::Admin);
+        let from_is_credential = matches!(from_identity_type, PeerIdentityType::Credential);
+        let credential_info = if from_is_credential {
+            service_impl
+                .get_peer_public_key_from_interface(from_peer_id)
+                .await
+                .and_then(|pubkey| {
+                    service_impl
+                        .synced_route_info
+                        .get_credential_info_by_pubkey(&pubkey)
+                })
+        } else {
+            None
+        };
+        if from_is_credential && credential_info.is_none() {
+            // 未找到对应凭证。
+            return Err(Error::Stopped);
+        }
+
+        let _session_lock = session.lock.lock();
+
+        if !service_impl.is_current_session(from_peer_id, &session)
+            || !session.admit_inbound_locked(from_session_id, is_initiator)
+        {
+            tracing::debug!(
+                ?from_peer_id,
+                ?from_session_id,
+                ?is_initiator,
+                "ignore route sync from a stale session generation"
+            );
+            return Err(Error::Stopped);
+        }
+
+        session.rpc_rx_count.fetch_add(1, Ordering::Relaxed);
+        session.last_contact_instant.store(Instant::now());
+
+        let mut need_update_route_table = false;
+        let mut untrusted_peers = Vec::new();
+        let mut accepted_conn_info = None;
+
+        if let Some(ReceivedPeerInfos {
+            decoded: peer_infos,
+            raw: raw_peer_infos,
+        }) = &peer_infos
+        {
+            // 凭证节点只能发布自己的路由信息。
+            let (pi, rpi) = if from_is_credential {
+                if let Some(ret) = self.extract_credential_peer_info(
+                    from_peer_id,
+                    peer_infos,
+                    raw_peer_infos,
+                    credential_info.as_ref().unwrap(),
+                ) {
+                    (&vec![ret.0], &vec![ret.1])
+                } else {
+                    (&vec![], &vec![])
+                }
+            } else {
+                (peer_infos, raw_peer_infos)
+            };
+            if !pi.is_empty() {
+                let trust_admin_groups_without_proof = service_impl
+                    .context
+                    .network_identity()
+                    .network_secret
+                    .is_none();
+                service_impl.synced_route_info.update_peer_infos(
+                    my_peer_id,
+                    service_impl.my_peer_route_id,
+                    from_peer_id,
+                    pi,
+                    rpi,
+                )?;
+                service_impl
+                    .synced_route_info
+                    .verify_and_update_current_group_trusts(
+                        pi,
+                        &service_impl.context.acl_group_declarations(),
+                        trust_admin_groups_without_proof,
+                    );
+                session.update_dst_saved_peer_info_version(pi, from_peer_id);
+                need_update_route_table = true;
+            }
+        }
+
+        // 依据凭证的 allow_relay 标志决定是否接受其连接信息。
+        if let Some(conn_info) = &conn_info {
+            let accept_conn_info =
+                !from_is_credential || credential_info.map(|tc| tc.allow_relay).unwrap_or(false);
+            if accept_conn_info {
+                service_impl.synced_route_info.update_conn_info(conn_info);
+                session.update_dst_saved_conn_info_version(conn_info, from_peer_id);
+                accepted_conn_info = Some(conn_info);
+                need_update_route_table = true;
+            }
+        }
+
+        if need_update_route_table {
+            untrusted_peers = service_impl.refresh_credential_trusts_with_current_topology();
+        }
+
+        let mut foreign_network_changed = false;
+        if let Some(foreign_network) = &foreign_network {
+            // 忽略凭证节点发布的外部网络信息。
+            if !from_is_credential {
+                foreign_network_changed = service_impl
+                    .synced_route_info
+                    .update_foreign_network(foreign_network);
+                session.update_dst_saved_foreign_network_version(foreign_network, from_peer_id);
+            }
+        }
+
+        if need_update_route_table || foreign_network_changed {
+            service_impl.update_route_table_and_cached_local_conn_bitmap();
+            service_impl.update_foreign_network_owner_map();
+            if need_update_route_table
+                && let Some(public_ipv6_service) = service_impl.public_ipv6_service()
+            {
+                public_ipv6_service.handle_route_change();
+            }
+        }
+
+        tracing::debug!(
+            "handling sync_route_info rpc: from_peer_id: {:?}, is_initiator: {:?}, peer_infos: {:?}, conn_info: {:?}, synced_route_info: {:?} session: {:?}, new_route_table: {:?}",
+            from_peer_id,
+            is_initiator,
+            peer_infos.as_ref().map(|infos| &infos.decoded),
+            conn_info,
+            service_impl.synced_route_info,
+            session,
+            service_impl.route_table
+        );
+
+        let is_initiator = session.we_are_initiator.load(Ordering::Relaxed);
+        let session_id = session.my_session_id.load(Ordering::Relaxed);
+        let (missing_peer_ids, missing_conn_peer_ids) = service_impl.collect_missing_peer_ids(
+            &session,
+            accepted_conn_info,
+            from_is_credential,
+            &untrusted_peers,
+        );
+
+        drop(_session_lock);
+        service_impl
+            .disconnect_untrusted_peers(&untrusted_peers)
+            .await;
+
+        // 仅在收到需要继续传播的新数据时触发反向同步，否则两个节点会在无更新时反复互相触发。
+        if need_update_route_table || foreign_network_changed {
+            self.sync_now("sync_route_info");
+        }
+
+        Ok(SyncRouteInfoResponse {
+            is_initiator,
+            session_id,
+            error: None,
+            missing_peer_ids,
+            missing_conn_peer_ids,
+        })
+    }
+}
