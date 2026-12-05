@@ -71,8 +71,12 @@ The TCP, UDP and ICMP proxy services use the peer capabilities declared in
 `gateway/proxy/peer.rs`. The production implementations share one
 `PeerPacketIo`. The portal keeps client sessions, cancellation and counters in
 Core and accesses attached peers through `PortalPeerSession`.
-`management-server` enables the management RPC server and web client. The
-legacy `management` feature also enables `extended-services`.
+The management package owns service registration and clients. Its
+`management-server` feature selects the web client, JSON-RPC and Core host
+capabilities. Its `management` feature also selects VPN portal and extended
+Core services. Core owns configuration writes, credential state and the RPC
+service registry. The WASI guest selects bound-instance registration when
+management RPC is enabled.
 
 ### Management and WASI extraction trial
 

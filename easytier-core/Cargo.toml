@@ -24,8 +24,8 @@ ignored = [
 [features]
 # 长期验证的组合包括 default、--no-default-features、单独启用 management-server，
 # 以及 script/build-wasi-core.sh 的无默认 WASI 组合。
-# 默认原生实例提供 AES、端点发现、网关、管理面和 TCP 打洞。
-default = ["aes-gcm", "endpoint-discovery", "extended-services", "management", "tcp-hole-punch"]
+# 默认原生实例启用 AES、端点发现、扩展网关、管理所需的宿主接口及 TCP 打洞。
+default = ["aes-gcm", "endpoint-discovery", "extended-services", "management-server", "tcp-hole-punch"]
 # Rust AES-GCM 后端。
 aes-gcm = ["dep:aes-gcm"]
 # 浏览器配置读写及 JSON-RPC 数据模型。
@@ -53,7 +53,7 @@ extended-services = [
 lzo = ["dep:lzokay-native"]
 # 管理服务器和扩展网关服务。
 management = ["management-server", "extended-services"]
-# 管理 RPC 服务器、配置诊断及管理客户端。
+# 管理服务所需的宿主接口、JSON-RPC 模型和配置诊断。
 management-server = ["easytier-proto/json-rpc", "rich-config-errors", "web-client"]
 # 生成管理 RPC 消息及服务接口。
 management-rpc = ["easytier-proto/api"]
