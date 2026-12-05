@@ -45,7 +45,6 @@ use crate::{
     config::peers::PeerGroupIdentity,
     foundation::small_map_shard_amount,
     peers::{
-        PeerPacketFilter,
         context::{
             CorePeerContext, NetworkIdentity as CoreNetworkIdentity, PeerContextEvent,
             PeerSettings, TrustedKeyMetadata, TrustedKeySource,

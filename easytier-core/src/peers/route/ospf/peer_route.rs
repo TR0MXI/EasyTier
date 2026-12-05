@@ -575,5 +575,3 @@ impl Route for PeerRoute {
         }
     }
 }
-
-impl PeerPacketFilter for PeerRoute {}

@@ -312,36 +312,6 @@ async fn init_packet_process_pipeline(
     );
 }
 
-async fn add_route<T>(
-    peer_packet_process_pipeline: &PeerPacketPipeline,
-    peers: Arc<PeerMap>,
-    foreign_network_client: Arc<ForeignNetworkClient>,
-    foreign_network_manager: Arc<ForeignNetworkManager>,
-    my_peer_id: PeerId,
-    route: Arc<T>,
-) where
-    T: Route + PeerPacketFilter + Send + Sync + 'static,
-{
-    // 处理路由包。
-    pipeline::append(
-        peer_packet_process_pipeline,
-        PipelineEntry::permanent(Arc::new(route.clone())),
-    );
-
-    let _route_id = route
-        .open(Box::new(PeerManagerRouteInterface {
-            my_peer_id,
-            peers: Arc::downgrade(&peers),
-            foreign_network_client: Arc::downgrade(&foreign_network_client),
-            foreign_network_manager: Arc::downgrade(&foreign_network_manager),
-        }))
-        .await
-        .unwrap();
-
-    let arc_route: ArcRoute = route;
-    peers.add_route(arc_route).await;
-}
-
 #[derive(Clone)]
 struct PeerManagerTrafficCounters {
     pub self_tx_packets: CounterHandle,
@@ -780,19 +750,17 @@ impl PeerManagerCore {
     }
 
     /// 打开并注册路由服务。
-    pub async fn add_route<T>(&self, route: Arc<T>)
-    where
-        T: Route + PeerPacketFilter + Send + Sync + 'static,
-    {
-        add_route(
-            &self.packet_io.peer_packet_process_pipeline,
-            self.peers.clone(),
-            self.foreign_network_client.clone(),
-            self.foreign_network_manager.clone(),
-            self.my_peer_id,
-            route,
-        )
-        .await;
+    pub async fn add_route(&self, route: ArcRoute) {
+        route
+            .open(Box::new(PeerManagerRouteInterface {
+                my_peer_id: self.my_peer_id,
+                peers: Arc::downgrade(&self.peers),
+                foreign_network_client: Arc::downgrade(&self.foreign_network_client),
+                foreign_network_manager: Arc::downgrade(&self.foreign_network_manager),
+            }))
+            .await
+            .unwrap();
+        self.peers.add_route(route).await;
     }
 }
 

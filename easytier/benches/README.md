@@ -168,3 +168,29 @@ itself (19.1% of local delivery and 2.0% of unparked runtime samples). The
 other 157 include the filters' own work. Background compilation was active
 during sampling. The profile justifies testing the worker cache, header
 predicates and direct dispatch independently.
+
+### Peer refactoring and inbound filter candidates
+
+Each of 12 rounds exercised five separate release executables on the same
+fixtures. Odd rounds used implementation order and even rounds reversed it.
+The percentages below are medians of the within-round latency changes.
+The task's active Cargo commands were paused during the series. A compilation
+already dispatched to the shared compiler cache continued during the first
+rounds.
+
+| Workload | Stage 2 vs 1 | Remove OSPF filter (3.2) |
+| --- | ---: | ---: |
+| `txt_resolver` | -0.30% | -2.99% |
+| `proxy_ring` | +2.04% | -3.59% |
+| `udp_nat_64` | +1.60% | -2.71% |
+| `udp_nat_1200` | +0.00% | -4.63% |
+| `smoltcp_echo` | +3.47% | -1.11% |
+| `inbound_0` | +5.09% | -4.48% |
+| `inbound_2` | +4.75% | -3.95% |
+| `inbound_6` | +0.77% | -2.33% |
+| `nic_outbound` | +0.02% | -0.31% |
+| `relay_encrypt_64` | -0.01% | -1.18% |
+| `relay_encrypt_1200` | +0.35% | -4.15% |
+
+Removing the empty OSPF filter reduced ring delivery time by 3.59% in this
+series.
