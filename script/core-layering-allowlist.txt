@@ -5,6 +5,5 @@ gateway process_runtime
 gateway wasi
 instance management
 packet peers
-rpc connectivity
 tunnel peers
 tunnel wasi

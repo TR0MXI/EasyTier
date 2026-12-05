@@ -892,10 +892,9 @@ mod tests {
 
         use easytier::{instance::factory::native_instance_manager, web_client::WebClient};
         use easytier_core::{
-            connectivity::protocol::raw::TunnelDialer,
             socket::SocketListener,
             tunnel::{
-                Tunnel,
+                Tunnel, TunnelDialer,
                 ring::{RING_TUNNEL_CAP, RingTunnel, create_ring_socket_pair},
             },
         };

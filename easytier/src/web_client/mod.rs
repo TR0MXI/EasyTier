@@ -4,10 +4,10 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use easytier_core::{
     config::toml::ConfigLoader as _,
-    connectivity::{manual::ManualTunnelConnector, protocol::raw::TunnelDialer},
+    connectivity::manual::ManualTunnelConnector,
     management::{ConfigServerEndpoint, WebClientConfig},
     socket::IpVersion,
-    tunnel::Tunnel,
+    tunnel::{Tunnel, TunnelDialer},
 };
 use url::Url;
 

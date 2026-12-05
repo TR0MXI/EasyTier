@@ -263,10 +263,9 @@ pub(crate) mod tests {
     use tokio_util::task::AbortOnDropHandle;
 
     use easytier_core::{
-        connectivity::protocol::raw::TunnelDialer,
         packet::ZCPacket,
         socket::SocketListener,
-        tunnel::{Tunnel, TunnelError},
+        tunnel::{Tunnel, TunnelDialer, TunnelError},
     };
 
     use crate::common::netns::NetNS;

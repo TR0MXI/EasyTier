@@ -2,9 +2,7 @@ use easytier::proto::{
     rpc::standalone::{runtime_udp_tunnel_dialer, runtime_udp_tunnel_listener},
     web::{GetFeatureRequest, WebServerServiceClientFactory},
 };
-use easytier_core::{
-    connectivity::protocol::raw::TunnelDialer as _, tunnel::ring::create_ring_tunnel_pair,
-};
+use easytier_core::tunnel::{TunnelDialer as _, ring::create_ring_tunnel_pair};
 use easytier_utils::collections::SharedArcMap;
 
 use super::*;

@@ -126,3 +126,14 @@ impl std::fmt::Debug for dyn Tunnel {
             .finish()
     }
 }
+
+/// 从原始传输创建隧道的拨号接口。
+#[async_trait::async_trait]
+#[auto_impl::auto_impl(Box, std::sync::Arc)]
+pub trait TunnelDialer: Send + Sync + 'static {
+    /// 连接远端并返回建立的隧道。
+    async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>>;
+
+    /// 获取拨号器配置的远端 URL。
+    fn remote_url(&self) -> url::Url;
+}

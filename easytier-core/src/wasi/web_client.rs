@@ -13,7 +13,7 @@ use crate::{
         manual::{
             ManualConnectorOptions, ManualTunnelConnector, discovery::ManualEndpointDiscoveryConfig,
         },
-        protocol::{CoreClientProtocolConfig, CoreClientProtocolUpgrader, raw::TunnelDialer},
+        protocol::{CoreClientProtocolConfig, CoreClientProtocolUpgrader},
     },
     foundation::time::{enter_domain, next_deadline_millis},
     host::{dns::HostDnsResolver, management::HostManagementClient, socket::HostSocketRuntime},
@@ -39,7 +39,7 @@ use crate::{
     },
     rpc::service_registry::ServiceRegistry,
     socket::IpVersion,
-    tunnel::Tunnel,
+    tunnel::{Tunnel, TunnelDialer},
     wasi::{
         adapter::{
             dns::WasiHostDnsIo, environment::WasiHostConnectorEnvironmentIo,

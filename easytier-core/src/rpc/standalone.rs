@@ -7,14 +7,13 @@ use anyhow::Context as _;
 use tokio::task::JoinSet;
 
 use crate::{
-    connectivity::protocol::raw::TunnelDialer,
     proto::{
         common::TunnelInfo,
         rpc_types::{__rt::RpcClientFactory, error::Error},
     },
     rpc::{bidirect::BidirectRpcManager, service_registry::ServiceRegistry},
     socket::SocketListener,
-    tunnel::Tunnel,
+    tunnel::{Tunnel, TunnelDialer},
 };
 
 /// 在独立 RPC 服务接收连接时执行的回调。
@@ -300,7 +299,6 @@ mod tests {
 
     use super::{RpcServerHook, StandAloneClient, StandAloneServer};
     use crate::{
-        connectivity::protocol::raw::TunnelDialer,
         foundation::time::{sleep, timeout},
         proto::{
             common::TunnelInfo,
@@ -316,7 +314,7 @@ mod tests {
         },
         socket::SocketListener,
         tunnel::{
-            Tunnel,
+            Tunnel, TunnelDialer,
             ring::{RING_TUNNEL_CAP, RingTunnel, create_ring_socket_pair, create_ring_tunnel_pair},
         },
     };

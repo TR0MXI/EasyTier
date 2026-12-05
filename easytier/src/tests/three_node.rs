@@ -10,11 +10,10 @@ use std::{
 #[cfg(feature = "wireguard")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use easytier_core::{
-    connectivity::protocol::raw::TunnelDialer,
     foundation::stats::{LabelSet, LabelType, MetricName, MetricSnapshot},
     process_runtime::CoreProcessRuntime,
     socket::SocketListener,
-    tunnel::Tunnel,
+    tunnel::{Tunnel, TunnelDialer},
 };
 use rand::RngExt;
 use tokio::{net::UdpSocket, task::JoinSet};

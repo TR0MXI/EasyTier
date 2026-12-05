@@ -40,7 +40,8 @@ use easytier_core::management::remote_client::{
     GetNetworkMetasResponse, ListNetworkInstanceIdsJsonResp, RemoteClientManager,
 };
 use easytier_core::{
-    connectivity::protocol::raw::TunnelDialer as _, socket::SocketListener, tunnel::Tunnel,
+    socket::SocketListener,
+    tunnel::{Tunnel, TunnelDialer as _},
 };
 use std::ops::Deref;
 use std::sync::Arc;

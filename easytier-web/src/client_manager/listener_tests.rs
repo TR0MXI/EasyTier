@@ -3,7 +3,7 @@ use super::*;
 use easytier::proto::rpc::standalone::{
     RuntimeRpcListener, runtime_rpc_dialer, runtime_rpc_listener, runtime_udp_tunnel_listener,
 };
-use easytier_core::connectivity::protocol::raw::TunnelDialer;
+use easytier_core::tunnel::TunnelDialer;
 use std::sync::atomic::AtomicUsize;
 use tokio::{io::AsyncReadExt, net::TcpStream, sync::Notify, time::timeout};
 

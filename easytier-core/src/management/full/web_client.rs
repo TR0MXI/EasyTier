@@ -17,11 +17,10 @@ use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
 use crate::{
-    connectivity::protocol::raw::TunnelDialer,
     foundation::time,
     instance::{CoreInstance, CoreInstanceHost, manager::InstanceFactory},
     rpc::{bidirect::BidirectRpcManager, service_registry::ServiceRegistry},
-    tunnel::{Tunnel, web_security},
+    tunnel::{Tunnel, TunnelDialer, web_security},
 };
 
 #[cfg(not(feature = "management-server"))]
