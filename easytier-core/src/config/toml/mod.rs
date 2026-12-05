@@ -2188,3 +2188,6 @@ mod diagnostic_compatibility_tests {
         );
     }
 }
+
+#[cfg(feature = "web-client")]
+mod portal_client_patch;

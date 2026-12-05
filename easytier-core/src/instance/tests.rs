@@ -518,7 +518,7 @@ mod portable_runtime {
 
     #[cfg(feature = "management-server")]
     #[async_trait]
-    impl crate::management::ConfigPatchPersistence for RecordingConfigPatchPersistence {
+    impl crate::instance::ConfigPatchPersistence for RecordingConfigPatchPersistence {
         async fn persist(
             &self,
             _instance_id: uuid::Uuid,
@@ -921,16 +921,16 @@ network_secret = "network-secret"
     async fn config_patch_rejects_instance_before_host_startup_is_complete() {
         let instance = build_instance(test_config("not-ready-for-patch")).unwrap();
 
-        let error = crate::management::apply_config_patch(
-            &instance,
-            easytier_proto::api::config::InstanceConfigPatch {
-                hostname: Some("too-early".to_owned()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                easytier_proto::api::config::InstanceConfigPatch {
+                    hostname: Some("too-early".to_owned()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
 
         assert!(error.to_string().contains("instance is not ready"));
     }
@@ -962,16 +962,16 @@ network_secret = "network-secret"
             action: ConfigPatchAction::Clear as i32,
             ..Default::default()
         };
-        let failed = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                enable_manual_routes: Some(true),
-                routes: vec![add],
-                ..Default::default()
-            },
-            Some(&persistence),
-        )
-        .await;
+        let failed = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    enable_manual_routes: Some(true),
+                    routes: vec![add],
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await;
         assert!(failed.is_err());
         assert_eq!(instance.toml_config().unwrap().get_routes(), None);
         assert_eq!(
@@ -990,17 +990,17 @@ network_secret = "network-secret"
             (None, vec![add], Some(vec![route])),
             (None, vec![clear], None),
         ] {
-            crate::management::apply_config_patch(
-                &instance,
-                InstanceConfigPatch {
-                    enable_manual_routes: mode,
-                    routes: patches,
-                    ..Default::default()
-                },
-                Some(&persistence),
-            )
-            .await
-            .unwrap();
+            instance
+                .apply_config_patch(
+                    InstanceConfigPatch {
+                        enable_manual_routes: mode,
+                        routes: patches,
+                        ..Default::default()
+                    },
+                    Some(&persistence),
+                )
+                .await
+                .unwrap();
             assert_eq!(instance.toml_config().unwrap().get_routes(), expected);
             assert_eq!(
                 instance.runtime_config.snapshot().services.manual_routes,
@@ -1062,10 +1062,10 @@ source = "web"
             fail: AtomicBool::new(true),
         };
 
-        let error =
-            crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                .await
-                .unwrap_err();
+        let error = instance
+            .apply_config_patch(patch.clone(), Some(&persistence))
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1088,7 +1088,8 @@ source = "web"
         );
 
         persistence.fail.store(false, Ordering::Relaxed);
-        crate::management::apply_config_patch(&instance, patch, Some(&persistence))
+        instance
+            .apply_config_patch(patch, Some(&persistence))
             .await
             .unwrap();
 
@@ -1148,10 +1149,10 @@ source = "web"
             fail: AtomicBool::new(true),
         };
 
-        let error =
-            crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                .await
-                .unwrap_err();
+        let error = instance
+            .apply_config_patch(patch.clone(), Some(&persistence))
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1161,7 +1162,8 @@ source = "web"
         assert_eq!(instance.toml_config().unwrap().get_dns(), None);
 
         persistence.fail.store(false, Ordering::Relaxed);
-        crate::management::apply_config_patch(&instance, patch, Some(&persistence))
+        instance
+            .apply_config_patch(patch, Some(&persistence))
             .await
             .unwrap();
 
@@ -1221,32 +1223,32 @@ source = "web"
             fail: AtomicBool::new(true),
         };
 
-        let error = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                vpn_portal_clients: vec![
-                    VpnPortalClientPatch {
-                        action: ConfigPatchAction::Remove as i32,
-                        client: Some(VpnPortalClientConfig {
-                            name: "alice".to_owned(),
-                            ..Default::default()
-                        }),
-                    },
-                    VpnPortalClientPatch {
-                        action: ConfigPatchAction::Add as i32,
-                        client: Some(VpnPortalClientConfig {
-                            name: "bob".to_owned(),
-                            virtual_ip: "10.82.0.3/24".to_owned(),
-                            ..Default::default()
-                        }),
-                    },
-                ],
-                ..Default::default()
-            },
-            Some(&persistence),
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    vpn_portal_clients: vec![
+                        VpnPortalClientPatch {
+                            action: ConfigPatchAction::Remove as i32,
+                            client: Some(VpnPortalClientConfig {
+                                name: "alice".to_owned(),
+                                ..Default::default()
+                            }),
+                        },
+                        VpnPortalClientPatch {
+                            action: ConfigPatchAction::Add as i32,
+                            client: Some(VpnPortalClientConfig {
+                                name: "bob".to_owned(),
+                                virtual_ip: "10.82.0.3/24".to_owned(),
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await
+            .unwrap_err();
 
         assert!(
             error
@@ -1264,44 +1266,44 @@ source = "web"
         assert!(persistence.writes.lock().unwrap().is_empty());
 
         persistence.fail.store(false, Ordering::Relaxed);
-        let error = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                vpn_portal_clients: vec![
-                    VpnPortalClientPatch {
-                        action: ConfigPatchAction::Remove as i32,
-                        client: Some(VpnPortalClientConfig {
-                            name: "alice".to_owned(),
-                            ..Default::default()
-                        }),
-                    },
-                    VpnPortalClientPatch {
-                        action: ConfigPatchAction::Add as i32,
-                        client: Some(VpnPortalClientConfig {
-                            name: "bob".to_owned(),
-                            virtual_ip: "10.82.0.3/24".to_owned(),
-                            ..Default::default()
-                        }),
-                    },
-                ],
-                ..Default::default()
-            },
-            Some(&persistence),
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    vpn_portal_clients: vec![
+                        VpnPortalClientPatch {
+                            action: ConfigPatchAction::Remove as i32,
+                            client: Some(VpnPortalClientConfig {
+                                name: "alice".to_owned(),
+                                ..Default::default()
+                            }),
+                        },
+                        VpnPortalClientPatch {
+                            action: ConfigPatchAction::Add as i32,
+                            client: Some(VpnPortalClientConfig {
+                                name: "bob".to_owned(),
+                                virtual_ip: "10.82.0.3/24".to_owned(),
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("injected portal update failure"));
 
-        crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                hostname: Some("after-rollback".to_owned()),
-                ..Default::default()
-            },
-            Some(&persistence),
-        )
-        .await
-        .unwrap();
+        instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    hostname: Some("after-rollback".to_owned()),
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await
+            .unwrap();
 
         {
             let persisted = persistence.writes.lock().unwrap();
@@ -1333,33 +1335,33 @@ source = "web"
         .unwrap();
         instance.start().await.unwrap();
 
-        let error = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                port_forwards: vec![PortForwardPatch {
-                    action: ConfigPatchAction::Add as i32,
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(
-                            "127.0.0.1:18080"
-                                .parse::<std::net::SocketAddr>()
-                                .unwrap()
-                                .into(),
-                        ),
-                        dst_addr: Some(
-                            "10.144.144.2:8080"
-                                .parse::<std::net::SocketAddr>()
-                                .unwrap()
-                                .into(),
-                        ),
-                        socket_type: SocketType::Tcp as i32,
-                    }),
-                }],
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    port_forwards: vec![PortForwardPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        cfg: Some(PortForwardConfigPb {
+                            bind_addr: Some(
+                                "127.0.0.1:18080"
+                                    .parse::<std::net::SocketAddr>()
+                                    .unwrap()
+                                    .into(),
+                            ),
+                            dst_addr: Some(
+                                "10.144.144.2:8080"
+                                    .parse::<std::net::SocketAddr>()
+                                    .unwrap()
+                                    .into(),
+                            ),
+                            socket_type: SocketType::Tcp as i32,
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
 
         assert!(
             error
@@ -1415,16 +1417,16 @@ virtual_ip = "10.82.0.2/24"
         .unwrap();
         instance.set_state(CoreInstanceState::Running);
 
-        let error = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                ipv4: Some("10.82.0.2/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    ipv4: Some("10.82.0.2/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
 
         assert!(
             error.to_string().contains("unusable virtual IP"),
@@ -1468,37 +1470,37 @@ virtual_ip = "10.82.0.2/24"
         let instance = CoreInstance::from_toml(toml_config, host_adapters).unwrap();
         instance.start().await.unwrap();
 
-        crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                port_forwards: vec![PortForwardPatch {
-                    action: ConfigPatchAction::Add as i32,
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(
-                            "127.0.0.1:18080"
-                                .parse::<std::net::SocketAddr>()
-                                .unwrap()
-                                .into(),
-                        ),
-                        dst_addr: Some(
-                            "10.144.144.2:8080"
-                                .parse::<std::net::SocketAddr>()
-                                .unwrap()
-                                .into(),
-                        ),
-                        socket_type: SocketType::Tcp as i32,
-                    }),
-                }],
-                connectors: vec![UrlPatch {
-                    action: ConfigPatchAction::Add as i32,
-                    url: Some("quic://127.0.0.1:11010".parse::<url::Url>().unwrap().into()),
-                }],
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    port_forwards: vec![PortForwardPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        cfg: Some(PortForwardConfigPb {
+                            bind_addr: Some(
+                                "127.0.0.1:18080"
+                                    .parse::<std::net::SocketAddr>()
+                                    .unwrap()
+                                    .into(),
+                            ),
+                            dst_addr: Some(
+                                "10.144.144.2:8080"
+                                    .parse::<std::net::SocketAddr>()
+                                    .unwrap()
+                                    .into(),
+                            ),
+                            socket_type: SocketType::Tcp as i32,
+                        }),
+                    }],
+                    connectors: vec![UrlPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        url: Some("quic://127.0.0.1:11010".parse::<url::Url>().unwrap().into()),
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
 
         assert_eq!(instance.toml_config().unwrap().get_port_forwards().len(), 1);
         assert!(
@@ -3243,10 +3245,10 @@ encryption_algorithm = "xor""#,
             *host.reject_tcp_bind.lock().unwrap() = Some(added[1].bind_addr);
             let initial_binds = host.tcp_binds.load(Ordering::Relaxed);
 
-            let error =
-                crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                    .await
-                    .unwrap_err();
+            let error = instance
+                .apply_config_patch(patch.clone(), Some(&persistence))
+                .await
+                .unwrap_err();
 
             assert!(error.to_string().contains("test host rejected TCP bind"));
             assert_eq!(host.tcp_binds.load(Ordering::Relaxed), initial_binds + 2);
@@ -3265,7 +3267,8 @@ encryption_algorithm = "xor""#,
             assert_destination(&host, &mut connections, &original).await;
 
             *host.reject_tcp_bind.lock().unwrap() = None;
-            crate::management::apply_config_patch(&instance, patch, Some(&persistence))
+            instance
+                .apply_config_patch(patch, Some(&persistence))
                 .await
                 .unwrap();
             assert_eq!(host.active_tcp_listeners.load(Ordering::Relaxed), 3);
@@ -3289,10 +3292,10 @@ encryption_algorithm = "xor""#,
                 &[replacement.clone(), added.clone()],
             );
 
-            let error =
-                crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                    .await
-                    .unwrap_err();
+            let error = instance
+                .apply_config_patch(patch.clone(), Some(&persistence))
+                .await
+                .unwrap_err();
 
             assert!(
                 error
@@ -3314,7 +3317,8 @@ encryption_algorithm = "xor""#,
             assert_destination(&host, &mut connections, &original).await;
 
             persistence.fail.store(false, Ordering::Relaxed);
-            crate::management::apply_config_patch(&instance, patch, Some(&persistence))
+            instance
+                .apply_config_patch(patch, Some(&persistence))
                 .await
                 .unwrap();
             assert_eq!(host.active_tcp_listeners.load(Ordering::Relaxed), 2);

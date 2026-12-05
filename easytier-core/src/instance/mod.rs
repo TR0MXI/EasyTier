@@ -42,6 +42,10 @@ pub use host::{
     ConnectivityAdapters, CoreHostAdapters, CoreInstanceHost, GatewayAdapters, InstanceRuntimeHost,
 };
 mod config;
+#[cfg(feature = "web-client")]
+mod config_patch;
+#[cfg(feature = "web-client")]
+pub use config_patch::ConfigPatchPersistence;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod data_plane_extension;
 mod lifecycle;

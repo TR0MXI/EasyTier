@@ -138,7 +138,7 @@ impl TestConfigPatcher {
         &self,
         patch: crate::proto::api::config::InstanceConfigPatch,
     ) -> anyhow::Result<()> {
-        easytier_core::management::apply_config_patch(&self.core, patch, None).await
+        self.core.apply_config_patch(patch, None).await
     }
 }
 

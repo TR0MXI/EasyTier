@@ -5,10 +5,7 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
-use crate::{
-    config::{api_input::NetworkConfig, toml::ConfigLoader as _},
-    management::apply_config_patch,
-};
+use crate::config::{api_input::NetworkConfig, toml::ConfigLoader as _};
 
 use super::{ReadOnlyInstanceResolver, ResolvedInstanceManagementRpc};
 
@@ -26,7 +23,9 @@ where
     ) -> rpc_types::error::Result<PatchConfigResponse> {
         let instance = self.instance(request.instance.as_ref())?;
         if let Some(patch) = request.patch {
-            apply_config_patch(&instance, patch, self.config_patch_persistence.as_deref()).await?;
+            instance
+                .apply_config_patch(patch, self.config_patch_persistence.as_deref())
+                .await?;
         }
         Ok(PatchConfigResponse::default())
     }

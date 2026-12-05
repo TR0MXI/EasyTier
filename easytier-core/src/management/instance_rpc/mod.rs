@@ -28,9 +28,11 @@ use crate::{
     peers::{context::TrustedKeySource, foreign_network::ForeignNetworkEntryInfo},
 };
 
+#[cfg(feature = "web-client")]
+use super::ConfigFileStorage;
 use super::resolve_instance;
 #[cfg(feature = "web-client")]
-use super::{ConfigFileStorage, ConfigPatchPersistence};
+use crate::instance::ConfigPatchPersistence;
 
 #[cfg(feature = "web-client")]
 mod config;

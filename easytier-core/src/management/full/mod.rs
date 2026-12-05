@@ -6,7 +6,6 @@ mod application_rpc;
 pub mod application_snapshot;
 #[cfg(feature = "management-server")]
 mod compiled;
-mod config_patch;
 #[cfg(feature = "management-server")]
 mod logger_rpc;
 #[cfg(feature = "management-server")]
@@ -43,7 +42,6 @@ use super::{
 
 #[cfg(feature = "management-server")]
 pub use compiled::register_instance_management_rpc;
-pub use config_patch::{ConfigPatchPersistence, apply_config_patch};
 #[cfg(feature = "management-server")]
 pub use logger_rpc::{
     LoggerControl, LoggerManagementRpc, UnsupportedLoggerControl, log_level_name, parse_log_level,

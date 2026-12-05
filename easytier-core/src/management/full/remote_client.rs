@@ -63,14 +63,15 @@ where
                 .map_err(RemoteClientError::PersistentError)?;
             let candidate = TomlConfig::try_from(&config)
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
-            super::config_patch::apply_vpn_portal_client_patches(&candidate, patches.clone())
+            candidate
+                .apply_vpn_portal_client_patches(patches.clone())
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
             let normalized = crate::instance::CoreInstanceConfig::from_toml(&candidate)
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
             // 待应用的已保存客户端、地址和 ACL 声明可能不同于运行状态，也要校验实际的待保存配置。
             crate::gateway::vpn_portal::validate_clients(
                 normalized.vpn_portal.as_ref().unwrap(),
-                &super::config_patch::runtime_config_from_normalized(&normalized),
+                &normalized.runtime_snapshot(),
             )
             .map_err(|e| RemoteClientError::Other(e.to_string()))?;
             let updated = NetworkConfig::from(candidate);

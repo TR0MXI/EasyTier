@@ -489,23 +489,23 @@ mod tests {
                     drop(tcp_reservation);
                     drop(udp_reservation);
                     if via_patch {
-                        easytier_core::management::apply_config_patch(
-                            &instance,
-                            InstanceConfigPatch {
-                                port_forwards: forwards
-                                    .iter()
-                                    .cloned()
-                                    .map(|forward| PortForwardPatch {
-                                        action: ConfigPatchAction::Add as i32,
-                                        cfg: Some(forward.into()),
-                                    })
-                                    .collect(),
-                                ..Default::default()
-                            },
-                            None,
-                        )
-                        .await
-                        .unwrap();
+                        instance
+                            .apply_config_patch(
+                                InstanceConfigPatch {
+                                    port_forwards: forwards
+                                        .iter()
+                                        .cloned()
+                                        .map(|forward| PortForwardPatch {
+                                            action: ConfigPatchAction::Add as i32,
+                                            cfg: Some(forward.into()),
+                                        })
+                                        .collect(),
+                                    ..Default::default()
+                                },
+                                None,
+                            )
+                            .await
+                            .unwrap();
                     } else {
                         let mut normalized = CoreInstanceConfig::from_toml(&config).unwrap();
                         normalized.connectivity.runtime.gateway.port_forwards = forwards.clone();

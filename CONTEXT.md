@@ -14,7 +14,8 @@ in a Python 3.9+ environment.
 ## Instance composition and host API
 
 `instance::CoreInstance` owns the lifecycle lock, the packet plane, and the shared
-configuration store. Its connectivity runtime owns inbound listeners, dialers,
+configuration store. Its configuration patch operation serializes writes, validates
+service reservations, orders persistence, and publishes credential changes. Its connectivity runtime owns inbound listeners, dialers,
 and hole punching. Its gateway runtime owns DHCP, packet proxies, portal
 sessions, and forwarding services. Each optional gateway has a service-local
 enabled or zero-sized disabled implementation. Instance lifecycle code calls
