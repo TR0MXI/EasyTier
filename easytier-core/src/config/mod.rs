@@ -60,6 +60,20 @@ use url::Url;
 /// 标识组网中的一个节点。
 pub type PeerId = u32;
 
+/// 一条节点连接的标识。
+pub type PeerConnId = uuid::Uuid;
+
+/// 在本地创建节点连接的入口类型。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerConnectionOrigin {
+    Manual,
+    Direct,
+    Listener,
+    TcpHolePunch,
+    UdpHolePunch,
+    Attached,
+}
+
 /// 校验映射监听地址时使用的宿主协议能力。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MappedListenerPolicy {

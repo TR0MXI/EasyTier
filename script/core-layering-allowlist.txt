@@ -1,5 +1,4 @@
 # Each line allows one existing reverse dependency. Remove it when the dependency disappears.
-connectivity peers
 connectivity process_runtime
 foundation wasi
 gateway connectivity

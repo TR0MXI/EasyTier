@@ -60,10 +60,9 @@ use crate::{
 };
 
 use super::{
-    PacketRecvChanReceiver, PeerConnectionOrigin, PeerPacketFilter, PeerPacketFilterResult,
+    PacketRecvChanReceiver, PeerPacketFilter, PeerPacketFilterResult,
     acl::AclFilter,
     conn::{
-        peer_conn::PeerConnId,
         peer_map::{PeerMap, direct_peer_info},
         peer_session::PeerSessionStore,
     },
@@ -72,8 +71,10 @@ use super::{
     },
     credential_manager::CredentialManager,
     error::Error,
-    foreign_network::client::ForeignNetworkClient,
-    foreign_network::{ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar},
+    foreign_network::{
+        ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar,
+        client::ForeignNetworkClient,
+    },
     peer_center::instance::PeerCenterPeerManagerTrait,
     peer_rpc::PeerRpcManager,
     public_ipv6::PublicIpv6Runtime,
@@ -88,6 +89,7 @@ use super::{
         route_peer_info_instance_id,
     },
 };
+use crate::config::{PeerConnId, PeerConnectionOrigin};
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
 use crate::proto::peer_rpc::{
     ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, GetIpListResponse, PeerIdentityType,

@@ -15,10 +15,8 @@ use tokio::{select, sync::mpsc};
 
 use tracing::Instrument;
 
-use super::{
-    peer_conn::{PeerConn, PeerConnId},
-    peer_flow::FlowBindings,
-};
+use super::{peer_conn::PeerConn, peer_flow::FlowBindings};
+use crate::config::PeerConnId;
 use crate::peers::{
     PacketRecvChan,
     context::{ArcPeerContext, PeerEvent},
@@ -439,11 +437,11 @@ impl Drop for Peer {
 mod tests {
     use super::*;
     use crate::{
+        config::PeerConnectionOrigin,
         packet::PacketType,
         peers::{
-            PeerConnectionOrigin, conn::peer_session::PeerSessionStore,
-            packet_recv_chan_with_capacity, recv_packet_envelope_from_chan,
-            test_support::NoopPeerContext,
+            conn::peer_session::PeerSessionStore, packet_recv_chan_with_capacity,
+            recv_packet_envelope_from_chan, test_support::NoopPeerContext,
         },
         tunnel::ring::create_ring_tunnel_pair,
     };

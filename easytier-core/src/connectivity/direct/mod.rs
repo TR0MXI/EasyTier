@@ -15,19 +15,18 @@ use tokio::task::JoinSet;
 use url::{Host, Url};
 
 use crate::{
-    config::PeerId,
-    connectivity::peer::{DirectConnectorPeer, ManagedIpv6Lookup},
-    connectivity::stun::{StunInfoProvider, StunSocketMapper},
+    config::{PeerConnId, PeerId},
     connectivity::{
         LocalListenerUrls,
+        peer::{DirectConnectorPeer, ManagedIpv6Lookup},
         protocol::{
             ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
         },
+        stun::{StunInfoProvider, StunSocketMapper},
         transport::{self, ConnectedTransport, UdpSessionMode},
     },
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
-    peers::PeerConnId,
     process_runtime::ProtectedTcpPortRegistry,
     proto::{
         common::Void,

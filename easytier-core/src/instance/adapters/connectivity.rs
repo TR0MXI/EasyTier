@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use quanta::Instant;
 
 use crate::{
-    config::{P2pPolicyFlags, PeerId},
+    config::{P2pPolicyFlags, PeerConnId, PeerConnectionOrigin, PeerId},
     foundation::task::ExternalTaskSignal,
-    peers::{PeerConnId, PeerConnectionOrigin, peer_manager::PeerManagerCore},
+    peers::peer_manager::PeerManagerCore,
     proto::{
         common::NatType,
         peer_rpc::{

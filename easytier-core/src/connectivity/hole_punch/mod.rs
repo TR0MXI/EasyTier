@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::peers::PeerConnectionOrigin;
+use crate::config::PeerConnectionOrigin;
 
 use crate::tunnel::Tunnel;
 

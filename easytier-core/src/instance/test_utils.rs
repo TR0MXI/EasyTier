@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::peers::PeerConnId;
+use crate::config::PeerConnId;
 
 use super::{
     CoreInstance, CoreInstanceConfig, CoreInstanceHost, PeerRelaySessionSnapshot,

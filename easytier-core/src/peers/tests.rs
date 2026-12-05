@@ -6,15 +6,12 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::foundation::time::{Duration, timeout};
 
 use crate::{
+    config::{PeerConnId, PeerConnectionOrigin},
     foundation::token_bucket::{ArcByteLimiter, ByteLimiter},
     packet::{PacketType, ZCPacket},
     peers::{
-        PeerConnectionOrigin, PeerPacketIngress,
-        conn::{
-            peer_conn::{PeerConn, PeerConnId},
-            peer_map::PeerMap,
-            peer_session::PeerSessionStore,
-        },
+        PeerPacketIngress,
+        conn::{peer_conn::PeerConn, peer_map::PeerMap, peer_session::PeerSessionStore},
         context::{NetworkIdentity, PeerContext},
         error::Error,
         packet_recv_chan_with_capacity, recv_packet_envelope_from_chan,

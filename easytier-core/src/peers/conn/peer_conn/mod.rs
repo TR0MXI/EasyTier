@@ -35,12 +35,15 @@ use super::{
     peer_conn_ping::PeerConnPinger,
     peer_session::{NegotiatedPeerSession, PeerSession, PeerSessionAction},
 };
-use crate::peers::{
-    PacketRecvChan, PeerConnectionOrigin, PeerPacketIngress,
-    context::{ArcPeerContext, NetworkIdentity, NetworkSecretDigest},
-    recv_queue::DirectPeerData,
-    send_peer_packet_to_chan,
-    traffic_metrics::data_packet_payload_len,
+use crate::{
+    config::PeerConnectionOrigin,
+    peers::{
+        PacketRecvChan, PeerPacketIngress,
+        context::{ArcPeerContext, NetworkIdentity, NetworkSecretDigest},
+        recv_queue::DirectPeerData,
+        send_peer_packet_to_chan,
+        traffic_metrics::data_packet_payload_len,
+    },
 };
 use crate::{
     config::PeerId,
@@ -64,7 +67,7 @@ use crate::{
     },
 };
 
-pub(crate) use crate::peers::PeerConnId;
+use crate::config::PeerConnId;
 
 const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;

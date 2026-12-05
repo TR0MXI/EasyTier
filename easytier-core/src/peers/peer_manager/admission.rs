@@ -1,9 +1,8 @@
 //! 握手完成后的节点准入、外部网络分派和连接关闭。
 use super::{RecentTrafficTracker, random_peer_id};
 use crate::{
-    config::{NetworkIdentity, PeerId},
+    config::{NetworkIdentity, PeerConnId, PeerConnectionOrigin, PeerId},
     peers::{
-        PeerConnId, PeerConnectionOrigin,
         conn::{peer_conn::PeerConn, peer_map::PeerMap, peer_session::PeerSessionStore},
         context::ArcPeerContext,
         error::Error,

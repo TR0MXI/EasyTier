@@ -37,7 +37,7 @@ use crate::{
 
 use super::{
     conn::{
-        peer_conn::{PeerConn, PeerConnId},
+        peer_conn::PeerConn,
         peer_map::{PeerMap, direct_peer_info},
         peer_session::PeerSessionStore,
     },
@@ -57,6 +57,7 @@ use super::{
     util::shrink_dashmap,
     whitelist::check_network_in_relay_whitelist,
 };
+use crate::config::PeerConnId;
 use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap};
 
 /// 公共服务器生成的主机名前缀。

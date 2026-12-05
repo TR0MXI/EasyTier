@@ -3,7 +3,8 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::{PeerConnectionOrigin, PeerPacketIngress, peer_manager::inbound::LocalPacketDelivery};
+use super::{PeerPacketIngress, peer_manager::inbound::LocalPacketDelivery};
+use crate::config::PeerConnectionOrigin;
 use crate::{
     config::PeerId,
     packet::{PacketType, PeerManagerHeader, ZCPacket},
@@ -143,7 +144,7 @@ impl DirectPeerData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peers::{conn::peer_conn::PeerConnId, packet_recv_chan_with_capacity};
+    use crate::{config::PeerConnId, peers::packet_recv_chan_with_capacity};
 
     #[test]
     fn only_direct_local_data_uses_the_peer_queue() {

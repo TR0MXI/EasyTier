@@ -1185,10 +1185,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reconnect_loop_exits_when_its_peer_is_dropped() {
         use crate::{
-            config::PeerId,
+            config::{PeerConnId, PeerId},
             connectivity::protocol::CoreClientProtocolUpgrader,
             host::testkit::{TestDns, TestHost},
-            peers::conn::peer_conn::PeerConnId,
         };
 
         struct ConnectedPeer;

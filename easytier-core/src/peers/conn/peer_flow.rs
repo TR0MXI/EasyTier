@@ -13,7 +13,7 @@ use rapidhash::fast::RandomState as RapidRandomState;
 
 use crate::packet::FlowKey;
 
-use super::peer_conn::PeerConnId;
+use crate::config::PeerConnId;
 
 struct FlowBinding {
     conn_id: PeerConnId,

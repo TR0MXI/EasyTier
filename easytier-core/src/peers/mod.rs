@@ -39,20 +39,7 @@ use crate::packet::ZCPacket;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
 
-/// 一条节点连接的标识。
-pub type PeerConnId = uuid::Uuid;
-use crate::config::PeerId;
-
-/// 在本地创建节点连接的入口类型。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PeerConnectionOrigin {
-    Manual,
-    Direct,
-    Listener,
-    TcpHolePunch,
-    UdpHolePunch,
-    Attached,
-}
+use crate::config::{PeerConnId, PeerConnectionOrigin, PeerId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PeerPacketIngress {

@@ -14,15 +14,15 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::config::peers::{PeerNetworkConfig, RoutingAlgorithm};
 use crate::{
     config::{
-        PeerId,
+        PeerConnId, PeerId,
         peers::PeerRuntimeSnapshot,
         runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfig, CoreRuntimeConfigStore},
     },
     host::packet::{HostPacket, HostPacketReceiver, host_packet_channel},
     packet::ZCPacket,
     peers::{
-        conn::peer_conn::PeerConnId, context::CorePeerContextAdapters,
-        peer_manager::PeerManagerCore, public_ipv6::CorePublicIpv6Runtime,
+        context::CorePeerContextAdapters, peer_manager::PeerManagerCore,
+        public_ipv6::CorePublicIpv6Runtime,
     },
     tunnel::ring::create_ring_tunnel_pair,
 };

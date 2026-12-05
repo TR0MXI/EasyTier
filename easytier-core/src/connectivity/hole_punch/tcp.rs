@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    config::{P2pPolicyFlags, PeerId},
+    config::{P2pPolicyFlags, PeerConnectionOrigin, PeerId},
     connectivity::{
         hole_punch::{
             HolePunchTunnelSink,
@@ -32,7 +32,6 @@ use crate::{
     foundation::task::{
         ExternalTaskSignal, PeerTaskLauncher, PeerTaskManager, reap_joinset_background,
     },
-    peers::PeerConnectionOrigin,
     proto::{
         common::{NatType, PeerFeatureFlag},
         peer_rpc::{

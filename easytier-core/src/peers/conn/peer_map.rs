@@ -27,10 +27,8 @@ use crate::{
     tunnel::TunnelError,
 };
 
-use super::{
-    peer::Peer,
-    peer_conn::{PeerConn, PeerConnId},
-};
+use super::{peer::Peer, peer_conn::PeerConn};
+use crate::config::PeerConnId;
 use crate::peers::{
     PacketRecvChan,
     recv_queue::PeerDataWorkers,
