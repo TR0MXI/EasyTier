@@ -133,6 +133,18 @@ jobs:
         if: ${{ !cancelled() && needs.pre_job.outputs.full_build == 'true' }}
         run: cargo hack check --package easytier --each-feature --exclude-features macos-ne --verbose
 
+      - name: Check each Core feature
+        if: ${{ !cancelled() && needs.pre_job.outputs.full_build == 'true' }}
+        run: cargo hack check --locked --package easytier-core --each-feature
+
+      - name: Check supported Core configurations
+        if: ${{ !cancelled() }}
+        run: |
+          cargo check --locked -p easytier-core --lib
+          cargo check --locked -p easytier-core --lib --no-default-features
+          cargo check --locked -p easytier-core --lib --no-default-features --features management-server
+          cargo check --locked -p easytier-core --lib --target wasm32-wasip1 --no-default-features --features management,proxy-smoltcp-stack,wasi-crypto-offload,aes-gcm,tcp-hole-punch
+
       - name: Check standalone management server
         if: ${{ !cancelled() }}
         run: cargo test -p easytier-core --no-default-features --features management-server --lib management
