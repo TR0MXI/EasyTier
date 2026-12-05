@@ -34,7 +34,8 @@ mod tracked {
         }
     }
 
-    pub(crate) struct TimerDomainGuard(Option<u64>);
+    /// 恢复调用前的计时域。
+    pub struct TimerDomainGuard(Option<u64>);
 
     impl Drop for TimerDomainGuard {
         fn drop(&mut self) {
@@ -42,11 +43,13 @@ mod tracked {
         }
     }
 
-    pub(crate) fn enter_domain(domain: u64) -> TimerDomainGuard {
+    /// 将本线程上的计时操作归入给定实例。
+    pub fn enter_domain(domain: u64) -> TimerDomainGuard {
         TimerDomainGuard(CURRENT_DOMAIN.replace(Some(domain)))
     }
 
-    pub(crate) fn clear_domain(domain: u64) {
+    /// 清除已释放实例记录的截止时间。
+    pub fn clear_domain(domain: u64) {
         DEADLINES.with_borrow_mut(|registry| {
             registry
                 .entries
@@ -54,7 +57,8 @@ mod tracked {
         });
     }
 
-    pub(crate) fn next_deadline_millis(domain: u64) -> Option<u64> {
+    /// 返回实例下一次应被宿主唤醒前的毫秒数。
+    pub fn next_deadline_millis(domain: u64) -> Option<u64> {
         let deadline = DEADLINES.with_borrow(|registry| {
             registry
                 .entries
@@ -116,12 +120,14 @@ mod tracked {
         }
     }
 
+    /// 等待指定截止时间的计时器。
     pub struct Sleep {
         inner: Pin<Box<tokio::time::Sleep>>,
         registration: Registration,
     }
 
     impl Sleep {
+        /// 重新设置计时器截止时间。
         pub fn reset(mut self: Pin<&mut Self>, deadline: Instant) {
             let this = self.as_mut().get_mut();
             this.inner.as_mut().reset(deadline);
@@ -143,10 +149,12 @@ mod tracked {
         }
     }
 
+    /// 等待一段时间，并在宿主计时域登记截止时间。
     pub fn sleep(duration: Duration) -> Sleep {
         sleep_until(Instant::now() + duration)
     }
 
+    /// 等待指定时间点。
     pub fn sleep_until(deadline: Instant) -> Sleep {
         Sleep {
             inner: Box::pin(tokio::time::sleep_until(deadline)),
@@ -154,6 +162,7 @@ mod tracked {
         }
     }
 
+    /// 在宿主计时域中跟踪唤醒时间的周期定时器。
     pub struct Interval {
         inner: Pin<Box<tokio::time::Sleep>>,
         period: Duration,
@@ -163,6 +172,7 @@ mod tracked {
     }
 
     impl Interval {
+        /// 等待下一个周期并推进截止时间。
         pub async fn tick(&mut self) -> Instant {
             self.registration.ensure();
             let tick = self.next_deadline;
@@ -199,6 +209,7 @@ mod tracked {
         }
     }
 
+    /// 创建指定周期的定时器。
     pub fn interval(period: Duration) -> Interval {
         interval_at(Instant::now(), period)
     }
@@ -214,6 +225,7 @@ mod tracked {
         }
     }
 
+    /// 在给定时间内等待操作完成。
     pub async fn timeout<F>(duration: Duration, future: F) -> Result<F::Output, error::Elapsed>
     where
         F: IntoFuture,
@@ -230,11 +242,11 @@ mod tracked {
     }
 }
 
-#[cfg(feature = "proxy-smoltcp-stack")]
+#[cfg(all(feature = "proxy-smoltcp-stack", any(test, target_os = "wasi")))]
 pub(crate) use tracked::Sleep;
 pub use tracked::{Duration, Instant, Interval, error, interval, sleep, sleep_until, timeout};
 
-pub(crate) use tracked::{clear_domain, enter_domain, next_deadline_millis};
+pub use tracked::{clear_domain, enter_domain, next_deadline_millis};
 
 #[cfg(test)]
 mod tests {

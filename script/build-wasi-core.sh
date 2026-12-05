@@ -122,9 +122,11 @@ if [[ "$version" != *"version ${binaryen_version} "* ]]; then
     exit 1
 fi
 
-cargo build --release --target wasm32-wasip1 -p easytier-core \
+cargo build --release --target wasm32-wasip1 -p easytier-wasi \
     --no-default-features \
     --features "$core_features"
+
+cp "${target_dir}/wasm32-wasip1/release/easytier_wasi.wasm" "$raw_artifact"
 
 optimized="${artifact}.wasm-opt.$$"
 trap 'rm -f "${temporary:-}" "${optimized:-}"' EXIT

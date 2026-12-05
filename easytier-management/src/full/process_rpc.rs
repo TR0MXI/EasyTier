@@ -17,7 +17,7 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
-use crate::{
+use easytier_core::{
     config::{
         api_input::NetworkConfig,
         toml::{ConfigLoader as _, ConfigSource, TomlConfig},
@@ -29,7 +29,7 @@ use super::{
     ConfigFileControl, ConfigFilePermission, InstanceManager, config_source_from_rpc,
     config_source_to_rpc,
 };
-use crate::instance::network_instance_running_info;
+use easytier_core::instance::network_instance_running_info;
 
 /// 在进程级实例变更前后执行的宿主回调。
 #[async_trait::async_trait]

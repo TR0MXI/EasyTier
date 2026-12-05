@@ -5,7 +5,7 @@
 /// WASI 运行时须提供的 WebAssembly 导入模块名。
 pub const HOST_IMPORT_MODULE: &str = "easytier_host";
 
-pub use crate::tunnel::encrypt::wasi_host::{
+pub use easytier_core::tunnel::{
     AEAD_AES_128_GCM, AEAD_AES_256_GCM, AEAD_CHACHA20_POLY1305, HOST_CRYPTO_AUTH_FAILED,
 };
 

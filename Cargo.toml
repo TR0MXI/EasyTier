@@ -9,6 +9,8 @@ members = [
   "easytier-contrib/easytier-ohrs",  # it needs ohrs sdk
   "easytier-contrib/easytier-uptime",
   "easytier-core",
+  "easytier-management",
+  "easytier-core/src/wasi",
   "easytier-gui/src-tauri",
   "easytier-proto",
   "libs/*",
@@ -42,6 +44,7 @@ dashmap = "6.2.1"
 delegate = "0.13.5"
 derive_more = { version = "2.1.1", features = ["full"] }
 easytier = { path = "easytier", version = "2.7.2", default-features = false }
+easytier-management = { path = "easytier-management", version = "2.7.2", default-features = false }
 easytier-core = { path = "easytier-core", version = "2.7.2", default-features = false }
 easytier-ffi = { path = "easytier-contrib/easytier-ffi", version = "0.1.0", default-features = false }
 easytier-proto = { path = "easytier-proto", version = "2.7.2", default-features = false }

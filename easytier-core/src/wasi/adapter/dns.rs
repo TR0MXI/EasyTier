@@ -1,20 +1,18 @@
 use std::{io, net::IpAddr, task::Poll};
 
 use crate::{
-    host::{
-        dns::{DnsQuery, DnsSrvRecord, HostDnsIo},
-        socket::HostOperationId,
+    imports::{
+        HOST_PENDING, cancel_operation, start_dns_resolve, start_dns_srv, start_dns_txt,
+        take_dns_resolve, take_dns_srv, take_dns_txt,
     },
-    wasi::{
-        imports::{
-            HOST_PENDING, cancel_operation, start_dns_resolve, start_dns_srv, start_dns_txt,
-            take_dns_resolve, take_dns_srv, take_dns_txt,
-        },
-        wire::{
-            common::host_error,
-            dns::{decode_addresses, decode_srv, decode_txt, encode_query},
-        },
+    wire::{
+        common::host_error,
+        dns::{decode_addresses, decode_srv, decode_txt, encode_query},
     },
+};
+use easytier_core::host::{
+    dns::{DnsQuery, DnsSrvRecord, HostDnsIo},
+    socket::HostOperationId,
 };
 
 const MAX_DNS_RESULT_LEN: usize = 1024 * 1024;

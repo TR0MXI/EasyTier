@@ -2,23 +2,20 @@ use std::{collections::HashMap, io, sync::Mutex, task::Poll};
 
 use bytes::BytesMut;
 
-use crate::socket::udp::{UdpSocketDatagram, UdpSocketRecvMeta, UdpSocketSendMeta};
+use easytier_core::socket::udp::{UdpSocketDatagram, UdpSocketRecvMeta, UdpSocketSendMeta};
 
 use crate::{
-    host::{
-        socket::udp::HostUdpIo,
-        socket::{HostOperationId, HostSocketHandle, HostSocketIo},
+    imports::{
+        HOST_PENDING, HOST_WOULD_BLOCK, cancel_operation, close, start_udp_recv,
+        start_udp_send_ready, take_udp_recv, take_udp_send_ready, try_udp_send,
     },
-    wasi::{
-        imports::{
-            HOST_PENDING, HOST_WOULD_BLOCK, cancel_operation, close, start_udp_recv,
-            start_udp_send_ready, take_udp_recv, take_udp_send_ready, try_udp_send,
-        },
-        wire::{
-            common::{host_error, status},
-            socket::{UDP_METADATA_LEN, decode_udp_metadata, encode_udp_metadata},
-        },
+    wire::{
+        common::{host_error, status},
+        socket::{UDP_METADATA_LEN, decode_udp_metadata, encode_udp_metadata},
     },
+};
+use easytier_core::host::socket::{
+    HostOperationId, HostSocketHandle, HostSocketIo, udp::HostUdpIo,
 };
 
 struct WasiUdpRecvBuffer {

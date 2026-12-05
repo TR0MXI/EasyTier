@@ -71,7 +71,7 @@ pub(crate) unsafe fn call_json_rpc(
     let response =
         match ffi_context()
             .runtime
-            .block_on(easytier_core::management::call_management_json_rpc(
+            .block_on(easytier_management::call_management_json_rpc(
                 &ffi_context().manager,
                 Arc::new(easytier::rpc_service::logger::NativeLoggerControl),
                 &service_name,

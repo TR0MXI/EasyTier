@@ -1,17 +1,17 @@
 use std::{io, task::Poll};
 
-use crate::host::socket::{
+use easytier_core::host::socket::{
     HostOperationId, HostSocketHandle, HostSocketIo, HostTcpIo,
     factory::{HostSocketFactoryIo, HostTcpConnectResult, HostUdpBindResult},
     listener::{HostTcpBindResult, HostTcpListenerIo},
     udp::HostUdpIo,
 };
-use crate::socket::{
+use easytier_core::socket::{
     tcp::{TcpConnectOptions, TcpListenOptions},
     udp::{UdpBindOptions, UdpSocketDatagram, UdpSocketSendMeta},
 };
 
-use crate::wasi::{
+use crate::{
     imports::{
         HOST_PENDING, cancel_operation, close, start_tcp_accept, start_tcp_bind, start_tcp_connect,
         start_udp_bind, take_tcp_accept, take_tcp_bind, take_tcp_connect, take_udp_bind,

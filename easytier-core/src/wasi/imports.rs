@@ -1,4 +1,4 @@
-//! 仅在 WASI 来宾上编译的 `easytier_host` 原始导入。[`crate::wasi::abi`] 定义共享约定，适配器直接调用下列操作。
+//! 仅在 WASI 来宾上编译的 `easytier_host` 原始导入。[`crate::abi`] 定义共享约定，适配器直接调用下列操作。
 
 pub(crate) const HOST_PENDING: i32 = -1;
 pub(crate) const HOST_WOULD_BLOCK: i32 = -5;
@@ -79,7 +79,7 @@ unsafe extern "C" {
     /// 将已接受的 TCP 流句柄及端点地址复制到结果缓冲区。
     pub(crate) fn take_tcp_accept(operation: u64, result: u32, result_len: u32) -> i32;
 
-    /// 为编码后的 [`crate::host::dns::DnsQuery`] 提交地址查询。启用 VPN 绕行时，底层 DNS 套接字在发送查询或连接 TCP 前须完成保护。
+    /// 为编码后的 [`easytier_core::host::dns::DnsQuery`] 提交地址查询。启用 VPN 绕行时，底层 DNS 套接字在发送查询或连接 TCP 前须完成保护。
     pub(crate) fn start_dns_resolve(operation: u64, query: u32, query_len: u32) -> i32;
 
     /// 查询地址结果长度或取走编码后的结果。容量为零时只查询，容量足够时复制并消费操作。

@@ -166,14 +166,16 @@ where
     }
 
     #[cfg(feature = "management-rpc")]
-    pub(crate) fn listener_url(&self) -> url::Url {
+    /// 返回监听器的当前地址。
+    pub fn listener_url(&self) -> url::Url {
         self.listener
             .as_ref()
             .expect("standalone listener must be available before serve")
             .local_url()
     }
 
-    pub(crate) async fn serve_with_bound_listener<F, B, G>(
+    /// 绑定监听器后建立资源租约，接收循环退出时释放租约。
+    pub async fn serve_with_bound_listener<F, B, G>(
         &mut self,
         binding_guard: B,
         on_bound: F,

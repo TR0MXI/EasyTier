@@ -1,17 +1,15 @@
 use std::{io, task::Poll};
 
 use crate::{
-    host::{
-        packet::{HostPacketIo, HostPacketSinkHandle},
-        socket::HostOperationId,
+    imports::{
+        HOST_PENDING, HOST_WOULD_BLOCK, cancel_operation, start_packet_write_ready,
+        take_packet_write_ready, try_packet_write,
     },
-    wasi::{
-        imports::{
-            HOST_PENDING, HOST_WOULD_BLOCK, cancel_operation, start_packet_write_ready,
-            take_packet_write_ready, try_packet_write,
-        },
-        wire::common::{host_error, status},
-    },
+    wire::common::{host_error, status},
+};
+use easytier_core::host::{
+    packet::{HostPacketIo, HostPacketSinkHandle},
+    socket::HostOperationId,
 };
 
 const MAX_HOST_PACKET_LEN: usize = 1024 * 1024;

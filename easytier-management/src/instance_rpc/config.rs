@@ -5,7 +5,7 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
-use crate::config::{api_input::NetworkConfig, toml::ConfigLoader as _};
+use easytier_core::config::{api_input::NetworkConfig, toml::ConfigLoader as _};
 
 use super::{ReadOnlyInstanceResolver, ResolvedInstanceManagementRpc};
 

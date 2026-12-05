@@ -21,6 +21,7 @@ async-trait.workspace = true
 dashmap.workspace = true
 easytier = { workspace = true, default-features = true }
 easytier-core = { workspace = true, default-features = true }
+easytier-management = { workspace = true, features = ["management", "proxy-packet"] }
 futures = { workspace = true, features = ["default"] }
 optionize.workspace = true
 prost.workspace = true

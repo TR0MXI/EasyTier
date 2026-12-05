@@ -27,7 +27,7 @@ use easytier_proto::{
     rpc_types::controller::BaseController,
 };
 
-use crate::{
+use easytier_core::{
     config::toml::ConfigSource,
     instance::{
         CoreInstance, CoreInstanceHost,
@@ -51,7 +51,7 @@ pub use process_rpc::{
     ProcessManagementRpc, UnsupportedConfigFileStorage,
 };
 #[cfg(target_os = "wasi")]
-pub(crate) use web_client::WebClientBackend;
+pub use web_client::WebClientBackend;
 pub use web_client::{ConfigServerEndpoint, WebClient, WebClientConfig};
 
 #[cfg(feature = "management-server")]
@@ -127,7 +127,7 @@ pub async fn call_management_json_rpc<F, H>(
     method_name: &str,
     domain_name: Option<&str>,
     payload: serde_json::Value,
-) -> crate::proto::rpc_types::error::Result<serde_json::Value>
+) -> easytier_proto::rpc_types::error::Result<serde_json::Value>
 where
     F: InstanceFactory<Instance = CoreInstance<H>>,
     H: CoreInstanceHost,

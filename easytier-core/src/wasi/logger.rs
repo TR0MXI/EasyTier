@@ -139,7 +139,7 @@ pub extern "C" fn easytier_logger_level() -> u32 {
 }
 
 #[cfg(feature = "management-server")]
-impl<W: Write + Send + 'static> crate::management::LoggerControl for Logger<W> {
+impl<W: Write + Send + 'static> easytier_management::LoggerControl for Logger<W> {
     fn set_level(&self, name: &str) -> anyhow::Result<()> {
         let filter = name.parse::<LevelFilter>()?;
         let level = LEVELS
@@ -158,7 +158,7 @@ impl<W: Write + Send + 'static> crate::management::LoggerControl for Logger<W> {
 }
 
 #[cfg(all(target_os = "wasi", feature = "management-server"))]
-pub(super) fn control() -> Arc<dyn crate::management::LoggerControl> {
+pub(super) fn control() -> Arc<dyn easytier_management::LoggerControl> {
     logger().clone()
 }
 
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn management_control_uses_the_same_filter() {
         let logger = Logger::new(io::sink());
-        let control: &dyn crate::management::LoggerControl = &logger;
+        let control: &dyn easytier_management::LoggerControl = &logger;
         control.set_level("trace").unwrap();
         assert_eq!(logger.level(), 5);
         assert!(logger.set_level(0));

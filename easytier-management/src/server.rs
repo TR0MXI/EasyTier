@@ -2,13 +2,12 @@ use std::sync::Arc;
 
 use cidr::IpCidr;
 
-use crate::{
+use easytier_core::{
     instance::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, ProcessRuntimeProvider},
     },
     process_runtime::CoreProcessRuntime,
-    proto::rpc_types::error::Error,
     rpc::{
         service_registry::ServiceRegistry,
         standalone::{RpcServerHook, StandAloneServer},
@@ -16,6 +15,7 @@ use crate::{
     socket::{SocketListener, tcp::ProtectedTcpPortLease},
     tunnel::Tunnel,
 };
+use easytier_proto::rpc_types::error::Error;
 
 #[cfg(feature = "management-server")]
 use super::{ConfigFileStorage, InstanceMutationHooks, LoggerControl, register_management_rpc};
@@ -45,7 +45,7 @@ where
         self.server.set_hook(hook);
     }
 
-    async fn serve(&mut self) -> crate::proto::rpc_types::error::Result<()> {
+    async fn serve(&mut self) -> easytier_proto::rpc_types::error::Result<()> {
         let process_runtime = self.process_runtime.clone();
         let binding_guard = protect_tcp_port(&process_runtime, &self.server.listener_url())?;
         self.server
@@ -125,7 +125,7 @@ where
     }
 
     /// 启动管理 RPC 接收循环。
-    pub async fn serve(&mut self) -> crate::proto::rpc_types::error::Result<()> {
+    pub async fn serve(&mut self) -> easytier_proto::rpc_types::error::Result<()> {
         self.listener.serve().await
     }
 
@@ -175,7 +175,7 @@ where
     }
 
     /// 启动管理 RPC 接收循环。
-    pub async fn serve(&mut self) -> crate::proto::rpc_types::error::Result<()> {
+    pub async fn serve(&mut self) -> easytier_proto::rpc_types::error::Result<()> {
         self.listener.serve().await
     }
 

@@ -2,7 +2,7 @@
 
 use std::{io, net::SocketAddr};
 
-use crate::gateway::{DataPlaneCompletionDescriptor, DataPlaneErrorKind};
+use easytier_core::gateway::{DataPlaneCompletionDescriptor, DataPlaneErrorKind};
 
 use super::socket::{SOCKET_ADDRESS_LEN, decode_socket_address, encode_socket_address};
 
@@ -86,7 +86,9 @@ pub(crate) fn normalize_call_status(entered: bool, status: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::gateway::{DataPlaneCompletionStatus, DataPlaneOperationId, DataPlaneOperationKind};
+    use easytier_core::gateway::{
+        DataPlaneCompletionStatus, DataPlaneOperationId, DataPlaneOperationKind,
+    };
 
     use super::*;
 

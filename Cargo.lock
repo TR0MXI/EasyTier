@@ -2731,6 +2731,7 @@ dependencies = [
  "derive_builder",
  "derive_more",
  "easytier-core",
+ "easytier-management",
  "easytier-proto",
  "easytier-utils",
  "encoding",
@@ -2939,6 +2940,7 @@ dependencies = [
  "async-trait",
  "easytier",
  "easytier-core",
+ "easytier-management",
  "log",
  "once_cell",
  "serde_json",
@@ -2956,6 +2958,7 @@ dependencies = [
  "dashmap",
  "easytier",
  "easytier-core",
+ "easytier-management",
  "libc",
  "once_cell",
  "security-framework-sys",
@@ -2986,6 +2989,32 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "easytier-management"
+version = "2.7.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "cidr",
+ "dashmap",
+ "easytier-core",
+ "easytier-proto",
+ "futures",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "url",
  "uuid",
 ]
 
@@ -3120,6 +3149,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "easytier-wasi"
+version = "2.7.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "easytier-core",
+ "easytier-management",
+ "easytier-proto",
+ "prost",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "easytier-web"
 version = "2.7.2"
 dependencies = [
@@ -3136,6 +3184,7 @@ dependencies = [
  "dashmap",
  "easytier",
  "easytier-core",
+ "easytier-management",
  "easytier-proto",
  "easytier-utils",
  "futures",

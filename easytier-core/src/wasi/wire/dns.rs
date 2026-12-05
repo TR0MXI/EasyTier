@@ -1,7 +1,7 @@
 use std::{io, net::IpAddr};
 
-use crate::host::dns::{DnsQuery, DnsSrvRecord};
-use crate::socket::IpVersion;
+use easytier_core::host::dns::{DnsQuery, DnsSrvRecord};
+use easytier_core::socket::IpVersion;
 
 const DNS_WIRE_VERSION: u8 = 1;
 
@@ -146,7 +146,7 @@ impl<'a> Decoder<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::socket::{NetNamespace, SocketContext};
+    use easytier_core::socket::{NetNamespace, SocketContext};
 
     use super::*;
 

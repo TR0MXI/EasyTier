@@ -3,26 +3,24 @@
 use std::{net::SocketAddr, time::Duration};
 
 use crate::{
-    gateway::{
-        DataPlaneError, DataPlaneErrorKind, DataPlaneOperationId, DataPlaneOperationKind,
-        DataPlaneOperationResult, DataPlaneResourceId, DataPlaneSession,
+    abi::{
+        DATA_PLANE_ABI_VERSION, DATA_PLANE_CAPABILITY, DATA_PLANE_DEADLINE_READ,
+        DATA_PLANE_DEADLINE_WRITE, DATA_PLANE_TCP_CAPABILITY, DATA_PLANE_UDP_CAPABILITY,
     },
-    wasi::{
-        abi::{
-            DATA_PLANE_ABI_VERSION, DATA_PLANE_CAPABILITY, DATA_PLANE_DEADLINE_READ,
-            DATA_PLANE_DEADLINE_WRITE, DATA_PLANE_TCP_CAPABILITY, DATA_PLANE_UDP_CAPABILITY,
+    wire::{
+        data_plane::{
+            COMPLETION_LEN, TCP_ACCEPT_RESULT_LEN, TCP_BIND_RESULT_LEN, TCP_CONNECT_RESULT_LEN,
+            TCP_READ_METADATA_LEN, UDP_BIND_RESULT_LEN, UDP_RECEIVE_METADATA_LEN,
+            decode_ipv4_socket_address, encode_completion, encode_resource_and_address,
+            encode_stream_addresses, encode_tcp_read_metadata, encode_udp_receive_metadata,
+            error_status, normalize_call_status,
         },
-        wire::{
-            data_plane::{
-                COMPLETION_LEN, TCP_ACCEPT_RESULT_LEN, TCP_BIND_RESULT_LEN, TCP_CONNECT_RESULT_LEN,
-                TCP_READ_METADATA_LEN, UDP_BIND_RESULT_LEN, UDP_RECEIVE_METADATA_LEN,
-                decode_ipv4_socket_address, encode_completion, encode_resource_and_address,
-                encode_stream_addresses, encode_tcp_read_metadata, encode_udp_receive_metadata,
-                error_status, normalize_call_status,
-            },
-            socket::SOCKET_ADDRESS_LEN,
-        },
+        socket::SOCKET_ADDRESS_LEN,
     },
+};
+use easytier_core::gateway::{
+    DataPlaneError, DataPlaneErrorKind, DataPlaneOperationId, DataPlaneOperationKind,
+    DataPlaneOperationResult, DataPlaneResourceId, DataPlaneSession,
 };
 
 use super::{WasiInstance, set_instance_error, with_abi_state, with_abi_state_mut, with_instance};
@@ -31,9 +29,9 @@ const OPERATION_ID_LEN: usize = 8;
 const MAX_WRITE_LEN: usize = 1024 * 1024;
 
 type WasiDataPlaneSession = DataPlaneSession<
-    crate::connectivity::connector_host::ConnectorHost<
-        crate::wasi::adapter::socket::backend::WasiHostSocketBackend,
-        crate::wasi::adapter::environment::WasiHostConnectorEnvironmentIo,
+    easytier_core::connectivity::connector_host::ConnectorHost<
+        crate::adapter::socket::backend::WasiHostSocketBackend,
+        crate::adapter::environment::WasiHostConnectorEnvironmentIo,
     >,
 >;
 
@@ -47,7 +45,7 @@ impl WasiInstance {
         submit: impl FnOnce(&std::sync::Arc<WasiDataPlaneSession>) -> Result<T, DataPlaneError>,
     ) -> Result<T, DataPlaneError> {
         let execution = self.execution.lock().unwrap();
-        let _domain = crate::foundation::time::enter_domain(self.domain);
+        let _domain = easytier_core::foundation::time::enter_domain(self.domain);
         let _runtime = execution.runtime.enter();
         submit(&self.data_plane_session())
     }

@@ -16,14 +16,6 @@ use crate::{
 
 /// 监听计划的准备与校验。
 pub mod plan;
-#[cfg(any(
-    test,
-    all(
-        feature = "wasm-host-tunnel",
-        not(feature = "wasm-host-tunnel-outbound")
-    )
-))]
-pub(crate) mod queue;
 /// 入站传输的接收和协议升级。
 pub mod transport;
 

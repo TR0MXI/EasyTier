@@ -2,14 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
+use easytier_core::{
     config::toml::TomlConfig, connectivity::connector_host::HostConnectorEnvironmentSnapshot,
 };
 
-pub(crate) const WASI_CORE_INSTANCE_CONFIG_VERSION: u32 =
-    crate::wasi::abi::CORE_INSTANCE_CONFIG_VERSION;
+pub(crate) const WASI_CORE_INSTANCE_CONFIG_VERSION: u32 = crate::abi::CORE_INSTANCE_CONFIG_VERSION;
 #[cfg(all(target_os = "wasi", feature = "management-server"))]
-pub(crate) const WASI_WEB_CLIENT_CONFIG_VERSION: u32 = crate::wasi::abi::WEB_CLIENT_CONFIG_VERSION;
+pub(crate) const WASI_WEB_CLIENT_CONFIG_VERSION: u32 = crate::abi::WEB_CLIENT_CONFIG_VERSION;
 
 /// 宿主驱动的实例前端使用的版本化输入。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +73,7 @@ pub(crate) struct WasiHostTunnelMetadata {
 #[cfg(feature = "wasm-host-tunnel")]
 impl WasiHostTunnelMetadata {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
-        if self.version != crate::wasi::abi::HOST_TUNNEL_ABI_VERSION {
+        if self.version != crate::abi::HOST_TUNNEL_ABI_VERSION {
             anyhow::bail!("unsupported host tunnel ABI version: {}", self.version);
         }
         Ok(())
@@ -88,12 +87,34 @@ mod tests {
     #[test]
     fn host_tunnel_metadata_accepts_transport_neutral_urls() {
         let metadata = WasiHostTunnelMetadata {
-            version: crate::wasi::abi::HOST_TUNNEL_ABI_VERSION,
+            version: crate::abi::HOST_TUNNEL_ABI_VERSION,
             local_url: "test-tunnel://listener.example/".parse().unwrap(),
             remote_url: "test-tunnel://peer.example/".parse().unwrap(),
             resolved_remote_url: None,
         };
 
         metadata.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod instance_config_tests {
+    use easytier_core::{config::toml::ConfigLoader as _, instance::CoreInstanceConfig};
+    #[test]
+    fn wasi_create_config_uses_shared_toml() {
+        let fixture = include_bytes!("../../testdata/wasi_core_instance_create.json");
+        let mut create =
+            serde_json::from_slice::<crate::schema::WasiCoreInstanceCreateConfig>(fixture).unwrap();
+        create.validate().unwrap();
+        let config = create.parse_config().unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+
+        assert_eq!(
+            normalized.peer.snapshot.runtime.core.node.instance_id,
+            Some(*config.get_id().as_bytes())
+        );
+        assert!(normalized.peer.snapshot.flags.disable_p2p);
+        create.version += 1;
+        assert!(create.validate().is_err());
     }
 }

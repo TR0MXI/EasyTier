@@ -14,7 +14,7 @@ use easytier_proto::{
 
 use super::super::instance_rpc::InstanceManagementRpc;
 use super::ConfigFileStorage;
-use crate::{
+use easytier_core::{
     instance::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, InstanceManager},

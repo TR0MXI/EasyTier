@@ -78,6 +78,11 @@ Core services. Core owns configuration writes, credential state and the RPC
 service registry. The WASI guest selects bound-instance registration when
 management RPC is enabled.
 
+Management services now live in `easytier-management`. The WASI entry point
+in `easytier-core/src/wasi` builds as a separate Cargo target depending on
+Core and management. This keeps Cargo dependencies acyclic while native and
+Go/JavaScript hosts use the extracted management code.
+
 ### Management and WASI extraction trial
 
 Compiling a trial workspace with both modules moved out of Core revealed

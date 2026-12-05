@@ -15,40 +15,52 @@ use crate::{
     rpc::{dispatch::dispatch_payload, service_registry::ServiceRegistry},
 };
 
+/// 标识一个已经提交的 RPC 操作。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub(crate) struct RpcOperationId(OperationId);
+pub struct RpcOperationId(OperationId);
 
 impl RpcOperationId {
+    /// 由非零 ABI 编号恢复操作标识。
     #[cfg(target_os = "wasi")]
-    pub(crate) fn from_raw(value: u64) -> Option<Self> {
+    pub fn from_raw(value: u64) -> Option<Self> {
         OperationId::from_raw(value).map(Self)
     }
 
+    /// 取得 ABI 使用的操作编号。
     #[cfg(target_os = "wasi")]
-    pub(crate) fn get(self) -> u64 {
+    pub fn get(self) -> u64 {
         self.0.get()
     }
 }
 
+/// 提交 RPC 请求时的错误。
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RpcSubmitError {
+pub enum RpcSubmitError {
+    /// 请求无法解码为 Protobuf 消息。
     #[error("invalid RPC request protobuf: {0}")]
     Decode(#[from] prost::DecodeError),
+    /// 请求缺少 RPC 方法全名。
     #[error("RPC full method name is required")]
     MissingMethod,
+    /// 会话中尚未释放的操作数已达上限。
     #[error("too many outstanding RPC operations")]
     AtCapacity,
+    /// 会话已耗尽可用的操作编号。
     #[error("RPC operation ID space is exhausted")]
     IdExhausted,
+    /// 当前线程没有可用于执行 RPC 的 Tokio 运行时。
     #[error("RPC submission requires an active Tokio runtime")]
     ExecutorUnavailable,
 }
 
+/// 读取异步响应时的错误。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub(crate) enum RpcAccessError {
+pub enum RpcAccessError {
+    /// 会话中没有此编号对应的操作。
     #[error("unknown RPC operation")]
     Missing,
+    /// 操作尚未完成，稍后可重试。
     #[error("RPC response is pending")]
     Pending,
 }
@@ -57,14 +69,16 @@ struct RpcOperationState {
     broker: OperationBroker<(), Vec<u8>, ()>,
 }
 
-pub(crate) struct RpcOperationSession {
+/// 在同一服务注册表上执行并跟踪有界数量的异步 RPC。
+pub struct RpcOperationSession {
     registry: Arc<ServiceRegistry>,
     state: Arc<Mutex<RpcOperationState>>,
     max_response_len: usize,
 }
 
 impl RpcOperationSession {
-    pub(crate) fn new(
+    /// 创建会话并限制未取回请求数及响应长度。
+    pub fn new(
         registry: Arc<ServiceRegistry>,
         max_operations: usize,
         max_response_len: usize,
@@ -78,10 +92,8 @@ impl RpcOperationSession {
         }
     }
 
-    pub(crate) fn submit_encoded(
-        &self,
-        encoded_request: &[u8],
-    ) -> Result<RpcOperationId, RpcSubmitError> {
+    /// 提交编码后的 `DirectRpcRequest`，返回操作标识。
+    pub fn submit_encoded(&self, encoded_request: &[u8]) -> Result<RpcOperationId, RpcSubmitError> {
         let request = DirectRpcRequest::decode(encoded_request)?;
         if request.full_method_name.is_empty() {
             return Err(RpcSubmitError::MissingMethod);
@@ -143,10 +155,8 @@ impl RpcOperationSession {
         Ok(operation_id)
     }
 
-    pub(crate) fn response_len(
-        &self,
-        operation_id: RpcOperationId,
-    ) -> Result<usize, RpcAccessError> {
+    /// 查询已完成操作的响应长度。
+    pub fn response_len(&self, operation_id: RpcOperationId) -> Result<usize, RpcAccessError> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.broker.drain(usize::MAX, |_| ());
         state
@@ -155,7 +165,8 @@ impl RpcOperationSession {
             .map_err(map_access_error)
     }
 
-    pub(crate) fn take_response_with<T>(
+    /// 将响应交给调用方，写入成功后释放操作。
+    pub fn take_response_with<T>(
         &self,
         operation_id: RpcOperationId,
         take: impl FnOnce(&[u8]) -> Option<T>,
@@ -169,7 +180,8 @@ impl RpcOperationSession {
             .map_err(map_access_error)
     }
 
-    pub(crate) fn free(&self, operation_id: RpcOperationId) -> bool {
+    /// 取消操作并释放其响应缓冲区。
+    pub fn free(&self, operation_id: RpcOperationId) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -178,8 +190,9 @@ impl RpcOperationSession {
             .is_some()
     }
 
+    /// 取消本会话的所有操作并清空响应。
     #[cfg(target_os = "wasi")]
-    pub(crate) fn discard_all(&self) {
+    pub fn discard_all(&self) {
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())

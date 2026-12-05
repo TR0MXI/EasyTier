@@ -1,9 +1,7 @@
 //! 绑定到单个 WASI 核心实例的 protobuf RPC 导出函数。
 
-use crate::{
-    rpc::operation::{RpcAccessError, RpcOperationId, RpcSubmitError},
-    wasi::abi::{RPC_ABI_VERSION, RPC_STATUS_PENDING},
-};
+use crate::abi::{RPC_ABI_VERSION, RPC_STATUS_PENDING};
+use easytier_core::rpc::operation::{RpcAccessError, RpcOperationId, RpcSubmitError};
 
 use super::{
     ASYNC_ERROR, BUSY, INVALID_INPUT, MAX_RPC_MESSAGE_LEN, WasiInstance, read_guest_buffer,
@@ -15,7 +13,7 @@ const OPERATION_ID_LEN: usize = 8;
 impl WasiInstance {
     fn submit_rpc(&self, encoded_request: &[u8]) -> Result<RpcOperationId, RpcSubmitError> {
         let execution = self.execution.lock().unwrap();
-        let _domain = crate::foundation::time::enter_domain(self.domain);
+        let _domain = easytier_core::foundation::time::enter_domain(self.domain);
         let _runtime = execution.runtime.enter();
         self.rpc_operations.submit_encoded(encoded_request)
     }

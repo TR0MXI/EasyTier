@@ -3,7 +3,7 @@ use std::{net::IpAddr, sync::Arc};
 use cidr::IpCidr;
 use easytier_proto::common::TunnelInfo;
 
-use crate::rpc::standalone::RpcServerHook;
+use easytier_core::rpc::standalone::RpcServerHook;
 
 /// 按配置的客户端网段限制对进程管理端点的访问。
 pub struct ManagementRpcServerHook {

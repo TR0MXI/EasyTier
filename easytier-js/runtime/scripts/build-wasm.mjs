@@ -24,9 +24,10 @@ const wasmOptExecutable = path.join(
   ".bin",
   `wasm-opt${executableSuffix}`,
 );
-const artifact = path.join(
+const artifact = path.resolve(
   repositoryRoot,
-  "target/wasm32-wasip1/release/easytier_core.wasm",
+  process.env.CARGO_TARGET_DIR || "target",
+  "wasm32-wasip1/release/easytier_wasi.wasm",
 );
 const output = path.resolve(process.cwd(), outputArgument);
 const outputDirectory = path.dirname(output);
@@ -37,7 +38,7 @@ await new Promise((resolve, reject) => {
     [
       "build",
       "-p",
-      "easytier-core",
+      "easytier-wasi",
       "--release",
       "--target",
       "wasm32-wasip1",

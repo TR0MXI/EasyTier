@@ -8,14 +8,12 @@ pub mod udp;
 use std::{collections::HashMap, io, sync::Mutex, task::Poll};
 
 use crate::{
-    host::socket::{HostOperationId, HostSocketHandle, HostSocketIo, HostTcpIo},
-    wasi::{
-        imports::{
-            HOST_PENDING, cancel_operation, close, start_read, start_write, take_read, take_write,
-        },
-        wire::common::{host_error, status},
+    imports::{
+        HOST_PENDING, cancel_operation, close, start_read, start_write, take_read, take_write,
     },
+    wire::common::{host_error, status},
 };
+use easytier_core::host::socket::{HostOperationId, HostSocketHandle, HostSocketIo, HostTcpIo};
 
 /// 将 TCP 字节流读写转换为 WASI 宿主操作的适配器。
 #[derive(Debug, Default)]

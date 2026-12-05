@@ -1,7 +1,5 @@
-use crate::{
-    events::{CoreEvent, CoreEventSink},
-    wasi::imports::emit_event,
-};
+use crate::imports::emit_event;
+use easytier_core::events::{CoreEvent, CoreEventSink};
 
 /// 将核心事件转交给 WASI 宿主的接收器。
 #[derive(Debug)]

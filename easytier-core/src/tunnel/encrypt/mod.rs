@@ -17,7 +17,6 @@ pub mod chacha20;
 mod openssl;
 #[cfg(feature = "ring-crypto")]
 mod ring;
-#[cfg(any(target_os = "wasi", test))]
 pub(crate) mod wasi_host;
 
 pub mod xor;

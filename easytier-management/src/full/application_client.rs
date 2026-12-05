@@ -1,13 +1,13 @@
 //! 应用层对网络实例的管理和配置规则，可由不同界面宿主使用。
 use super::application_rpc::{InstanceControl, RpcInstanceControl};
-use crate::config::api_input::NetworkConfig;
-use crate::config::toml::{ConfigLoader, ConfigSource, TomlConfig};
-use crate::management::config_source_to_rpc;
-use crate::management::remote_client::PersistentConfig;
-use crate::management::remote_client::{ListNetworkProps, RemoteClientManager, Storage};
-use crate::rpc::bidirect::BidirectRpcManager;
+use crate::config_source_to_rpc;
+use crate::remote_client::PersistentConfig;
+use crate::remote_client::{ListNetworkProps, RemoteClientManager, Storage};
 use async_trait::async_trait;
 use dashmap::{DashMap, DashSet};
+use easytier_core::config::api_input::NetworkConfig;
+use easytier_core::config::toml::{ConfigLoader, ConfigSource, TomlConfig};
+use easytier_core::rpc::bidirect::BidirectRpcManager;
 use easytier_proto::api::config::{ConfigRpc, ConfigRpcClientFactory, VpnPortalClientPatch};
 use easytier_proto::api::logger::{LoggerRpc, LoggerRpcClientFactory, SetLoggerConfigRequest};
 use easytier_proto::api::manage::RunNetworkInstanceRequest;
@@ -393,7 +393,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
     /// 在调用方独占访问期间替换 RPC 连接。重连保留当前应用状态，并使后续修改使用新连接。
     pub fn connect_or_reconnect(
         slot: &mut Option<Self>,
-        tunnel: Box<dyn crate::tunnel::Tunnel>,
+        tunnel: Box<dyn easytier_core::tunnel::Tunnel>,
         repository: Option<Arc<dyn ConfigRepository>>,
     ) -> anyhow::Result<()> {
         if let Some(client) = slot {
@@ -644,7 +644,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
 
     /// 使用给定宿主和存储建立管理客户端。
     pub fn new(
-        tunnel: Box<dyn crate::tunnel::Tunnel>,
+        tunnel: Box<dyn easytier_core::tunnel::Tunnel>,
         repository: Option<std::sync::Arc<dyn ConfigRepository>>,
     ) -> anyhow::Result<Self> {
         let storage = ApplicationStorage::new(repository);
@@ -701,7 +701,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
     pub async fn pre_run_network_instance_hook(
         &self,
         app: &H,
-        cfg: &crate::config::toml::TomlConfigLoader,
+        cfg: &easytier_core::config::toml::TomlConfigLoader,
         source: PersistedConfigSource,
     ) -> Result<(), String> {
         let instance_id = cfg.get_id();
@@ -770,7 +770,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
             .set_logger_config(
                 BaseController::default(),
                 SetLoggerConfigRequest {
-                    level: crate::management::parse_log_level(&level).into(),
+                    level: crate::parse_log_level(&level).into(),
                 },
             )
             .await?;
@@ -977,7 +977,7 @@ mod tests {
         (client, control, repository)
     }
     fn config() -> NetworkConfig {
-        NetworkConfig::from(crate::config::toml::TomlConfigLoader::default())
+        NetworkConfig::from(easytier_core::config::toml::TomlConfigLoader::default())
     }
 
     #[derive(Clone, Default)]
@@ -1002,7 +1002,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_preserves_failed_deletion_and_warning_until_latest_intent_is_saved() {
         use super::super::application_snapshot::{ApplicationSnapshot, SnapshotRepository};
-        use crate::tunnel::ring::create_ring_tunnel_pair;
+        use easytier_core::tunnel::ring::create_ring_tunnel_pair;
 
         let backend = ReconnectBackend::default();
         let removed = config();
@@ -1438,7 +1438,7 @@ mod tests {
             let client = client();
             let host = TestHost::default();
             let id = add(&client, source, false);
-            let cfg = crate::config::toml::TomlConfigLoader::default();
+            let cfg = easytier_core::config::toml::TomlConfigLoader::default();
             client
                 .pre_run_network_instance_hook(&host, &cfg, PersistedConfigSource::Web)
                 .await
@@ -1452,7 +1452,7 @@ mod tests {
         let client = client();
         let host = TestHost::default();
         let id = add(&client, PersistedConfigSource::User, false);
-        let cfg = crate::config::toml::TomlConfigLoader::default();
+        let cfg = easytier_core::config::toml::TomlConfigLoader::default();
         let mut flags = cfg.get_flags();
         flags.no_tun = true;
         cfg.set_flags(flags);

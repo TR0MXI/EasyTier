@@ -13,7 +13,7 @@ use easytier_proto::{
     rpc_types::controller::BaseController,
 };
 
-use crate::config::toml::{ConfigSource, TomlConfig};
+use easytier_core::config::toml::{ConfigSource, TomlConfig};
 
 use super::{config_source_from_rpc, config_source_to_rpc};
 
@@ -66,10 +66,10 @@ where
             candidate
                 .apply_vpn_portal_client_patches(patches.clone())
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
-            let normalized = crate::instance::CoreInstanceConfig::from_toml(&candidate)
+            let normalized = easytier_core::instance::CoreInstanceConfig::from_toml(&candidate)
                 .map_err(|e| RemoteClientError::Other(e.to_string()))?;
             // 待应用的已保存客户端、地址和 ACL 声明可能不同于运行状态，也要校验实际的待保存配置。
-            crate::gateway::vpn_portal::validate_clients(
+            easytier_core::gateway::vpn_portal::validate_clients(
                 normalized.vpn_portal.as_ref().unwrap(),
                 &normalized.runtime_snapshot(),
             )

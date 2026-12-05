@@ -5,10 +5,10 @@ use async_trait::async_trait;
 use easytier_core::{
     config::toml::ConfigLoader as _,
     connectivity::manual::ManualTunnelConnector,
-    management::{ConfigServerEndpoint, WebClientConfig},
     socket::IpVersion,
     tunnel::{Tunnel, TunnelDialer},
 };
+use easytier_management::{ConfigServerEndpoint, WebClientConfig};
 use url::Url;
 
 #[cfg(feature = "management")]
@@ -29,10 +29,10 @@ use crate::{
     tunnel::TunnelScheme,
 };
 
-pub use easytier_core::management::InstanceMutationHooks as WebClientHooks;
+pub use easytier_management::InstanceMutationHooks as WebClientHooks;
 
 pub struct WebClient {
-    inner: easytier_core::management::WebClient<NativeInstanceFactory>,
+    inner: easytier_management::WebClient<NativeInstanceFactory>,
 }
 
 impl WebClient {
@@ -59,7 +59,7 @@ impl WebClient {
             secure_mode,
         };
         #[cfg(feature = "management")]
-        let inner = easytier_core::management::WebClient::new(
+        let inner = easytier_management::WebClient::new(
             connector,
             config,
             manager,
@@ -68,12 +68,12 @@ impl WebClient {
             Arc::new(NativeLoggerControl),
         );
         #[cfg(not(feature = "management"))]
-        let inner = easytier_core::management::WebClient::new(
+        let inner = easytier_management::WebClient::new(
             connector,
             config,
             manager,
             hooks.unwrap_or_else(|| Arc::new(DefaultHooks)),
-            Arc::new(easytier_core::management::UnsupportedConfigFileStorage),
+            Arc::new(easytier_management::UnsupportedConfigFileStorage),
         );
         Self { inner }
     }

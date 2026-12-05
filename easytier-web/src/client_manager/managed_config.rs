@@ -11,8 +11,8 @@ use easytier::{
         common::Uuid as RpcUuid,
     },
 };
-use easytier_core::management::config_source_from_rpc;
-use easytier_core::management::remote_client::{PersistentConfig as _, Storage as _};
+use easytier_management::config_source_from_rpc;
+use easytier_management::remote_client::{PersistentConfig as _, Storage as _};
 
 use super::storage::Storage;
 use crate::db::{ManagedConfigApplyResult, ManagedConfigUpdate, ManagedConfigUpsert};
@@ -500,7 +500,7 @@ mod tests {
         common::config::{ConfigLoader as _, ConfigSource, TomlConfig},
         proto::api::manage::{ConfigSource as RpcConfigSource, NetworkConfig, NetworkMeta},
     };
-    use easytier_core::management::remote_client::ListNetworkProps;
+    use easytier_management::remote_client::ListNetworkProps;
     use serde_json::json;
 
     use super::*;

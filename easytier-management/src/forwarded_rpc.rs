@@ -3,24 +3,24 @@ use std::marker::PhantomData;
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use crate::{
-    proto::{
-        api::{
-            config::ConfigRpcDescriptor,
-            instance::{ConnectorManageRpcDescriptor, PeerManageRpcDescriptor},
-        },
-        rpc_types::{
-            controller::BaseController,
-            descriptor::{MethodDescriptor, ServiceDescriptor},
-            error,
-            handler::Handler,
-        },
+use easytier_core::rpc::service_registry::ServiceRegistry;
+use easytier_proto::{
+    api::{
+        config::ConfigRpcDescriptor,
+        instance::{ConnectorManageRpcDescriptor, PeerManageRpcDescriptor},
     },
-    rpc::service_registry::ServiceRegistry,
+    rpc_types::{
+        controller::BaseController,
+        descriptor::{MethodDescriptor, ServiceDescriptor},
+        error,
+        handler::Handler,
+    },
 };
 
 #[async_trait]
-pub(crate) trait ManagementRpcForwarder: Clone + Send + Sync + 'static {
+/// 向另一个运行时转交已编码的实例管理请求。
+pub trait ManagementRpcForwarder: Clone + Send + Sync + 'static {
+    /// 调用完整方法名对应的 RPC 并返回编码响应。
     async fn forward(&self, full_method_name: String, input: Bytes) -> error::Result<Bytes>;
 }
 
@@ -78,10 +78,8 @@ where
 }
 
 /// 注册当前 WASI RPC ABI 支持的实例管理服务。
-pub(crate) fn register_forwarded_instance_management_rpc<F>(
-    forwarder: F,
-    registry: &ServiceRegistry,
-) where
+pub fn register_forwarded_instance_management_rpc<F>(forwarder: F, registry: &ServiceRegistry)
+where
     F: ManagementRpcForwarder,
 {
     registry.register(
@@ -126,15 +124,41 @@ mod tests {
         let registry = ServiceRegistry::new();
         register_forwarded_instance_management_rpc(forwarder.clone(), &registry);
 
+        fn descriptor<S: ServiceDescriptor>(
+            service: S,
+            method: &str,
+        ) -> easytier_proto::common::RpcDescriptor
+        where
+            S::Method: 'static,
+        {
+            let method = service
+                .methods()
+                .iter()
+                .find(|item| item.proto_name() == method)
+                .unwrap();
+            easytier_proto::common::RpcDescriptor {
+                domain_name: String::new(),
+                proto_name: service.proto_name().to_owned(),
+                service_name: service.name().to_owned(),
+                method_index: method.index().into(),
+            }
+        }
         let methods = [
-            "api.instance.PeerManageRpc.ListPeer",
-            "api.instance.ConnectorManageRpc.ListConnector",
-            "api.config.ConfigRpc.GetConfig",
+            (
+                "api.instance.PeerManageRpc.ListPeer",
+                descriptor(PeerManageRpcDescriptor, "ListPeer"),
+            ),
+            (
+                "api.instance.ConnectorManageRpc.ListConnector",
+                descriptor(ConnectorManageRpcDescriptor, "ListConnector"),
+            ),
+            (
+                "api.config.ConfigRpc.GetConfig",
+                descriptor(ConfigRpcDescriptor, "GetConfig"),
+            ),
         ];
-        for (index, full_method_name) in methods.into_iter().enumerate() {
-            let descriptor = registry
-                .resolve_method("", full_method_name)
-                .unwrap_or_else(|| panic!("missing forwarded method: {full_method_name}"));
+        for (index, (_, descriptor)) in methods.iter().enumerate() {
+            let descriptor = descriptor.clone();
             let request = Bytes::from(vec![index as u8]);
             let response = registry
                 .call_method(descriptor, BaseController::default(), request.clone())
@@ -145,7 +169,7 @@ mod tests {
 
         let calls = forwarder.calls.lock().unwrap();
         assert_eq!(calls.len(), methods.len());
-        for ((actual, _), expected) in calls.iter().zip(methods) {
+        for ((actual, _), (expected, _)) in calls.iter().zip(methods) {
             assert_eq!(actual, expected);
         }
     }

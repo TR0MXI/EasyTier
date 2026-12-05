@@ -2,20 +2,18 @@
 
 use std::{io, net::SocketAddr, task::Poll};
 
-use crate::socket::SocketContext;
 use crate::{
-    host::{environment::HostConnectorEnvironmentIo, socket::HostOperationId},
-    wasi::{
-        imports::{
-            HOST_PENDING, cancel_operation, start_local_addr_for_remote, take_local_addr_for_remote,
-        },
-        wire::{
-            common::{host_error, status},
-            options::encode_socket_context,
-            socket::{SOCKET_ADDRESS_LEN, decode_socket_address, encode_socket_address},
-        },
+    imports::{
+        HOST_PENDING, cancel_operation, start_local_addr_for_remote, take_local_addr_for_remote,
+    },
+    wire::{
+        common::{host_error, status},
+        options::encode_socket_context,
+        socket::{SOCKET_ADDRESS_LEN, decode_socket_address, encode_socket_address},
     },
 };
+use easytier_core::host::{environment::HostConnectorEnvironmentIo, socket::HostOperationId};
+use easytier_core::socket::SocketContext;
 
 /// 使用 WASI 宿主导入查询连接环境的适配器。
 #[derive(Default)]

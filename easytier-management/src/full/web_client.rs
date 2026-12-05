@@ -16,7 +16,7 @@ use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
-use crate::{
+use easytier_core::{
     foundation::time,
     instance::{CoreInstance, CoreInstanceHost, manager::InstanceFactory},
     rpc::{bidirect::BidirectRpcManager, service_registry::ServiceRegistry},
@@ -164,17 +164,23 @@ pub struct WebClientConfig {
 }
 
 #[async_trait]
-pub(crate) trait WebClientBackend: Send + Sync + 'static {
+/// 为管理客户端提供服务注册和实例状态。
+pub trait WebClientBackend: Send + Sync + 'static {
+    /// 将宿主管理服务挂入客户端连接。
     fn register(&self, registry: &ServiceRegistry);
 
+    /// 读取当前实例标识。
     async fn instance_ids(&self) -> anyhow::Result<Vec<uuid::Uuid>>;
 
+    /// 读取启动失败的实例标识。
     fn failed_instance_ids(&self) -> Vec<uuid::Uuid>;
 
+    /// 读取实例集合的变更版本。
     fn instance_state_generation(&self) -> usize {
         0
     }
 
+    /// 等待指定版本之后的首次状态变更。
     async fn wait_for_instance_state_change(&self, _generation: usize) -> usize {
         std::future::pending().await
     }
@@ -279,7 +285,8 @@ where
 
 #[cfg(target_os = "wasi")]
 impl WebClient<()> {
-    pub(crate) fn with_backend<T: TunnelDialer + 'static>(
+    /// 以指定的服务后端和拨号器启动客户端。
+    pub fn with_backend<T: TunnelDialer + 'static>(
         connector: T,
         config: WebClientConfig,
         backend: Arc<dyn WebClientBackend>,
@@ -592,7 +599,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::tunnel::ring::create_ring_tunnel_pair;
+    use easytier_core::tunnel::ring::create_ring_tunnel_pair;
 
     struct StalledThenReadyDialer {
         attempts: AtomicUsize,

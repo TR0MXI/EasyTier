@@ -43,7 +43,8 @@ pub struct DataPlaneError {
 }
 
 impl DataPlaneError {
-    pub(crate) fn new(kind: DataPlaneErrorKind, message: impl Into<String>) -> Self {
+    /// 用稳定类别和宿主提供的原因构造数据面错误。
+    pub fn new(kind: DataPlaneErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),

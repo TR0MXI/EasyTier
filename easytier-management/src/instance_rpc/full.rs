@@ -1,5 +1,5 @@
 #[cfg(any(feature = "vpn-portal", test))]
-use crate::gateway::vpn_portal::{PortalClientState, PortalInfoSnapshot};
+use easytier_core::gateway::vpn_portal::{PortalClientState, PortalInfoSnapshot};
 #[cfg(feature = "vpn-portal")]
 use easytier_proto::api::instance::{
     GetVpnPortalInfoRequest, GetVpnPortalInfoResponse, VpnPortalRpc,
@@ -31,7 +31,7 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
-use crate::{
+use easytier_core::{
     config::toml::ConfigLoader as _,
     instance::{
         CoreInstance, CoreInstanceHost,
@@ -43,7 +43,7 @@ use crate::{
 };
 
 use super::InstanceManagementRpc;
-use crate::management::{full::packet_proxy, resolve_instance};
+use crate::{full::packet_proxy, resolve_instance};
 
 /// 将面向实例的 JSON RPC 请求分派给现有管理服务实现。
 pub async fn call_instance_json_rpc<F, H>(
@@ -439,7 +439,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
-    use crate::gateway::vpn_portal::PortalClientInfoSnapshot;
+    use easytier_core::gateway::vpn_portal::PortalClientInfoSnapshot;
 
     #[test]
     #[allow(deprecated)]

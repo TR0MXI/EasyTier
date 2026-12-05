@@ -1,4 +1,4 @@
-use easytier_core::management::LoggerControl;
+use easytier_management::LoggerControl;
 
 #[derive(Clone, Default)]
 pub struct NativeLoggerControl;

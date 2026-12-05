@@ -10,7 +10,7 @@ use easytier::proto::{
     rpc_types::controller::BaseController,
     web::HeartbeatRequest,
 };
-use easytier_core::management::remote_client::{ListNetworkProps, Storage as _};
+use easytier_management::remote_client::{ListNetworkProps, Storage as _};
 use tokio::sync::{RwLock, broadcast};
 
 use super::{

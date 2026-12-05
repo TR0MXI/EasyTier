@@ -45,7 +45,8 @@ impl CoreProcessRuntime {
         self.protected_tcp_ports.clone()
     }
 
-    pub(crate) fn protect_tcp_port(&self, port: u16) -> ProtectedTcpPortLease {
+    /// 在租约存活期间禁止 TCP 打洞占用指定端口。
+    pub fn protect_tcp_port(&self, port: u16) -> ProtectedTcpPortLease {
         self.protected_tcp_ports.protect(port)
     }
 

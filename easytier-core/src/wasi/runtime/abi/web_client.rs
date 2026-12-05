@@ -1,10 +1,8 @@
 use crate::{
-    foundation::time::{clear_domain, enter_domain},
-    wasi::{
-        schema::WasiWebClientCreateConfig,
-        web_client::{WEB_CLIENT_DOMAIN, WasiWebClientRuntime},
-    },
+    schema::WasiWebClientCreateConfig,
+    web_client::{WEB_CLIENT_DOMAIN, WasiWebClientRuntime},
 };
+use easytier_core::foundation::time::{clear_domain, enter_domain};
 
 use super::{
     ASYNC_ERROR, CONTEXT, INVALID_INPUT, INVALID_STATE, MAX_CREATE_CONFIG_LEN, read_guest_buffer,

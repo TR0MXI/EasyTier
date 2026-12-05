@@ -1,6 +1,6 @@
 //! WASI 核心实例的运行时及生命周期导出。
 
-use crate::{
+use easytier_core::{
     config::toml::TomlConfig,
     connectivity::connector_host::HostConnectorEnvironmentSnapshot,
     gateway::dhcp::{DhcpAddresses, DhcpApplyOutcome, DhcpHost},
@@ -32,20 +32,20 @@ impl InstanceRuntimeHost for WasiInstanceRuntimeHost {
     async fn shutdown(&self) {}
 }
 
-pub(super) type WasiCore = crate::instance::CoreInstance<
-    crate::connectivity::connector_host::ConnectorHost<
-        crate::wasi::adapter::socket::backend::WasiHostSocketBackend,
-        crate::wasi::adapter::environment::WasiHostConnectorEnvironmentIo,
+pub(super) type WasiCore = easytier_core::instance::CoreInstance<
+    easytier_core::connectivity::connector_host::ConnectorHost<
+        crate::adapter::socket::backend::WasiHostSocketBackend,
+        crate::adapter::environment::WasiHostConnectorEnvironmentIo,
     >,
 >;
 
 pub(super) struct WasiCoreRuntime {
-    socket_runtime: crate::host::socket::HostSocketRuntime,
+    socket_runtime: easytier_core::host::socket::HostSocketRuntime,
     #[cfg(all(
         feature = "wasm-host-tunnel",
         not(feature = "wasm-host-tunnel-outbound")
     ))]
-    tunnel_ingress: crate::wasi::adapter::tunnel::WasiHostTunnelIngress,
+    tunnel_ingress: crate::adapter::tunnel::WasiHostTunnelIngress,
     core: std::sync::Arc<WasiCore>,
 }
 
@@ -64,8 +64,8 @@ impl WasiCoreRuntime {
     ))]
     pub(super) fn accept_tunnel(
         &self,
-        handle: crate::host::socket::HostSocketHandle,
-        metadata: crate::wasi::schema::WasiHostTunnelMetadata,
+        handle: easytier_core::host::socket::HostSocketHandle,
+        metadata: crate::schema::WasiHostTunnelMetadata,
     ) -> anyhow::Result<()> {
         self.tunnel_ingress.accept(handle, metadata)
     }
@@ -73,8 +73,8 @@ impl WasiCoreRuntime {
     #[cfg(feature = "wasm-host-tunnel-outbound")]
     pub(super) fn accept_tunnel(
         &self,
-        _handle: crate::host::socket::HostSocketHandle,
-        _metadata: crate::wasi::schema::WasiHostTunnelMetadata,
+        _handle: easytier_core::host::socket::HostSocketHandle,
+        _metadata: crate::schema::WasiHostTunnelMetadata,
     ) -> anyhow::Result<()> {
         anyhow::bail!("Host Tunnel admission is unavailable in outbound-only WASI")
     }
@@ -82,27 +82,26 @@ impl WasiCoreRuntime {
 
 pub(super) fn new_wasi_core_runtime(
     config: TomlConfig,
-    process_runtime: std::sync::Arc<crate::process_runtime::CoreProcessRuntime>,
+    process_runtime: std::sync::Arc<easytier_core::process_runtime::CoreProcessRuntime>,
     environment_snapshot: HostConnectorEnvironmentSnapshot,
-    packet_sink: crate::host::packet::HostPacketSinkHandle,
+    packet_sink: easytier_core::host::packet::HostPacketSinkHandle,
     event_sink: u64,
 ) -> anyhow::Result<WasiCoreRuntime> {
     use std::sync::Arc;
 
-    use crate::host::{dns::HostDnsResolver, packet::HostPacketSink, socket::HostSocketRuntime};
-    use crate::{
-        instance::{CoreHostAdapters, CoreInstance},
-        wasi::adapter::{
-            dns::WasiHostDnsIo, environment::WasiHostConnectorEnvironmentIo,
-            event::WasiHostEventSink, packet::WasiHostPacketIo,
-            socket::backend::WasiHostSocketBackend,
-        },
+    use crate::adapter::{
+        dns::WasiHostDnsIo, environment::WasiHostConnectorEnvironmentIo, event::WasiHostEventSink,
+        packet::WasiHostPacketIo, socket::backend::WasiHostSocketBackend,
     };
+    use easytier_core::host::{
+        dns::HostDnsResolver, packet::HostPacketSink, socket::HostSocketRuntime,
+    };
+    use easytier_core::instance::{CoreHostAdapters, CoreInstance};
 
     #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
-    use crate::connectivity::connector_host::new_connector_host;
+    use easytier_core::connectivity::connector_host::new_connector_host;
     #[cfg(feature = "wasm-host-tunnel-outbound")]
-    use crate::connectivity::connector_host::new_connector_host_with_external_tunnel;
+    use easytier_core::connectivity::connector_host::new_connector_host_with_external_tunnel;
 
     let socket_runtime = HostSocketRuntime::new();
     let socket_backend = Arc::new(WasiHostSocketBackend::default());
@@ -110,14 +109,14 @@ pub(super) fn new_wasi_core_runtime(
     #[cfg(feature = "wasm-host-tunnel")]
     let host_tunnel_schemes: Arc<[String]> = Arc::from(["ws".to_owned(), "wss".to_owned()]);
     #[cfg(feature = "wasm-host-tunnel-outbound")]
-    let tunnel_io = Arc::new(crate::wasi::adapter::tunnel::WasiHostTunnelIo::default());
+    let tunnel_io = Arc::new(crate::adapter::tunnel::WasiHostTunnelIo::default());
     #[cfg(feature = "wasm-host-tunnel-outbound")]
     let host = Arc::new(new_connector_host_with_external_tunnel(
         socket_runtime.clone(),
         socket_backend,
         environment_snapshot,
         environment_io,
-        Arc::new(crate::wasi::adapter::tunnel::WasiHostTunnelConnector::new(
+        Arc::new(crate::adapter::tunnel::WasiHostTunnelConnector::new(
             socket_runtime.clone(),
             tunnel_io,
             host_tunnel_schemes.clone(),
@@ -144,7 +143,7 @@ pub(super) fn new_wasi_core_runtime(
     adapters.events = Arc::new(WasiHostEventSink::new(event_sink));
     #[cfg(feature = "wasm-host-tunnel-outbound")]
     {
-        adapters.config.connectivity = crate::instance::CoreConnectivityMode::OutboundOnly;
+        adapters.config.connectivity = easytier_core::instance::CoreConnectivityMode::OutboundOnly;
         adapters.config.smoltcp_available = true;
         adapters.config.requires_smoltcp = true;
         adapters.config.gateway_enabled = false;
@@ -158,21 +157,21 @@ pub(super) fn new_wasi_core_runtime(
     }
     #[cfg(feature = "wasm-host-tunnel")]
     #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
-    let tunnel_ingress = crate::wasi::adapter::tunnel::WasiHostTunnelIngress::new(
+    let tunnel_ingress = crate::adapter::tunnel::WasiHostTunnelIngress::new(
         socket_runtime.clone(),
         host_tunnel_schemes,
     );
     #[cfg(feature = "wasm-host-tunnel")]
     #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
     {
-        adapters.config.connectivity = crate::instance::CoreConnectivityMode::InboundOnly;
+        adapters.config.connectivity = easytier_core::instance::CoreConnectivityMode::InboundOnly;
         adapters.connectivity.external_listener_factory = Some(tunnel_ingress.listener_factory());
         adapters.connectivity.host_listener_registrations.push(
-            crate::listener::ExternalListenerRequest {
+            easytier_core::listener::ExternalListenerRequest {
                 url: "wss://0.0.0.0:443"
                     .parse()
                     .expect("Host Tunnel listener URL must be valid"),
-                socket_context: crate::socket::SocketContext::default(),
+                socket_context: easytier_core::socket::SocketContext::default(),
             },
         );
     }
@@ -198,7 +197,8 @@ mod abi {
 
     use tokio::{runtime::Builder, task::JoinHandle};
 
-    use crate::{
+    use crate::runtime_driver::{RuntimeDriveOutcome, RuntimeDriver};
+    use easytier_core::{
         config::toml::{ConfigLoader as _, TomlConfig},
         foundation::time::{clear_domain, enter_domain, next_deadline_millis},
         host::packet::{HostPacket, HostPacketSinkHandle},
@@ -208,13 +208,12 @@ mod abi {
         },
         process_runtime::CoreProcessRuntime,
         socket::tcp::ProtectedTcpPortLease,
-        wasi::runtime_driver::{RuntimeDriveOutcome, RuntimeDriver},
     };
 
     use super::{WasiCoreRuntime, new_wasi_core_runtime};
-    use crate::wasi::schema::WasiCoreInstanceCreateConfig;
+    use crate::schema::WasiCoreInstanceCreateConfig;
     #[cfg(feature = "wasm-host-tunnel")]
-    use crate::wasi::schema::WasiHostTunnelMetadata;
+    use crate::schema::WasiHostTunnelMetadata;
 
     #[cfg(feature = "proxy-smoltcp-stack")]
     mod data_plane;
@@ -266,7 +265,7 @@ mod abi {
         factory: WasiInstanceFactory,
         instances: RefCell<BTreeMap<uuid::Uuid, Arc<WasiInstance>>>,
         #[cfg(feature = "management-server")]
-        web_client: RefCell<Option<crate::wasi::web_client::WasiWebClientRuntime>>,
+        web_client: RefCell<Option<crate::web_client::WasiWebClientRuntime>>,
         abi: RefCell<WasiAbiState>,
     }
 
@@ -295,7 +294,7 @@ mod abi {
 
     struct WasiCreateContext {
         domain: u64,
-        environment: crate::connectivity::connector_host::HostConnectorEnvironmentSnapshot,
+        environment: easytier_core::connectivity::connector_host::HostConnectorEnvironmentSnapshot,
         packet_sink: HostPacketSinkHandle,
         event_sink: u64,
     }
@@ -306,7 +305,7 @@ mod abi {
         core: WasiCoreRuntime,
         execution: Mutex<WasiExecution>,
         #[cfg(feature = "management-rpc")]
-        rpc_operations: crate::rpc::operation::RpcOperationSession,
+        rpc_operations: easytier_core::rpc::operation::RpcOperationSession,
         _protected_tcp_port_leases: Vec<ProtectedTcpPortLease>,
     }
 
@@ -361,12 +360,13 @@ mod abi {
             };
             #[cfg(feature = "management-rpc")]
             let rpc_operations = {
-                let registry = Arc::new(crate::rpc::service_registry::ServiceRegistry::new());
-                crate::management::register_bound_management_rpc(
+                let registry =
+                    Arc::new(easytier_core::rpc::service_registry::ServiceRegistry::new());
+                easytier_management::register_bound_management_rpc(
                     core.core().clone(),
                     registry.as_ref(),
                 );
-                crate::rpc::operation::RpcOperationSession::new(
+                easytier_core::rpc::operation::RpcOperationSession::new(
                     registry,
                     MAX_RPC_OPERATIONS,
                     MAX_RPC_MESSAGE_LEN,
@@ -573,7 +573,7 @@ mod abi {
         #[cfg(feature = "wasm-host-tunnel")]
         fn accept_tunnel(
             &self,
-            tunnel_handle: crate::host::socket::HostSocketHandle,
+            tunnel_handle: easytier_core::host::socket::HostSocketHandle,
             metadata: WasiHostTunnelMetadata,
         ) -> anyhow::Result<()> {
             if self.core.core().state() != CoreInstanceState::Running {
@@ -655,13 +655,13 @@ mod abi {
         context: WasiCreateContext,
     ) -> Result<
         std::sync::Arc<WasiInstance>,
-        crate::instance::manager::InstanceCreateError<anyhow::Error>,
+        easytier_core::instance::manager::InstanceCreateError<anyhow::Error>,
     > {
         CONTEXT.with(|wasi| {
             let instance = wasi
                 .factory
                 .create(config, context)
-                .map_err(crate::instance::manager::InstanceCreateError::Factory)?;
+                .map_err(easytier_core::instance::manager::InstanceCreateError::Factory)?;
             let instance_id = instance.instance_id();
             let mut instances = wasi.instances.borrow_mut();
             match instances.entry(instance_id) {
@@ -670,7 +670,9 @@ mod abi {
                     Ok(instance)
                 }
                 std::collections::btree_map::Entry::Occupied(_) => Err(
-                    crate::instance::manager::InstanceCreateError::AlreadyExists { instance_id },
+                    easytier_core::instance::manager::InstanceCreateError::AlreadyExists {
+                        instance_id,
+                    },
                 ),
             }
         })
@@ -687,7 +689,7 @@ mod abi {
     #[unsafe(no_mangle)]
     /// WASI 命令入口，用于初始化宿主运行时。
     pub extern "C" fn _start() {
-        crate::wasi::logger::init();
+        crate::logger::init();
     }
 
     #[unsafe(no_mangle)]
@@ -886,7 +888,7 @@ mod abi {
     #[unsafe(no_mangle)]
     /// 返回来宾实现的宿主隧道 ABI 版本。
     pub extern "C" fn easytier_host_tunnel_abi_version() -> u32 {
-        crate::wasi::abi::HOST_TUNNEL_ABI_VERSION
+        crate::abi::HOST_TUNNEL_ABI_VERSION
     }
 
     #[cfg(feature = "wasm-host-tunnel")]
@@ -927,7 +929,7 @@ mod abi {
 
         with_instance(handle, |instance| {
             instance.accept_tunnel(
-                crate::host::socket::HostSocketHandle(tunnel_handle),
+                easytier_core::host::socket::HostSocketHandle(tunnel_handle),
                 metadata,
             )?;
             Ok(0)

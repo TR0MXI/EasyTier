@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use easytier_proto::api::instance::{InstanceIdentifier, instance_identifier::Selector};
 
-use crate::instance::{
+use easytier_core::instance::{
     CoreInstance, CoreInstanceHost,
     manager::{InstanceFactory, InstanceManager, ManagedInstance},
 };
@@ -125,7 +125,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::config::toml::{ConfigLoader as _, TomlConfig};
+    use easytier_core::config::toml::{ConfigLoader as _, TomlConfig};
     #[derive(Debug)]
     struct TestInstance {
         id: Uuid,

@@ -839,4 +839,5 @@ mod tests {
 }
 
 mod protected_ports;
-pub(crate) use protected_ports::{ProtectedTcpPortLease, ProtectedTcpPortRegistry};
+pub use protected_ports::ProtectedTcpPortLease;
+pub(crate) use protected_ports::ProtectedTcpPortRegistry;

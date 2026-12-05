@@ -15,7 +15,7 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
-use crate::{
+use easytier_core::{
     config::{
         ProxyNetworkConfig,
         toml::{ConfigLoader as _, TomlConfig},
@@ -25,14 +25,14 @@ use crate::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, InstanceManager},
     },
-    peers::{context::TrustedKeySource, foreign_network::ForeignNetworkEntryInfo},
+    peers::{ForeignNetworkEntryInfo, TrustedKeySource},
 };
 
 #[cfg(feature = "web-client")]
 use super::ConfigFileStorage;
 use super::resolve_instance;
 #[cfg(feature = "web-client")]
-use crate::instance::ConfigPatchPersistence;
+use easytier_core::instance::ConfigPatchPersistence;
 
 #[cfg(feature = "web-client")]
 mod config;
@@ -236,7 +236,7 @@ where
 #[cfg(feature = "web-client")]
 async fn persist_config_patch(
     storage: &dyn ConfigFileStorage,
-    control: &crate::instance::manager::ConfigFileControl,
+    control: &easytier_core::instance::manager::ConfigFileControl,
     config: &TomlConfig,
 ) -> anyhow::Result<()> {
     if control.is_read_only() {
@@ -278,10 +278,8 @@ mod config_patch_persistence_tests {
     };
 
     use super::*;
-    use crate::{
-        instance::manager::{ConfigFileControl, ConfigFilePermission},
-        management::ConfigFileStorage,
-    };
+    use crate::ConfigFileStorage;
+    use easytier_core::instance::manager::{ConfigFileControl, ConfigFilePermission};
 
     #[derive(Default)]
     struct RecordingStorage {

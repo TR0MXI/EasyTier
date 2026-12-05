@@ -7,6 +7,14 @@ use tokio::runtime::Builder;
 use url::Url;
 
 use crate::{
+    adapter::{
+        dns::WasiHostDnsIo, environment::WasiHostConnectorEnvironmentIo,
+        management::WasiHostManagementIo, socket::backend::WasiHostSocketBackend,
+    },
+    runtime_driver::{RuntimeDriveOutcome, RuntimeDriver},
+    schema::WasiWebClientCreateConfig,
+};
+use easytier_core::{
     config::toml::{ConfigLoader, TomlConfig},
     connectivity::{
         connector_host::{ConnectorHost, new_connector_host},
@@ -17,37 +25,29 @@ use crate::{
     },
     foundation::time::{enter_domain, next_deadline_millis},
     host::{dns::HostDnsResolver, management::HostManagementClient, socket::HostSocketRuntime},
-    management::{
-        ConfigServerEndpoint, ManagementRpcForwarder, WebClient, WebClientBackend, WebClientConfig,
-        config_source_from_rpc, register_forwarded_instance_management_rpc,
-    },
     process_runtime::CoreProcessRuntime,
-    proto::{
-        api::manage::{
-            ListNetworkInstanceRequest, NetworkConfig, NetworkingMethod, RunNetworkInstanceRequest,
-            ValidateConfigRequest, ValidateConfigResponse, WebClientService,
-            WebClientServiceClient, WebClientServiceDescriptor, WebClientServiceMethodDescriptor,
-        },
-        common::{DirectRpcRequest, HostManagementRequest, RpcResponse},
-        rpc_types::{
-            controller::BaseController,
-            descriptor::{MethodDescriptor, ServiceDescriptor},
-            error,
-            handler::Handler,
-        },
-        web::DeviceOsInfo,
-    },
     rpc::service_registry::ServiceRegistry,
     socket::IpVersion,
     tunnel::{Tunnel, TunnelDialer},
-    wasi::{
-        adapter::{
-            dns::WasiHostDnsIo, environment::WasiHostConnectorEnvironmentIo,
-            management::WasiHostManagementIo, socket::backend::WasiHostSocketBackend,
-        },
-        runtime_driver::{RuntimeDriveOutcome, RuntimeDriver},
-        schema::WasiWebClientCreateConfig,
+};
+use easytier_management::{
+    ConfigServerEndpoint, ManagementRpcForwarder, WebClient, WebClientBackend, WebClientConfig,
+    config_source_from_rpc, register_forwarded_instance_management_rpc,
+};
+use easytier_proto::{
+    api::manage::{
+        ListNetworkInstanceRequest, NetworkConfig, NetworkingMethod, RunNetworkInstanceRequest,
+        ValidateConfigRequest, ValidateConfigResponse, WebClientService, WebClientServiceClient,
+        WebClientServiceDescriptor, WebClientServiceMethodDescriptor,
     },
+    common::{DirectRpcRequest, HostManagementRequest, RpcResponse},
+    rpc_types::{
+        controller::BaseController,
+        descriptor::{MethodDescriptor, ServiceDescriptor},
+        error,
+        handler::Handler,
+    },
+    web::DeviceOsInfo,
 };
 
 pub(super) const WEB_CLIENT_DOMAIN: u64 = u64::MAX;
@@ -261,8 +261,8 @@ impl WebClientBackend for WasiWebClientBackend {
         registry.register(self.handler.clone(), "");
         register_forwarded_instance_management_rpc(self.handler.clone(), registry);
         registry.register(
-            crate::proto::api::logger::LoggerRpcServer::new(
-                crate::management::LoggerManagementRpc::new(crate::wasi::logger::control()),
+            easytier_proto::api::logger::LoggerRpcServer::new(
+                easytier_management::LoggerManagementRpc::new(crate::logger::control()),
             ),
             "",
         );
@@ -402,7 +402,7 @@ impl WasiWebClientRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{
+    use easytier_proto::{
         api::manage::{ManagedCredentialConfig, NetworkPeerConfig},
         common::{CompressionAlgoPb, SecureModeConfig},
     };
@@ -449,7 +449,7 @@ mod tests {
                 credential_secret: "secret".to_owned(),
                 ..Default::default()
             }],
-            port_forwards: vec![crate::proto::api::manage::PortForwardConfig {
+            port_forwards: vec![easytier_proto::api::manage::PortForwardConfig {
                 proto: "tcp".to_owned(),
                 bind_ip: "127.0.0.1".to_owned(),
                 bind_port: 18080,

@@ -7,11 +7,12 @@ use easytier_proto::{
 };
 
 #[cfg(feature = "proxy-packet")]
-use crate::{
-    gateway::proxy::wrapped_transport::{WrappedTransportKind, WrappedTransportRole},
-    management::instance_rpc::packet_proxy::TcpProxyManagementRpc,
+use crate::instance_rpc::packet_proxy::TcpProxyManagementRpc;
+#[cfg(feature = "proxy-packet")]
+use easytier_core::gateway::proxy::wrapped_transport::{
+    WrappedTransportKind, WrappedTransportRole,
 };
-use crate::{
+use easytier_core::{
     instance::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, InstanceManager},
@@ -19,14 +20,12 @@ use crate::{
     rpc::service_registry::ServiceRegistry,
 };
 
-pub(in crate::management) type JsonCall =
-    Result<crate::proto::rpc_types::error::Result<serde_json::Value>, serde_json::Value>;
+pub(crate) type JsonCall =
+    Result<easytier_proto::rpc_types::error::Result<serde_json::Value>, serde_json::Value>;
 
 #[cfg(feature = "proxy-packet")]
-pub(in crate::management) fn register<F, H>(
-    manager: Arc<InstanceManager<F>>,
-    registry: &ServiceRegistry,
-) where
+pub(crate) fn register<F, H>(manager: Arc<InstanceManager<F>>, registry: &ServiceRegistry)
+where
     F: InstanceFactory<Instance = CoreInstance<H>>,
     H: CoreInstanceHost,
 {
@@ -68,17 +67,15 @@ pub(in crate::management) fn register<F, H>(
 }
 
 #[cfg(not(feature = "proxy-packet"))]
-pub(in crate::management) fn register<F, H>(
-    _manager: Arc<InstanceManager<F>>,
-    _registry: &ServiceRegistry,
-) where
+pub(crate) fn register<F, H>(_manager: Arc<InstanceManager<F>>, _registry: &ServiceRegistry)
+where
     F: InstanceFactory<Instance = CoreInstance<H>>,
     H: CoreInstanceHost,
 {
 }
 
 #[cfg(feature = "proxy-packet")]
-pub(in crate::management) async fn call_json<F, H>(
+pub(crate) async fn call_json<F, H>(
     manager: &Arc<InstanceManager<F>>,
     service_name: &str,
     method_name: &str,
@@ -103,7 +100,7 @@ where
 }
 
 #[cfg(not(feature = "proxy-packet"))]
-pub(in crate::management) async fn call_json<F, H>(
+pub(crate) async fn call_json<F, H>(
     _manager: &Arc<InstanceManager<F>>,
     _service_name: &str,
     _method_name: &str,
@@ -121,7 +118,7 @@ where
 fn tcp_proxy_json_service<F, H>(
     manager: Arc<InstanceManager<F>>,
     domain_name: Option<&str>,
-) -> crate::proto::rpc_types::error::Result<TcpProxyManagementRpc<F>>
+) -> easytier_proto::rpc_types::error::Result<TcpProxyManagementRpc<F>>
 where
     F: InstanceFactory<Instance = CoreInstance<H>>,
     H: CoreInstanceHost,

@@ -24,14 +24,14 @@ use easytier::proto::{
 };
 use easytier_core::{
     config::toml::ConfigSource,
-    management::{
-        config_source_from_rpc,
-        remote_client::{
-            self, PersistentConfig as _, RemoteClientError, RemoteClientManager, Storage as _,
-        },
-    },
     socket::SocketListener,
     tunnel::{Tunnel, web_security},
+};
+use easytier_management::{
+    config_source_from_rpc,
+    remote_client::{
+        self, PersistentConfig as _, RemoteClientError, RemoteClientManager, Storage as _,
+    },
 };
 use easytier_utils::collections::SharedArcMap;
 use maxminddb::geoip2;
@@ -667,9 +667,7 @@ mod tests {
         },
         web_client::{WebClient, run_web_client},
     };
-    use easytier_core::management::remote_client::{
-        RemoteClientManager as _, Storage as RemoteStorage,
-    };
+    use easytier_management::remote_client::{RemoteClientManager as _, Storage as RemoteStorage};
     use serde_json::json;
     use sqlx::Executor;
 

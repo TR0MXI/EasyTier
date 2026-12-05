@@ -108,7 +108,7 @@ mod tests {
     use tokio::{runtime::Builder, sync::Notify, time::Duration};
 
     use super::{RuntimeDriveOutcome, RuntimeDriver};
-    use crate::foundation::time::{enter_domain, next_deadline_millis};
+    use easytier_core::foundation::time::virtual_clock::{enter_domain, next_deadline_millis};
 
     fn runtime(driver: &RuntimeDriver) -> tokio::runtime::Runtime {
         let park_driver = driver.clone();
@@ -184,7 +184,7 @@ mod tests {
         let driver = RuntimeDriver::default();
         let runtime = runtime(&driver);
         let task = runtime.spawn(async {
-            crate::foundation::time::sleep(Duration::ZERO).await;
+            easytier_core::foundation::time::virtual_clock::sleep(Duration::ZERO).await;
         });
 
         assert_eq!(

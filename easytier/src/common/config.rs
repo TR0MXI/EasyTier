@@ -21,7 +21,7 @@ use crate::common::log;
 use crate::tunnel::IpScheme;
 
 #[cfg(feature = "management")]
-pub use easytier_core::management::{config_source_from_rpc, config_source_to_rpc};
+pub use easytier_management::{config_source_from_rpc, config_source_to_rpc};
 
 pub fn mapped_listener_policy() -> MappedListenerPolicy {
     MappedListenerPolicy::new(IpScheme::VARIANTS.iter().map(ToString::to_string))
@@ -72,7 +72,7 @@ fn ignored_logging_sections(config_str: &str) -> Vec<&'static str> {
 }
 
 #[cfg(feature = "management-rpc")]
-pub use easytier_core::management::{ConfigFileControl, ConfigFilePermission};
+pub use easytier_core::instance::manager::{ConfigFileControl, ConfigFilePermission};
 
 #[cfg(feature = "management")]
 pub async fn config_file_control_from_path(path: PathBuf) -> ConfigFileControl {

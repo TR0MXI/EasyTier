@@ -1,5 +1,7 @@
 //! 通过进程共享的实例集合执行管理操作。
 
+#![deny(missing_docs, clippy::too_many_arguments)]
+
 #[cfg(all(feature = "management-server", any(test, target_os = "wasi")))]
 mod forwarded_rpc;
 #[cfg(feature = "web-client")]
@@ -11,7 +13,7 @@ mod server;
 
 use std::sync::Arc;
 
-use crate::{
+use easytier_core::{
     instance::{CoreInstance, CoreInstanceHost, manager::InstanceFactory},
     rpc::service_registry::ServiceRegistry,
 };
@@ -19,15 +21,13 @@ use crate::{
 use easytier_proto::api::config::ConfigRpcServer;
 use easytier_proto::api::instance::{ConnectorManageRpcServer, PeerManageRpcServer};
 
-pub use crate::instance::manager::{
-    ConfigFileControl, ConfigFilePermission, DaemonGuard, InstanceManager, ProcessRuntimeProvider,
+use easytier_core::instance::manager::{
+    ConfigFileControl, ConfigFilePermission, DaemonGuard, InstanceManager,
 };
 #[cfg(all(feature = "management-server", target_os = "wasi"))]
-pub(crate) use forwarded_rpc::{
-    ManagementRpcForwarder, register_forwarded_instance_management_rpc,
-};
+pub use forwarded_rpc::{ManagementRpcForwarder, register_forwarded_instance_management_rpc};
 #[cfg(all(feature = "management-server", target_os = "wasi"))]
-pub(crate) use full::WebClientBackend;
+pub use full::WebClientBackend;
 #[cfg(all(feature = "web-client", test))]
 pub(crate) use full::register_web_client_rpc;
 #[cfg(feature = "web-client")]
@@ -67,10 +67,9 @@ pub fn register_read_only_management_rpc<F, H>(
 }
 
 #[cfg(target_os = "wasi")]
-pub(crate) fn register_bound_management_rpc<H>(
-    instance: Arc<CoreInstance<H>>,
-    registry: &ServiceRegistry,
-) where
+/// 将管理服务限制在此实例，并在处理请求时校验其选择器。
+pub fn register_bound_management_rpc<H>(instance: Arc<CoreInstance<H>>, registry: &ServiceRegistry)
+where
     H: CoreInstanceHost,
 {
     let rpc = instance_rpc::bound_rpc(instance);
@@ -79,3 +78,6 @@ pub(crate) fn register_bound_management_rpc<H>(
     #[cfg(feature = "management-server")]
     registry.register(ConfigRpcServer::new(rpc), "");
 }
+
+#[cfg(all(test, feature = "management-server"))]
+mod tests;

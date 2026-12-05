@@ -1,4 +1,6 @@
-//! WASI 运行时适配。模块实现 [`crate::host`] 的能力接口、`easytier_host` 导入和供外部运行时驱动实例的来宾生命周期 ABI。
+//! WASI 运行时适配。模块实现 [`easytier_core::host`] 的能力接口、`easytier_host` 导入和供外部运行时驱动实例的来宾生命周期 ABI。
+
+#![deny(missing_docs, clippy::too_many_arguments)]
 
 pub mod abi;
 
@@ -19,3 +21,13 @@ pub(crate) mod schema;
 pub(crate) mod web_client;
 #[cfg(any(test, target_os = "wasi"))]
 pub(crate) mod wire;
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "wasi",
+        feature = "wasm-host-tunnel",
+        not(feature = "wasm-host-tunnel-outbound")
+    )
+))]
+mod listener_queue;

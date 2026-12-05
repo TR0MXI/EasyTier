@@ -8,7 +8,7 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
-use crate::{
+use easytier_core::{
     gateway::proxy::{
         tcp_proxy_engine::{TcpNatEntrySnapshot, TcpNatEntryState as CoreTcpNatEntryState},
         wrapped_transport::{WrappedTransportKind, WrappedTransportRole},

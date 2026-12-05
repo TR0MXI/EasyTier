@@ -23,7 +23,8 @@ impl ProtectedTcpPortRegistry {
     }
 }
 
-pub(crate) struct ProtectedTcpPortLease {
+/// 在作用域内保护已绑定 TCP 端口的租约。
+pub struct ProtectedTcpPortLease {
     registry: Arc<ProtectedTcpPortRegistry>,
     port: u16,
 }

@@ -1,11 +1,11 @@
 use std::io;
 
-use crate::host::socket::{
+use easytier_core::host::socket::{
     HostSocketHandle,
     factory::{HostTcpConnectResult, HostUdpBindResult},
     listener::HostTcpBindResult,
 };
-use crate::socket::{
+use easytier_core::socket::{
     IpVersion, SocketContext,
     tcp::{TcpConnectOptions, TcpListenOptions, TcpListenPurpose, TcpSocketPurpose},
     udp::{UdpBindOptions, UdpSocketPurpose},
@@ -206,7 +206,7 @@ fn context_variable_len(context: &SocketContext) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use crate::socket::{NetNamespace, tcp::TcpBindOptions};
+    use easytier_core::socket::{NetNamespace, tcp::TcpBindOptions};
 
     use super::*;
 

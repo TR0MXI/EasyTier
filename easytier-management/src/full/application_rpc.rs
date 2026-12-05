@@ -1,6 +1,6 @@
 //! 与应用共用 RPC 管理器的实例修改接口。
-use crate::rpc::bidirect::BidirectRpcManager;
 use async_trait::async_trait;
+use easytier_core::rpc::bidirect::BidirectRpcManager;
 use easytier_proto::api::manage::{
     DeleteNetworkInstanceRequest, ListNetworkInstanceRequest, RunNetworkInstanceRequest,
     WebClientServiceClientFactory,

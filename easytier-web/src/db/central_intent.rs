@@ -712,7 +712,7 @@ async fn load_intents(
 #[cfg(test)]
 mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use easytier_core::management::remote_client::{ListNetworkProps, Storage as _};
+    use easytier_management::remote_client::{ListNetworkProps, Storage as _};
     use uuid::Uuid;
 
     use super::*;

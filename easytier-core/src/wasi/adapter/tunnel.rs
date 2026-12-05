@@ -8,36 +8,35 @@ use std::{
 };
 
 #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
+use crate::listener_queue::HostListenerQueue;
+#[cfg(not(feature = "wasm-host-tunnel-outbound"))]
 use std::{fmt, marker::PhantomData};
 
 use crate::{
+    imports::{
+        HOST_PENDING, HOST_TUNNEL_CLOSED, cancel_operation, close, start_tunnel_receive,
+        start_tunnel_send, take_tunnel_receive, take_tunnel_send,
+    },
+    wire::common::{host_error, status},
+};
+use easytier_core::{
     host::{
         socket::{HostOperationId, HostSocketHandle, HostSocketIo},
         tunnel::HostTunnelIo,
     },
     tunnel::Tunnel,
-    wasi::{
-        imports::{
-            HOST_PENDING, HOST_TUNNEL_CLOSED, cancel_operation, close, start_tunnel_receive,
-            start_tunnel_send, take_tunnel_receive, take_tunnel_send,
-        },
-        wire::common::{host_error, status},
-    },
 };
 
 #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
-use crate::{
-    listener::{
-        ExternalListenerFactory, ExternalListenerRequest, queue::HostListenerQueue,
-        transport::AcceptedTransport,
-    },
+use easytier_core::{
+    listener::{ExternalListenerFactory, ExternalListenerRequest, transport::AcceptedTransport},
     socket::{SocketListener, tcp::VirtualTcpSocket},
 };
 
 #[cfg(feature = "wasm-host-tunnel-outbound")]
-use crate::connectivity::manual::ExternalTunnelConnector;
+use crate::imports::{start_tunnel_connect, take_tunnel_connect};
 #[cfg(feature = "wasm-host-tunnel-outbound")]
-use crate::wasi::imports::{start_tunnel_connect, take_tunnel_connect};
+use easytier_core::connectivity::manual::ExternalTunnelConnector;
 
 #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
 const MAX_PENDING_HOST_TUNNELS: usize = 256;
@@ -167,7 +166,7 @@ impl HostTunnelIo for WasiHostTunnelIo {
 
 #[cfg(feature = "wasm-host-tunnel-outbound")]
 pub(crate) struct WasiHostTunnelConnector {
-    runtime: crate::host::socket::HostSocketRuntime,
+    runtime: easytier_core::host::socket::HostSocketRuntime,
     io: Arc<WasiHostTunnelIo>,
     supported_schemes: Arc<[String]>,
 }
@@ -175,7 +174,7 @@ pub(crate) struct WasiHostTunnelConnector {
 #[cfg(feature = "wasm-host-tunnel-outbound")]
 impl WasiHostTunnelConnector {
     pub(crate) fn new(
-        runtime: crate::host::socket::HostSocketRuntime,
+        runtime: easytier_core::host::socket::HostSocketRuntime,
         io: Arc<WasiHostTunnelIo>,
         supported_schemes: Arc<[String]>,
     ) -> Self {
@@ -221,7 +220,7 @@ impl ExternalTunnelConnector for WasiHostTunnelConnector {
             )
             .await?;
         let local_url = url::Url::parse(&format!("{}://0.0.0.0:0", url.scheme()))?;
-        Ok(crate::host::tunnel::new_host_tunnel(
+        Ok(easytier_core::host::tunnel::new_host_tunnel(
             self.runtime.clone(),
             self.io.clone(),
             handle,
@@ -238,7 +237,7 @@ type HostTunnelQueue = HostListenerQueue<Box<dyn Tunnel>>;
 /// 持有宿主隧道 I/O 适配器和监听接入队列。
 #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
 pub(crate) struct WasiHostTunnelIngress {
-    runtime: crate::host::socket::HostSocketRuntime,
+    runtime: easytier_core::host::socket::HostSocketRuntime,
     io: Arc<WasiHostTunnelIo>,
     queue: Arc<HostTunnelQueue>,
     supported_schemes: Arc<[String]>,
@@ -247,7 +246,7 @@ pub(crate) struct WasiHostTunnelIngress {
 #[cfg(not(feature = "wasm-host-tunnel-outbound"))]
 impl WasiHostTunnelIngress {
     pub(crate) fn new(
-        runtime: crate::host::socket::HostSocketRuntime,
+        runtime: easytier_core::host::socket::HostSocketRuntime,
         supported_schemes: Arc<[String]>,
     ) -> Self {
         Self::with_io(
@@ -258,7 +257,7 @@ impl WasiHostTunnelIngress {
     }
 
     pub(crate) fn with_io(
-        runtime: crate::host::socket::HostSocketRuntime,
+        runtime: easytier_core::host::socket::HostSocketRuntime,
         io: Arc<WasiHostTunnelIo>,
         supported_schemes: Arc<[String]>,
     ) -> Self {
@@ -285,16 +284,16 @@ impl WasiHostTunnelIngress {
     pub(crate) fn accept(
         &self,
         handle: HostSocketHandle,
-        metadata: crate::wasi::schema::WasiHostTunnelMetadata,
+        metadata: crate::schema::WasiHostTunnelMetadata,
     ) -> anyhow::Result<()> {
-        let crate::wasi::schema::WasiHostTunnelMetadata {
+        let crate::schema::WasiHostTunnelMetadata {
             local_url,
             remote_url,
             resolved_remote_url,
             ..
         } = metadata;
         self.queue.enqueue_with(|| {
-            crate::host::tunnel::new_host_tunnel(
+            easytier_core::host::tunnel::new_host_tunnel(
                 self.runtime.clone(),
                 self.io.clone(),
                 handle,

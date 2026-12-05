@@ -1,12 +1,10 @@
 use std::{io, task::Poll};
 
 use crate::{
-    host::{management::HostManagementIo, socket::HostOperationId},
-    wasi::{
-        imports::{HOST_PENDING, cancel_operation, start_management_call, take_management_call},
-        wire::common::{host_error, status},
-    },
+    imports::{HOST_PENDING, cancel_operation, start_management_call, take_management_call},
+    wire::common::{host_error, status},
 };
+use easytier_core::host::{management::HostManagementIo, socket::HostOperationId};
 
 const MAX_MANAGEMENT_RESULT_LEN: usize = 16 * 1024 * 1024;
 

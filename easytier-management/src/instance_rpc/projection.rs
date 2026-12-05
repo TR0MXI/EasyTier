@@ -1,4 +1,4 @@
-use crate::instance::{CoreInstance, CoreInstanceHost};
+use easytier_core::instance::{CoreInstance, CoreInstanceHost};
 
 #[cfg(not(feature = "management-server"))]
 pub(super) fn format_last_update(
@@ -30,7 +30,7 @@ pub(super) fn node_config<H>(instance: &CoreInstance<H>) -> anyhow::Result<Strin
 where
     H: CoreInstanceHost,
 {
-    use crate::config::toml::ConfigLoader as _;
+    use easytier_core::config::toml::ConfigLoader as _;
 
     instance
         .toml_config()

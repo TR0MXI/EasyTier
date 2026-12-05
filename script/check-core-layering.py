@@ -18,7 +18,7 @@ LAYERS = (
     ("foundation",), ("config",), ("packet",),
     ("socket",), ("events", "tunnel"), ("host",),
     ("rpc",), ("peers", "connectivity"), ("listener",), ("gateway",),
-    ("process_runtime",), ("instance",), ("management",), ("wasi",),
+    ("process_runtime",), ("instance",),
 )
 RANK = {name: i for i, layer in enumerate(LAYERS) for name in layer}
 
