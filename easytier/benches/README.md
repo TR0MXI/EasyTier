@@ -156,6 +156,31 @@ gave the following results.
 
 The recorded stage-two incremental Core build took 15.68 s. The stage-zero run after touching lib.rs took 6.25 s.
 
+### Built-in dispatch experiment (3.5)
+
+The comparison used the worker cache from 3.3 as its control. Each of six
+pairs ran the same release workloads in alternating order at background priority.
+No project build ran during these measurements. The priority test covered
+filters registered before and after the built-in NIC and RPC handlers,
+including removal of the later filter.
+
+| Workload | Worker cache (ns/op) | Direct dispatch (ns/op) | Median paired change |
+| --- | ---: | ---: | ---: |
+| `txt_resolver` | 2548.0 | 2581.0 | +0.76% |
+| `proxy_ring` | 27252.5 | 27477.0 | +1.19% |
+| `udp_nat_64` | 431.5 | 432.0 | -3.86% |
+| `udp_nat_1200` | 512.5 | 511.5 | +1.08% |
+| `smoltcp_echo` | 45089.0 | 44957.5 | -0.79% |
+| `inbound_0` | 194.0 | 196.0 | +5.15% |
+| `inbound_2` | 501.0 | 584.5 | +19.09% |
+| `inbound_6` | 1076.5 | 1360.0 | +30.88% |
+| `nic_outbound` | 22617.0 | 23226.0 | +2.57% |
+| `relay_encrypt_64` | 634.0 | 634.5 | +0.16% |
+| `relay_encrypt_1200` | 1293.5 | 1558.0 | +20.76% |
+
+Ring delivery and the inbound filter workloads showed no gain. The candidate
+was dropped, and the registration-order test was retained.
+
 ### Inbound profile
 
 Seven runs of the two-instance ring workload sent 300,000 ICMP packets each.
@@ -230,28 +255,3 @@ queue drains, so idle workers can release unregistered services.
 The default synchronous predicate increased time by 15.53% with six matching
 filters. Ring delivery time increased by 0.61%. The predicate candidate was
 dropped. The direct-dispatch comparison uses the worker cache as its parent.
-
-### Built-in dispatch experiment (3.5)
-
-The comparison used the worker cache from 3.3 as its control. Each of six
-pairs ran the same release workloads in alternating order at background priority.
-No project build ran during these measurements. The priority test covered
-filters registered before and after the built-in NIC and RPC handlers,
-including removal of the later filter.
-
-| Workload | Worker cache (ns/op) | Direct dispatch (ns/op) | Median paired change |
-| --- | ---: | ---: | ---: |
-| `txt_resolver` | 2548.0 | 2581.0 | +0.76% |
-| `proxy_ring` | 27252.5 | 27477.0 | +1.19% |
-| `udp_nat_64` | 431.5 | 432.0 | -3.86% |
-| `udp_nat_1200` | 512.5 | 511.5 | +1.08% |
-| `smoltcp_echo` | 45089.0 | 44957.5 | -0.79% |
-| `inbound_0` | 194.0 | 196.0 | +5.15% |
-| `inbound_2` | 501.0 | 584.5 | +19.09% |
-| `inbound_6` | 1076.5 | 1360.0 | +30.88% |
-| `nic_outbound` | 22617.0 | 23226.0 | +2.57% |
-| `relay_encrypt_64` | 634.0 | 634.5 | +0.16% |
-| `relay_encrypt_1200` | 1293.5 | 1558.0 | +20.76% |
-
-Ring delivery and the inbound filter workloads showed no gain. The candidate
-was dropped, and the registration-order test was retained.
