@@ -111,15 +111,14 @@ impl ForeignNetworkEntry {
             peer_session_store,
             packet_sender_to_mgr: pm_packet_sender,
         } = resources;
-        let parent_context_dyn: ArcPeerContext = parent_context.clone();
         let peer_context = build_foreign_peer_context(
             &network,
             &parent_context,
             relay_data,
             foreign_context_default_flags,
         );
-        let socket_mark = peer_context.flags().socket_mark;
-        let stats_mgr = peer_context.stats_manager();
+        let socket_mark = peer_context.settings.flags().socket_mark;
+        let stats_mgr = peer_context.traffic.stats_manager();
         let network_name = network.network_name.clone();
 
         let (packet_sender, packet_recv) = crate::peers::packet_recv_chan_with_capacity(128);
@@ -203,20 +202,22 @@ impl ForeignNetworkEntry {
             SocketContext::default().with_socket_mark(socket_mark),
         );
 
-        let bps_limiter = parent_context.foreign_forward_limiter(&network.network_name);
+        let bps_limiter = parent_context
+            .limits
+            .foreign_forward_limiter(&network.network_name);
 
         let peer_center = Arc::new(PeerCenterInstance::new(Arc::new(
             PeerMapWithPeerRpcManager {
                 peer_map: peer_map.clone(),
                 rpc_mgr: peer_rpc.clone(),
-                network_name: peer_context.network_name(),
+                network_name: peer_context.settings.network_name(),
             },
         )));
 
         Self {
             my_peer_id,
 
-            parent_context: parent_context_dyn,
+            parent_settings: parent_context.settings.clone(),
             peer_context,
             network,
             peer_map,
@@ -246,7 +247,7 @@ impl ForeignNetworkEntry {
     async fn prepare_route(&self, global_peer_map: Weak<PeerMap>) {
         let public_ipv6_runtime: Arc<dyn PublicIpv6Runtime> =
             Arc::new(DisabledPublicIpv6Runtime::new(
-                self.peer_context.instance_id(),
+                self.peer_context.settings.instance_id(),
                 self.network.network_name.clone(),
             ));
         let route = PeerRoute::new(
@@ -291,20 +292,17 @@ impl ForeignNetworkEntry {
     }
 
     async fn run_parent_feature_flag_sync_routine(&self) {
-        let parent_context = self.parent_context.clone();
-        let foreign_peer_context: ArcPeerContext = self.peer_context.clone();
+        let parent_settings = self.parent_settings.clone();
+        let foreign_settings = self.peer_context.settings.clone();
         let relay_data = self.relay_data;
-        let runtime_changes = parent_context.subscribe_runtime_changes();
-        sync_foreign_avoid_relay_data(&parent_context, &foreign_peer_context, relay_data);
-        let Some(mut runtime_changes) = runtime_changes else {
-            return;
-        };
+        let mut runtime_changes = parent_settings.subscribe_runtime_changes();
+        sync_foreign_avoid_relay_data(&parent_settings, &foreign_settings, relay_data);
         self.tasks.lock().await.spawn(async move {
             loop {
                 if runtime_changes.changed().await.is_err() {
                     break;
                 }
-                sync_foreign_avoid_relay_data(&parent_context, &foreign_peer_context, relay_data);
+                sync_foreign_avoid_relay_data(&parent_settings, &foreign_settings, relay_data);
             }
         });
     }
@@ -326,7 +324,7 @@ impl ForeignNetworkEntry {
         self.peer_center.stop().await;
         self.peer_rpc.stop().await;
         self.peer_map.clear_resources().await;
-        self.peer_context.stop().await;
+        self.peer_context.limits.stop().await;
     }
 }
 
@@ -337,6 +335,7 @@ impl Drop for ForeignNetworkEntry {
             .registry()
             .unregister_by_domain(&self.network.network_name);
         self.peer_context
+            .trust
             .remove_trusted_keys(&self.network.network_name);
 
         tracing::debug!(self.my_peer_id, ?self.network, "drop foreign network entry");

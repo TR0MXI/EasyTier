@@ -77,7 +77,7 @@ impl PublicIpv6SyncTrigger for OspfPublicIpv6SyncTrigger {
 
 pub struct PeerRoute {
     pub(super) my_peer_id: PeerId,
-    pub(super) context: ArcPeerContext,
+    events: Arc<crate::peers::context::PeerEvents>,
     pub(super) peer_rpc: Weak<PeerRpcManager>,
 
     pub(super) service_impl: Arc<PeerRouteServiceImpl>,
@@ -157,7 +157,7 @@ impl PeerRoute {
 
     pub fn new(
         my_peer_id: PeerId,
-        context: ArcPeerContext,
+        context: Arc<CorePeerContext>,
         public_ipv6_runtime: Arc<dyn PublicIpv6Runtime>,
         peer_rpc: Arc<PeerRpcManager>,
     ) -> Arc<Self> {
@@ -177,7 +177,7 @@ impl PeerRoute {
 
         Arc::new(PeerRoute {
             my_peer_id,
-            context,
+            events: context.events.clone(),
             peer_rpc: Arc::downgrade(&peer_rpc),
 
             service_impl,
@@ -207,9 +207,10 @@ impl PeerRoute {
     async fn update_my_peer_info_routine(
         service_impl: Arc<PeerRouteServiceImpl>,
         session_mgr: RouteSessionManager,
+        events: Arc<crate::peers::context::PeerEvents>,
     ) {
-        let mut peer_event_receiver = service_impl.context.subscribe_peer_events();
-        let mut runtime_change_receiver = service_impl.context.subscribe_runtime_changes();
+        let mut peer_event_receiver = events.subscribe();
+        let mut runtime_change_receiver = service_impl.settings.subscribe_runtime_changes();
         service_impl.mark_interface_peers_dirty();
         loop {
             if service_impl.update_my_infos().await {
@@ -225,36 +226,23 @@ impl PeerRoute {
                 }
             }
 
-            let peer_event = async {
-                match peer_event_receiver.as_mut() {
-                    Some(receiver) => Some(receiver.recv().await),
-                    None => std::future::pending().await,
-                }
-            };
-            let runtime_change = async {
-                match runtime_change_receiver.as_mut() {
-                    Some(receiver) => Some(receiver.changed().await),
-                    None => std::future::pending().await,
-                }
-            };
-
             select! {
-                Some(ev) = peer_event => {
+                ev = peer_event_receiver.recv() => {
                     if let Ok(ev_ref) = &ev {
                         service_impl.handle_peer_context_event(ev_ref);
                     } else {
                         service_impl.mark_interface_peers_dirty();
-                        peer_event_receiver = service_impl.context.subscribe_peer_events();
+                        peer_event_receiver = events.subscribe();
                     }
                     tracing::info!(
                         ?ev,
                         "peer context event received in update_my_peer_info_routine"
                     );
                 }
-                Some(change) = runtime_change => {
+                change = runtime_change_receiver.changed() => {
                     if change.is_err() {
                         runtime_change_receiver =
-                            service_impl.context.subscribe_runtime_changes();
+                            service_impl.settings.subscribe_runtime_changes();
                     }
                 }
                 _ = crate::foundation::time::sleep(Duration::from_secs(1)) => {}
@@ -273,11 +261,11 @@ impl PeerRoute {
 
         peer_rpc.rpc_server().registry().register(
             OspfRouteRpcServer::new(self.session_mgr.clone()),
-            &self.context.network_name(),
+            &self.service_impl.settings.network_name(),
         );
         peer_rpc.rpc_server().registry().register(
             PublicIpv6AddrRpcServer::new(self.public_ipv6_service.rpc_server()),
-            &self.context.network_name(),
+            &self.service_impl.settings.network_name(),
         );
 
         self.tasks
@@ -286,6 +274,7 @@ impl PeerRoute {
             .spawn(Self::update_my_peer_info_routine(
                 self.service_impl.clone(),
                 self.session_mgr.clone(),
+                self.events.clone(),
             ));
 
         self.tasks
@@ -319,11 +308,11 @@ impl PeerRoute {
 
         peer_rpc.rpc_server().registry().unregister(
             OspfRouteRpcServer::new(self.session_mgr.clone()),
-            &self.context.network_name(),
+            &self.service_impl.settings.network_name(),
         );
         peer_rpc.rpc_server().registry().unregister(
             PublicIpv6AddrRpcServer::new(self.public_ipv6_service.rpc_server()),
-            &self.context.network_name(),
+            &self.service_impl.settings.network_name(),
         );
     }
 
@@ -359,7 +348,7 @@ impl Drop for PeerRoute {
     fn drop(&mut self) {
         tracing::debug!(
             self.my_peer_id,
-            network = ?self.context.network_identity(),
+            network = ?self.service_impl.settings.network_identity(),
             service = ?self.service_impl,
             "PeerRoute drop"
         );
@@ -464,7 +453,11 @@ impl Route for PeerRoute {
         }
 
         // 仅对虚拟子网以外的 IPv4 目的地址查询代理节点。
-        if PeerContext::is_ip_in_same_network(self.context.as_ref(), &IpAddr::V4(*ipv4_addr)) {
+        if self
+            .service_impl
+            .settings
+            .is_ip_in_same_network(&IpAddr::V4(*ipv4_addr))
+        {
             tracing::trace!(?ipv4_addr, "ipv4 addr is in same network with us");
             return None;
         }
@@ -484,7 +477,11 @@ impl Route for PeerRoute {
         }
 
         // 仅对虚拟子网以外的目的地址查询代理节点。
-        if PeerContext::is_ip_in_same_network(self.context.as_ref(), &IpAddr::V6(*ipv6_addr)) {
+        if self
+            .service_impl
+            .settings
+            .is_ip_in_same_network(&IpAddr::V6(*ipv6_addr))
+        {
             tracing::trace!(?ipv6_addr, "ipv6 addr is in same network with us");
             return None;
         }

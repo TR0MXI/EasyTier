@@ -1,10 +1,11 @@
 //! 与节点管理器共同启停的会话、凭证和流量回收任务。
 use super::{PeerManagerCore, init_packet_process_pipeline};
 use super::{RecentTrafficTracker, close_untrusted_credential_peers};
+use crate::events::CoreEventSink;
 use crate::peers::error::Error;
 use crate::peers::{
     conn::{peer_map::PeerMap, peer_session::PeerSessionStore},
-    context::ArcPeerContext,
+    context::CorePeerContext,
     foreign_network::client::ForeignNetworkClient,
     relay_peer_map::RelayPeerMap,
     traffic_metrics::TrafficMetricRecorder,
@@ -20,7 +21,7 @@ pub(crate) struct PeerMaintenanceTasks {
     pub(super) recent_traffic: RecentTrafficTracker,
     pub(super) foreign_network_client: Arc<ForeignNetworkClient>,
     pub(super) peer_session_store: Arc<PeerSessionStore>,
-    pub(super) context: ArcPeerContext,
+    pub(super) context: Arc<CorePeerContext>,
     pub(super) traffic_metrics: Arc<TrafficMetricRecorder>,
 }
 
@@ -87,16 +88,20 @@ impl PeerMaintenanceTasks {
         let peer_map = self.peer_map.clone();
         tasks.lock().spawn(async move {
             loop {
-                if context.network_identity().network_secret.is_some() {
-                    if context.remove_expired_credentials() {
-                        context.issue_credential_changed();
+                if context.settings.network_identity().network_secret.is_some() {
+                    if context.trust.remove_expired_credentials() {
+                        context
+                            .events
+                            .emit(crate::events::CoreEvent::CredentialChanged);
                     }
 
-                    let network_name = context.network_name();
+                    let network_name = context.settings.network_name();
                     close_untrusted_credential_peers(
                         peer_map.as_ref(),
                         &network_name,
-                        |pubkey, network_name| context.is_pubkey_trusted(pubkey, network_name),
+                        |pubkey, network_name| {
+                            context.trust.is_pubkey_trusted(pubkey, network_name)
+                        },
                     )
                     .await;
                 }
@@ -106,9 +111,7 @@ impl PeerMaintenanceTasks {
     }
 
     fn spawn_traffic_metrics_gc_routine(&self, tasks: &SyncMutex<JoinSet<()>>) {
-        let Some(mut event_receiver) = self.context.subscribe_peer_events() else {
-            return;
-        };
+        let mut event_receiver = self.context.events.subscribe();
         let context = self.context.clone();
         let traffic_metrics = self.traffic_metrics.clone();
         tasks.lock().spawn(async move {
@@ -124,9 +127,7 @@ impl PeerMaintenanceTasks {
                             "traffic metrics GC receiver lagged; clearing peer cache to avoid stale metric attribution"
                         );
                         traffic_metrics.clear_peer_cache();
-                        let Some(new_receiver) = context.subscribe_peer_events() else {
-                            break;
-                        };
+                        let new_receiver = context.events.subscribe();
                         event_receiver = new_receiver;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -163,8 +164,12 @@ impl PeerManagerCore {
         self.foreign_network_manager.stop().await;
         self.route.close().await;
         self.peer_rpc_mgr.stop().await;
-        self.context.stop().await;
-        self.context.stats_manager().stop_cleanup_task().await;
+        self.context.limits.stop().await;
+        self.context
+            .traffic
+            .stats_manager()
+            .stop_cleanup_task()
+            .await;
         self.acl_filter.stop_cleanup_task().await;
     }
 
@@ -187,7 +192,7 @@ impl PeerManagerCore {
     }
 
     pub(crate) async fn run(&self) -> Result<(), Error> {
-        self.context.stats_manager().start_cleanup_task();
+        self.context.traffic.stats_manager().start_cleanup_task();
 
         if let Some(route) = self.route_algo_inst.ospf_route() {
             self.add_route(route).await;

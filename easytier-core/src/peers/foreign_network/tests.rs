@@ -1,5 +1,6 @@
 #![allow(clippy::field_reassign_with_default)]
 
+use crate::peers::context::PeerStunInfoSource;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, Ordering},
@@ -22,9 +23,7 @@ use crate::{
     foundation::stats::{LabelSet, LabelType, MetricName},
     peers::{
         conn::{peer_map::PeerMap, peer_session::PeerSessionStore},
-        context::{
-            ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContext,
-        },
+        context::{CorePeerContext, CorePeerContextAdapters, NetworkIdentity},
         error::Error,
         packet_recv_chan_with_capacity,
     },
@@ -237,49 +236,6 @@ async fn cancelled_join_wait_keeps_persistent_task_ownership() {
     assert!(tasks.lock().unwrap().is_empty());
 }
 
-struct FeatureContext {
-    avoid_relay_data: AtomicBool,
-    flags: Flags,
-    hostname: String,
-}
-
-impl FeatureContext {
-    fn new(avoid_relay_data: bool) -> Self {
-        Self {
-            avoid_relay_data: AtomicBool::new(avoid_relay_data),
-            flags: Flags::default(),
-            hostname: String::new(),
-        }
-    }
-}
-
-impl PeerContext for FeatureContext {
-    fn network_identity(&self) -> NetworkIdentity {
-        NetworkIdentity::default()
-    }
-
-    fn feature_flags(&self) -> PeerFeatureFlag {
-        PeerFeatureFlag {
-            avoid_relay_data: self.avoid_relay_data.load(Ordering::Acquire),
-            ..Default::default()
-        }
-    }
-
-    fn flags(&self) -> Flags {
-        self.flags.clone()
-    }
-
-    fn hostname(&self) -> String {
-        self.hostname.clone()
-    }
-
-    fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) -> bool {
-        self.avoid_relay_data
-            .swap(avoid_relay_data, Ordering::AcqRel)
-            != avoid_relay_data
-    }
-}
-
 #[test]
 fn relay_whitelist_supports_exact_wildcard_and_empty_rules() {
     assert!(check_network_in_relay_whitelist("net1 net2*", "net1").is_ok());
@@ -293,25 +249,38 @@ fn relay_whitelist_supports_exact_wildcard_and_empty_rules() {
 
 #[test]
 fn foreign_avoid_relay_data_policy_tracks_parent_and_relay_permission() {
-    let parent_state = Arc::new(FeatureContext::new(false));
-    let parent: ArcPeerContext = parent_state.clone();
-    let foreign_state = Arc::new(FeatureContext::new(true));
-    let foreign: ArcPeerContext = foreign_state.clone();
+    let parent = Arc::new(crate::peers::test_support::TestPeerConfig::default().build());
+    let foreign = Arc::new(crate::peers::test_support::TestPeerConfig::default().build());
+    foreign.settings.set_avoid_relay_data_preference(true);
 
-    assert!(!desired_foreign_avoid_relay_data(&parent, true));
-    assert!(sync_foreign_avoid_relay_data(&parent, &foreign, true));
-    assert!(!foreign.feature_flags().avoid_relay_data);
-    assert!(!sync_foreign_avoid_relay_data(&parent, &foreign, true));
+    assert!(!desired_foreign_avoid_relay_data(&parent.settings, true));
+    assert!(sync_foreign_avoid_relay_data(
+        &parent.settings,
+        &foreign.settings,
+        true
+    ));
+    assert!(!foreign.settings.feature_flags().avoid_relay_data);
+    assert!(!sync_foreign_avoid_relay_data(
+        &parent.settings,
+        &foreign.settings,
+        true
+    ));
 
-    parent_state.avoid_relay_data.store(true, Ordering::Release);
-    assert!(sync_foreign_avoid_relay_data(&parent, &foreign, true));
-    assert!(foreign.feature_flags().avoid_relay_data);
+    parent.settings.set_avoid_relay_data_preference(true);
+    assert!(sync_foreign_avoid_relay_data(
+        &parent.settings,
+        &foreign.settings,
+        true
+    ));
+    assert!(foreign.settings.feature_flags().avoid_relay_data);
 
-    parent_state
-        .avoid_relay_data
-        .store(false, Ordering::Release);
-    assert!(!sync_foreign_avoid_relay_data(&parent, &foreign, false));
-    assert!(foreign.feature_flags().avoid_relay_data);
+    parent.settings.set_avoid_relay_data_preference(false);
+    assert!(!sync_foreign_avoid_relay_data(
+        &parent.settings,
+        &foreign.settings,
+        false
+    ));
+    assert!(foreign.settings.feature_flags().avoid_relay_data);
 }
 
 #[test]
@@ -365,47 +334,53 @@ fn foreign_context_resources_are_assembled_in_core() {
     let foreign = build_foreign_peer_context(&network, &parent, false, defaults);
 
     assert!(Arc::ptr_eq(
-        &parent.stats_manager(),
-        &foreign.stats_manager(),
+        &parent.traffic.stats_manager(),
+        &foreign.traffic.stats_manager(),
     ));
     assert!(!Arc::ptr_eq(
-        &parent.credential_manager(),
-        &foreign.credential_manager(),
+        &parent.trust.credential_manager(),
+        &foreign.trust.credential_manager(),
     ));
     assert!(!Arc::ptr_eq(
         &parent.trusted_key_manager(),
         &foreign.trusted_key_manager(),
     ));
-    assert_eq!(foreign.network_name(), "foreign");
-    assert_eq!(foreign.hostname(), "PublicServer_parent");
-    assert!(foreign.secure_mode().is_none());
-    assert!(!foreign.flags().disable_relay_kcp);
-    assert!(foreign.flags().disable_relay_quic);
-    assert_eq!(foreign.flags().socket_mark, Some(7));
-    assert_eq!(foreign.flags().mtu, 1400);
-    assert_eq!(foreign.flags().relay_network_whitelist, "baseline");
-    assert!(foreign.feature_flags().is_public_server);
-    assert!(foreign.feature_flags().avoid_relay_data);
-    assert!(!foreign.feature_flags().kcp_input);
-    assert!(!foreign.feature_flags().no_relay_kcp);
-    assert!(!foreign.feature_flags().support_conn_list_sync);
-    assert!(!foreign.feature_flags().quic_input);
-    assert!(!foreign.feature_flags().no_relay_quic);
-    assert!(foreign.feature_flags().need_p2p);
-    assert!(foreign.feature_flags().disable_p2p);
-    assert!(foreign.feature_flags().ipv6_public_addr_provider);
-    assert_eq!(foreign.stun_info().public_ip, vec!["198.51.100.1"]);
-    assert!(foreign.host_routing_policy().local_exit_node_fallback);
-    assert!(foreign.hmac_secret_digest());
+    assert_eq!(foreign.settings.network_name(), "foreign");
+    assert_eq!(foreign.settings.hostname(), "PublicServer_parent");
+    assert!(foreign.settings.secure_mode().is_none());
+    assert!(!foreign.settings.flags().disable_relay_kcp);
+    assert!(foreign.settings.flags().disable_relay_quic);
+    assert_eq!(foreign.settings.flags().socket_mark, Some(7));
+    assert_eq!(foreign.settings.flags().mtu, 1400);
+    assert_eq!(foreign.settings.flags().relay_network_whitelist, "baseline");
+    assert!(foreign.settings.feature_flags().is_public_server);
+    assert!(foreign.settings.feature_flags().avoid_relay_data);
+    assert!(!foreign.settings.feature_flags().kcp_input);
+    assert!(!foreign.settings.feature_flags().no_relay_kcp);
+    assert!(!foreign.settings.feature_flags().support_conn_list_sync);
+    assert!(!foreign.settings.feature_flags().quic_input);
+    assert!(!foreign.settings.feature_flags().no_relay_quic);
+    assert!(foreign.settings.feature_flags().need_p2p);
+    assert!(foreign.settings.feature_flags().disable_p2p);
+    assert!(foreign.settings.feature_flags().ipv6_public_addr_provider);
+    assert_eq!(foreign.settings.stun_info().public_ip, vec!["198.51.100.1"]);
+    assert!(
+        foreign
+            .settings
+            .host_routing_policy()
+            .local_exit_node_fallback
+    );
+    assert!(foreign.settings.hmac_secret_digest());
 
     parent_snapshot.runtime.stun_info.public_ip = vec!["203.0.113.2".to_owned()];
     parent_config.update_peer(Arc::new(parent_snapshot));
-    assert_eq!(foreign.stun_info().public_ip, vec!["203.0.113.2"]);
+    assert_eq!(foreign.settings.stun_info().public_ip, vec!["203.0.113.2"]);
 
-    foreign.record_control_tx("foreign", 64);
+    foreign.traffic.record_control_tx("foreign", 64);
     let labels = LabelSet::new().with_label_type(LabelType::NetworkName("foreign".to_owned()));
     assert_eq!(
         parent
+            .traffic
             .stats_manager()
             .get_metric(MetricName::TrafficControlBytesTx, &labels)
             .unwrap()

@@ -3,6 +3,7 @@
 pub(crate) mod client;
 mod entry;
 mod packet_router;
+use crate::peers::context::PeerStunInfoSource;
 use packet_router::ForeignNetworkPacketRouter;
 pub(super) mod relay_transport;
 
@@ -46,8 +47,8 @@ use super::{
         peer_session::PeerSessionStore,
     },
     context::{
-        ArcPeerContext, CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContext,
-        PeerContextEvent, PeerStunInfoSource, TrustedKeySource,
+        CorePeerContext, CorePeerContextAdapters, NetworkIdentity, PeerContextEvent, PeerSettings,
+        TrustedKeySource,
     },
     error::Error,
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
@@ -67,16 +68,13 @@ use crate::{
 /// 公共服务器生成的主机名前缀。
 pub const PUBLIC_SERVER_HOSTNAME_PREFIX: &str = "PublicServer_";
 
-pub(crate) fn desired_foreign_avoid_relay_data(
-    parent_context: &ArcPeerContext,
-    relay_data: bool,
-) -> bool {
+fn desired_foreign_avoid_relay_data(parent_context: &PeerSettings, relay_data: bool) -> bool {
     !relay_data || parent_context.feature_flags().avoid_relay_data
 }
 
-pub(crate) fn sync_foreign_avoid_relay_data(
-    parent_context: &ArcPeerContext,
-    foreign_context: &ArcPeerContext,
+fn sync_foreign_avoid_relay_data(
+    parent_context: &PeerSettings,
+    foreign_context: &PeerSettings,
     relay_data: bool,
 ) -> bool {
     let desired = desired_foreign_avoid_relay_data(parent_context, relay_data);
@@ -88,20 +86,19 @@ pub(crate) fn sync_foreign_avoid_relay_data(
 
 fn build_foreign_peer_context(
     network: &NetworkIdentity,
-    parent_context: &Arc<CorePeerContext>,
+    parent_context: &CorePeerContext,
     relay_data: bool,
     mut flags: Flags,
 ) -> Arc<CorePeerContext> {
-    let parent_context_dyn: ArcPeerContext = parent_context.clone();
-    let parent_flags = parent_context_dyn.flags();
+    let settings = &parent_context.settings;
+    let parent_flags = settings.flags();
     flags.disable_relay_kcp = !parent_flags.enable_relay_foreign_network_kcp;
     flags.disable_relay_quic = !parent_flags.enable_relay_foreign_network_quic;
     flags.socket_mark = parent_flags.socket_mark;
 
-    let mut feature_flags = parent_context_dyn.feature_flags();
+    let mut feature_flags = settings.feature_flags();
     feature_flags.is_public_server = true;
-    feature_flags.avoid_relay_data =
-        desired_foreign_avoid_relay_data(&parent_context_dyn, relay_data);
+    feature_flags.avoid_relay_data = desired_foreign_avoid_relay_data(settings, relay_data);
 
     let instance_id = uuid::Uuid::new_v4();
     let runtime = PeerRuntimeConfig {
@@ -110,7 +107,7 @@ fn build_foreign_peer_context(
                 instance_id: Some(*instance_id.as_bytes()),
                 hostname: Some(format!(
                     "{PUBLIC_SERVER_HOSTNAME_PREFIX}{}",
-                    parent_context_dyn.hostname()
+                    settings.hostname()
                 )),
                 network_name: network.network_name.clone(),
                 ..Default::default()
@@ -118,36 +115,28 @@ fn build_foreign_peer_context(
             ..Default::default()
         },
         network_identity: network.clone(),
-        stun_info: parent_context_dyn.stun_info(),
+        stun_info: settings.stun_info(),
         feature_flags,
-        secure_mode: parent_context_dyn.secure_mode(),
-        host_routing: parent_context_dyn.host_routing_policy(),
+        secure_mode: settings.secure_mode(),
+        host_routing: settings.host_routing_policy(),
     };
     let mut snapshot = PeerRuntimeSnapshot::new(runtime, flags);
-    snapshot.easytier_version = parent_context_dyn.easytier_version();
+    snapshot.easytier_version = settings.easytier_version();
     snapshot.ospf_update_my_foreign_network_interval_sec =
-        parent_context_dyn.ospf_update_my_foreign_network_interval_sec();
+        settings.ospf_update_my_foreign_network_interval_sec();
     snapshot.max_direct_conns_per_peer_in_foreign_network =
-        parent_context_dyn.max_direct_conns_per_peer_in_foreign_network();
-    snapshot.hmac_secret_digest = parent_context_dyn.hmac_secret_digest();
+        settings.max_direct_conns_per_peer_in_foreign_network();
+    snapshot.hmac_secret_digest = settings.hmac_secret_digest();
 
     Arc::new(CorePeerContext::new_foreign(
         CoreRuntimeConfigStore::new(CoreRuntimeConfig::default(), Arc::new(snapshot)),
         CorePeerContextAdapters {
-            stun_info_source: Some(Arc::new(ParentStunInfoSource(parent_context_dyn))),
+            stun_info_source: Some(settings.clone()),
             events: Arc::new(()),
             credential_storage: None,
         },
         parent_context,
     ))
-}
-
-struct ParentStunInfoSource(ArcPeerContext);
-
-impl PeerStunInfoSource for ParentStunInfoSource {
-    fn stun_info(&self) -> crate::proto::common::StunInfo {
-        self.0.stun_info()
-    }
 }
 
 /// 将外部网络的节点表和 RPC 管理器接入节点中心，为每个外部网络建立独立实例。
@@ -256,7 +245,7 @@ async fn abort_and_join_persistent_tasks(tasks: &std::sync::Mutex<JoinSet<()>>) 
 struct ForeignNetworkEntry {
     my_peer_id: PeerId,
 
-    parent_context: ArcPeerContext,
+    parent_settings: Arc<PeerSettings>,
     peer_context: Arc<CorePeerContext>,
     network: NetworkIdentity,
     peer_map: Arc<PeerMap>,
@@ -546,7 +535,7 @@ impl ForeignNetworkManager {
         remote_static_pubkey: &[u8],
     ) -> bool {
         remote_static_pubkey.len() == 32
-            && entry.peer_context.is_pubkey_trusted_with_source(
+            && entry.peer_context.trust.is_pubkey_trusted_with_source(
                 remote_static_pubkey,
                 &entry.network.network_name,
                 TrustedKeySource::OspfCredential,
@@ -658,7 +647,7 @@ impl ForeignNetworkManager {
         let conn_id = peer_conn.get_conn_id();
         tracing::info!(peer_conn = ?conn_info, network = ?peer_network, "add new peer conn in foreign network manager");
 
-        let parent_flags = self.resources.parent_context.flags();
+        let parent_flags = self.resources.parent_context.settings.flags();
         let ret = check_network_in_relay_whitelist(
             &parent_flags.relay_network_whitelist,
             &peer_network.network_name,
@@ -757,6 +746,7 @@ impl ForeignNetworkManager {
             let max_count = self
                 .resources
                 .parent_context
+                .settings
                 .max_direct_conns_per_peer_in_foreign_network();
             if direct_conns_len >= max_count {
                 return Err(anyhow::anyhow!(
@@ -788,9 +778,7 @@ impl ForeignNetworkManager {
             return;
         }
 
-        let Some(mut s) = entry.peer_context.subscribe_peer_events() else {
-            return;
-        };
+        let mut s = entry.peer_context.events.subscribe();
         let data = self.data.clone();
         let network_name = entry.network.network_name.clone();
         let entry_for_cleanup = Arc::downgrade(entry);
@@ -900,6 +888,7 @@ impl ForeignNetworkManager {
                 peers: Default::default(),
                 trusted_keys: if include_trusted_keys {
                     item.peer_context
+                        .trust
                         .list_trusted_keys(&item.network.network_name)
                         .into_iter()
                         .map(|(pubkey, metadata)| ForeignNetworkTrustedKeyInfo {

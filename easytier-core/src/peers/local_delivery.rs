@@ -8,7 +8,7 @@ use crate::{
     peers::{
         PeerPacketFilterResult,
         acl::AclFilter,
-        context::ArcPeerContext,
+        context::PeerSettings,
         pipeline::{PeerPacketPipeline, PeerPipelineEntry},
         route::ArcRoute,
         traffic_metrics::TrafficMetricRecorder,
@@ -21,7 +21,7 @@ pub(super) struct LocalPacketDelivery {
     pub(super) decryptor: Option<Arc<dyn Encryptor>>,
     pub(super) pipeline: PeerPacketPipeline,
     pub(super) acl_filter: Arc<AclFilter>,
-    pub(super) context: ArcPeerContext,
+    pub(super) settings: Arc<PeerSettings>,
     pub(super) route: ArcRoute,
     pub(super) traffic_metrics: Arc<TrafficMetricRecorder>,
     pub(super) self_rx_bytes: CounterHandle,
@@ -59,8 +59,8 @@ impl LocalPacketDelivery {
         if !self.acl_filter.process_packet_with_acl(
             &ret,
             true,
-            self.context.ipv4().map(|x| x.address()),
-            |dst| self.context.is_ip_local_ipv6(&dst),
+            self.settings.ipv4().map(|x| x.address()),
+            |dst| self.settings.is_ip_local_ipv6(&dst),
             self.route.as_ref(),
         ) {
             return;

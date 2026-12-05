@@ -611,13 +611,15 @@ impl SyncedRouteInfo {
         &self,
         my_peer_id: PeerId,
         my_peer_route_id: u64,
-        context: &dyn PeerContext,
+        context: &PeerSettings,
+        trust: &crate::peers::context::PeerTrust,
         public_ipv6_addr_lease: Option<Ipv6Inet>,
     ) -> bool {
         let mut new = new_updated_self_route_peer_info(
             my_peer_id,
             my_peer_route_id,
             context,
+            trust,
             public_ipv6_addr_lease,
         );
         let mut guard = self.peer_infos.upgradable_read();

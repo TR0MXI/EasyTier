@@ -1,10 +1,11 @@
 //! 读取本地身份、节点连接、路由和流量快照。
 use super::*;
+use crate::peers::context::PeerStunInfoSource;
 
 impl PeerManagerCore {
     /// 获取实例共享的指标管理器。
     pub fn stats_manager(&self) -> Arc<StatsManager> {
-        self.context.stats_manager()
+        self.context.traffic.stats_manager()
     }
 
     /// 列出节点和直接连接的快照。
@@ -38,28 +39,30 @@ impl PeerManagerCore {
     }
 
     pub(crate) fn instance_id(&self) -> uuid::Uuid {
-        self.context.instance_id()
+        self.context.settings.instance_id()
     }
 
     pub(crate) async fn node_snapshot(&self, listeners: Vec<Url>) -> NodeSnapshot {
         NodeSnapshot {
             peer_id: self.my_peer_id,
-            ipv4_addr: self.context.ipv4(),
-            ipv6_addr: self.context.ipv6(),
-            proxy_networks: self.context.proxy_networks(),
-            hostname: self.context.hostname(),
-            stun_info: self.context.stun_info(),
-            instance_id: self.context.instance_id(),
+            ipv4_addr: self.context.settings.ipv4(),
+            ipv6_addr: self.context.settings.ipv6(),
+            proxy_networks: self.context.settings.proxy_networks(),
+            hostname: self.context.settings.hostname(),
+            stun_info: self.context.settings.stun_info(),
+            instance_id: self.context.settings.instance_id(),
             listeners,
-            version: self.context.easytier_version(),
-            feature_flags: self.context.feature_flags(),
+            version: self.context.settings.easytier_version(),
+            feature_flags: self.context.settings.feature_flags(),
             ip_list: GetIpListResponse::default(),
             public_ipv6_addr: self.get_route().get_my_public_ipv6_addr().await,
-            ipv6_public_addr_prefix: self.context.advertised_ipv6_public_addr_prefix().map(
-                |prefix| {
+            ipv6_public_addr_prefix: self
+                .context
+                .settings
+                .advertised_ipv6_public_addr_prefix()
+                .map(|prefix| {
                     cidr::Ipv6Inet::new(prefix.first_address(), prefix.network_length()).unwrap()
-                },
-            ),
+                }),
         }
     }
 
@@ -131,6 +134,7 @@ impl PeerManagerCore {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn foreign_forward_metered_bytes(&self, network_name: &str) -> Option<u64> {
         self.context
+            .limits
             .foreign_forward_limiter(network_name)
             .map(|limiter| limiter.metered_bytes())
     }
@@ -140,11 +144,15 @@ impl PeerManagerCore {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn instance_recv_metered_bytes(&self) -> Option<u64> {
         self.context
+            .limits
             .recv_limiter("", false)
             .map(|limiter| limiter.metered_bytes())
     }
 
     pub(crate) fn dns_route_identity(&self) -> (String, Option<crate::proto::common::Ipv4Inet>) {
-        (self.context.hostname(), self.context.ipv4().map(Into::into))
+        (
+            self.context.settings.hostname(),
+            self.context.settings.ipv4().map(Into::into),
+        )
     }
 }

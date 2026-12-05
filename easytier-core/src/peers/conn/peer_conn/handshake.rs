@@ -78,7 +78,7 @@ impl PeerConn {
         metric_network_name: &str,
         network_name_override: Option<String>,
     ) -> Result<(), Error> {
-        let network = self.context.network_identity();
+        let network = self.context.settings.network_identity();
         let mut req = HandshakeRequest {
             magic: MAGIC,
             my_peer_id: self.my_peer_id,
@@ -196,6 +196,7 @@ impl PeerConn {
 
     fn get_pinned_remote_static_pubkey_b64(&self) -> Option<String> {
         self.context
+            .settings
             .pinned_remote_static_pubkey(self.tunnel_info.as_ref())
     }
 
@@ -249,7 +250,7 @@ impl PeerConn {
     ) -> Result<SecureAuthLevel, Error> {
         // 校验证明。
         if let Some(proof) = proof
-            && let Some(mac) = self.context.secret_proof(handshake_hash)
+            && let Some(mac) = self.context.settings.secret_proof(handshake_hash)
             && mac.verify_slice(proof).is_ok()
         {
             return Ok(SecureAuthLevel::NetworkSecretConfirmed);
@@ -272,6 +273,7 @@ impl PeerConn {
         // 检查公钥是否受信。
         if self
             .context
+            .trust
             .is_pubkey_trusted(remote_pubkey, remote_network_name)
         {
             return Ok(SecureAuthLevel::PeerVerified);
@@ -302,7 +304,9 @@ impl PeerConn {
         remote_sent_secret_proof: bool,
         is_client: bool,
     ) -> PeerIdentityType {
-        if !remote_role_hint_is_same_network || remote_network_name != self.context.network_name() {
+        if !remote_role_hint_is_same_network
+            || remote_network_name != self.context.settings.network_name()
+        {
             if is_client {
                 PeerIdentityType::SharedNode
             } else if remote_sent_secret_proof {
@@ -336,7 +340,7 @@ impl PeerConn {
         let builder = snow::Builder::new(params);
         let (local_private_key, local_static_pubkey) = self.get_keypair()?;
 
-        let network = self.context.network_identity();
+        let network = self.context.settings.network_identity();
         let a_session_generation = self
             .peer_id_hint
             .and_then(|peer_id| {
@@ -407,10 +411,11 @@ impl PeerConn {
         let handshake_hash_for_proof = hs.get_handshake_hash().to_vec();
         let secret_proof_32 = self
             .context
+            .settings
             .secret_proof(&handshake_hash_for_proof)
             .map(|mac| mac.finalize().into_bytes().to_vec());
 
-        let secret_digest = self.context.secret_digest(&network);
+        let secret_digest = self.context.settings.secret_digest(&network);
 
         let msg3_pb = PeerConnNoiseMsg3Pb {
             a_conn_id_echo: Some(a_conn_id.into()),
@@ -462,7 +467,7 @@ impl PeerConn {
             true,
         );
 
-        let algo = self.context.flags().encryption_algorithm.clone();
+        let algo = self.context.settings.flags().encryption_algorithm.clone();
         let root_key = msg2_pb
             .root_key_32
             .as_deref()
@@ -585,7 +590,7 @@ impl PeerConn {
         // 此操作可能更新本节点标识。
         handshake_recved(self, &remote_network_name)?;
 
-        let server_network_name = self.context.network_name();
+        let server_network_name = self.context.settings.network_name();
         let name_matches = msg1_pb.a_network_name == server_network_name;
         // 仅向已声明相同网络名的对端返回真实名称。msg2 早于 msg3 的密钥证明校验，不能向其他对端暴露本地名称。
         // 其他情况使用对端自报名称加 fg- 前缀，使其不会命中对端要求 role_hint 为 1 的同名检查。
@@ -598,6 +603,7 @@ impl PeerConn {
             (
                 1,
                 self.context
+                    .settings
                     .secret_proof(hs.get_handshake_hash())
                     .map(|m| m.finalize().into_bytes().to_vec()),
             )
@@ -605,7 +611,7 @@ impl PeerConn {
             (2, None)
         };
 
-        let algo = self.context.flags().encryption_algorithm.clone();
+        let algo = self.context.settings.flags().encryption_algorithm.clone();
         let UpsertResponderSessionReturn {
             session,
             action,
@@ -775,9 +781,10 @@ impl PeerConn {
             self.info = Some(rsp);
             self.is_client = Some(false);
 
-            let send_digest = self.get_network_identity() == self.context.network_identity();
+            let send_digest =
+                self.get_network_identity() == self.context.settings.network_identity();
             // 与 Noise 的 msg2 相同，仅向已声明相同网络名的对端返回真实名称，其他响应根据对端自报名称构造。
-            let my_name = self.context.network_identity().network_name;
+            let my_name = self.context.settings.network_identity().network_name;
             let peer_name = self
                 .info
                 .as_ref()
@@ -826,7 +833,7 @@ impl PeerConn {
             self.info = Some(handshake_rsp);
             self.is_client = Some(true);
         } else {
-            let network = self.context.network_identity();
+            let network = self.context.settings.network_identity();
             self.send_handshake(true, &network.network_name, None)
                 .await?;
             tracing::info!("waiting for handshake request from server");

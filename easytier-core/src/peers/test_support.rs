@@ -1,95 +1,39 @@
-//! 节点上下文、节点管理与 OSPF 测试共用的测试替身。
-
-use easytier_proto::common::{Flags, SecureModeConfig};
-use hmac::Hmac;
-use sha2::Sha256;
-
-use crate::{
-    config::peers::PeerRuntimeConfig,
-    config::{CoreConfig, NodeConfig, PeerPolicyConfig, RouteConfig, TrafficConfig},
-    peers::context::{NetworkIdentity, PeerContext, secret_proof_from_secret},
+//! 测试通过真实的配置仓库创建节点，只替换测试需要的宿主能力。
+use super::context::{CorePeerContext, CorePeerContextAdapters, NetworkIdentity};
+use crate::config::{
+    peers::PeerRuntimeSnapshot,
+    runtime::{CoreRuntimeConfig, CoreRuntimeConfigStore},
 };
+use easytier_proto::common::{Flags, SecureModeConfig};
+use std::sync::Arc;
 
-pub(crate) trait PeerContextTestExt: PeerContext {
-    fn runtime_config(&self) -> PeerRuntimeConfig {
-        let network_identity = self.network_identity();
-        let hostname = self.hostname();
-        PeerRuntimeConfig {
-            core: CoreConfig {
-                node: NodeConfig {
-                    peer_id: None,
-                    instance_id: Some(*self.instance_id().as_bytes()),
-                    hostname: (!hostname.is_empty()).then_some(hostname),
-                    network_name: network_identity.network_name.clone(),
-                },
-                routes: RouteConfig {
-                    ipv4: self.ipv4(),
-                    ipv6: self.ipv6(),
-                    ..Default::default()
-                },
-                peer_policy: PeerPolicyConfig::default(),
-                traffic: TrafficConfig::default(),
-            },
-            network_identity,
-            stun_info: self.stun_info(),
-            feature_flags: self.feature_flags(),
-            secure_mode: self.secure_mode(),
-            host_routing: self.host_routing_policy(),
-        }
+#[derive(Default)]
+pub(crate) struct TestPeerConfig(pub(crate) PeerRuntimeSnapshot);
+
+impl TestPeerConfig {
+    pub(crate) fn new(identity: NetworkIdentity) -> Self {
+        let mut config = Self::default();
+        config.0.runtime.network_identity = identity;
+        config
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct NoopPeerContext {
-    network_identity: NetworkIdentity,
-    flags: Flags,
-    secure_mode: Option<SecureModeConfig>,
-}
-
-impl NoopPeerContext {
-    pub(crate) fn new(network_identity: NetworkIdentity) -> Self {
-        Self {
-            network_identity,
-            flags: Flags::default(),
-            secure_mode: None,
-        }
-    }
-
-    pub(crate) fn with_secure_mode(mut self, secure_mode: SecureModeConfig) -> Self {
-        self.flags.encryption_algorithm = "aes-gcm".to_owned();
-        self.secure_mode = Some(secure_mode);
-        self
-    }
-
     pub(crate) fn with_flags(mut self, flags: Flags) -> Self {
-        self.flags = flags;
+        self.0.flags = flags;
         self
     }
-}
-
-impl Default for NoopPeerContext {
-    fn default() -> Self {
-        Self::new(NetworkIdentity::default())
+    pub(crate) fn with_secure_mode(mut self, secure_mode: SecureModeConfig) -> Self {
+        self.0.flags.encryption_algorithm = "aes-gcm".to_owned();
+        self.0.runtime.secure_mode = Some(secure_mode);
+        self
+    }
+    pub(crate) fn build(self) -> CorePeerContext {
+        CorePeerContext::new(
+            CoreRuntimeConfigStore::new(CoreRuntimeConfig::default(), Arc::new(self.0)),
+            Arc::new(()),
+            CorePeerContextAdapters {
+                stun_info_source: None,
+                events: Arc::new(()),
+                credential_storage: None,
+            },
+        )
     }
 }
-
-impl PeerContext for NoopPeerContext {
-    fn network_identity(&self) -> NetworkIdentity {
-        self.network_identity.clone()
-    }
-
-    fn flags(&self) -> Flags {
-        self.flags.clone()
-    }
-
-    fn secure_mode(&self) -> Option<SecureModeConfig> {
-        self.secure_mode.clone()
-    }
-
-    fn secret_proof(&self, challenge: &[u8]) -> Option<Hmac<Sha256>> {
-        let secret = self.network_identity.network_secret.as_ref()?;
-        secret_proof_from_secret(secret, challenge)
-    }
-}
-
-impl PeerContextTestExt for NoopPeerContext {}

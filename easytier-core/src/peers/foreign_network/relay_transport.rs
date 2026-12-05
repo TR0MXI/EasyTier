@@ -5,7 +5,7 @@ use crate::{
     packet::ZCPacket,
     peers::{
         conn::{peer_map::PeerMap, peer_session::PeerSessionStore},
-        context::ArcPeerContext,
+        context::CorePeerContext,
         error::Error,
         relay_peer_map::{RelayPeerMap, RelayRouteTransport},
         route::NextHopPolicy,
@@ -51,7 +51,7 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
 pub(crate) fn new_relay_peer_map(
     peer_map: Arc<PeerMap>,
     foreign_network_client: Option<Arc<ForeignNetworkClient>>,
-    context: ArcPeerContext,
+    context: Arc<CorePeerContext>,
     my_peer_id: PeerId,
     peer_session_store: Arc<PeerSessionStore>,
 ) -> Arc<RelayPeerMap> {

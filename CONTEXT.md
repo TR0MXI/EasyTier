@@ -34,6 +34,9 @@ methods for diagnostics.
 
 The concrete peer manager stays inside the crate. `config::peers::PeerNetworkConfig`
 describes its inputs. Read-only node and connection snapshots live in `peers`.
+Peer connections read identity and policy through `PeerSettings`. Trust and rate limits
+are separate capabilities. Traffic counters belong to the network, and host events go
+through `CoreEventSink`. Mutable route settings are published by the runtime config store.
 Connectivity declares its peer capabilities in `connectivity::peer`.
 Implementations in `instance::adapters::connectivity` translate these operations
 to route snapshots, authenticated tunnel admission and network-scoped RPC.

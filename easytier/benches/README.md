@@ -153,3 +153,5 @@ gave the following results.
 | nic_outbound | 11998.0 | 11950.5 | -0.14% |
 | relay_encrypt_64 | 85.0 | 84.5 | +0.00% |
 | relay_encrypt_1200 | 236.5 | 238.0 | +0.42% |
+
+The recorded stage-two incremental Core build took 15.68 s. The stage-zero run after touching lib.rs took 6.25 s.

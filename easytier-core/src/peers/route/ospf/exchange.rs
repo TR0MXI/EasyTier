@@ -431,7 +431,7 @@ impl PeerRouteServiceImpl {
             .scoped_client::<OspfRouteRpcClientFactory<BaseController>>(
                 self.my_peer_id,
                 dst_peer_id,
-                self.context.network_name(),
+                self.settings.network_name(),
             );
 
         let sync_route_info_req = SyncRouteInfoRequest {
@@ -468,7 +468,7 @@ impl PeerRouteServiceImpl {
             ret,
             sync_route_info_req,
             session,
-            self.context.network_identity(),
+            self.settings.network_identity(),
             next_last_sync_succ_timestamp
         );
 
@@ -508,7 +508,7 @@ impl PeerRouteServiceImpl {
                             "stale non-initiator route sync rejected"
                         );
                     } else if err == Error::DuplicatePeerId as i32 {
-                        if !self.context.feature_flags().is_public_server {
+                        if !self.settings.feature_flags().is_public_server {
                             panic!("duplicate peer id");
                         }
                     } else {

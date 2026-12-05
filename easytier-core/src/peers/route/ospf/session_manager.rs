@@ -469,7 +469,7 @@ impl RouteSessionManager {
             };
             if !pi.is_empty() {
                 let trust_admin_groups_without_proof = service_impl
-                    .context
+                    .settings
                     .network_identity()
                     .network_secret
                     .is_none();
@@ -484,7 +484,7 @@ impl RouteSessionManager {
                     .synced_route_info
                     .verify_and_update_current_group_trusts(
                         pi,
-                        &service_impl.context.acl_group_declarations(),
+                        &service_impl.settings.acl_group_declarations(),
                         trust_admin_groups_without_proof,
                     );
                 session.update_dst_saved_peer_info_version(pi, from_peer_id);

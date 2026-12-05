@@ -5,7 +5,8 @@ use super::*;
 pub(super) struct PeerRouteServiceImpl {
     pub(super) my_peer_id: PeerId,
     pub(super) my_peer_route_id: u64,
-    pub(super) context: ArcPeerContext,
+    pub(super) settings: Arc<PeerSettings>,
+    pub(super) trust: Arc<crate::peers::context::PeerTrust>,
     pub(super) sessions: DashMap<PeerId, Arc<SyncRouteSession>>,
     pub(super) stopped: AtomicBool,
     pub(super) session_operation: AsyncRwLock<()>,
@@ -38,7 +39,7 @@ impl Debug for PeerRouteServiceImpl {
         f.debug_struct("PeerRouteServiceImpl")
             .field("my_peer_id", &self.my_peer_id)
             .field("my_peer_route_id", &self.my_peer_route_id)
-            .field("network", &self.context.network_identity())
+            .field("network", &self.settings.network_identity())
             .field("sessions", &self.sessions)
             .field("route_table", &self.route_table)
             .field("route_table_with_cost", &self.route_table_with_cost)
@@ -57,11 +58,12 @@ impl Debug for PeerRouteServiceImpl {
 }
 
 impl PeerRouteServiceImpl {
-    pub(super) fn new(my_peer_id: PeerId, context: ArcPeerContext) -> Self {
+    pub(super) fn new(my_peer_id: PeerId, context: Arc<CorePeerContext>) -> Self {
         PeerRouteServiceImpl {
             my_peer_id,
             my_peer_route_id: rand::random(),
-            context: context.clone(),
+            settings: context.settings.clone(),
+            trust: context.trust.clone(),
             sessions: DashMap::with_shard_amount(small_map_shard_amount()),
             stopped: AtomicBool::new(false),
             session_operation: AsyncRwLock::new(()),
@@ -76,7 +78,7 @@ impl PeerRouteServiceImpl {
             foreign_network_my_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
 
             synced_route_info: SyncedRouteInfo {
-                default_easytier_version: context.easytier_version(),
+                default_easytier_version: context.settings.easytier_version(),
                 peer_infos: RwLock::new(OrderedHashMap::new()),
                 raw_peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
                 conn_map: RwLock::new(OrderedHashMap::new()),
@@ -110,16 +112,16 @@ impl PeerRouteServiceImpl {
     }
 
     fn is_credential_node(&self) -> bool {
-        self.context.network_identity().network_secret.is_none()
+        self.settings.network_identity().network_secret.is_none()
             && self
-                .context
+                .settings
                 .secure_mode()
                 .map(|c| c.enabled)
                 .unwrap_or(false)
     }
 
     fn peer_relay_projection_enabled(&self) -> bool {
-        self.context.flags().prefer_peer_relay && !self.is_credential_node()
+        self.settings.flags().prefer_peer_relay && !self.is_credential_node()
     }
 
     pub(super) fn set_public_ipv6_service(&self, service: Weak<PublicIpv6Service>) {
@@ -374,7 +376,8 @@ impl PeerRouteServiceImpl {
         self.synced_route_info.update_my_peer_info(
             self.my_peer_id,
             self.my_peer_route_id,
-            self.context.as_ref(),
+            &self.settings,
+            &self.trust,
             *self.self_public_ipv6_addr_lease.lock().unwrap(),
         )
     }
@@ -424,7 +427,7 @@ impl PeerRouteServiceImpl {
         let last_time = self.last_update_my_foreign_network.load();
         if last_time.is_some()
             && last_time.unwrap().elapsed().as_secs()
-                < self.context.ospf_update_my_foreign_network_interval_sec()
+                < self.settings.ospf_update_my_foreign_network_interval_sec()
         {
             return false;
         }
@@ -651,11 +654,11 @@ impl PeerRouteServiceImpl {
     pub(super) async fn refresh_acl_groups(&self) -> bool {
         let my_peer_info_updated = self.update_my_peer_info();
         let trust_admin_groups_without_proof =
-            self.context.network_identity().network_secret.is_none();
+            self.settings.network_identity().network_secret.is_none();
 
         self.synced_route_info
             .verify_and_update_all_current_group_trusts(
-                &self.context.acl_group_declarations(),
+                &self.settings.acl_group_declarations(),
                 trust_admin_groups_without_proof,
             );
 
@@ -676,7 +679,7 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn refresh_credential_trusts_with_current_topology(&self) -> Vec<PeerId> {
-        let network_identity = self.context.network_identity();
+        let network_identity = self.settings.network_identity();
 
         // 不可复用凭证持有者的选举依赖节点可达性，检查活跃节点前应先用最新的节点和连接信息重建路由表。
         self.update_route_table_and_cached_local_conn_bitmap();
@@ -690,11 +693,8 @@ impl PeerRouteServiceImpl {
                 },
                 Some(self.my_peer_id),
             );
-        PeerContext::update_trusted_keys(
-            self.context.as_ref(),
-            global_trusted_keys,
-            &network_identity.network_name,
-        );
+        self.trust
+            .update_trusted_keys(global_trusted_keys, &network_identity.network_name);
 
         if !untrusted.is_empty() || suppressed_changed {
             self.update_route_table_and_cached_local_conn_bitmap();

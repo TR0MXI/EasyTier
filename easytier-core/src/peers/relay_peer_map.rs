@@ -15,7 +15,7 @@ use crate::{
         conn::peer_session::{
             NegotiatedPeerSession, PeerSession, PeerSessionAction, PeerSessionStore, SessionKey,
         },
-        context::ArcPeerContext,
+        context::CorePeerContext,
         error::Error,
         route::NextHopPolicy,
         util::shrink_dashmap,
@@ -50,7 +50,7 @@ impl Default for RelayPeerState {
 
 pub struct RelayPeerMap {
     route_transport: Arc<dyn RelayRouteTransport>,
-    context: ArcPeerContext,
+    context: Arc<CorePeerContext>,
     metric_network_name: String,
     my_peer_id: PeerId,
     peer_session_store: Arc<PeerSessionStore>,
@@ -78,15 +78,16 @@ pub trait RelayRouteTransport: Send + Sync {
 impl RelayPeerMap {
     pub(crate) fn new(
         route_transport: Arc<dyn RelayRouteTransport>,
-        context: ArcPeerContext,
+        context: Arc<CorePeerContext>,
         my_peer_id: PeerId,
         peer_session_store: Arc<PeerSessionStore>,
     ) -> Arc<Self> {
         let is_secure_mode_enabled = context
+            .settings
             .secure_mode()
             .map(|cfg| cfg.enabled)
             .unwrap_or(false);
-        let metric_network_name = context.network_name();
+        let metric_network_name = context.settings.network_name();
         Arc::new(Self {
             route_transport,
             context,
@@ -108,6 +109,7 @@ impl RelayPeerMap {
     fn get_local_keypair(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
         let cfg = self
             .context
+            .settings
             .secure_mode()
             .ok_or_else(|| Error::RouteError(Some("secure mode config not set".to_string())))?;
         let private = cfg
@@ -155,6 +157,7 @@ impl RelayPeerMap {
         let pkt_len = pkt.buf_len() as u64;
         self.send_via_next_hop(pkt, dst_peer_id, policy).await?;
         self.context
+            .traffic
             .record_control_tx(&self.metric_network_name, pkt_len);
         Ok(())
     }
@@ -242,7 +245,7 @@ impl RelayPeerMap {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<Arc<PeerSession>, Error> {
-        let network = self.context.network_identity();
+        let network = self.context.settings.network_identity();
         let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
         if let Some(session) = self.peer_session_store.get(&key) {
             return Ok(session);
@@ -269,7 +272,7 @@ impl RelayPeerMap {
         policy: NextHopPolicy,
         _lock_guard: Option<OwnedMutexGuard<()>>,
     ) -> Result<(), Error> {
-        let network = self.context.network_identity();
+        let network = self.context.settings.network_identity();
         let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
         if let Some(session) = self.peer_session_store.get(&key) {
             self.flush_pending_packets(dst_peer_id, session).await;
@@ -320,7 +323,7 @@ impl RelayPeerMap {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<Arc<PeerSession>, Error> {
-        let network = self.context.network_identity();
+        let network = self.context.settings.network_identity();
         let session_key = SessionKey::new(network.network_name.clone(), dst_peer_id);
         let (local_private_key, _local_public_key) = self.get_local_keypair()?;
         let remote_static = self.get_remote_static_pubkey(dst_peer_id).await?;
@@ -348,7 +351,7 @@ impl RelayPeerMap {
             version: RELAY_NOISE_VERSION,
             a_session_generation,
             a_conn_id: Some(a_conn_id.into()),
-            client_encryption_algorithm: self.context.flags().encryption_algorithm,
+            client_encryption_algorithm: self.context.settings.flags().encryption_algorithm,
         };
         let payload = msg1_pb.encode_to_vec();
         let mut out = vec![0u8; 4096];
@@ -421,7 +424,7 @@ impl RelayPeerMap {
                 key_bytes.copy_from_slice(v);
                 key_bytes
             });
-        let algo = self.context.flags().encryption_algorithm;
+        let algo = self.context.settings.flags().encryption_algorithm;
         let session = self
             .peer_session_store
             .apply_initiator_action(
@@ -480,6 +483,7 @@ impl RelayPeerMap {
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
         let src_peer_id = hdr.from_peer_id.get();
         self.context
+            .traffic
             .record_control_rx(&self.metric_network_name, packet.buf_len() as u64);
         match hdr.packet_type {
             x if x == PacketType::RelayHandshake as u8 => {
@@ -572,8 +576,8 @@ impl RelayPeerMap {
             ))));
         }
 
-        let server_network_name = self.context.network_name();
-        let algo = self.context.flags().encryption_algorithm;
+        let server_network_name = self.context.settings.network_name();
+        let algo = self.context.settings.flags().encryption_algorithm;
         let key = SessionKey::new(server_network_name.clone(), remote_peer_id);
         let upsert = self
             .peer_session_store
@@ -634,7 +638,7 @@ impl RelayPeerMap {
         } else {
             NextHopPolicy::LeastHop
         };
-        let network = self.context.network_identity();
+        let network = self.context.settings.network_identity();
         let key = SessionKey::new(network.network_name.clone(), from_peer_id);
         let Some(session) = self.peer_session_store.get(&key) else {
             tracing::debug!(
@@ -687,30 +691,10 @@ mod tests {
     use super::*;
     use crate::{
         peers::conn::peer_conn::session_filter::PeerSessionTunnelFilter,
-        peers::context::{ArcPeerContext, NetworkIdentity, PeerContext},
-        proto::common::{Flags, SecureModeConfig},
+        peers::context::{CorePeerContext, NetworkIdentity},
+        proto::common::SecureModeConfig,
         tunnel::filter::TunnelFilter,
     };
-
-    struct RelayTestContext {
-        network_identity: NetworkIdentity,
-        secure_mode: SecureModeConfig,
-        flags: Flags,
-    }
-
-    impl PeerContext for RelayTestContext {
-        fn network_identity(&self) -> NetworkIdentity {
-            self.network_identity.clone()
-        }
-
-        fn secure_mode(&self) -> Option<SecureModeConfig> {
-            Some(self.secure_mode.clone())
-        }
-
-        fn flags(&self) -> Flags {
-            self.flags.clone()
-        }
-    }
 
     struct TestRelayTransport {
         remote: StdMutex<Option<Weak<RelayPeerMap>>>,
@@ -802,25 +786,20 @@ mod tests {
         }
     }
 
-    fn relay_test_context(seed: u8) -> (ArcPeerContext, Vec<u8>) {
+    fn relay_test_context(seed: u8) -> (Arc<CorePeerContext>, Vec<u8>) {
         let private = StaticSecret::from([seed; 32]);
         let public = PublicKey::from(&private);
-        let context = RelayTestContext {
-            network_identity: NetworkIdentity {
-                network_name: "test".to_owned(),
-                network_secret: Some("secret".to_owned()),
-                network_secret_digest: None,
-            },
-            secure_mode: SecureModeConfig {
-                enabled: true,
-                local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-                local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-            },
-            flags: Flags {
-                encryption_algorithm: "aes-gcm".to_owned(),
-                ..Default::default()
-            },
-        };
+        let context = crate::peers::test_support::TestPeerConfig::new(NetworkIdentity {
+            network_name: "test".to_owned(),
+            network_secret: Some("secret".to_owned()),
+            network_secret_digest: None,
+        })
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
+        })
+        .build();
         (Arc::new(context), public.as_bytes().to_vec())
     }
 
@@ -1124,7 +1103,7 @@ mod test_utils {
         #[doc(hidden)]
         pub(crate) fn has_session_without_touch(&self, dst_peer_id: PeerId) -> bool {
             self.peer_session_store.contains_valid(&SessionKey::new(
-                self.context.network_identity().network_name,
+                self.context.settings.network_identity().network_name,
                 dst_peer_id,
             ))
         }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     foundation::stats::{LabelSet, MetricName, StatsManager},
-    peers::test_support::NoopPeerContext,
+    peers::test_support::TestPeerConfig,
     tunnel::ring::create_ring_tunnel_pair,
 };
 use futures::FutureExt;
@@ -18,7 +18,7 @@ async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
         };
         let mut conn = PeerConn::new(
             1,
-            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPeerConfig::default().build()),
             Box::new(RingTunnel::new(local, Some(info))),
             Arc::new(PeerSessionStore::new()),
         );
@@ -78,7 +78,7 @@ async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
         let (other, _remote) = create_ring_tunnel_pair();
         let other = PeerConn::new(
             1,
-            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPeerConfig::default().build()),
             other,
             Arc::new(PeerSessionStore::new()),
         );
@@ -122,7 +122,7 @@ async fn closed_writer_still_marks_connection_closed() {
         drop(remote);
         let conn = PeerConn::new(
             1,
-            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPeerConfig::default().build()),
             Box::new(RingTunnel::new(
                 local,
                 Some(TunnelInfo {
@@ -310,7 +310,7 @@ async fn connection_origin_determines_hole_punch_and_ping_policy() {
         let (tunnel, _remote_tunnel) = create_ring_tunnel_pair();
         let conn = PeerConn::new_with_peer_id_hint_and_origin(
             1,
-            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPeerConfig::default().build()),
             tunnel,
             None,
             Arc::new(PeerSessionStore::new()),

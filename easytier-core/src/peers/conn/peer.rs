@@ -1,3 +1,4 @@
+use crate::events::{CoreEvent, CoreEventSink};
 use std::{
     sync::{
         Arc,
@@ -17,12 +18,7 @@ use tracing::Instrument;
 
 use super::{peer_conn::PeerConn, peer_flow::FlowBindings};
 use crate::config::PeerConnId;
-use crate::peers::{
-    PacketRecvChan,
-    context::{ArcPeerContext, PeerEvent},
-    recv_queue::PeerReceiveQueue,
-    util::shrink_dashmap,
-};
+use crate::peers::{PacketRecvChan, recv_queue::PeerReceiveQueue, util::shrink_dashmap};
 use crate::{
     config::PeerId,
     foundation::{RapidDashMap, small_map_shard_amount},
@@ -53,7 +49,7 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
 pub struct Peer {
     pub peer_node_id: PeerId,
     conns: ConnMap,
-    context: ArcPeerContext,
+    events: Arc<dyn CoreEventSink>,
 
     packet_recv_chan: PacketRecvChan,
     data_queue: Option<PeerReceiveQueue>,
@@ -79,7 +75,7 @@ impl Peer {
         peer_node_id: PeerId,
         packet_recv_chan: PacketRecvChan,
         data_queue: Option<PeerReceiveQueue>,
-        context: ArcPeerContext,
+        events: Arc<dyn CoreEventSink>,
     ) -> Self {
         let conns: ConnMap = Arc::new(RapidDashMap::with_hasher_and_shard_amount(
             Default::default(),
@@ -97,7 +93,7 @@ impl Peer {
 
         let conns_copy = conns.clone();
         let shutdown_notifier_copy = shutdown_notifier.clone();
-        let context_copy = context.clone();
+        let connection_events = events.clone();
         let default_conn_copy = default_conn.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
         let close_event_listener = AbortOnDropHandle::new(tokio::spawn(
@@ -131,7 +127,7 @@ impl Peer {
                             };
 
                             if let Some((_, conn)) = removed_conn {
-                                context_copy.issue_event(PeerEvent::PeerConnRemoved(
+                                connection_events.emit(CoreEvent::PeerConnRemoved(
                                     conn.get_conn_info(),
                                 ));
                                 shrink_dashmap(&conns_copy, Some(4));
@@ -178,7 +174,7 @@ impl Peer {
             conns,
             packet_recv_chan,
             data_queue,
-            context,
+            events,
 
             close_event_sender,
             close_event_listener,
@@ -247,8 +243,7 @@ impl Peer {
             }
         });
 
-        self.context
-            .issue_event(PeerEvent::PeerConnAdded(conn_info));
+        self.events.emit(CoreEvent::PeerConnAdded(conn_info));
         Ok(())
     }
 
@@ -424,8 +419,8 @@ impl Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         self.conns.retain(|_, conn| {
-            self.context
-                .issue_event(PeerEvent::PeerConnRemoved(conn.get_conn_info()));
+            self.events
+                .emit(CoreEvent::PeerConnRemoved(conn.get_conn_info()));
             false
         });
         self.shutdown_notifier.notify_one();
@@ -441,7 +436,7 @@ mod tests {
         packet::PacketType,
         peers::{
             conn::peer_session::PeerSessionStore, packet_recv_chan_with_capacity,
-            recv_packet_envelope_from_chan, test_support::NoopPeerContext,
+            recv_packet_envelope_from_chan, test_support::TestPeerConfig,
         },
         tunnel::ring::create_ring_tunnel_pair,
     };
@@ -461,7 +456,7 @@ mod tests {
     ) -> (PeerConnId, PeerConn) {
         let (left, right) = create_ring_tunnel_pair();
         let sessions = Arc::new(PeerSessionStore::new());
-        let context = Arc::new(NoopPeerContext::default());
+        let context = Arc::new(TestPeerConfig::default().build());
         let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
         let mut server = PeerConn::new(2, context, right, sessions);
         let (left, right) = tokio::join!(
@@ -481,7 +476,7 @@ mod tests {
 
     fn new_peer() -> Peer {
         let (sender, _receiver) = packet_recv_chan_with_capacity(128);
-        Peer::new(2, sender, None, Arc::new(NoopPeerContext::default()))
+        Peer::new(2, sender, None, Arc::new(()))
     }
 
     #[cfg(not(target_os = "wasi"))]
@@ -492,7 +487,7 @@ mod tests {
 
         let (general, mut fallback) = packet_recv_chan_with_capacity(128);
         let workers = Arc::new(PeerDataWorkers::new());
-        let context = Arc::new(NoopPeerContext::default());
+        let context = Arc::new(TestPeerConfig::default().build());
         let map =
             Arc::new(PeerMap::new(general, context.clone(), 1).with_data_workers(workers.clone()));
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -574,7 +569,7 @@ mod tests {
         drop(stream);
         let conn = PeerConn::new(
             1,
-            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPeerConfig::default().build()),
             left,
             Arc::new(PeerSessionStore::new()),
         );
@@ -656,7 +651,7 @@ mod tests {
         let (tunnel, _remote) = create_ring_tunnel_pair();
         let regular = PeerConn::new(
             1,
-            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPeerConfig::default().build()),
             tunnel,
             Arc::new(PeerSessionStore::new()),
         );
@@ -667,7 +662,7 @@ mod tests {
             let (tunnel, _remote) = create_ring_tunnel_pair();
             let hole_punched = PeerConn::new_with_peer_id_hint_and_origin(
                 1,
-                Arc::new(NoopPeerContext::default()),
+                Arc::new(TestPeerConfig::default().build()),
                 tunnel,
                 None,
                 Arc::new(PeerSessionStore::new()),

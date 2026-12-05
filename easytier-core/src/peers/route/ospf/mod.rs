@@ -1,6 +1,7 @@
 //! 通过节点 RPC 同步链路状态，并由拓扑快照构建 OSPF 路由表。
 
 mod synced_route_info;
+use crate::peers::context::PeerStunInfoSource;
 use synced_route_info::SyncedRouteInfo;
 mod sync_session;
 use sync_session::{SessionId, SyncRequestSnapshot, SyncRouteSession};
@@ -46,8 +47,8 @@ use crate::{
     peers::{
         PeerPacketFilter,
         context::{
-            ArcPeerContext, NetworkIdentity as CoreNetworkIdentity, PeerContext, PeerContextEvent,
-            TrustedKeyMetadata, TrustedKeySource,
+            CorePeerContext, NetworkIdentity as CoreNetworkIdentity, PeerContextEvent,
+            PeerSettings, TrustedKeyMetadata, TrustedKeySource,
         },
         peer_rpc::PeerRpcManager,
         public_ipv6::{
@@ -195,7 +196,8 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
 pub fn new_updated_self_route_peer_info(
     my_peer_id: PeerId,
     peer_route_id: u64,
-    context: &dyn PeerContext,
+    context: &PeerSettings,
+    trust: &crate::peers::context::PeerTrust,
     public_ipv6_addr_lease: Option<Ipv6Inet>,
 ) -> RoutePeerInfo {
     let stun_info = context.stun_info();
@@ -248,7 +250,7 @@ pub fn new_updated_self_route_peer_info(
         trusted_credential_pubkeys: if let Some(network_secret) =
             network_identity.network_secret.as_deref()
         {
-            context.trusted_credential_pubkeys(network_secret)
+            trust.trusted_credential_pubkeys(network_secret)
         } else {
             Vec::new()
         },

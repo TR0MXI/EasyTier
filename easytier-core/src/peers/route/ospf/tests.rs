@@ -3,7 +3,7 @@ use super::{session_manager::ReceivedPeerInfos, sync_session::INITIATOR_SESSION_
 use crate::packet::ZCPacket;
 use crate::peers::peer_rpc::PeerRpcManagerTransport;
 use crate::peers::route::RouteInterface;
-use crate::peers::test_support::NoopPeerContext;
+use crate::peers::test_support::TestPeerConfig;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -46,24 +46,6 @@ struct PeriodicRequeryInterface {
 struct BlockingInterface {
     entered: Arc<Notify>,
     release: Arc<Notify>,
-}
-
-#[derive(Default)]
-struct TogglePeerRelayContext {
-    enabled: AtomicBool,
-}
-
-impl PeerContext for TogglePeerRelayContext {
-    fn network_identity(&self) -> CoreNetworkIdentity {
-        CoreNetworkIdentity::default()
-    }
-
-    fn flags(&self) -> crate::proto::common::Flags {
-        crate::proto::common::Flags {
-            prefer_peer_relay: self.enabled.load(Ordering::Relaxed),
-            ..Default::default()
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -171,7 +153,7 @@ impl RouteInterface for PeriodicRequeryInterface {
 }
 
 fn test_service_impl(my_peer_id: PeerId) -> PeerRouteServiceImpl {
-    PeerRouteServiceImpl::new(my_peer_id, Arc::new(NoopPeerContext::default()))
+    PeerRouteServiceImpl::new(my_peer_id, Arc::new(TestPeerConfig::default().build()))
 }
 
 fn test_peer_relay_service_impl(my_peer_id: PeerId) -> PeerRouteServiceImpl {
@@ -181,7 +163,7 @@ fn test_peer_relay_service_impl(my_peer_id: PeerId) -> PeerRouteServiceImpl {
     };
     PeerRouteServiceImpl::new(
         my_peer_id,
-        Arc::new(NoopPeerContext::default().with_flags(flags)),
+        Arc::new(TestPeerConfig::default().with_flags(flags).build()),
     )
 }
 
@@ -259,7 +241,7 @@ fn install_conn_row(
 }
 
 async fn test_route_with_admin_peer(
-    context: ArcPeerContext,
+    context: Arc<CorePeerContext>,
 ) -> (Arc<PeerRoute>, Arc<PeerRpcManager>) {
     let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
     let route = PeerRoute::new(
@@ -645,7 +627,8 @@ async fn update_my_conn_info_skips_interface_scan_when_topology_is_unchanged() {
 
 #[tokio::test]
 async fn shutdown_withdrawal_preserves_local_physical_routes() {
-    let (route, _peer_rpc) = test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+    let (route, _peer_rpc) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
 
     assert!(route.service_impl.update_my_infos().await);
     assert_eq!(
@@ -781,7 +764,7 @@ async fn periodic_requery_without_peer_change_keeps_route_version_stable() {
 
 #[tokio::test]
 async fn enabling_peer_relay_refreshes_authenticated_interface_metadata() {
-    let context = Arc::new(TogglePeerRelayContext::default());
+    let context = Arc::new(TestPeerConfig::default().build());
     let service_impl = PeerRouteServiceImpl::new(1, context.clone());
     let peer_identity_types = Arc::new(Mutex::new(HashMap::from([
         (2, Some(PeerIdentityType::Credential)),
@@ -807,7 +790,10 @@ async fn enabling_peer_relay_refreshes_authenticated_interface_metadata() {
         Some(BTreeSet::from([2, 3]))
     );
 
-    context.enabled.store(true, Ordering::Relaxed);
+    context
+        .settings
+        .runtime_config_store()
+        .update_peer_with(|snapshot| snapshot.flags.prefer_peer_relay = true);
 
     assert!(service_impl.update_my_conn_info().await);
     assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
@@ -874,7 +860,7 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
     for use_bitmap in [false, true] {
         // 拓扑为 B(1) — C(2) — A(3) — D(4)，只有 B 上保存的 A 的旧信息过期。
         let (receiver, _peer_rpc) =
-            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+            test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
         let service = &receiver.service_impl;
         service.update_my_infos().await;
         service.get_or_create_session(2);
@@ -1321,7 +1307,7 @@ async fn initiator_sync_creates_session_and_marks_contact() {
     let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
     let route = PeerRoute::new(
         1,
-        Arc::new(NoopPeerContext::default()),
+        Arc::new(TestPeerConfig::default().build()),
         Arc::new(TestPublicIpv6Runtime),
         peer_rpc,
     );
@@ -1362,7 +1348,7 @@ async fn stale_non_initiator_sync_does_not_create_session() {
     let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
     let route = PeerRoute::new(
         1,
-        Arc::new(NoopPeerContext::default()),
+        Arc::new(TestPeerConfig::default().build()),
         Arc::new(TestPublicIpv6Runtime),
         peer_rpc,
     );
@@ -1389,7 +1375,8 @@ async fn stale_non_initiator_sync_does_not_create_session() {
 
 #[tokio::test]
 async fn stale_non_initiator_sync_preserves_newer_session_generation() {
-    let (route, _peer_rpc) = test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+    let (route, _peer_rpc) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
     let session = route.service_impl.get_or_create_session(2);
 
     route
@@ -1439,9 +1426,9 @@ async fn stale_non_initiator_sync_preserves_newer_session_generation() {
 
 #[tokio::test]
 async fn stale_peer_info_does_not_restore_removed_acl_group() {
-    let context = Arc::new(NoopPeerContext::new(CoreNetworkIdentity::new_credential(
-        "default".to_owned(),
-    )));
+    let context = Arc::new(
+        TestPeerConfig::new(CoreNetworkIdentity::new_credential("default".to_owned())).build(),
+    );
     let (route, _peer_rpc) = test_route_with_admin_peer(context).await;
     route.service_impl.get_or_create_session(2);
 
@@ -1569,7 +1556,7 @@ async fn stop_waits_for_in_flight_route_sync_before_draining_sessions() {
     let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
     let route = PeerRoute::new(
         1,
-        Arc::new(NoopPeerContext::default()),
+        Arc::new(TestPeerConfig::default().build()),
         Arc::new(TestPublicIpv6Runtime),
         peer_rpc,
     );

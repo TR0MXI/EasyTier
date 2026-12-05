@@ -43,7 +43,7 @@ use crate::{
     config::PeerConnectionOrigin,
     peers::{
         PacketRecvChan, PeerPacketIngress,
-        context::{ArcPeerContext, NetworkIdentity, NetworkSecretDigest},
+        context::{CorePeerContext, NetworkIdentity, NetworkSecretDigest},
         recv_queue::DirectPeerData,
         send_peer_packet_to_chan,
         traffic_metrics::data_packet_payload_len,
@@ -151,7 +151,7 @@ pub struct PeerConn {
 
     my_peer_id: PeerId,
     peer_id_hint: Option<PeerId>,
-    context: ArcPeerContext,
+    context: Arc<CorePeerContext>,
 
     secure_mode_cfg: Option<SecureModeConfig>,
     session_filter: PeerSessionTunnelFilter,
@@ -198,7 +198,7 @@ impl PeerConn {
     #[cfg(test)]
     pub(crate) fn new(
         my_peer_id: PeerId,
-        context: ArcPeerContext,
+        context: Arc<CorePeerContext>,
         tunnel: Box<dyn Tunnel>,
         peer_session_store: Arc<PeerSessionStore>,
     ) -> Self {
@@ -214,17 +214,17 @@ impl PeerConn {
 
     pub(crate) fn new_with_peer_id_hint_and_origin(
         my_peer_id: PeerId,
-        context: ArcPeerContext,
+        context: Arc<CorePeerContext>,
         tunnel: Box<dyn Tunnel>,
         peer_id_hint: Option<PeerId>,
         peer_session_store: Arc<PeerSessionStore>,
         origin: PeerConnectionOrigin,
     ) -> Self {
-        let flags = context.flags();
+        let flags = context.settings.flags();
         let tunnel_info = tunnel.info();
         let (ctrl_sender, _ctrl_receiver) = broadcast::channel(8);
 
-        let secure_mode_cfg = context.secure_mode();
+        let secure_mode_cfg = context.settings.secure_mode();
         let session_filter = PeerSessionTunnelFilter::new_with_peer(
             my_peer_id,
             secure_mode_cfg
@@ -241,7 +241,12 @@ impl PeerConn {
         let fec = tunnel_info
             .as_ref()
             .is_some_and(|info| info.tunnel_type == "udp")
-            .then(|| Arc::new(PeerConnFec::new(&flags, context.udp_fec_metrics())));
+            .then(|| {
+                Arc::new(PeerConnFec::new(
+                    &flags,
+                    Some(context.traffic.udp_fec_metrics()),
+                ))
+            });
         let (recv, sink, tunnel_owner): (_, _, Box<dyn Any + Send>) = if let Some(fec) = &fec {
             let mut io = PeerConnFecIo::new(tunnel, filter_chain, fec.clone());
             (io.get_stream(), io.get_sink(), Box::new(io))
@@ -361,11 +366,11 @@ impl PeerConn {
     }
 
     fn record_control_tx(&self, network_name: &str, bytes: u64) {
-        self.context.record_control_tx(network_name, bytes);
+        self.context.traffic.record_control_tx(network_name, bytes);
     }
 
     fn record_control_rx(&self, network_name: &str, bytes: u64) {
-        self.context.record_control_rx(network_name, bytes);
+        self.context.traffic.record_control_rx(network_name, bytes);
     }
 
     #[cfg(test)]
@@ -399,10 +404,11 @@ impl PeerConn {
         });
         let control_network_name = conn_info_for_instrument.network_name.clone();
 
-        let is_foreign_network =
-            conn_info_for_instrument.network_name != self.context.network_identity().network_name;
+        let is_foreign_network = conn_info_for_instrument.network_name
+            != self.context.settings.network_identity().network_name;
         let recv_limiter = self
             .context
+            .limits
             .recv_limiter(&conn_info_for_instrument.network_name, is_foreign_network);
 
         self.tasks.spawn(
@@ -433,16 +439,22 @@ impl PeerConn {
                     };
 
                     if peer_mgr_hdr.packet_type == PacketType::Ping as u8 {
-                        context.record_control_rx(&control_network_name, buf_len);
+                        context
+                            .traffic
+                            .record_control_rx(&control_network_name, buf_len);
                         zc_packet.mut_peer_manager_header().unwrap().packet_type =
                             PacketType::Pong as u8;
                         if let Err(e) = sink.send(zc_packet).await {
                             tracing::error!(?e, "peer conn send req error");
                         } else {
-                            context.record_control_tx(&control_network_name, buf_len);
+                            context
+                                .traffic
+                                .record_control_tx(&control_network_name, buf_len);
                         }
                     } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
-                        context.record_control_rx(&control_network_name, buf_len);
+                        context
+                            .traffic
+                            .record_control_rx(&control_network_name, buf_len);
                         if let Err(e) = ctrl_sender.send(zc_packet) {
                             tracing::error!(?e, "peer conn send ctrl resp error");
                         }
@@ -481,7 +493,7 @@ impl PeerConn {
             latency_stats: self.latency_stats.clone(),
             loss_rate_stats: self.loss_rate_stats.clone(),
             throughput_stats: self.throughput.clone(),
-            context: self.context.clone(),
+            traffic: self.context.traffic.clone(),
             network_name: self.get_conn_info().network_name,
             liveness: self.liveness.clone(),
             max_interval: self.max_ping_interval(),
@@ -566,6 +578,7 @@ impl PeerConn {
         };
 
         self.context
+            .settings
             .secret_proof(&secret_proof.challenge)
             .is_some_and(|mac| mac.verify_slice(&secret_proof.proof).is_ok())
     }
@@ -575,7 +588,7 @@ impl PeerConn {
             return true;
         }
 
-        let my_identity = self.context.network_identity();
+        let my_identity = self.context.settings.network_identity();
         let peer_identity = self.get_network_identity();
 
         !crate::config::digest_is_empty(my_identity.secret_digest().as_ref())

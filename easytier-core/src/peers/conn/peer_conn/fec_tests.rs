@@ -18,7 +18,7 @@ use crate::{
             peer_session::{PeerSession, PeerSessionStore},
         },
         context::NetworkIdentity,
-        test_support::NoopPeerContext,
+        test_support::TestPeerConfig,
     },
     proto::common::{Flags, SecureModeConfig, TunnelInfo},
     tunnel::{
@@ -95,8 +95,8 @@ fn flags(enabled: bool) -> Flags {
     }
 }
 
-fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<NoopPeerContext> {
-    let mut context = NoopPeerContext::new(NetworkIdentity {
+fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<crate::peers::context::CorePeerContext> {
+    let mut context = TestPeerConfig::new(NetworkIdentity {
         network_name: "fec-test".to_owned(),
         network_secret: Some("secret".to_owned()),
         network_secret_digest: None,
@@ -111,7 +111,7 @@ fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<NoopPeerContext> {
             local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
         });
     }
-    Arc::new(context)
+    Arc::new(context.build())
 }
 
 async fn connect(

@@ -1,9 +1,10 @@
 //! 运行时配置、网络策略和短期凭证的更新。
 use super::*;
+use crate::events::CoreEventSink;
 
 impl PeerManagerCore {
     pub(crate) fn credential_manager(&self) -> Arc<CredentialManager> {
-        self.context.credential_manager()
+        self.context.trust.credential_manager()
     }
 
     pub(crate) fn register_ephemeral_credential(
@@ -57,17 +58,24 @@ impl PeerManagerCore {
 
     /// 判断当前身份是否有权管理凭证。
     pub fn can_manage_credentials(&self) -> bool {
-        self.context.network_identity().network_secret.is_some()
+        self.context
+            .settings
+            .network_identity()
+            .network_secret
+            .is_some()
     }
 
     pub(crate) fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) {
         self.context
+            .settings
             .set_avoid_relay_data_preference(avoid_relay_data);
     }
 
     /// 通知相关任务凭证已变更。
     pub fn notify_credential_changed(&self) {
-        self.context.issue_credential_changed();
+        self.context
+            .events
+            .emit(crate::events::CoreEvent::CredentialChanged);
     }
 
     pub(crate) async fn update_runtime_config(
@@ -158,7 +166,7 @@ impl PeerManagerCore {
         configured_groups: &[String],
     ) -> anyhow::Result<()> {
         let source = source.snapshot();
-        let credential_peer = self.context.feature_flags().is_credential_peer;
+        let credential_peer = self.context.settings.feature_flags().is_credential_peer;
         let acl = if credential_peer {
             source.services.acl.for_credential_peer()
         } else {
@@ -203,7 +211,7 @@ impl PeerManagerCore {
 
     /// 读取当前点对点连接策略。
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
-        let flags = self.context.flags();
+        let flags = self.context.settings.flags();
         P2pPolicyFlags {
             disable_udp_hole_punching: flags.disable_udp_hole_punching,
             disable_sym_hole_punching: flags.disable_sym_hole_punching,
@@ -216,11 +224,11 @@ impl PeerManagerCore {
 
     /// 判断是否禁用了 TCP 打洞。
     pub fn tcp_hole_punching_disabled(&self) -> bool {
-        self.context.flags().disable_tcp_hole_punching
+        self.context.settings.flags().disable_tcp_hole_punching
     }
 
     pub(crate) fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
-        self.context.is_ip_local_virtual_ip(ip)
+        self.context.settings.is_ip_local_virtual_ip(ip)
     }
 
     pub(super) fn reload_acl(&self, acl: Option<&crate::proto::acl::Acl>) {

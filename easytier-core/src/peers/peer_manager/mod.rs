@@ -21,8 +21,6 @@ use pipeline::{PeerPacketPipeline, PipelineEntry};
 
 #[cfg(test)]
 use super::{BoxNicPacketFilter, BoxPeerPacketFilter};
-#[cfg(any(test, feature = "test-utils"))]
-use std::net::Ipv4Addr;
 use std::time::SystemTime;
 use std::{
     collections::BTreeSet,
@@ -60,9 +58,7 @@ use super::{
         peer_map::{PeerMap, direct_peer_info},
         peer_session::PeerSessionStore,
     },
-    context::{
-        ArcPeerContext, CorePeerContext, CorePeerContextAdapters, PeerContext, PeerPublicIpv6State,
-    },
+    context::{CorePeerContext, CorePeerContextAdapters, PeerPublicIpv6State},
     credential_manager::CredentialManager,
     foreign_network::{
         ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar,
@@ -178,7 +174,7 @@ impl RouteAlgoInst {
     pub fn new(
         route_algo: RoutingAlgorithm,
         my_peer_id: PeerId,
-        context: ArcPeerContext,
+        context: Arc<CorePeerContext>,
         public_ipv6_runtime: Arc<dyn PublicIpv6Runtime>,
         peer_rpc_mgr: Arc<super::peer_rpc::PeerRpcManager>,
     ) -> Self {
@@ -511,6 +507,7 @@ impl PeerManagerCore {
             adapters,
         ));
         context
+            .trust
             .credential_manager()
             .install_initial_managed_credentials(&managed_credentials)
             .map_err(anyhow::Error::msg)?;
@@ -534,7 +531,7 @@ impl PeerManagerCore {
     fn assemble(
         config: PeerNetworkConfig,
         my_peer_id: PeerId,
-        core_context: Arc<CorePeerContext>,
+        context: Arc<CorePeerContext>,
         public_ipv6_runtime: Arc<dyn PublicIpv6Runtime>,
         binding: PeerPacketBinding,
         encoding: PeerPacketEncoding,
@@ -546,9 +543,8 @@ impl PeerManagerCore {
             foreign_context_default_flags,
             ..
         } = config;
-        let stats_manager = core_context.stats_manager();
+        let stats_manager = context.traffic.stats_manager();
         let acl_filter = Arc::new(AclFilter::new());
-        let context: ArcPeerContext = core_context.clone();
         let (packet_send, packet_recv) = super::packet_recv_chan_with_capacity(32);
         let data_workers = Arc::new(PeerDataWorkers::new());
         let peers = Arc::new(
@@ -578,7 +574,7 @@ impl PeerManagerCore {
 
         let foreign_network_manager = Arc::new(ForeignNetworkManager::new(
             foreign_rpc_registrar,
-            core_context.clone(),
+            context.clone(),
             foreign_context_default_flags,
             peer_session_store.clone(),
             packet_send.clone(),
@@ -590,7 +586,7 @@ impl PeerManagerCore {
             my_peer_id,
         ));
 
-        let network_name = context.network_name();
+        let network_name = context.settings.network_name();
         let traffic_tx_metrics = Arc::new(LogicalTrafficMetrics::new(
             stats_manager.clone(),
             network_name.clone(),
@@ -693,7 +689,7 @@ impl PeerManagerCore {
             peer_packet_process_pipeline,
             nic_channel: binding.nic_channel,
             my_peer_id,
-            context: context.clone(),
+            settings: context.settings.clone(),
             peers: peers.clone(),
             route: route.clone(),
             foreign_network_client: foreign_network_client.clone(),
@@ -705,7 +701,7 @@ impl PeerManagerCore {
             acl_filter: acl_filter.clone(),
             counters: self_tx_counters.clone(),
             encoding: encoding.clone(),
-            host_routing: context.host_routing_policy(),
+            host_routing: context.settings.host_routing_policy(),
         });
 
         Self {
@@ -726,9 +722,9 @@ impl PeerManagerCore {
             peer_session_store,
             encoding,
             acl_filter,
-            runtime_config: core_context.runtime_config_store(),
+            runtime_config: context.settings.runtime_config_store(),
             runtime_config_update: Mutex::new(()),
-            context: core_context,
+            context,
             route,
             traffic_metrics,
             network_name,

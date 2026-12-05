@@ -16,7 +16,7 @@ pub(super) struct ForeignNetworkPacketRouter {
     peer_map: Arc<PeerMap>,
     relay_peer_map: Arc<RelayPeerMap>,
     traffic_metrics: Arc<TrafficMetricRecorder>,
-    parent_context: ArcPeerContext,
+    parent_settings: Arc<PeerSettings>,
     relay_data: bool,
     pm_sender: PacketRecvChan,
     network_name: String,
@@ -31,7 +31,7 @@ impl ForeignNetworkPacketRouter {
         pm_sender: PacketRecvChan,
     ) -> Self {
         let network_name = entry.network.network_name.clone();
-        let stats_mgr = entry.peer_context.stats_manager();
+        let stats_mgr = entry.peer_context.traffic.stats_manager();
         let label_set =
             LabelSet::new().with_label_type(LabelType::NetworkName(network_name.clone()));
         let counters = ForeignNetworkForwardCounters {
@@ -56,7 +56,7 @@ impl ForeignNetworkPacketRouter {
             peer_map: entry.peer_map.clone(),
             relay_peer_map: entry.relay_peer_map.clone(),
             traffic_metrics: entry.traffic_metrics.clone(),
-            parent_context: entry.parent_context.clone(),
+            parent_settings: entry.parent_settings.clone(),
             relay_data: entry.relay_data,
             pm_sender,
             network_name,
@@ -73,7 +73,7 @@ impl ForeignNetworkPacketRouter {
             peer_map,
             relay_peer_map,
             traffic_metrics,
-            parent_context,
+            parent_settings,
             relay_data,
             pm_sender,
             network_name,
@@ -149,7 +149,7 @@ impl ForeignNetworkPacketRouter {
                 }
             } else {
                 if is_relay_data_packet_type(packet_type) {
-                    let disable_relay_data = parent_context.disable_relay_data();
+                    let disable_relay_data = parent_settings.disable_relay_data();
                     if !relay_data || disable_relay_data {
                         tracing::debug!(
                             ?from_peer_id,

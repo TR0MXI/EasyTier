@@ -16,7 +16,7 @@ use crate::{
     peers::{
         PacketRecvChanReceiver, PeerPacketIngress,
         conn::peer_map::PeerMap,
-        context::{ArcPeerContext, PeerContext},
+        context::PeerSettings,
         foreign_network::{ForeignNetworkManager, client::ForeignNetworkClient},
         local_delivery::LocalPacketDelivery,
         recv_packet_envelope_from_chan,
@@ -29,9 +29,14 @@ use crate::{
 impl PeerManagerCore {
     pub(super) fn start_peer_recv(&self) {
         let packet_recv = self.packet_recv.lock().take().unwrap();
-        let is_credential_node = self.context.network_identity().network_secret.is_none()
+        let is_credential_node = self
+            .context
+            .settings
+            .network_identity()
+            .network_secret
+            .is_none()
             && self.encoding.is_secure_mode_enabled;
-        let stats = self.context.stats_manager();
+        let stats = self.context.traffic.stats_manager();
         let labels =
             LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name.clone()));
         let counter = |name| stats.get_counter(name, labels.clone());
@@ -40,7 +45,7 @@ impl PeerManagerCore {
                 .then(|| self.encoding.encryptor.clone()),
             pipeline: self.packet_io.peer_packet_process_pipeline.clone(),
             acl_filter: self.acl_filter.clone(),
-            context: self.context.clone(),
+            settings: self.context.settings.clone(),
             route: self.route.clone(),
             traffic_metrics: self.traffic_metrics.clone(),
             self_rx_packets: counter(MetricName::TrafficPacketsSelfRx),
@@ -56,7 +61,7 @@ impl PeerManagerCore {
             relay_peer_map: self.relay_peer_map.clone(),
             foreign_network_manager: self.foreign_network_manager.clone(),
             encoding: self.encoding.clone(),
-            context: self.context.clone(),
+            settings: self.context.settings.clone(),
             is_credential_node,
             traffic_metrics: self.traffic_metrics.clone(),
             counters: PeerPacketRouterCounters {
@@ -97,7 +102,7 @@ struct PeerPacketRouter {
     relay_peer_map: Arc<RelayPeerMap>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
     encoding: PeerPacketEncoding,
-    context: ArcPeerContext,
+    settings: Arc<PeerSettings>,
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
@@ -120,7 +125,7 @@ impl PeerPacketRouter {
         let foreign = header.packet_type == PacketType::ForeignNetworkPacket as u8;
         let to_peer_id = header.to_peer_id.get();
         if foreign || to_peer_id != self.my_peer_id {
-            if should_drop_relay_data(self.context.disable_relay_data(), &ret, ingress, || {
+            if should_drop_relay_data(self.settings.disable_relay_data(), &ret, ingress, || {
                 self.peers.has_direct_attached_peer(to_peer_id)
             }) {
                 tracing::debug!(?to_peer_id, connection = ?ingress.peer_connection(), "dropping disabled relay data");

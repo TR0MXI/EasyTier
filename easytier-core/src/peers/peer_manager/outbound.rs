@@ -26,7 +26,7 @@ use crate::{
     peers::{
         acl::AclFilter,
         conn::peer_map::PeerMap,
-        context::{ArcPeerContext, PeerPacketPolicy},
+        context::{PeerPacketPolicy, PeerSettings},
         error::Error,
         foreign_network::client::ForeignNetworkClient,
         relay_peer_map::RelayPeerMap,
@@ -62,10 +62,10 @@ impl PeerPacketEncoding {
 
 /// 节点的数据包接口。网关持有此接口时不持有节点管理器、准入服务或维护任务。
 pub(crate) struct PeerPacketIo {
-    pub(super) peer_packet_process_pipeline: super::pipeline::PeerPacketPipeline,
+    pub(super) peer_packet_process_pipeline: pipeline::PeerPacketPipeline,
     pub(super) nic_channel: crate::host::packet::HostPacketSender,
     pub(super) my_peer_id: PeerId,
-    pub(super) context: ArcPeerContext,
+    pub(super) settings: Arc<PeerSettings>,
     pub(super) host_routing: HostRoutingPolicy,
     pub(super) peers: Arc<PeerMap>,
     pub(super) route: ArcRoute,
@@ -85,7 +85,7 @@ impl PeerPacketIo {
         &self,
         filter: Arc<dyn crate::peers::PeerPacketFilter + Send + Sync>,
     ) -> pipeline::PipelineRegistrationGuard {
-        super::pipeline::register(&self.peer_packet_process_pipeline, filter)
+        pipeline::register(&self.peer_packet_process_pipeline, filter)
     }
 
     #[cfg(feature = "proxy-packet")]
@@ -93,7 +93,7 @@ impl PeerPacketIo {
         &self,
         filter: Arc<dyn crate::peers::NicPacketFilter + Send + Sync>,
     ) -> pipeline::PipelineRegistrationGuard {
-        super::pipeline::register(&self.nic_packet_process_pipeline, filter)
+        pipeline::register(&self.nic_packet_process_pipeline, filter)
     }
 
     #[cfg(feature = "proxy-packet")]
@@ -107,7 +107,7 @@ impl PeerPacketIo {
 
     #[cfg(feature = "proxy-packet")]
     pub(crate) fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
-        self.context.is_ip_local_virtual_ip(ip)
+        self.settings.is_ip_local_virtual_ip(ip)
     }
 
     #[cfg(feature = "proxy-packet")]
@@ -190,7 +190,7 @@ impl PeerPacketIo {
             return false;
         }
 
-        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
+        let next_hop_policy = get_next_hop_policy(self.settings.flags().latency_first);
         let Some(next_hop_id) = self
             .route
             .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
@@ -236,7 +236,7 @@ impl PeerPacketIo {
         mut msg: ZCPacket,
         dst_peer_id: PeerId,
     ) -> Result<(), Error> {
-        let packet_policy = self.context.packet_policy();
+        let packet_policy = self.settings.packet_policy();
         self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
 
@@ -282,14 +282,14 @@ impl PeerPacketIo {
     pub(super) fn is_all_peers_broadcast_ipv4(&self, ipv4_addr: &Ipv4Addr) -> bool {
         ipv4_addr.is_broadcast()
             || ipv4_addr.is_multicast()
-            || self.context.ipv4().is_some_and(|local| {
+            || self.settings.ipv4().is_some_and(|local| {
                 local.network_length() < 31 && *ipv4_addr == local.last_address()
             })
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
         let network_length = self
-            .context
+            .settings
             .ipv6()
             .map(|x| x.network_length())
             .unwrap_or(64);
@@ -320,7 +320,7 @@ impl PeerPacketIo {
         } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr).await {
             dst_peers.push(peer_id);
         } else if !self
-            .context
+            .settings
             .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
         {
             for exit_node in self.exit_nodes.read().await.iter() {
@@ -337,7 +337,7 @@ impl PeerPacketIo {
         if self.host_routing.local_exit_node_fallback
             && dst_peers.is_empty()
             && !self
-                .context
+                .settings
                 .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
         {
             tracing::trace!(
@@ -410,7 +410,7 @@ impl PeerPacketIo {
 
         msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
 
-        let packet_policy = self.context.packet_policy();
+        let packet_policy = self.settings.packet_policy();
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
         if cur_to_peer_id != 0 {
             self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
@@ -476,7 +476,7 @@ impl PeerPacketIo {
             if !self.host_routing.local_exit_node_fallback
                 && not_send_to_self
                 && *peer_id == self.my_peer_id
-                && !self.context.is_ip_local_virtual_ip(&ip_addr)
+                && !self.settings.is_ip_local_virtual_ip(&ip_addr)
             {
                 // 代理回送到本节点时，若目的地址并非本节点的虚拟 IP，仍需保留防环标志。
                 hdr.set_not_send_to_tun(true);
