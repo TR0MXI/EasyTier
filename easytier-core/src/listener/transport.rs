@@ -7,10 +7,10 @@ use url::Url;
 
 use crate::{
     connectivity::{
-        manual::resolve_url_addrs,
         protocol::{
             ServerProtocolAdmissionController, ServerProtocolUpgrade, ServerProtocolUpgrader, raw,
         },
+        resolve_url_addrs,
     },
     events::{CoreEvent, CoreEventSink},
     host::dns::DnsResolver,

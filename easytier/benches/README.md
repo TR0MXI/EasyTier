@@ -133,3 +133,23 @@ failed opening the TUN device with permission denied, and seven were skipped.
 The four failures were `test_magic_dns_runner`, `test_magic_dns_server_instance`,
 `saturated_forwarding_keeps_tun_dns_available_and_shutdown_cancels_replies`,
 and `tun_test`.
+
+The full stage-one tree (all dependency moves plus task 1.11) was compared
+with the same instrumented baseline. An initial six-pair run overlapped a
+Rust build and exceeded the gate on TXT resolution (+12.39%) and 64-byte UDP
+NAT (+6.26%). Twelve alternating pairs without a concurrent project build
+gave the following results.
+
+| Workload | Baseline (ns/op) | Stage one (ns/op) | Median paired change |
+| --- | ---: | ---: | ---: |
+| txt_resolver | 413.0 | 410.0 | -0.36% |
+| proxy_ring | 12664.5 | 12203.0 | +0.16% |
+| udp_nat_64 | 65.0 | 64.0 | -3.01% |
+| udp_nat_1200 | 76.0 | 75.5 | +0.00% |
+| smoltcp_echo | 23946.5 | 23666.0 | -0.72% |
+| inbound_0 | 33.0 | 33.0 | +1.52% |
+| inbound_2 | 82.5 | 82.5 | +0.01% |
+| inbound_6 | 172.0 | 168.0 | -1.76% |
+| nic_outbound | 11998.0 | 11950.5 | -0.14% |
+| relay_encrypt_64 | 85.0 | 84.5 | +0.00% |
+| relay_encrypt_1200 | 236.5 | 238.0 | +0.42% |

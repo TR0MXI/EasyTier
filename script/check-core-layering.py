@@ -2,6 +2,7 @@
 """Check production crate:: paths. Install script/core-layering-requirements.txt first."""
 
 from collections import defaultdict
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 import sys
 
@@ -89,6 +90,9 @@ def scan(src=SRC):
             dest = resolve(owner, parts)
             if owner and dest and owner[0] != dest[0]:
                 edge = owner[0], dest[0]
+            elif (len(owner) >= 2 and len(dest) >= 2 and owner[:2] != dest[:2]
+                  and owner[0] == dest[0] and owner[0] in ("connectivity", "gateway")):
+                edge = "::".join(owner[:2]), "::".join(dest[:2])
             else:
                 return
             edges[edge].add(f"{file.relative_to(src)}:{node.start_point.row + 1}")
@@ -170,6 +174,17 @@ def main():
     for edge in sorted(allowed - forbidden):
         print(f"Remove stale allowance {' -> '.join(edge)}", file=sys.stderr)
 
+    graph = TopologicalSorter()
+    for source, destination in edges:
+        if "::" in source:
+            graph.add(source, destination)
+    try:
+        graph.prepare()
+    except CycleError as error:
+        cycle = error.args[1]
+        for dst, src in zip(cycle, cycle[1:]):
+            print(f"Dependency cycle: {src} -> {dst} at {min(edges[src, dst])}", file=sys.stderr)
+        return True
     return forbidden != allowed
 
 

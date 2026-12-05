@@ -281,7 +281,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                     break;
                 };
                 service
-                    .handle_accept(generation, socket_addr, src_stream)
+                    .handle_accept(generation, socket_addr, Box::new(src_stream))
                     .await;
             }
         });
@@ -333,7 +333,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                     break;
                 };
                 service
-                    .handle_accept(generation, socket_addr, src_stream)
+                    .handle_accept(generation, socket_addr, Box::new(src_stream))
                     .await;
             }
         });

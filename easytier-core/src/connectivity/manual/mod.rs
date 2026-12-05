@@ -20,6 +20,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::tunnel::ring::RingTunnelRegistry;
+use crate::{connectivity::resolve_url_addrs, host::connector::ManualConnectorHost};
 use crate::{
     connectivity::{
         peer::{ManagedIpv6Lookup, ManualConnectorPeer},
@@ -28,10 +29,7 @@ use crate::{
     },
     events::{CoreEvent, CoreEventSink},
     foundation::time,
-    host::{
-        connector::ManualConnectorHost,
-        dns::{DnsQuery, DnsResolver},
-    },
+    host::dns::DnsResolver,
     proto::common::TunnelInfo,
     socket::{
         IpVersion, SocketContext,
@@ -1037,45 +1035,6 @@ where
     Ok(ret)
 }
 
-pub(crate) async fn resolve_url_addrs(
-    url: &Url,
-    default_port: u16,
-    context: SocketContext,
-    dns: &dyn DnsResolver,
-) -> anyhow::Result<Vec<SocketAddr>> {
-    let ip_version = context.ip_version;
-    let host = url
-        .host()
-        .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
-    let port = url.port().unwrap_or(default_port);
-    let addrs = match host {
-        url::Host::Ipv4(addr) => vec![SocketAddr::new(IpAddr::V4(addr), port)],
-        url::Host::Ipv6(addr) => vec![SocketAddr::new(IpAddr::V6(addr), port)],
-        url::Host::Domain(host) => {
-            let ips = if let Ok(ip) = host.parse::<IpAddr>() {
-                vec![ip]
-            } else {
-                dns.resolve(DnsQuery::new(host, context)).await?
-            };
-            ips.into_iter()
-                .map(|addr| SocketAddr::new(addr, port))
-                .collect()
-        }
-    };
-    let addrs = addrs
-        .into_iter()
-        .filter(|addr| match ip_version {
-            IpVersion::V4 => addr.is_ipv4(),
-            IpVersion::V6 => addr.is_ipv6(),
-            IpVersion::Both => true,
-        })
-        .collect::<Vec<_>>();
-    if addrs.is_empty() {
-        return Err(TunnelError::NoDnsRecordFound(ip_version).into());
-    }
-    Ok(addrs)
-}
-
 pub(crate) fn convert_idn_to_ascii(mut url: Url) -> anyhow::Result<Url> {
     if url.is_special() {
         return Ok(url);
@@ -1123,7 +1082,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{net::Ipv6Addr, sync::Mutex};
+    use crate::host::dns::DnsQuery;
+    use std::net::Ipv6Addr;
+    use std::sync::Mutex;
 
     use crate::socket::udp::UdpSessionProtocol;
 

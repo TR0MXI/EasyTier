@@ -2,10 +2,14 @@
 
 ## Module layers
 
-`easytier-core` layers dependencies from `foundation` upward through the
-portable networking domains. `foundation` contains infrastructure Modules
-that have no dependency on a networking domain and may be used by any higher
-layer.
+Core dependencies are checked by `script/check-core-layering.py`. Within the
+lower layers, sockets depend on packet and foundation, and host connectors use
+sockets and tunnels. Peer routing and connection establishment are separate
+domains above RPC. Listeners compose protocol upgrades. Gateways use peers
+and listeners. The instance assembles these services with the process runtime.
+The checker also rejects cycles between child modules of connectivity and
+gateway. To run it locally, install `script/core-layering-requirements.txt`
+in a Python 3.9+ environment.
 
 ## Instance composition and host API
 

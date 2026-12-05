@@ -24,7 +24,7 @@ use crate::{
         transport::{self, ConnectedTransport},
     },
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
-    host::{connector::DirectConnectorHost, dns::DnsResolver},
+    host::dns::DnsResolver,
     proto::{
         common::Void,
         peer_rpc::{
@@ -47,9 +47,9 @@ use crate::{
     },
 };
 
-use super::manual::{
-    collect_bind_addrs, convert_idn_to_ascii, resolve_remote_addr, resolve_url_addrs,
-};
+use super::manual::{collect_bind_addrs, convert_idn_to_ascii, resolve_remote_addr};
+use crate::connectivity::resolve_url_addrs;
+use crate::host::connector::DirectConnectorHost;
 
 mod udp;
 

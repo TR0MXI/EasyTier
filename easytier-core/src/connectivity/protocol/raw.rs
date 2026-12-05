@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::{
     connectivity::{
-        manual::resolve_url_addrs,
+        resolve_url_addrs,
         transport::{self, ConnectedUdpSession},
     },
     host::{connector::ConnectedByteStream, dns::DnsResolver},

@@ -3,10 +3,10 @@ use easytier_discovery::{HttpRequest, SrvEndpoint};
 use std::sync::Arc;
 use url::Url;
 
-use super::super::{ManualEndpointResolver, resolve_url_addrs, validate_manual_url};
+use super::super::{ManualEndpointResolver, validate_manual_url};
 use super::ManualEndpointDiscoveryConfig;
 use crate::{
-    connectivity::transport,
+    connectivity::{resolve_url_addrs, transport},
     host::dns::{DnsQuery, DnsRecordResolver, DnsResolver},
     socket::tcp::{TcpSocketPurpose, VirtualTcpSocketFactory},
 };
