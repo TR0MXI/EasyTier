@@ -1,6 +1,58 @@
 //! 运行时配置、网络策略和短期凭证的更新。
-use super::*;
+use super::PeerManagerCore;
 use crate::events::CoreEventSink;
+use crate::{
+    config::{
+        P2pPolicyFlags, PeerId,
+        peers::{AclRuleConfig, PeerGroupIdentity},
+        runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
+    },
+    peers::credential_manager::CredentialManager,
+};
+use std::{collections::BTreeSet, net::IpAddr, sync::Arc};
+
+fn matching_group_memberships(
+    declarations: &[PeerGroupIdentity],
+    configured_groups: &[String],
+) -> Vec<PeerGroupIdentity> {
+    let configured = configured_groups.iter().collect::<BTreeSet<_>>();
+    declarations
+        .iter()
+        .filter(|declaration| configured.contains(&declaration.group_name))
+        .cloned()
+        .collect()
+}
+
+fn first_missing_group<'a>(
+    memberships: &[PeerGroupIdentity],
+    configured_groups: &'a [String],
+) -> Option<&'a str> {
+    let resolved = memberships
+        .iter()
+        .map(|membership| membership.group_name.as_str())
+        .collect::<BTreeSet<_>>();
+    configured_groups
+        .iter()
+        .map(String::as_str)
+        .find(|group| !resolved.contains(group))
+}
+
+fn retain_runtime_owned_peer_state(
+    current: &CoreInstanceRuntimeConfig,
+    next: &mut CoreInstanceRuntimeConfig,
+    peer_id: PeerId,
+) {
+    let next_peer = Arc::make_mut(&mut next.peer);
+    next_peer.runtime.core.node.peer_id = Some(peer_id);
+    next_peer.runtime.core.node.instance_id = current.peer.runtime.core.node.instance_id;
+    next_peer.runtime.stun_info = current.peer.runtime.stun_info.clone();
+    if current.services.dhcp_ipv4 && next.services.dhcp_ipv4 {
+        next_peer.runtime.core.routes.ipv4 = current.peer.runtime.core.routes.ipv4;
+    }
+    if current.services.dhcp_ipv6 && next.services.dhcp_ipv6 {
+        next_peer.runtime.core.routes.ipv6 = current.peer.runtime.core.routes.ipv6;
+    }
+}
 
 impl PeerManagerCore {
     pub(crate) fn credential_manager(&self) -> Arc<CredentialManager> {

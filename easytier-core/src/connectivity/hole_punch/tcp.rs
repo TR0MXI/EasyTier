@@ -1,4 +1,5 @@
 #![cfg_attr(not(feature = "tcp-hole-punch"), allow(dead_code))]
+use crate::host::connector::TcpHolePunchHost;
 
 use crate::connectivity::peer::ConnectorRpcRegistry;
 use std::{
@@ -47,8 +48,6 @@ use crate::{
         },
     },
 };
-
-use crate::host::connector::TcpHolePunchHost;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpHolePunchAdmission {

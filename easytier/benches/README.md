@@ -134,6 +134,7 @@ The four failures were `test_magic_dns_runner`, `test_magic_dns_server_instance`
 `saturated_forwarding_keeps_tun_dns_available_and_shutdown_cancels_replies`,
 and `tun_test`.
 
+
 The full stage-one tree (all dependency moves plus task 1.11) was compared
 with the same instrumented baseline. An initial six-pair run overlapped a
 Rust build and exceeded the gate on TXT resolution (+12.39%) and 64-byte UDP
@@ -153,6 +154,7 @@ gave the following results.
 | nic_outbound | 11998.0 | 11950.5 | -0.14% |
 | relay_encrypt_64 | 85.0 | 84.5 | +0.00% |
 | relay_encrypt_1200 | 236.5 | 238.0 | +0.42% |
+
 
 The recorded stage-two incremental Core build took 15.68 s. The stage-zero run after touching lib.rs took 6.25 s.
 
@@ -178,58 +180,53 @@ The task's active Cargo commands were paused during the series. A compilation
 already dispatched to the shared compiler cache continued during the first
 rounds.
 
-| Workload | Stage 2 vs 1 | Remove OSPF filter (3.2) |
-| --- | ---: | ---: |
-| `txt_resolver` | -0.30% | -2.99% |
-| `proxy_ring` | +2.04% | -3.59% |
-| `udp_nat_64` | +1.60% | -2.71% |
-| `udp_nat_1200` | +0.00% | -4.63% |
-| `smoltcp_echo` | +3.47% | -1.11% |
-| `inbound_0` | +5.09% | -4.48% |
-| `inbound_2` | +4.75% | -3.95% |
-| `inbound_6` | +0.77% | -2.33% |
-| `nic_outbound` | +0.02% | -0.31% |
-| `relay_encrypt_64` | -0.01% | -1.18% |
-| `relay_encrypt_1200` | +0.35% | -4.15% |
+| Workload | Stage 2 vs 1 | Remove OSPF filter (3.2) | Worker cache (3.3) | Header predicate (3.4) |
+| --- | ---: | ---: | ---: | ---: |
+| `txt_resolver` | -0.30% | -2.99% | -0.58% | +5.25% |
+| `proxy_ring` | +2.04% | -3.59% | -0.85% | +0.61% |
+| `udp_nat_64` | +1.60% | -2.71% | -1.44% | +3.61% |
+| `udp_nat_1200` | +0.00% | -4.63% | +0.30% | -0.20% |
+| `smoltcp_echo` | +3.47% | -1.11% | +0.76% | +0.11% |
+| `inbound_0` | +5.09% | -4.48% | -7.11% | +4.59% |
+| `inbound_2` | +4.75% | -3.95% | -3.00% | +5.81% |
+| `inbound_6` | +0.77% | -2.33% | -4.27% | +15.53% |
+| `nic_outbound` | +0.02% | -0.31% | -0.98% | +0.89% |
+| `relay_encrypt_64` | -0.01% | -1.18% | -3.23% | +9.95% |
+| `relay_encrypt_1200` | +0.35% | -4.15% | +0.21% | +7.57% |
 
 Removing the empty OSPF filter reduced ring delivery time by 3.59% in this
-series.
-
-| Workload | Worker cache (3.3) |
-| --- | ---: |
-| `txt_resolver` | -0.58% |
-| `proxy_ring` | -0.85% |
-| `udp_nat_64` | -1.44% |
-| `udp_nat_1200` | +0.30% |
-| `smoltcp_echo` | +0.76% |
-| `inbound_0` | -7.11% |
-| `inbound_2` | -3.00% |
-| `inbound_6` | -4.27% |
-| `nic_outbound` | -0.98% |
-| `relay_encrypt_64` | -3.23% |
-| `relay_encrypt_1200` | +0.21% |
-
-The worker cache reduced the zero, two and six-filter pipeline times
+series. The worker cache reduced the zero, two and six-filter pipeline times
 by 7.11%, 3.00% and 4.27%. Workers release their cached entry list when their
 queue drains, so idle workers can release unregistered services.
-
-| Workload | Header predicate (3.4) |
-| --- | ---: |
-| `txt_resolver` | +5.25% |
-| `proxy_ring` | +0.61% |
-| `udp_nat_64` | +3.61% |
-| `udp_nat_1200` | -0.20% |
-| `smoltcp_echo` | +0.11% |
-| `inbound_0` | +4.59% |
-| `inbound_2` | +5.81% |
-| `inbound_6` | +15.53% |
-| `nic_outbound` | +0.89% |
-| `relay_encrypt_64` | +9.95% |
-| `relay_encrypt_1200` | +7.57% |
 
 The default synchronous predicate increased time by 15.53% with six matching
 filters. Ring delivery time increased by 0.61%. The predicate candidate was
 dropped. The direct-dispatch comparison uses the worker cache as its parent.
+
+### Built-in dispatch experiment (3.5)
+
+The comparison used the worker cache from 3.3 as its control. Each of six
+pairs ran the same release workloads in alternating order at background priority.
+No project build ran during these measurements. The priority test covered
+filters registered before and after the built-in NIC and RPC handlers,
+including removal of the later filter.
+
+| Workload | Worker cache (ns/op) | Direct dispatch (ns/op) | Median paired change |
+| --- | ---: | ---: | ---: |
+| `txt_resolver` | 2548.0 | 2581.0 | +0.76% |
+| `proxy_ring` | 27252.5 | 27477.0 | +1.19% |
+| `udp_nat_64` | 431.5 | 432.0 | -3.86% |
+| `udp_nat_1200` | 512.5 | 511.5 | +1.08% |
+| `smoltcp_echo` | 45089.0 | 44957.5 | -0.79% |
+| `inbound_0` | 194.0 | 196.0 | +5.15% |
+| `inbound_2` | 501.0 | 584.5 | +19.09% |
+| `inbound_6` | 1076.5 | 1360.0 | +30.88% |
+| `nic_outbound` | 22617.0 | 23226.0 | +2.57% |
+| `relay_encrypt_64` | 634.0 | 634.5 | +0.16% |
+| `relay_encrypt_1200` | 1293.5 | 1558.0 | +20.76% |
+
+Ring delivery and the inbound filter workloads showed no gain. The candidate
+was dropped, and the registration-order test was retained.
 
 ### Integrated Core versus the original baseline
 

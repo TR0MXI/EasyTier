@@ -11,15 +11,23 @@ The checker also rejects cycles between child modules of peers, connectivity and
 gateway. To run it locally, install `script/core-layering-requirements.txt`
 in a Python 3.9+ environment.
 
+`easytier-core` builds an rlib. The management crate depends on Core and
+registers read-only, full or bound-instance RPCs. The WASI guest crate
+implements the imported host capabilities and exports the guest ABI. Its
+browser configuration target exposes the form conversion functions to
+wasm-bindgen. The two builds select their entry points by target and feature.
+
 ## Instance composition and host API
 
 `instance::CoreInstance` owns the lifecycle lock, the packet plane, and the shared
-configuration store. Its configuration patch operation serializes writes, validates
-service reservations, orders persistence, and publishes credential changes. Its connectivity runtime owns inbound listeners, dialers,
+configuration store. Its connectivity runtime owns inbound listeners, dialers,
 and hole punching. Its gateway runtime owns DHCP, packet proxies, portal
-sessions, and forwarding services. Each optional gateway has a service-local
-enabled or zero-sized disabled implementation. Instance lifecycle code calls
-the same interface for both configurations. Lifecycle orchestration starts listeners
+sessions, and forwarding services. Packet proxy, wrapped transport, smoltcp
+gateways and portal wiring live under `instance/gateway/`. Each service owns
+its enabled and disabled assembly. DHCP, proxy CIDR monitoring and the public
+IPv6 provider implement the same lifecycle at the service boundary in either
+build. Disabled service fields occupy zero bytes in the runtime. Lifecycle orchestration
+starts listeners
 before peers, prepares host resources before starting gateways, and waits for
 route withdrawal before tearing down transports. A stopped instance is single-use.
 
@@ -37,15 +45,27 @@ methods for diagnostics.
 
 The concrete peer manager stays inside the crate. `config::peers::PeerNetworkConfig`
 describes its inputs. Read-only node and connection snapshots live in `peers`.
-Peer connections read identity and policy through `PeerSettings`. Trust and rate limits
-are separate capabilities. Traffic counters belong to the network, and host events go
-through `CoreEventSink`. Mutable route settings are published by the runtime config store.
 Connectivity declares its peer capabilities in `connectivity::peer`.
 Implementations in `instance::adapters::connectivity` translate these operations
 to route snapshots, authenticated tunnel admission and network-scoped RPC.
 The portal requests attached sessions through its own network interface.
 The packet module owns strict IP datagram validation used by both the host
 packet plane and the outbound peer router.
+
+Peer admission, inbound delivery, outbound routing, maintenance, policy updates
+and snapshot queries have separate peer manager implementations. The OSPF
+directory separates synchronized records, protocol exchange, the per-neighbor
+session, session management and the route interface. Peer and NIC filters own
+registrations in `peers::pipeline`; local ingress workers share packet delivery
+through `peers::local_delivery`.
+
+Each peer network owns a `CorePeerContext` that assembles its configuration,
+trust, traffic counters, rate limiters and events. `PeerSettings` reads the
+published immutable configuration version and combines it with live STUN,
+public IPv6 and relay preferences. Inbound and outbound packet workers hold
+only this configuration view. The connection pinger holds the traffic
+counters. A peer publishes changes through `CoreEventSink`; the network
+sends peer notifications to its routing subscribers before notifying the host.
 
 ### Implementation crates and packet ownership
 
@@ -67,28 +87,20 @@ can lend the socket a view into that packet's storage. The smoltcp device
 takes the original ingress buffer, including its payload offset. Its transmit
 side allocates the packet encoded by the stack.
 
-The TCP, UDP and ICMP proxy services use the peer capabilities declared in
-`gateway/proxy/peer.rs`. The production implementations share one
-`PeerPacketIo`. The portal keeps client sessions, cancellation and counters in
+The TCP proxy holds `PeerPacketIo` directly. The UDP and ICMP proxies use the
+datagram and filter registration capabilities declared in `gateway/proxy/peer.rs`.
+Their adapters share the same packet I/O. The packet proxy owns the derived
+CIDR lookup table when built. The portal keeps client sessions, cancellation and counters in
 Core and accesses attached peers through `PortalPeerSession`.
 The management package owns service registration and clients. Its
 `management-server` feature selects the web client, JSON-RPC and Core host
 capabilities. Its `management` feature also selects VPN portal and extended
 Core services. Core owns configuration writes, credential state and the RPC
 service registry. The WASI guest selects bound-instance registration when
-management RPC is enabled.
-
-Core builds as an rlib. The WASI guest and browser configuration generator build as a cdylib from `easytier-wasi`. The WASI guest uses
-Core for instance operations and `easytier-management` for bound-instance RPC.
-
-### Management and WASI extraction trial
-
-Compiling a trial workspace with both modules moved out of Core revealed
-33 diagnostics in the full management build and four in the minimal WASI
-build. Management needs a complete configuration patch operation, running
-instance lookups and state-change observation. The guest needs the socket
-operation driver, virtual clock and encoded RPC session. The browser config
-generator also consumes the Core cdylib for wasm-bindgen exports.
+management RPC is enabled. The instance owns
+configuration patch serialization, persistence ordering, service reservation and
+credential notifications. Callers use `CoreInstance::apply_config_patch`.
+`instance::manager::InstanceManager` owns the process-level instance map.
 
 ## Operation broker
 

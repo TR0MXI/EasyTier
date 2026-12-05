@@ -1,4 +1,5 @@
 use crate::peers::peer_manager::PeerManagerCore;
+use crate::{host::connector::ManualConnectorHost, socket::udp::PreferredIpv6Source};
 use std::{
     collections::HashMap,
     sync::{
@@ -12,14 +13,11 @@ use crate::{
     config::peers::{PeerNetworkConfig, PeerRuntimeSnapshot},
     connectivity::{NoLocalListeners, stun::StunInfoCollector},
     host::{
-        connector::{ManualConnectorHost, ManualInterfaceAddrs},
+        connector::ManualInterfaceAddrs,
         packet::host_packet_channel,
         testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
     },
-    socket::{
-        tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
-        udp::PreferredIpv6Source,
-    },
+    socket::tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
     tunnel::ring::create_ring_tunnel_pair,
 };
 
