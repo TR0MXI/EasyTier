@@ -148,7 +148,8 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     feature = "browser-config",
     any(test, all(target_arch = "wasm32", target_os = "unknown"))
 ))]
-pub(crate) fn merge_network_config_toml(
+/// 将表单管理的字段写回 TOML，并保留未在表单中建模的配置。
+pub fn merge_network_config_toml(
     original_toml: &str,
     config: &NetworkConfig,
 ) -> Result<String, anyhow::Error> {

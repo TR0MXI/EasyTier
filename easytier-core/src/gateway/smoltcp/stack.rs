@@ -6,7 +6,6 @@ use tokio::task::JoinSet;
 
 use crate::packet::ZCPacket;
 
-use crate::gateway::proxy::traits::TcpProxyStream;
 use easytier_smoltcp::{BufferSize, Net, NetConfig, TcpListener, channel_device};
 
 pub struct SmolTcpStack {
@@ -98,7 +97,7 @@ impl SmolTcpStack {
             .ok_or_else(|| anyhow::anyhow!("smoltcp output receiver already taken"))
     }
 
-    pub async fn accept(&self) -> anyhow::Result<(SocketAddr, Box<dyn TcpProxyStream>)> {
+    pub async fn accept(&self) -> anyhow::Result<(SocketAddr, easytier_smoltcp::TcpStream)> {
         let (stream, src) = self
             .listener
             .lock()
@@ -111,7 +110,7 @@ impl SmolTcpStack {
             ?src,
             "smol tcp listener accepted"
         );
-        Ok((src, Box::new(stream)))
+        Ok((src, stream))
     }
 }
 

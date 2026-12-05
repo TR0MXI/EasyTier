@@ -35,12 +35,13 @@ use easytier::{
     rpc_service::ApiRpcServer,
     utils::panic::setup_panic_handler,
 };
-use easytier_core::management::application_client::{ManagementStatus, OperationOutcome};
-use easytier_core::management::remote_client::{
-    GetNetworkMetasResponse, ListNetworkInstanceIdsJsonResp, RemoteClientManager,
-};
 use easytier_core::{
-    connectivity::protocol::raw::TunnelDialer as _, socket::SocketListener, tunnel::Tunnel,
+    socket::SocketListener,
+    tunnel::{Tunnel, TunnelDialer as _},
+};
+use easytier_management::application_client::{ManagementStatus, OperationOutcome};
+use easytier_management::remote_client::{
+    GetNetworkMetasResponse, ListNetworkInstanceIdsJsonResp, RemoteClientManager,
 };
 use std::ops::Deref;
 use std::sync::Arc;
@@ -474,9 +475,7 @@ async fn init_rpc_connection(
     url: Option<String>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
-    let repository: Option<
-        Arc<dyn easytier_core::management::application_client::ConfigRepository>,
-    > = {
+    let repository: Option<Arc<dyn easytier_management::application_client::ConfigRepository>> = {
         let repository = _app
             .try_state::<Arc<android_management::Repository>>()
             .ok_or("Android management storage is not initialized")?
@@ -720,8 +719,8 @@ mod manager {
     use super::*;
     use async_trait::async_trait;
     use easytier::web_client::WebClientHooks;
-    use easytier_core::management::application_client::{ApplicationClient, ManagementHost};
-    pub(super) use easytier_core::management::application_client::{
+    use easytier_management::application_client::{ApplicationClient, ManagementHost};
+    pub(super) use easytier_management::application_client::{
         PersistedConfigSource, StoredConfig as StoredGuiConfig,
     };
     pub(super) type GUIClientManager = ApplicationClient<GuiHost>;

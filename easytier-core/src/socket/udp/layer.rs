@@ -597,8 +597,7 @@ impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
                     conn_id,
                     packet,
                     recv_meta,
-                )
-                .err();
+                );
             }
             EasyTierUdpPacketKind::Syn => handle_new_easy_tier_mux_connect(
                 self.socket.clone(),
@@ -672,10 +671,10 @@ pub(super) fn dispatch_data_packet(
     conn_id: u32,
     packet: ZCPacket,
     recv_meta: UdpSocketRecvMeta,
-) -> Result<(), ZCPacket> {
+) -> Option<ZCPacket> {
     let key = UdpSessionKey::new(peer_addr, conn_id);
     let Some(entry) = sessions.get(&key) else {
-        return Err(packet);
+        return Some(packet);
     };
 
     let policy = if packet.is_lossy() {
@@ -685,7 +684,7 @@ pub(super) fn dispatch_data_packet(
     };
     let payload = UdpSessionDatagram::from_easytier_packet(packet, recv_meta);
     dispatch_to_registered_session(sessions, entry, payload, policy);
-    Ok(())
+    None
 }
 
 fn dispatch_session_udp_datagram<S>(

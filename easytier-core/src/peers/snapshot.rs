@@ -1,6 +1,6 @@
 //! 节点管理接口返回的只读视图。
 
-use super::PeerConnId;
+use crate::config::PeerConnId;
 use crate::{
     config::{PeerId, ProxyNetworkConfig},
     proto::{

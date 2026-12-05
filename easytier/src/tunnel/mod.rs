@@ -144,13 +144,13 @@ pub enum IpScheme {
 impl IpScheme {
     pub fn port_offset(self) -> u16 {
         let scheme: &'static str = self.into();
-        easytier_core::connectivity::protocol::protocol_port_offset(scheme)
+        easytier_core::tunnel::protocol::protocol_port_offset(scheme)
             .expect("IpScheme must have core protocol metadata")
     }
 
     pub fn default_port(self) -> u16 {
         let scheme: &'static str = self.into();
-        easytier_core::connectivity::protocol::protocol_default_port(scheme)
+        easytier_core::tunnel::protocol::protocol_default_port(scheme)
             .expect("IpScheme must have core protocol metadata")
     }
 }

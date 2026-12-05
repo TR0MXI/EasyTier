@@ -1,10 +1,7 @@
 #[cfg(feature = "proxy-cidr-monitor")]
-use crate::{
-    events::{CoreEvent, CoreEventSink},
-    peers::route::ArcRoute,
-};
+use crate::events::CoreEvent;
+use crate::{events::CoreEventSink, peers::route::ArcRoute};
 use std::collections::BTreeSet;
-#[cfg(any(feature = "proxy-cidr-monitor", test))]
 use std::sync::Arc;
 #[cfg(feature = "proxy-cidr-monitor")]
 use std::time::Duration;
@@ -42,10 +39,10 @@ pub(crate) struct ProxyCidrMonitorRuntime {
 
 #[cfg(feature = "proxy-cidr-monitor")]
 impl ProxyCidrMonitorRuntime {
-    pub(crate) fn new(enabled: bool, events: Arc<dyn CoreEventSink>) -> Self {
+    pub(crate) fn new(enabled: bool, events: &Arc<dyn CoreEventSink>) -> Self {
         Self {
             enabled,
-            events,
+            events: events.clone(),
             task: Mutex::new(None),
         }
     }
@@ -54,19 +51,48 @@ impl ProxyCidrMonitorRuntime {
         self.enabled
     }
 
-    pub(crate) async fn start(&self, route: &ArcRoute, runtime_config: CoreRuntimeConfigStore) {
+    pub(crate) async fn start(
+        &self,
+        route: impl FnOnce() -> ArcRoute,
+        runtime_config: &CoreRuntimeConfigStore,
+    ) {
         if !self.enabled {
             return;
         }
         let mut task = self.task.lock().await;
         if task.is_none() {
-            task.replace(ProxyCidrMonitor::new(route, runtime_config, self.events.clone()).start());
+            task.replace(
+                ProxyCidrMonitor::new(&route(), runtime_config.clone(), self.events.clone())
+                    .start(),
+            );
         }
     }
 
     pub(crate) async fn stop(&self) {
         self.task.lock().await.take();
     }
+}
+
+/// 宿主对代理网段监视的设置。
+#[cfg(feature = "proxy-cidr-monitor")]
+pub type MonitorSetting = bool;
+/// 关闭网段监视时无需保存设置。
+#[cfg(not(feature = "proxy-cidr-monitor"))]
+pub type MonitorSetting = ();
+
+#[cfg(not(feature = "proxy-cidr-monitor"))]
+pub(crate) struct ProxyCidrMonitorRuntime;
+
+#[cfg(not(feature = "proxy-cidr-monitor"))]
+impl ProxyCidrMonitorRuntime {
+    pub(crate) fn new(_: MonitorSetting, _: &Arc<dyn CoreEventSink>) -> Self {
+        Self
+    }
+    pub(crate) fn is_enabled(&self) -> bool {
+        false
+    }
+    pub(crate) async fn start(&self, _: impl FnOnce() -> ArcRoute, _: &CoreRuntimeConfigStore) {}
+    pub(crate) async fn stop(&self) {}
 }
 
 /// 一次代理网段更新的差异。

@@ -7,14 +7,13 @@ use anyhow::Context as _;
 use tokio::task::JoinSet;
 
 use crate::{
-    connectivity::protocol::raw::TunnelDialer,
     proto::{
         common::TunnelInfo,
         rpc_types::{__rt::RpcClientFactory, error::Error},
     },
     rpc::{bidirect::BidirectRpcManager, service_registry::ServiceRegistry},
     socket::SocketListener,
-    tunnel::Tunnel,
+    tunnel::{Tunnel, TunnelDialer},
 };
 
 /// 在独立 RPC 服务接收连接时执行的回调。
@@ -167,14 +166,16 @@ where
     }
 
     #[cfg(feature = "management-rpc")]
-    pub(crate) fn listener_url(&self) -> url::Url {
+    /// 返回监听器的当前地址。
+    pub fn listener_url(&self) -> url::Url {
         self.listener
             .as_ref()
             .expect("standalone listener must be available before serve")
             .local_url()
     }
 
-    pub(crate) async fn serve_with_bound_listener<F, B, G>(
+    /// 绑定监听器后建立资源租约，接收循环退出时释放租约。
+    pub async fn serve_with_bound_listener<F, B, G>(
         &mut self,
         binding_guard: B,
         on_bound: F,
@@ -300,7 +301,6 @@ mod tests {
 
     use super::{RpcServerHook, StandAloneClient, StandAloneServer};
     use crate::{
-        connectivity::protocol::raw::TunnelDialer,
         foundation::time::{sleep, timeout},
         proto::{
             common::TunnelInfo,
@@ -316,7 +316,7 @@ mod tests {
         },
         socket::SocketListener,
         tunnel::{
-            Tunnel,
+            Tunnel, TunnelDialer,
             ring::{RING_TUNNEL_CAP, RingTunnel, create_ring_socket_pair, create_ring_tunnel_pair},
         },
     };

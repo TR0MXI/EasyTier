@@ -1,3 +1,4 @@
+use crate::events::{CoreEvent, CoreEventSink};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{Ipv4Addr, Ipv6Addr},
@@ -14,7 +15,7 @@ use crate::{
     foundation::small_map_shard_amount,
     packet::ZCPacket,
     peers::{
-        context::{ArcPeerContext, NetworkIdentity, PeerEvent},
+        context::{CorePeerContext, NetworkIdentity},
         error::Error,
         util::shrink_dashmap,
     },
@@ -27,10 +28,8 @@ use crate::{
     tunnel::TunnelError,
 };
 
-use super::{
-    peer::Peer,
-    peer_conn::{PeerConn, PeerConnId},
-};
+use super::{peer::Peer, peer_conn::PeerConn};
+use crate::config::PeerConnId;
 use crate::peers::{
     PacketRecvChan,
     recv_queue::PeerDataWorkers,
@@ -38,7 +37,7 @@ use crate::peers::{
 };
 
 pub struct PeerMap {
-    context: ArcPeerContext,
+    context: Arc<CorePeerContext>,
     my_peer_id: PeerId,
     peer_map: DashMap<PeerId, Arc<Peer>>,
     packet_send: PacketRecvChan,
@@ -57,7 +56,7 @@ impl PeerMap {
 
     pub(crate) fn new(
         packet_send: PacketRecvChan,
-        context: ArcPeerContext,
+        context: Arc<CorePeerContext>,
         my_peer_id: PeerId,
     ) -> Self {
         PeerMap {
@@ -78,12 +77,8 @@ impl PeerMap {
     }
 
     pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
-        if let Some(slots) = self.context.send_queue_slots() {
-            peer_conn.set_network_queue_slots(slots);
-        }
-        if let Some(counter) = self.context.send_queue_full_counter() {
-            peer_conn.set_send_queue_full_counter(counter);
-        }
+        peer_conn.set_network_queue_slots(self.context.traffic.send_queue_slots());
+        peer_conn.set_send_queue_full_counter(self.context.traffic.send_queue_full_counter());
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
         let _membership = self.membership.lock();
@@ -96,11 +91,11 @@ impl PeerMap {
                 self.data_workers
                     .as_ref()
                     .map(|workers| workers.open_queue()),
-                self.context.clone(),
+                self.context.events.clone(),
             );
             peer.add_peer_conn(peer_conn)?;
             self.peer_map.insert(peer_id, Arc::new(peer));
-            self.context.issue_event(PeerEvent::PeerAdded(peer_id));
+            self.context.events.emit(CoreEvent::PeerAdded(peer_id));
         }
         Ok(())
     }
@@ -387,7 +382,7 @@ impl PeerMap {
         if let Some((_, peer)) = &remove_ret {
             peer.close_receive_queue();
         }
-        self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+        self.context.events.emit(CoreEvent::PeerRemoved(peer_id));
         drop(membership);
         // 在成员锁外收缩映射并释放已移除的节点。
         shrink_dashmap(&self.peer_map, None);
@@ -458,7 +453,7 @@ impl Drop for PeerMap {
     fn drop(&mut self) {
         tracing::debug!(
             self.my_peer_id,
-            network = ?self.context.network_identity(),
+            network = ?self.context.settings.network_identity(),
             "PeerMap is dropped"
         );
     }
@@ -512,12 +507,12 @@ mod tests {
         peers::{
             conn::peer_session::PeerSessionStore,
             foreign_network::client::ForeignNetworkClient,
+            foreign_network::relay_transport::new_relay_peer_map,
             packet_recv_chan_with_capacity,
             peer_manager::send_msg_internal,
             recv_packet_envelope_from_chan,
-            relay_peer_map::new_relay_peer_map,
             route::{Route, RouteInterfaceBox},
-            test_support::NoopPeerContext,
+            test_support::TestPeerConfig,
         },
         tunnel::ring::create_ring_tunnel_pair,
     };
@@ -560,7 +555,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_peer_uses_relay_before_periodic_cleanup() {
-        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let context: Arc<CorePeerContext> = Arc::new(TestPeerConfig::default().build());
         let (sender, _receiver) = packet_recv_chan_with_capacity(128);
         let peers = Arc::new(PeerMap::new(sender.clone(), context.clone(), 1));
         let foreign = Arc::new(ForeignNetworkClient::new(context.clone(), sender, 1));

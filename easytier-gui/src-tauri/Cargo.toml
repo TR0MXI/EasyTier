@@ -29,6 +29,7 @@ serde_json.workspace = true
 anyhow.workspace = true
 easytier = { workspace = true, default-features = true }
 easytier-core = { workspace = true, default-features = true }
+easytier-management = { workspace = true, features = ["management", "proxy-packet"] }
 tokio = { workspace = true, default-features = true, features = ["full"] }
 
 dashmap.workspace = true

@@ -6,19 +6,16 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::foundation::time::{Duration, timeout};
 
 use crate::{
+    config::{PeerConnId, PeerConnectionOrigin},
     foundation::token_bucket::{ArcByteLimiter, ByteLimiter},
     packet::{PacketType, ZCPacket},
     peers::{
-        PeerConnectionOrigin, PeerPacketIngress,
-        conn::{
-            peer_conn::{PeerConn, PeerConnId},
-            peer_map::PeerMap,
-            peer_session::PeerSessionStore,
-        },
-        context::{NetworkIdentity, PeerContext},
+        PeerPacketIngress,
+        conn::{peer_conn::PeerConn, peer_map::PeerMap, peer_session::PeerSessionStore},
+        context::NetworkIdentity,
         error::Error,
         packet_recv_chan_with_capacity, recv_packet_envelope_from_chan,
-        test_support::NoopPeerContext,
+        test_support::TestPeerConfig,
     },
     tunnel::ring::create_ring_tunnel_pair,
 };
@@ -35,11 +32,8 @@ struct LimitedPeerContext {
     limiter: ArcByteLimiter,
 }
 
-impl PeerContext for LimitedPeerContext {
-    fn network_identity(&self) -> NetworkIdentity {
-        NetworkIdentity::default()
-    }
-
+#[async_trait::async_trait]
+impl crate::peers::context::PeerRateLimits for LimitedPeerContext {
     fn recv_limiter(
         &self,
         _network_name: &str,
@@ -70,8 +64,8 @@ fn secure_mode_config(peer_key: u8) -> crate::proto::common::SecureModeConfig {
 async fn peer_conn_handshake_over_memory_tunnel() {
     let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(NoopPeerContext::default());
-    let server_ctx = Arc::new(NoopPeerContext::default());
+    let client_ctx = Arc::new(TestPeerConfig::default().build());
+    let server_ctx = Arc::new(TestPeerConfig::default().build());
 
     let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
     let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
@@ -131,13 +125,13 @@ async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
     let mut client = PeerConn::new(
         1,
-        Arc::new(NoopPeerContext::default()),
+        Arc::new(TestPeerConfig::default().build()),
         wrap(client_tunnel, true, pongs[0].clone()),
         Arc::new(PeerSessionStore::new()),
     );
     let mut server = PeerConn::new(
         2,
-        Arc::new(NoopPeerContext::default()),
+        Arc::new(TestPeerConfig::default().build()),
         wrap(server_tunnel, false, pongs[1].clone()),
         Arc::new(PeerSessionStore::new()),
     );
@@ -177,7 +171,7 @@ async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
             let mut packet = ZCPacket::new_with_payload(&vec![sequence as u8; 1200]);
             packet.mut_payload()[..4].copy_from_slice(&sequence.to_le_bytes());
             packet.fill_peer_manager_hdr(1, destination, PacketType::RpcReq as u8);
-            packet.peer_session = Some(session.clone());
+            packet.relay_encryptor = Some(session.clone());
             packet
         })
         .collect();
@@ -221,9 +215,9 @@ async fn peer_conn_handshake_anonymizes_foreign_network_names() {
                 // 未指定网络密钥时客户端发送 32 字节全零摘要，因此无需网络名称或密钥也能构造有效的明文请求。
                 NetworkIdentity::new_credential(client_name.to_owned())
             };
-            let mut client_ctx = NoopPeerContext::new(client_identity);
+            let mut client_ctx = TestPeerConfig::new(client_identity);
             let mut server_ctx =
-                NoopPeerContext::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()));
+                TestPeerConfig::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()));
             if client_secure {
                 client_ctx = client_ctx.with_secure_mode(secure_mode_config(1));
             }
@@ -234,13 +228,13 @@ async fn peer_conn_handshake_anonymizes_foreign_network_names() {
             let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
             let mut client = PeerConn::new(
                 1,
-                Arc::new(client_ctx),
+                Arc::new(client_ctx.build()),
                 client_tunnel,
                 Arc::new(PeerSessionStore::new()),
             );
             let mut server = PeerConn::new(
                 2,
-                Arc::new(server_ctx),
+                Arc::new(server_ctx.build()),
                 server_tunnel,
                 Arc::new(PeerSessionStore::new()),
             );
@@ -273,10 +267,12 @@ async fn peer_conn_handshake_anonymizes_foreign_network_names() {
 async fn peer_recv_limit_drops_excess_data_without_blocking_ping() {
     let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(NoopPeerContext::default());
-    let server_ctx = Arc::new(LimitedPeerContext {
+    let client_ctx = Arc::new(TestPeerConfig::default().build());
+    let mut server_ctx = TestPeerConfig::default().build();
+    server_ctx.limits = Arc::new(LimitedPeerContext {
         limiter: Arc::new(RejectingRecvLimiter),
     });
+    let server_ctx = Arc::new(server_ctx);
 
     let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
     let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
@@ -321,14 +317,15 @@ async fn peer_recv_limit_drops_excess_data_without_blocking_ping() {
 
 #[tokio::test]
 async fn peer_conn_noise_handshake_advertises_liveness_echo() {
-    fn context(peer_key: u8) -> Arc<NoopPeerContext> {
+    fn context(peer_key: u8) -> Arc<crate::peers::context::CorePeerContext> {
         Arc::new(
-            NoopPeerContext::new(NetworkIdentity {
+            TestPeerConfig::new(NetworkIdentity {
                 network_name: "net".to_owned(),
                 network_secret: Some("secret".to_owned()),
                 network_secret_digest: None,
             })
-            .with_secure_mode(secure_mode_config(peer_key)),
+            .with_secure_mode(secure_mode_config(peer_key))
+            .build(),
         )
     }
 
@@ -361,16 +358,22 @@ async fn peer_conn_noise_handshake_advertises_liveness_echo() {
 async fn peer_conn_handshake_matches_plaintext_secret_identity() {
     let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(NoopPeerContext::new(NetworkIdentity {
-        network_name: "net".to_string(),
-        network_secret: Some("secret".to_string()),
-        network_secret_digest: None,
-    }));
-    let server_ctx = Arc::new(NoopPeerContext::new(NetworkIdentity {
-        network_name: "net".to_string(),
-        network_secret: Some("secret".to_string()),
-        network_secret_digest: None,
-    }));
+    let client_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity {
+            network_name: "net".to_string(),
+            network_secret: Some("secret".to_string()),
+            network_secret_digest: None,
+        })
+        .build(),
+    );
+    let server_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity {
+            network_name: "net".to_string(),
+            network_secret: Some("secret".to_string()),
+            network_secret_digest: None,
+        })
+        .build(),
+    );
 
     let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
     let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
@@ -404,8 +407,8 @@ async fn local_packet_channel_injection_has_no_attached_privilege() {
 async fn peer_map_forwards_packet_over_memory_tunnel() {
     let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(NoopPeerContext::default());
-    let server_ctx = Arc::new(NoopPeerContext::default());
+    let client_ctx = Arc::new(TestPeerConfig::default().build());
+    let server_ctx = Arc::new(TestPeerConfig::default().build());
 
     let mut client_conn = PeerConn::new(
         1,
@@ -445,8 +448,8 @@ async fn peer_map_forwards_packet_over_memory_tunnel() {
 async fn peer_channel_uses_admission_origin_instead_of_packet_header() {
     let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(NoopPeerContext::default());
-    let server_ctx = Arc::new(NoopPeerContext::default());
+    let client_ctx = Arc::new(TestPeerConfig::default().build());
+    let server_ctx = Arc::new(TestPeerConfig::default().build());
 
     let mut client_conn = PeerConn::new(
         1,
@@ -509,8 +512,8 @@ async fn peer_map_reselects_cached_connection_after_close() {
     let peer_session_store = Arc::new(PeerSessionStore::new());
     let (client_tunnel_a, server_tunnel_a) = create_ring_tunnel_pair();
     let (client_tunnel_b, server_tunnel_b) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(NoopPeerContext::default());
-    let server_ctx = Arc::new(NoopPeerContext::default());
+    let client_ctx = Arc::new(TestPeerConfig::default().build());
+    let server_ctx = Arc::new(TestPeerConfig::default().build());
 
     let mut client_conn_a = PeerConn::new(
         1,

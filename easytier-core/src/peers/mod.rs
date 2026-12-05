@@ -1,5 +1,4 @@
 pub(crate) mod acl;
-pub(crate) mod admission;
 #[cfg(any(feature = "vpn-portal", test))]
 pub(crate) mod attached;
 pub(crate) mod conn;
@@ -10,7 +9,10 @@ pub use context::TrustedKeySource;
 pub mod credential_manager;
 /// 节点连接与路由错误。
 pub mod error;
+mod fec_metrics;
 pub(crate) mod foreign_network;
+mod local_delivery;
+pub(crate) mod pipeline;
 pub use foreign_network::{
     ForeignNetworkEntryInfo, ForeignNetworkPeerInfo, ForeignNetworkTrustedKeyInfo,
     PUBLIC_SERVER_HOSTNAME_PREFIX,
@@ -40,20 +42,7 @@ use crate::packet::ZCPacket;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
 
-/// 一条节点连接的标识。
-pub type PeerConnId = uuid::Uuid;
-use crate::config::PeerId;
-
-/// 在本地创建节点连接的入口类型。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PeerConnectionOrigin {
-    Manual,
-    Direct,
-    Listener,
-    TcpHolePunch,
-    UdpHolePunch,
-    Attached,
-}
+use crate::config::{PeerConnId, PeerConnectionOrigin, PeerId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PeerPacketIngress {

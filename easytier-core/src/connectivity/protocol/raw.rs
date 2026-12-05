@@ -6,10 +6,10 @@ use url::Url;
 
 use crate::{
     connectivity::{
-        manual::resolve_url_addrs,
-        transport::{self, ConnectedByteStream, ConnectedUdpSession, UdpSessionMode},
+        resolve_url_addrs,
+        transport::{self, ConnectedUdpSession},
     },
-    host::dns::DnsResolver,
+    host::{connector::ConnectedByteStream, dns::DnsResolver},
     proto::common::TunnelInfo,
     socket::{
         IpVersion, ListenerConnectionCounter, SocketListener,
@@ -20,28 +20,17 @@ use crate::{
         },
         udp::{
             UdpBindOptions, UdpSession, UdpSessionAcceptKind, UdpSessionListenRequest,
-            UdpSessionSocket, UdpSessionSocketListener, VirtualUdpSocketFactory,
+            UdpSessionMode, UdpSessionSocket, UdpSessionSocketListener, VirtualUdpSocketFactory,
         },
     },
     tunnel::{Tunnel, TunnelError, tcp::TcpTunnelUpgrader, udp::UdpTunnelUpgrader},
 };
 
-use super::protocol_default_port;
+use crate::tunnel::{TunnelDialer, protocol::protocol_default_port};
 
 const BYTE_STREAM_MAX_PACKET_SIZE: usize = 4096;
 const TCP_DEFAULT_PORT: u16 = protocol_default_port("tcp").expect("tcp must have a default port");
 const UDP_DEFAULT_PORT: u16 = protocol_default_port("udp").expect("udp must have a default port");
-
-/// 从原始传输创建隧道的拨号接口。
-#[async_trait]
-#[auto_impl::auto_impl(Box, Arc)]
-pub trait TunnelDialer: Send + Sync + 'static {
-    /// 连接远端并返回建立的隧道。
-    async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>>;
-
-    /// 获取拨号器配置的远端 URL。
-    fn remote_url(&self) -> Url;
-}
 
 /// 用宿主套接字工厂拨号原生 TCP 隧道。
 pub struct TcpTunnelDialer<F>

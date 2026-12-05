@@ -17,7 +17,7 @@ use crate::{
     config::PeerId,
     foundation::time::{Instant, Interval, interval, timeout},
     packet::{PacketType, ZCPacket},
-    peers::{conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error},
+    peers::{conn::peer_conn_liveness::PeerConnLiveness, context::PeerTraffic, error::Error},
     tunnel::{
         mpsc::MpscTunnelSender,
         stats::{Throughput, WindowLatency},
@@ -173,7 +173,7 @@ pub struct PeerConnPinger {
     pub(super) latency_stats: Arc<WindowLatency>,
     pub(super) loss_rate_stats: Arc<AtomicU32>,
     pub(super) throughput_stats: Arc<Throughput>,
-    pub(super) context: ArcPeerContext,
+    pub(super) traffic: Arc<PeerTraffic>,
     pub(super) network_name: String,
     pub(super) liveness: PeerConnLiveness,
     pub(super) max_interval: Duration,
@@ -206,7 +206,7 @@ impl PeerConnPinger {
         let req = Self::new_ping_packet(self.my_peer_id, self.peer_id, seq);
         let req_len = req.buf_len() as u64;
         self.sink.send(req).await?;
-        self.context.record_control_tx(&self.network_name, req_len);
+        self.traffic.record_control_tx(&self.network_name, req_len);
 
         let wait_for_pong = async {
             loop {
@@ -368,7 +368,7 @@ mod tests {
     use crate::{
         packet::PacketType,
         peers::conn::peer_conn_liveness::PeerConnLiveness,
-        peers::test_support::NoopPeerContext,
+        peers::test_support::TestPeerConfig,
         tunnel::{
             Tunnel, filter::TunnelWithFilter, mpsc::MpscTunnel, ring::create_ring_tunnel_pair,
         },
@@ -421,7 +421,7 @@ mod tests {
             latency_stats: Arc::new(WindowLatency::new(15)),
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             throughput_stats: Arc::new(Throughput::new()),
-            context: Arc::new(NoopPeerContext::default()),
+            traffic: TestPeerConfig::default().build().traffic,
             network_name: "test".to_owned(),
             liveness: PeerConnLiveness::new(),
             max_interval: Duration::from_secs(1),
@@ -523,7 +523,7 @@ mod tests {
             latency_stats: Arc::new(WindowLatency::new(15)),
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             throughput_stats: throughput.clone(),
-            context: Arc::new(NoopPeerContext::default()),
+            traffic: TestPeerConfig::default().build().traffic,
             network_name: "test".to_owned(),
             liveness: PeerConnLiveness::new(),
             max_interval: Duration::from_secs(32),
@@ -583,7 +583,7 @@ mod tests {
             latency_stats: Arc::new(WindowLatency::new(15)),
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             throughput_stats: Arc::new(Throughput::new()),
-            context: Arc::new(NoopPeerContext::default()),
+            traffic: TestPeerConfig::default().build().traffic,
             network_name: "test".to_owned(),
             liveness: local_liveness,
             max_interval: Duration::from_secs(32),

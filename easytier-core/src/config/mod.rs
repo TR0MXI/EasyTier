@@ -2,12 +2,6 @@
 
 #[cfg(any(feature = "web-client", feature = "browser-config"))]
 pub mod api_input;
-#[cfg(all(
-    feature = "browser-config",
-    target_arch = "wasm32",
-    target_os = "unknown"
-))]
-mod browser;
 mod dhcp;
 pub mod dns;
 mod encryption;
@@ -20,6 +14,7 @@ pub mod runtime;
 pub mod toml;
 
 pub use dhcp::DhcpConfig;
+#[cfg(any(test, feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
 pub(crate) use identity::digest_is_empty;
@@ -59,6 +54,20 @@ use url::Url;
 
 /// 标识组网中的一个节点。
 pub type PeerId = u32;
+
+/// 一条节点连接的标识。
+pub type PeerConnId = uuid::Uuid;
+
+/// 在本地创建节点连接的入口类型。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerConnectionOrigin {
+    Manual,
+    Direct,
+    Listener,
+    TcpHolePunch,
+    UdpHolePunch,
+    Attached,
+}
 
 /// 校验映射监听地址时使用的宿主协议能力。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

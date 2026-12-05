@@ -34,13 +34,14 @@ jobs:
       RELEVANT_PATHS: >-
         ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
         "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "easytier/**",
-        "easytier-core/**", "easytier-proto/**", "libs/**", "easytier-rpc-build/**",
+        "easytier-core/**", "easytier-management/**", "easytier-wasi/**", "easytier-proto/**", "libs/**", "easytier-rpc-build/**",
         "easytier-web/**", "easytier-contrib/easytier-magisk/**",
         ".github/workflows/core.yml", ".github/actions/**"]
       FRONTEND_PATHS: >-
         ["easytier-web/frontend/**", "easytier-web/frontend-lib/**",
         "easytier-web/config-generator/**", "easytier-proto/proto/**",
         "easytier-core/src/config/**", "easytier-core/src/lib.rs",
+        "easytier-wasi/src/browser_config.rs", "easytier-wasi/src/lib.rs", "easytier-wasi/Cargo.toml",
         "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json",
         "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
         "easytier-core/Cargo.toml", "easytier-proto/Cargo.toml",

@@ -1,17 +1,25 @@
 use super::admission::check_resolved_remote_addr_not_from_virtual_network;
-use super::inbound::{is_relay_data_zc_packet, process_peer_packet, should_drop_relay_data};
-use crate::peers::{PeerPacketIngress, traffic_metrics::is_relay_data_packet_type};
+use super::inbound::{is_relay_data_zc_packet, should_drop_relay_data};
+use crate::events::{CoreEvent, CoreEventSink};
+use crate::{
+    config::{PeerConnId, PeerConnectionOrigin},
+    peers::error::Error,
+};
+use crate::{packet::traffic::is_relay_data_packet_type, peers::PeerPacketIngress};
 use crate::{peers::conn::peer_conn::PeerConn, proto::common::Url as ProtoUrl};
+use std::net::Ipv4Addr;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use tokio::sync::mpsc;
+use url::Url;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::*;
+use crate::peers::local_delivery::process_peer_packet;
 use crate::peers::{context::PeerStunInfoSource, public_ipv6::CorePublicIpv6Runtime};
 use crate::{
     config::EncryptionAlgorithm,
@@ -19,7 +27,6 @@ use crate::{
     config::runtime::CoreRuntimeConfig,
     config::{CoreConfig, NetworkIdentity, NodeConfig, ProxyNetworkConfig},
     host::packet::{HostPacketSender, host_packet_channel},
-    peers::context::{PeerContext, PeerEvent},
     proto::common::{PeerFeatureFlag, StunInfo},
     tunnel::encrypt::algorithm_is_available,
 };
@@ -280,25 +287,6 @@ impl PeerStunInfoSource for RuntimeConfigStunInfoSource {
     }
 }
 
-struct SameNetworkContext {
-    contains_every_address: bool,
-}
-
-impl PeerContext for SameNetworkContext {
-    fn network_identity(&self) -> NetworkIdentity {
-        NetworkIdentity {
-            network_name: "test".to_string(),
-            network_secret: None,
-            network_secret_digest: None,
-        }
-    }
-
-    fn is_ip_in_same_network(&self, ip: &IpAddr) -> bool {
-        self.contains_every_address
-            || matches!(ip, IpAddr::V4(ip) if ip.octets()[0..2] == [10, 144])
-    }
-}
-
 #[derive(Default)]
 struct CountingPeerEventSink(AtomicUsize);
 
@@ -421,8 +409,8 @@ async fn portable_peer_manager_builds_and_stops_from_normalized_config() {
     let runtime = portable_runtime_config("portable-net");
     let core = build_portable_for_test(runtime).unwrap();
 
-    assert_eq!(core.context.network_name(), "portable-net");
-    assert_ne!(core.context.instance_id(), uuid::Uuid::nil());
+    assert_eq!(core.context.settings.network_name(), "portable-net");
+    assert_ne!(core.context.settings.instance_id(), uuid::Uuid::nil());
     assert_eq!(core.encoding.data_compress_algo, CompressorAlgo::None);
     assert!(core.list_foreign_network_infos(false).await.is_empty());
 
@@ -818,7 +806,7 @@ async fn portable_peer_manager_uses_host_context_adapters() {
     )
     .unwrap();
 
-    core.context.issue_event(PeerEvent::PeerAdded(99));
+    core.context.events.emit(CoreEvent::PeerAdded(99));
     assert_eq!(events.0.load(Ordering::Relaxed), 1);
     core.clear_resources().await;
 }
@@ -843,11 +831,14 @@ async fn portable_peer_assembly_preserves_submitted_acl_groups() {
 
     let core = PeerManagerCore::new_portable_for_test(config, packet_tx).unwrap();
 
-    let groups = core.context.peer_groups(86);
+    let groups = core.context.settings.peer_groups(86);
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].group_name, "ops");
     assert!(groups[0].verify("ops-secret", 86));
-    assert_eq!(core.context.acl_group_declarations()[0].group_name, "ops");
+    assert_eq!(
+        core.context.settings.acl_group_declarations()[0].group_name,
+        "ops"
+    );
     core.clear_resources().await;
 }
 
@@ -986,18 +977,20 @@ async fn portable_peer_manager_auth_uses_managed_credentials() {
     assert!(
         admin_a
             .context
+            .trust
             .is_pubkey_trusted(public_key.as_bytes(), "portable-net")
     );
     assert!(
         !admin_a
             .context
+            .trust
             .is_pubkey_trusted(public_key.as_bytes(), "other")
     );
-    let trusted = admin_a.context.trusted_credential_pubkeys("secret");
+    let trusted = admin_a.context.trust.trusted_credential_pubkeys("secret");
     assert_eq!(trusted.len(), 1);
 
     let propagated_key = trusted[0].credential.as_ref().unwrap().pubkey.clone();
-    admin_b.context.update_trusted_keys(
+    admin_b.context.trust.update_trusted_keys(
         std::collections::HashMap::from([(
             propagated_key.clone(),
             crate::peers::context::TrustedKeyMetadata {
@@ -1010,14 +1003,15 @@ async fn portable_peer_manager_auth_uses_managed_credentials() {
     assert!(
         admin_b
             .context
+            .trust
             .is_pubkey_trusted(&propagated_key, "portable-net")
     );
-    assert!(admin_b.context.is_pubkey_trusted_with_source(
+    assert!(admin_b.context.trust.is_pubkey_trusted_with_source(
         &propagated_key,
         "portable-net",
         crate::peers::context::TrustedKeySource::OspfCredential,
     ));
-    assert!(!admin_b.context.is_pubkey_trusted_with_source(
+    assert!(!admin_b.context.trust.is_pubkey_trusted_with_source(
         &propagated_key,
         "portable-net",
         crate::peers::context::TrustedKeySource::OspfNode,
@@ -1031,10 +1025,12 @@ async fn portable_peer_manager_auth_uses_managed_credentials() {
     );
     admin_b
         .context
+        .trust
         .update_trusted_keys(std::collections::HashMap::new(), "portable-net");
     assert!(
         !admin_b
             .context
+            .trust
             .is_pubkey_trusted(&propagated_key, "portable-net")
     );
 }
@@ -1134,8 +1130,14 @@ async fn portable_peer_manager_accepts_credential_client_config() {
     runtime.secure_mode = Some(credential_secure_mode());
 
     let core = build_portable_for_test(runtime).unwrap();
-    assert!(core.context.feature_flags().is_credential_peer);
-    assert!(core.context.network_identity().network_secret.is_none());
+    assert!(core.context.settings.feature_flags().is_credential_peer);
+    assert!(
+        core.context
+            .settings
+            .network_identity()
+            .network_secret
+            .is_none()
+    );
     assert!(core.encoding.is_secure_mode_enabled);
     core.clear_resources().await;
 }
@@ -1150,8 +1152,18 @@ async fn portable_peer_manager_accepts_legacy_unlimited_limits() {
     config.snapshot = PeerRuntimeSnapshot::new(runtime, flags);
 
     let core = build_portable_config_for_test(config).unwrap();
-    assert!(core.context.recv_limiter("portable-net", false).is_none());
-    assert!(core.context.recv_limiter("foreign-net", true).is_none());
+    assert!(
+        core.context
+            .limits
+            .recv_limiter("portable-net", false)
+            .is_none()
+    );
+    assert!(
+        core.context
+            .limits
+            .recv_limiter("foreign-net", true)
+            .is_none()
+    );
     core.clear_resources().await;
 }
 
@@ -1162,22 +1174,40 @@ async fn portable_peer_manager_builds_configured_recv_limiters() {
     runtime.core.traffic.foreign_relay_bps_limit = Some(2048);
     let core = build_portable_for_test(runtime).unwrap();
 
-    let instance_a = core.context.recv_limiter("portable-net", false).unwrap();
-    let instance_b = core.context.recv_limiter("other-net", false).unwrap();
+    let instance_a = core
+        .context
+        .limits
+        .recv_limiter("portable-net", false)
+        .unwrap();
+    let instance_b = core
+        .context
+        .limits
+        .recv_limiter("other-net", false)
+        .unwrap();
     assert!(Arc::ptr_eq(&instance_a, &instance_b));
 
-    let foreign_a = core.context.recv_limiter("foreign-a", true).unwrap();
-    let foreign_a_again = core.context.recv_limiter("foreign-a", true).unwrap();
-    let foreign_b = core.context.recv_limiter("foreign-b", true).unwrap();
-    let foreign_named_instance = core.context.recv_limiter("instance", true).unwrap();
+    let foreign_a = core.context.limits.recv_limiter("foreign-a", true).unwrap();
+    let foreign_a_again = core.context.limits.recv_limiter("foreign-a", true).unwrap();
+    let foreign_b = core.context.limits.recv_limiter("foreign-b", true).unwrap();
+    let foreign_named_instance = core.context.limits.recv_limiter("instance", true).unwrap();
     assert!(Arc::ptr_eq(&foreign_a, &foreign_a_again));
     assert!(!Arc::ptr_eq(&foreign_a, &foreign_b));
     assert!(!Arc::ptr_eq(&instance_a, &foreign_a));
     assert!(!Arc::ptr_eq(&instance_a, &foreign_named_instance));
 
     core.clear_resources().await;
-    assert!(core.context.recv_limiter("portable-net", false).is_none());
-    assert!(core.context.recv_limiter("foreign-a", true).is_none());
+    assert!(
+        core.context
+            .limits
+            .recv_limiter("portable-net", false)
+            .is_none()
+    );
+    assert!(
+        core.context
+            .limits
+            .recv_limiter("foreign-a", true)
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1244,21 +1274,28 @@ fn resolved_remote_addr_from_url(addr: Option<&str>) -> Option<ProtoUrl> {
 
 #[test]
 fn resolved_remote_addr_check_rejects_virtual_network_ip() {
-    let context: ArcPeerContext = Arc::new(SameNetworkContext {
-        contains_every_address: false,
-    });
+    let context: Arc<CorePeerContext> = {
+        let mut config = crate::peers::test_support::TestPeerConfig::default();
+        config.0.runtime.core.routes.ipv4 = Some("10.144.0.0/16".parse().unwrap());
+        Arc::new(config.build())
+    };
     let resolved_remote_addr = resolved_remote_addr_from_url(Some("tcp://10.144.0.2:1234"));
 
-    let err = check_resolved_remote_addr_not_from_virtual_network(&context, resolved_remote_addr);
+    let err = check_resolved_remote_addr_not_from_virtual_network(
+        &context.settings,
+        resolved_remote_addr,
+    );
 
     assert!(matches!(err, Err(Error::Other(_))));
 }
 
 #[test]
 fn resolved_remote_addr_check_allows_external_or_non_ip_sources() {
-    let context: ArcPeerContext = Arc::new(SameNetworkContext {
-        contains_every_address: false,
-    });
+    let context: Arc<CorePeerContext> = {
+        let mut config = crate::peers::test_support::TestPeerConfig::default();
+        config.0.runtime.core.routes.ipv4 = Some("10.144.0.0/16".parse().unwrap());
+        Arc::new(config.build())
+    };
     for resolved_remote_addr_url in [
         Some("tcp://192.0.2.10:1234"),
         Some("tcp://example.test:1234"),
@@ -1268,7 +1305,7 @@ fn resolved_remote_addr_check_allows_external_or_non_ip_sources() {
     ] {
         assert!(
             check_resolved_remote_addr_not_from_virtual_network(
-                &context,
+                &context.settings,
                 resolved_remote_addr_from_url(resolved_remote_addr_url),
             )
             .is_ok()
@@ -1278,12 +1315,17 @@ fn resolved_remote_addr_check_allows_external_or_non_ip_sources() {
 
 #[test]
 fn resolved_remote_addr_check_allows_loopback_inside_virtual_network() {
-    let context: ArcPeerContext = Arc::new(SameNetworkContext {
-        contains_every_address: true,
-    });
+    let context: Arc<CorePeerContext> = {
+        let mut config = crate::peers::test_support::TestPeerConfig::default();
+        config.0.runtime.core.routes.ipv4 = Some("0.0.0.0/0".parse().unwrap());
+        Arc::new(config.build())
+    };
     let resolved_remote_addr = resolved_remote_addr_from_url(Some("tcp://127.0.0.1:1234"));
 
-    let ret = check_resolved_remote_addr_not_from_virtual_network(&context, resolved_remote_addr);
+    let ret = check_resolved_remote_addr_not_from_virtual_network(
+        &context.settings,
+        resolved_remote_addr,
+    );
 
     assert!(ret.is_ok());
 }
@@ -1429,4 +1471,122 @@ fn ipv4_broadcast_peer_selection_skips_peers_without_ipv4() {
         PeerPacketIo::select_ipv4_broadcast_peers(&routes, 3),
         vec![1]
     );
+}
+
+#[tokio::test]
+#[ignore = "release performance baseline"]
+async fn bench_inbound_pipeline() {
+    use super::pipeline::PeerPipelineEntry;
+
+    struct Pass;
+    #[async_trait::async_trait]
+    impl PeerPacketFilter for Pass {}
+
+    let mut packet = ZCPacket::new_with_payload(&[0; 64]);
+    packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+    for count in [0, 2, 6] {
+        let pipeline = Arc::new(ArcSwap::from_pointee(
+            (0..count)
+                .map(|_| PeerPipelineEntry::permanent(Arc::new(Pass)))
+                .collect::<Vec<_>>(),
+        ));
+        let mut worker = crate::peers::local_delivery::WorkerPipeline::new(&pipeline);
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..20_000 {
+                process_peer_packet(worker.entries(), std::hint::black_box(packet.clone())).await;
+            }
+            if sample > 0 {
+                println!("inbound_{count}_ns {}", start.elapsed().as_nanos() / 20_000);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "release performance baseline"]
+async fn bench_nic_outbound() {
+    let mut runtime = portable_runtime_config("nic-benchmark");
+    runtime.host_routing.local_exit_node_fallback = true;
+    let mut config = PeerNetworkConfig::for_test(runtime);
+    config.snapshot.flags.enable_encryption = false;
+    let sender = build_portable_config_for_test(config).unwrap();
+    // 在本节点转发队列处读取，计入成功出站的工作，避免计入对端入站处理。
+    let mut queue = sender.packet_recv.lock().take().unwrap();
+    let dst: IpAddr = "192.0.2.1".parse().unwrap();
+    let mut bytes = [0u8; 64];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&64u16.to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 253;
+    set_packet_destination(&mut bytes, dst);
+    let packet = ZCPacket::new_with_payload(&bytes);
+    for sample in 0..10 {
+        let start = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 0..2000 {
+                sender
+                    .send_msg_by_ip(packet.clone(), dst, false)
+                    .await
+                    .unwrap();
+                let received = crate::peers::recv_packet_from_chan(&mut queue)
+                    .await
+                    .unwrap();
+                assert_eq!(received.payload(), &bytes);
+            }
+        })
+        .await
+        .unwrap();
+        if sample > 0 {
+            println!("nic_outbound_ns {}", start.elapsed().as_nanos() / 2000);
+        }
+    }
+}
+
+#[tokio::test]
+async fn builtin_delivery_keeps_its_registration_priority() {
+    struct Capture(tokio::sync::mpsc::UnboundedSender<u8>);
+
+    #[async_trait::async_trait]
+    impl PeerPacketFilter for Capture {
+        async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+            self.0.send(packet.payload()[0]).unwrap();
+            PeerPacketFilterResult::Consumed
+        }
+    }
+
+    let config = PeerNetworkConfig::for_test(portable_runtime_config("builtin-priority"));
+    let (nic, mut nic_rx) = host_packet_channel();
+    let core = PeerManagerCore::new_portable_for_test(config, nic.clone()).unwrap();
+    let pipeline = &core.packet_io.peer_packet_process_pipeline;
+    let (first, mut first_rx) = mpsc::unbounded_channel();
+    let _first = core
+        .packet_io
+        .register_peer_filter(Arc::new(Capture(first)));
+    let (rpc, mut rpc_rx) = mpsc::unbounded_channel();
+    init_packet_process_pipeline(pipeline, nic, rpc).await;
+    let (last, mut last_rx) = mpsc::unbounded_channel();
+    let last = core.packet_io.register_peer_filter(Arc::new(Capture(last)));
+    let make = |kind, seq| {
+        let mut packet = ZCPacket::new_with_payload(&[seq]);
+        packet.fill_peer_manager_hdr(1, 2, kind as u8);
+        packet
+    };
+
+    process_peer_packet(&pipeline.load_full(), make(PacketType::Data, 1)).await;
+    assert_eq!(last_rx.try_recv().unwrap(), 1);
+    last.close();
+    process_peer_packet(&pipeline.load_full(), make(PacketType::Data, 2)).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), nic_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload(),
+        &[2]
+    );
+    process_peer_packet(&pipeline.load_full(), make(PacketType::RpcReq, 3)).await;
+    assert_eq!(rpc_rx.try_recv().unwrap().payload(), &[3]);
+    process_peer_packet(&pipeline.load_full(), make(PacketType::HandShake, 4)).await;
+    assert_eq!(first_rx.try_recv().unwrap(), 4);
 }

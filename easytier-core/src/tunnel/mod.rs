@@ -11,11 +11,13 @@ pub use crate::socket::IpVersion;
 /// 隧道收发使用的分段缓冲区。
 pub mod buf;
 pub(crate) mod encrypt;
+pub use encrypt::wasi_host::{
+    AEAD_AES_128_GCM, AEAD_AES_256_GCM, AEAD_CHACHA20_POLY1305, HOST_CRYPTO_AUTH_FAILED,
+};
 /// 隧道过滤链和流量记录。
 pub mod filter;
 /// 从字节流读取和写入隧道帧。
 pub mod framed;
-pub mod host_tunnel;
 /// 基于异步消息队列的隧道。
 pub mod mpsc;
 /// 进程内环形队列隧道。
@@ -125,4 +127,17 @@ impl std::fmt::Debug for dyn Tunnel {
             .field("info", &self.info())
             .finish()
     }
+}
+
+pub mod protocol;
+
+/// 从原始传输创建隧道的拨号接口。
+#[async_trait::async_trait]
+#[auto_impl::auto_impl(Box, std::sync::Arc)]
+pub trait TunnelDialer: Send + Sync + 'static {
+    /// 连接远端并返回建立的隧道。
+    async fn connect(&self) -> anyhow::Result<Box<dyn Tunnel>>;
+
+    /// 获取拨号器配置的远端 URL。
+    fn remote_url(&self) -> url::Url;
 }

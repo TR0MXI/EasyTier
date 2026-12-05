@@ -1,0 +1,48 @@
+[package]
+name = "easytier-wasi"
+description = "EasyTier WASI guest runtime and host ABI."
+version = "2.7.2"
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../LICENSE"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["management"]
+management = ["management-server", "easytier-management/management"]
+management-rpc = ["dep:easytier-management", "easytier-management/bound-instance", "easytier-core/management-rpc", "easytier-proto/api"]
+management-server = ["management-rpc", "easytier-management/management-server"]
+wasm-host-tunnel = []
+wasm-host-tunnel-outbound = ["wasm-host-tunnel"]
+browser-config = ["easytier-core/browser-config", "dep:wasm-bindgen"]
+aes-gcm = ["easytier-core/aes-gcm"]
+tcp-hole-punch = ["easytier-core/tcp-hole-punch"]
+wasi-crypto-offload = ["easytier-core/wasi-crypto-offload"]
+ring-crypto = ["easytier-core/ring-crypto"]
+proxy-smoltcp-stack = ["easytier-core/proxy-smoltcp-stack", "easytier-management?/proxy-packet"]
+
+[dependencies]
+easytier-core.workspace = true
+easytier-management = { workspace = true, optional = true }
+easytier-proto.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util"] }
+
+[dev-dependencies]
+easytier-core = { workspace = true, features = ["test-utils"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen = { version = "0.2.130", optional = true }

@@ -5,17 +5,9 @@ use super::{
 };
 #[cfg(feature = "web-client")]
 use crate::config::runtime::CoreInstanceRuntimeConfig;
-#[cfg(feature = "proxy-packet")]
-use crate::gateway::proxy::icmp_host::IcmpProxyHost;
-#[cfg(feature = "wrapped-transport")]
-use crate::gateway::proxy::wrapped_transport::WrappedTransportEngines;
-#[cfg(feature = "vpn-portal")]
-use crate::gateway::vpn_portal::PortalHost;
-#[cfg(feature = "public-ipv6-provider")]
-use crate::peers::public_ipv6::{PublicIpv6Host, provider::PublicIpv6ProviderPlatform};
+use crate::peers::public_ipv6::provider::{Ipv6HostAdapter, ProviderAdapter};
 use crate::{
     connectivity::{
-        direct::DirectConnectorHost,
         hole_punch::port_mapping::UdpPortMappingPlatform,
         manual::ManualEndpointResolver,
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrader},
@@ -23,7 +15,7 @@ use crate::{
     },
     events::CoreEventSink,
     gateway::dhcp::DhcpHost,
-    host::packet::PacketSink,
+    host::{connector::DirectConnectorHost, packet::PacketSink},
     listener::{
         ExternalListenerFactory, HostListenerRegistration,
         transport::{AcceptedTransport, HostAcceptedTcpSocket},
@@ -141,17 +133,13 @@ impl<H: CoreInstanceHost> Default for ConnectivityAdapters<H> {
 #[derive(Default)]
 pub struct GatewayAdapters {
     /// 实例使用的封装传输引擎。
-    #[cfg(feature = "wrapped-transport")]
-    pub wrapped_transports: WrappedTransportEngines,
+    pub wrapped_transports: super::gateway::wrapped::Engines,
     /// 提供 ICMP 代理套接字的宿主。
-    #[cfg(feature = "proxy-packet")]
-    pub icmp_proxy_host: Option<Arc<dyn IcmpProxyHost>>,
+    pub icmp_proxy_host: super::gateway::packet_proxy::IcmpHost,
     /// 启用代理网段变化监视。
-    #[cfg(feature = "proxy-cidr-monitor")]
-    pub proxy_cidr_monitor_enabled: bool,
+    pub proxy_cidr_monitor_enabled: crate::gateway::proxy::cidr_monitor::MonitorSetting,
     /// 可选的 VPN 入口配置。
-    #[cfg(feature = "vpn-portal")]
-    pub vpn_portal: Option<Arc<dyn PortalHost>>,
+    pub vpn_portal: super::gateway::portal::Host,
 }
 
 /// 创建实例时连同归一化的 [`super::CoreInstanceConfig`] 传给 [`super::CoreInstance::new`] 的宿主适配器及可选能力。核心据此构建并管理可移植服务。
@@ -175,11 +163,9 @@ where
     /// 连接发现、拨号和监听的宿主能力。
     pub connectivity: ConnectivityAdapters<H>,
     /// 应用公网 IPv6 地址的宿主。
-    #[cfg(feature = "public-ipv6-provider")]
-    pub public_ipv6_host: Option<Arc<dyn PublicIpv6Host>>,
+    pub public_ipv6_host: Ipv6HostAdapter,
     /// 公网 IPv6 前缀提供方。
-    #[cfg(feature = "public-ipv6-provider")]
-    pub public_ipv6_provider: Option<Arc<dyn PublicIpv6ProviderPlatform>>,
+    pub public_ipv6_provider: ProviderAdapter,
 }
 
 impl<H> CoreHostAdapters<H>
@@ -221,10 +207,8 @@ where
             credential_storage: None,
             connectivity: ConnectivityAdapters::default(),
             gateway: GatewayAdapters::default(),
-            #[cfg(feature = "public-ipv6-provider")]
-            public_ipv6_host: None,
-            #[cfg(feature = "public-ipv6-provider")]
-            public_ipv6_provider: None,
+            public_ipv6_host: Default::default(),
+            public_ipv6_provider: Default::default(),
         }
     }
 }

@@ -1,6 +1,11 @@
 //! 网卡出站和代理流量的目的节点选择、封装与转发。
 
+#[cfg(test)]
+use super::{BoxNicPacketFilter, PipelineEntry};
+use super::{PeerManagerCore, PeerPacketBinding};
+use crate::{foundation::task::ExternalTaskSignal, host::packet::HostPacketSender};
 use anyhow::Context as _;
+use quanta::Instant;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
@@ -9,7 +14,8 @@ use tokio::sync::RwLock;
 
 use super::{
     PeerManagerTrafficCounters, RecentTrafficTracker, get_next_hop_policy,
-    pipeline::NicPacketPipeline, should_mark_recent_traffic_for_fanout,
+    pipeline::{self, NicPacketPipeline},
+    should_mark_recent_traffic_for_fanout,
 };
 use crate::{
     config::{PeerId, peers::HostRoutingPolicy},
@@ -20,7 +26,7 @@ use crate::{
     peers::{
         acl::AclFilter,
         conn::peer_map::PeerMap,
-        context::{ArcPeerContext, PeerPacketPolicy},
+        context::{PeerPacketPolicy, PeerSettings},
         error::Error,
         foreign_network::client::ForeignNetworkClient,
         relay_peer_map::RelayPeerMap,
@@ -56,10 +62,10 @@ impl PeerPacketEncoding {
 
 /// 节点的数据包接口。网关持有此接口时不持有节点管理器、准入服务或维护任务。
 pub(crate) struct PeerPacketIo {
-    pub(super) peer_packet_process_pipeline: super::pipeline::PeerPacketPipeline,
+    pub(super) peer_packet_process_pipeline: pipeline::PeerPacketPipeline,
     pub(super) nic_channel: crate::host::packet::HostPacketSender,
     pub(super) my_peer_id: PeerId,
-    pub(super) context: ArcPeerContext,
+    pub(super) settings: Arc<PeerSettings>,
     pub(super) host_routing: HostRoutingPolicy,
     pub(super) peers: Arc<PeerMap>,
     pub(super) route: ArcRoute,
@@ -78,16 +84,21 @@ impl PeerPacketIo {
     pub(crate) fn register_peer_filter(
         &self,
         filter: Arc<dyn crate::peers::PeerPacketFilter + Send + Sync>,
-    ) -> super::PipelineRegistrationGuard {
-        super::pipeline::register(&self.peer_packet_process_pipeline, filter)
+    ) -> pipeline::PipelineRegistrationGuard {
+        pipeline::register(&self.peer_packet_process_pipeline, filter)
     }
 
     #[cfg(feature = "proxy-packet")]
     pub(crate) fn register_nic_filter(
         &self,
         filter: Arc<dyn crate::peers::NicPacketFilter + Send + Sync>,
-    ) -> super::PipelineRegistrationGuard {
-        super::pipeline::register(&self.nic_packet_process_pipeline, filter)
+    ) -> pipeline::PipelineRegistrationGuard {
+        pipeline::register(&self.nic_packet_process_pipeline, filter)
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn nic_sender(&self) -> &crate::host::packet::HostPacketSender {
+        &self.nic_channel
     }
 
     pub(crate) fn my_peer_id(&self) -> PeerId {
@@ -96,7 +107,7 @@ impl PeerPacketIo {
 
     #[cfg(feature = "proxy-packet")]
     pub(crate) fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
-        self.context.is_ip_local_virtual_ip(ip)
+        self.settings.is_ip_local_virtual_ip(ip)
     }
 
     #[cfg(feature = "proxy-packet")]
@@ -179,7 +190,7 @@ impl PeerPacketIo {
             return false;
         }
 
-        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
+        let next_hop_policy = get_next_hop_policy(self.settings.flags().latency_first);
         let Some(next_hop_id) = self
             .route
             .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
@@ -225,7 +236,7 @@ impl PeerPacketIo {
         mut msg: ZCPacket,
         dst_peer_id: PeerId,
     ) -> Result<(), Error> {
-        let packet_policy = self.context.packet_policy();
+        let packet_policy = self.settings.packet_policy();
         self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
 
@@ -271,14 +282,14 @@ impl PeerPacketIo {
     pub(super) fn is_all_peers_broadcast_ipv4(&self, ipv4_addr: &Ipv4Addr) -> bool {
         ipv4_addr.is_broadcast()
             || ipv4_addr.is_multicast()
-            || self.context.ipv4().is_some_and(|local| {
+            || self.settings.ipv4().is_some_and(|local| {
                 local.network_length() < 31 && *ipv4_addr == local.last_address()
             })
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
         let network_length = self
-            .context
+            .settings
             .ipv6()
             .map(|x| x.network_length())
             .unwrap_or(64);
@@ -309,7 +320,7 @@ impl PeerPacketIo {
         } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr).await {
             dst_peers.push(peer_id);
         } else if !self
-            .context
+            .settings
             .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
         {
             for exit_node in self.exit_nodes.read().await.iter() {
@@ -326,7 +337,7 @@ impl PeerPacketIo {
         if self.host_routing.local_exit_node_fallback
             && dst_peers.is_empty()
             && !self
-                .context
+                .settings
                 .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
         {
             tracing::trace!(
@@ -399,7 +410,7 @@ impl PeerPacketIo {
 
         msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
 
-        let packet_policy = self.context.packet_policy();
+        let packet_policy = self.settings.packet_policy();
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
         if cur_to_peer_id != 0 {
             self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
@@ -465,7 +476,7 @@ impl PeerPacketIo {
             if !self.host_routing.local_exit_node_fallback
                 && not_send_to_self
                 && *peer_id == self.my_peer_id
-                && !self.context.is_ip_local_virtual_ip(&ip_addr)
+                && !self.settings.is_ip_local_virtual_ip(&ip_addr)
             {
                 // 代理回送到本节点时，若目的地址并非本节点的虚拟 IP，仍需保留防环标志。
                 hdr.set_not_send_to_tun(true);
@@ -582,4 +593,89 @@ pub(crate) async fn send_msg_internal(
     }
 
     send_result
+}
+
+impl PeerManagerCore {
+    /// 判断指定时刻是否仍有近期流量需求。
+    pub fn has_recent_traffic(&self, peer_id: PeerId, now: Instant) -> bool {
+        self.recent_traffic.has(peer_id, now, |peer_id| {
+            self.has_directly_connected_conn(peer_id)
+        })
+    }
+
+    /// 取得唤醒按需直连任务的信号。
+    pub fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+        self.recent_traffic.p2p_demand_notify()
+    }
+
+    #[cfg(test)]
+    /// 注册处理网卡出站包的过滤器，新注册的过滤器优先执行。
+    pub async fn add_nic_packet_process_pipeline(&self, pipeline: BoxNicPacketFilter) {
+        pipeline::append(
+            &self.packet_io.nic_packet_process_pipeline,
+            PipelineEntry::permanent(Arc::from(pipeline)),
+        );
+    }
+
+    /// 向代理指定的节点发送数据包。
+    #[cfg(test)]
+    pub async fn send_msg_for_proxy(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+    ) -> Result<(), Error> {
+        self.packet_io.send_msg_for_proxy(msg, dst_peer_id).await
+    }
+
+    /// 查询目标 IP 对应的目的节点，并返回是否经出口节点转发。
+    #[cfg(test)]
+    pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
+        self.packet_io.get_msg_dst_peer(addr).await
+    }
+
+    /// 查询目标 IPv4 对应的目的节点，并返回是否经出口节点转发。
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
+        self.packet_io.get_msg_dst_peer_ipv4(ipv4_addr).await
+    }
+
+    #[cfg(test)]
+    /// 查询目标 IPv6 对应的目的节点，并返回是否经出口节点转发。
+    pub async fn get_msg_dst_peer_ipv6(
+        &self,
+        ipv6_addr: &std::net::Ipv6Addr,
+    ) -> (Vec<PeerId>, bool) {
+        self.packet_io.get_msg_dst_peer_ipv6(ipv6_addr).await
+    }
+
+    /// 根据 IP 地址选路并发送包。
+    pub async fn send_msg_by_ip(
+        &self,
+        msg: ZCPacket,
+        ip_addr: IpAddr,
+        not_send_to_self: bool,
+    ) -> Result<(), Error> {
+        self.packet_io
+            .send_msg_by_ip(msg, ip_addr, not_send_to_self)
+            .await
+    }
+
+    /// 替换出口节点地址列表。
+    pub async fn update_exit_nodes(&self, exit_nodes: Vec<IpAddr>) {
+        *self.packet_io.exit_nodes.write().await = exit_nodes;
+    }
+
+    pub(crate) fn attached_packet_binding(
+        &self,
+        nic_channel: HostPacketSender,
+    ) -> PeerPacketBinding {
+        PeerPacketBinding {
+            nic_channel,
+            exit_nodes: Some(self.packet_io.exit_nodes.clone()),
+        }
+    }
+
+    pub(crate) fn packet_io(&self) -> Arc<PeerPacketIo> {
+        self.packet_io.clone()
+    }
 }

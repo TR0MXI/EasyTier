@@ -7,7 +7,7 @@ use crate::{config::PeerId, packet::ZCPacket};
 use crate::peers::{
     PacketRecvChan,
     conn::{peer_conn::PeerConn, peer_map::PeerMap},
-    context::ArcPeerContext,
+    context::CorePeerContext,
     error::Error,
 };
 
@@ -18,7 +18,7 @@ pub struct ForeignNetworkClient {
 
 impl ForeignNetworkClient {
     pub(crate) fn new(
-        context: ArcPeerContext,
+        context: Arc<CorePeerContext>,
         packet_sender_to_mgr: PacketRecvChan,
         my_peer_id: PeerId,
     ) -> Self {

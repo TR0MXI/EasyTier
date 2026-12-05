@@ -8,13 +8,12 @@ use async_trait::async_trait;
 use super::super::{HolePunchTunnelSink, port_mapping::UdpPortMappingLease};
 
 use crate::{
-    config::P2pPolicyFlags,
+    config::{P2pPolicyFlags, PeerConnectionOrigin},
     connectivity::{
         protocol::ClientProtocolUpgrader,
         transport::{ConnectedTransport, ConnectedUdpSession},
     },
     foundation::task::ExternalTaskSignal,
-    peers::PeerConnectionOrigin,
     socket::{
         ListenerConnectionCounter, SocketContext,
         udp::{

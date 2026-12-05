@@ -266,7 +266,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use easytier::common::config::{ConfigSource, NetworkConfig};
-    use easytier_core::management::remote_client::{ListNetworkProps, Storage};
+    use easytier_management::remote_client::{ListNetworkProps, Storage};
     use sea_orm::{EntityTrait, Set};
 
     use super::{Db, DeviceHeartbeatRecord, entity::blocked_devices};

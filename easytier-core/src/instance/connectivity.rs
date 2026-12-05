@@ -1,4 +1,5 @@
 //! 组装并拥有监听、手动拨号、直连和打洞服务。
+use super::adapters::admission::{PeerAcceptedTunnelHandler, RawAcceptedTransportHandler};
 use super::{
     ConnectivityAdapters, CoreConnectivityConfig, CoreConnectivityMode, CoreInstanceHost,
     ServiceContext, host::InstancePlatform,
@@ -13,16 +14,16 @@ use crate::{
 };
 use crate::{
     connectivity::{
-        direct::{
-            DirectConnectorAdapters, DirectConnectorHost, DirectConnectorManager,
-            DirectConnectorRpcHandler,
-        },
+        direct::{DirectConnectorAdapters, DirectConnectorManager, DirectConnectorRpcHandler},
         hole_punch::udp::CoreUdpHolePunchService,
         manual::{ManualConnectorManager, discovery::default_endpoint_resolver},
         protocol::{CoreClientProtocolConfig, CoreClientProtocolUpgrader},
         stun::{StunInfoCollector, StunInfoProvider, StunSocketMapper},
     },
-    host::dns::{DnsRecordResolver, DnsResolver},
+    host::{
+        connector::DirectConnectorHost,
+        dns::{DnsRecordResolver, DnsResolver},
+    },
     listener::{
         AcceptedSocketHandler, RunningListenerRegistry,
         plan::prepare_listener_plan,
@@ -31,11 +32,7 @@ use crate::{
             ProtocolAcceptedTransportHandler,
         },
     },
-    peers::{
-        admission::{PeerAcceptedTunnelHandler, RawAcceptedTransportHandler},
-        context::PeerStunInfoSource,
-        peer_manager::PeerManagerCore,
-    },
+    peers::{context::PeerStunInfoSource, peer_manager::PeerManagerCore},
     socket::udp::VirtualUdpSocketFactory,
 };
 use std::sync::Arc;

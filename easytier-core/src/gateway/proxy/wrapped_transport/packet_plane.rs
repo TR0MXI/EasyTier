@@ -6,8 +6,6 @@ use std::{
 use async_trait::async_trait;
 
 use crate::{
-    connectivity::direct::DirectConnectorHost,
-    connectivity::hole_punch::tcp::TcpHolePunchHost,
     gateway::proxy::{
         cidr_table::ProxyCidrTable,
         service::{CoreProxyRuntime, ProxyNetwork},
@@ -23,8 +21,9 @@ use crate::{
             WrappedTransportDestinationModule,
         },
     },
+    host::connector::{DirectConnectorHost, TcpHolePunchHost},
     packet::ZCPacket,
-    peers::peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
+    peers::{peer_manager::PeerPacketIo, pipeline::PipelineRegistrationGuard},
     socket::SocketContext,
 };
 
@@ -112,7 +111,7 @@ impl TcpProxyDestinationConnector for WrappedTransportSourceConnector {
 }
 
 type WrappedTransportSourceService<H> =
-    TcpProxyService<PeerPacketIo, CoreProxyRuntime<H>, H, WrappedTransportSourceConnector>;
+    TcpProxyService<CoreProxyRuntime<H>, H, WrappedTransportSourceConnector>;
 
 pub(super) struct WrappedTransportSource<H>
 where

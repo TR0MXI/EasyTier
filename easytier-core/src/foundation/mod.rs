@@ -14,7 +14,7 @@ pub use easytier_utils::collections::SharedArcMap;
 /// 运行指标的计数、标签和快照。
 pub mod stats;
 pub(crate) mod task;
-pub(crate) mod time;
+pub mod time;
 pub(crate) mod token_bucket;
 
 /// 用于本地生成的键或数量受配置限制的键的并发映射。

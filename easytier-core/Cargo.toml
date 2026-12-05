@@ -10,9 +10,6 @@ keywords = ["easytier", "network", "p2p", "vpn"]
 categories = ["network-programming"]
 license-file = "../LICENSE"
 
-[package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
-
 [package.metadata.cargo-machete]
 ignored = [
   # Enable browser entropy backends for transitive rand/snow/AEAD dependencies.
@@ -22,14 +19,25 @@ ignored = [
 ]
 
 [features]
-default = ["aes-gcm", "endpoint-discovery", "extended-services", "management", "tcp-hole-punch"]
+# 长期验证的组合包括 default、--no-default-features、单独启用 management-server，
+# 以及 script/build-wasi-core.sh 的无默认 WASI 组合。
+# 默认原生实例启用 AES、端点发现、扩展网关、管理所需的宿主接口及 TCP 打洞。
+default = ["aes-gcm", "endpoint-discovery", "extended-services", "management-server", "tcp-hole-punch"]
+# Rust AES-GCM 后端。
 aes-gcm = ["dep:aes-gcm"]
+# 浏览器配置读写及 JSON-RPC 数据模型。
 browser-config = ["config-write", "easytier-proto/api", "easytier-proto/json-rpc"]
+# Rust ChaCha20-Poly1305 后端。
 chacha20 = ["dep:chacha20poly1305"]
+# 允许更新持久化及运行时配置。
 config-write = []
+# 从组网路由选择与维护 IPv4 地址。
 dhcp-ipv4 = []
+# 从组网路由选择与维护 IPv6 地址。
 dhcp-ipv6 = []
+# 使用发现库解析 HTTP、HTTPS、TXT 和 SRV 端点。
 endpoint-discovery = ["dep:easytier-discovery"]
+# 组合启用 DHCP、网段监视、公网 IPv6、VPN 入口和封装传输。
 extended-services = [
   "dhcp-ipv4",
   "dhcp-ipv6",
@@ -38,12 +46,17 @@ extended-services = [
   "vpn-portal",
   "wrapped-transport",
 ]
+# LZO 包压缩。
 lzo = ["dep:lzokay-native"]
-management = ["management-server", "extended-services"]
+# 管理服务所需的宿主接口、JSON-RPC 模型和配置诊断。
 management-server = ["easytier-proto/json-rpc", "rich-config-errors", "web-client"]
+# 生成管理 RPC 消息及服务接口。
 management-rpc = ["easytier-proto/api"]
+# OpenSSL AEAD 后端。
 openssl-crypto = ["dep:openssl"]
+# 发布代理网段变动事件。
 proxy-cidr-monitor = []
+# 使用 smoltcp 包类型为 TCP、UDP、ICMP 提供包代理。
 proxy-packet = [
   "dep:smoltcp",
   "smoltcp/assembler-max-segment-count-16",
@@ -55,29 +68,39 @@ proxy-packet = [
   "smoltcp/std",
   "wrapped-transport",
 ]
+# 在包代理上启用用户态 IP 协议栈及数据面服务。
 proxy-smoltcp-stack = ["proxy-packet", "dep:easytier-smoltcp"]
+# 通过宿主维护公网 IPv6 地址及租约。
 public-ipv6-provider = []
+# 使用源文件位置渲染配置诊断。
 rich-config-errors = ["dep:ariadne"]
+# ring AEAD 后端。
 ring-crypto = ["dep:ring"]
+# 选择采用 smoltcp 包解析的代理组合。
 smoltcp = ["proxy-packet"]
 # Opt in to platform trust for HTTPS discovery; excluded from default features.
 system-certificates = ["endpoint-discovery", "easytier-discovery/system-certificates"]
+# 启用 TCP 打洞连接器。
 tcp-hole-punch = []
+# 供 workspace 测试调用的实例、节点和计时器接口。
 test-utils = []
+# 将 tracing 记录交给 log 订阅方。
 tracing-log = ["tracing/log"]
+# 将宿主 VPN 客户端接入组网。
 vpn-portal = []
 # The WASI host performs AEAD for the guest (easytier_host.crypto_aead_seal/open),
 # so the guest must not link a software backend: ring would emit env.ring_core_* imports
 # that the host module cannot provide.
 wasi-crypto-offload = []
-wasm-host-tunnel = []
-wasm-host-tunnel-outbound = ["wasm-host-tunnel"]
+# 管理客户端所需的配置写入和管理 RPC。
 web-client = ["config-write", "management-rpc"]
+# 通过组网承载宿主提供的封装传输引擎。
 wrapped-transport = []
+# Zstandard 包压缩。
 zstd = ["dep:zstd"]
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 aes-gcm = { version = "0.11.1", optional = true }
@@ -174,7 +197,6 @@ getrandom-03 = { package = "getrandom", version = "0.3.4", features = ["wasm_js"
 getrandom-04 = { package = "getrandom", version = "0.4.3", features = ["wasm_js"] }
 ring = { workspace = true, features = ["wasm32_unknown_unknown_js"], optional = true }
 uuid = { workspace = true, features = ["js"] }
-wasm-bindgen = "0.2.130"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { workspace = true, features = ["net"] }

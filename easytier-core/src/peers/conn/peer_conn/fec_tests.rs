@@ -18,7 +18,7 @@ use crate::{
             peer_session::{PeerSession, PeerSessionStore},
         },
         context::NetworkIdentity,
-        test_support::NoopPeerContext,
+        test_support::TestPeerConfig,
     },
     proto::common::{Flags, SecureModeConfig, TunnelInfo},
     tunnel::{
@@ -95,8 +95,8 @@ fn flags(enabled: bool) -> Flags {
     }
 }
 
-fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<NoopPeerContext> {
-    let mut context = NoopPeerContext::new(NetworkIdentity {
+fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<crate::peers::context::CorePeerContext> {
+    let mut context = TestPeerConfig::new(NetworkIdentity {
         network_name: "fec-test".to_owned(),
         network_secret: Some("secret".to_owned()),
         network_secret_digest: None,
@@ -111,7 +111,7 @@ fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<NoopPeerContext> {
             local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
         });
     }
-    Arc::new(context)
+    Arc::new(context.build())
 }
 
 async fn connect(
@@ -337,7 +337,7 @@ async fn batched_packets_are_filtered_and_delivered_as_individual_frames() {
                         let mut packet = ZCPacket::new_with_payload(payload);
                         packet.fill_peer_manager_hdr(1, destination, packet_type as u8);
                         if relay {
-                            packet.peer_session = Some(session.clone());
+                            packet.relay_encryptor = Some(session.clone());
                         }
                         packet
                     })
@@ -359,7 +359,7 @@ async fn batched_packets_are_filtered_and_delivered_as_individual_frames() {
                         assert_eq!(header.to_peer_id.get(), destination);
                         assert_eq!(header.packet_type, packet_type as u8);
                         assert_eq!(header.is_encrypted(), relay);
-                        assert!(packet.peer_session.is_none());
+                        assert!(packet.relay_encryptor.is_none());
                         if relay {
                             endpoint
                                 .decrypt_payload(1, destination, &mut packet)

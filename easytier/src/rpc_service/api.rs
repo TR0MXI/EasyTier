@@ -2,9 +2,10 @@ use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
 use cidr::IpCidr;
+use easytier_core::{socket::SocketListener, tunnel::Tunnel};
 #[cfg(feature = "management")]
-use easytier_core::management::ManagementServer;
-use easytier_core::{management::ReadOnlyManagementServer, socket::SocketListener, tunnel::Tunnel};
+use easytier_management::ManagementServer;
+use easytier_management::ReadOnlyManagementServer;
 
 #[cfg(feature = "management")]
 use crate::{

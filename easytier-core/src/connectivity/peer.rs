@@ -12,7 +12,7 @@ use crate::{
 use std::sync::Arc;
 use url::Url;
 
-use crate::peers::PeerConnId;
+use crate::config::PeerConnId;
 use crate::{config::PeerId, tunnel::Tunnel};
 
 pub(crate) trait ManagedIpv6Lookup: Send + Sync {

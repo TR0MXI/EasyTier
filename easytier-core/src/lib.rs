@@ -21,8 +21,6 @@ pub mod host;
 pub mod instance;
 /// 监听端点的准备、重试和入站处理。
 pub mod listener;
-#[cfg(feature = "management-rpc")]
-pub mod management;
 pub mod packet;
 /// 节点身份、连接管理、路由和转发。
 pub mod peers;
@@ -31,8 +29,5 @@ pub mod process_runtime;
 pub mod rpc;
 pub mod socket;
 pub mod tunnel;
-
-#[cfg(any(test, target_os = "wasi"))]
-pub mod wasi;
 
 pub(crate) use easytier_proto as proto;

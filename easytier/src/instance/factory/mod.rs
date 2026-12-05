@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 #[cfg(any(feature = "management-rpc", test))]
 use easytier_core::instance::manager::InstanceManager;
 #[cfg(feature = "management-rpc")]
-use easytier_core::management::ProcessRuntimeProvider;
+use easytier_core::instance::manager::ProcessRuntimeProvider;
 use easytier_core::{
     config::toml::{ConfigLoader as _, TomlConfig},
     instance::{CoreInstance, manager::InstanceFactory},
@@ -32,8 +32,7 @@ pub use mobile_tun::{attach_mobile_tun_fd, get_mobile_tun_config};
 #[cfg(feature = "management-rpc")]
 pub type NativeInstanceManager = InstanceManager<NativeInstanceFactory>;
 #[cfg(feature = "management")]
-pub type NativeProcessManagement =
-    easytier_core::management::ProcessManagement<NativeInstanceFactory>;
+pub type NativeProcessManagement = easytier_management::ProcessManagement<NativeInstanceFactory>;
 
 #[cfg(feature = "management-rpc")]
 pub fn native_instance_manager() -> NativeInstanceManager {
@@ -89,12 +88,12 @@ pub fn native_compact_instance_manager_with_runtime(
 #[cfg(feature = "management")]
 pub fn native_process_management(
     instances: Arc<NativeInstanceManager>,
-    hooks: Arc<dyn easytier_core::management::InstanceMutationHooks>,
+    hooks: Arc<dyn easytier_management::InstanceMutationHooks>,
 ) -> NativeProcessManagement {
     NativeProcessManagement::new(
         instances,
         hooks,
-        Arc::new(easytier_core::management::UnsupportedConfigFileStorage),
+        Arc::new(easytier_management::UnsupportedConfigFileStorage),
     )
 }
 
@@ -489,23 +488,23 @@ mod tests {
                     drop(tcp_reservation);
                     drop(udp_reservation);
                     if via_patch {
-                        easytier_core::management::apply_config_patch(
-                            &instance,
-                            InstanceConfigPatch {
-                                port_forwards: forwards
-                                    .iter()
-                                    .cloned()
-                                    .map(|forward| PortForwardPatch {
-                                        action: ConfigPatchAction::Add as i32,
-                                        cfg: Some(forward.into()),
-                                    })
-                                    .collect(),
-                                ..Default::default()
-                            },
-                            None,
-                        )
-                        .await
-                        .unwrap();
+                        instance
+                            .apply_config_patch(
+                                InstanceConfigPatch {
+                                    port_forwards: forwards
+                                        .iter()
+                                        .cloned()
+                                        .map(|forward| PortForwardPatch {
+                                            action: ConfigPatchAction::Add as i32,
+                                            cfg: Some(forward.into()),
+                                        })
+                                        .collect(),
+                                    ..Default::default()
+                                },
+                                None,
+                            )
+                            .await
+                            .unwrap();
                     } else {
                         let mut normalized = CoreInstanceConfig::from_toml(&config).unwrap();
                         normalized.connectivity.runtime.gateway.port_forwards = forwards.clone();

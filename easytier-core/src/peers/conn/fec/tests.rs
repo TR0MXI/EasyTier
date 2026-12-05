@@ -20,7 +20,7 @@ use crate::{
     },
     foundation::time::{Duration, Instant, sleep, timeout},
     packet::{PacketType, ZCPacket},
-    peers::context::{CorePeerContext, CorePeerContextAdapters, PeerContext},
+    peers::context::{CorePeerContext, CorePeerContextAdapters},
     proto::common::{Flags, TunnelInfo},
     socket::udp::{UdpSession, UdpSessionKind, VirtualUdpSocket},
     tunnel::{
@@ -176,8 +176,9 @@ async fn udp_fec_metrics_accumulate_across_connections() {
     });
     let snapshot = |context: &CorePeerContext| {
         let expected_labels = crate::foundation::stats::LabelSet::new()
-            .with_label("network_name", context.network_name());
+            .with_label("network_name", context.settings.network_name());
         context
+            .traffic
             .stats_manager()
             .get_all_metrics()
             .into_iter()
@@ -202,7 +203,7 @@ async fn udp_fec_metrics_accumulate_across_connections() {
                     enable_udp_fec: true,
                     ..Default::default()
                 },
-                context.udp_fec_metrics(),
+                Some(context.traffic.udp_fec_metrics()),
             ));
             fec.set_remote_features(&[FEATURE.to_owned()]);
             fec
@@ -254,9 +255,16 @@ async fn udp_fec_metrics_accumulate_across_connections() {
         drop((stream, left_io, right_io, left_fec, right_fec));
         assert_eq!(snapshot(&contexts[0]), left_metrics);
         assert_eq!(snapshot(&contexts[1]), right_metrics);
-        assert!(contexts[1].stats_manager().export_prometheus().contains(
-            format!("udp_fec_packets_recovered{{network_name=\"fec-right\"}} {round}").as_str()
-        ));
+        assert!(
+            contexts[1]
+                .traffic
+                .stats_manager()
+                .export_prometheus()
+                .contains(
+                    format!("udp_fec_packets_recovered{{network_name=\"fec-right\"}} {round}")
+                        .as_str()
+                )
+        );
     }
 }
 

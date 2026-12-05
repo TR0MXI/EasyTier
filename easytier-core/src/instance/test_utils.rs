@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::peers::PeerConnId;
+use crate::config::PeerConnId;
 
 use super::{
     CoreInstance, CoreInstanceConfig, CoreInstanceHost, PeerRelaySessionSnapshot,
@@ -18,6 +18,13 @@ impl<H> CoreInstance<H>
 where
     H: CoreInstanceHost,
 {
+    #[doc(hidden)]
+    pub fn runtime_config_for_test(
+        &self,
+    ) -> std::sync::Arc<crate::config::runtime::CoreInstanceRuntimeConfig> {
+        self.runtime_config.snapshot()
+    }
+
     #[doc(hidden)]
     pub async fn remote_listeners_for_test(
         &self,

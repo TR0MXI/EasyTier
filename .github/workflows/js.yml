@@ -1,12 +1,18 @@
 name: EasyTier JavaScript Hosts
 
 on:
+  workflow_dispatch:
   push:
     branches: ["develop", "main", "releases/**"]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "easytier-rpc-build/**"
       - "easytier-core/**"
+      - "easytier-management/**"
+      - "easytier-wasi/**"
       - "easytier-proto/**"
       - "libs/**"
       - "easytier-js/**"
@@ -17,7 +23,12 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "easytier-rpc-build/**"
       - "easytier-core/**"
+      - "easytier-management/**"
+      - "easytier-wasi/**"
       - "easytier-proto/**"
       - "libs/**"
       - "easytier-js/**"

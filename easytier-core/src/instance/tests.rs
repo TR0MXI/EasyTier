@@ -207,25 +207,6 @@ fn core_instance_config_round_trips_as_normalized_json() {
 }
 
 #[test]
-fn wasi_create_config_uses_shared_toml() {
-    let fixture = include_bytes!("../../testdata/wasi_core_instance_create.json");
-    let mut create =
-        serde_json::from_slice::<crate::wasi::schema::WasiCoreInstanceCreateConfig>(fixture)
-            .unwrap();
-    create.validate().unwrap();
-    let config = create.parse_config().unwrap();
-    let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
-
-    assert_eq!(
-        normalized.peer.snapshot.runtime.core.node.instance_id,
-        Some(*config.get_id().as_bytes())
-    );
-    assert!(normalized.peer.snapshot.flags.disable_p2p);
-    create.version += 1;
-    assert!(create.validate().is_err());
-}
-
-#[test]
 fn acl_config_rejects_invalid_whitelist() {
     let config = crate::config::peers::AclRuleConfig {
         tcp_whitelist: vec!["9000-8000".to_owned()],
@@ -241,11 +222,10 @@ mod portable_runtime {
     #[cfg(feature = "proxy-smoltcp-stack")]
     use crate::config::gateway::PortForwardConfig;
     use crate::{
-        connectivity::direct::DirectConnectorHost, gateway::dhcp::DhcpHost,
-        host::packet::PacketSink, process_runtime::CoreProcessRuntime,
+        gateway::dhcp::DhcpHost, host::packet::PacketSink, process_runtime::CoreProcessRuntime,
     };
     use std::{
-        net::{IpAddr, Ipv6Addr, SocketAddr},
+        net::{IpAddr, SocketAddr},
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -261,15 +241,16 @@ mod portable_runtime {
 
     use super::*;
     use crate::{
-        config::peers::PeerNetworkConfig,
-        config::peers::{HostRoutingPolicy, PeerRuntimeConfig},
-        config::runtime::CoreInstanceRuntimeConfig,
-        config::{CoreConfig, NetworkIdentity, ProxyNetworkConfig},
-        connectivity::manual::{ManualConnectorHost, ManualEndpointResolver, ManualInterfaceAddrs},
+        config::{
+            CoreConfig, NetworkIdentity, ProxyNetworkConfig,
+            peers::{HostRoutingPolicy, PeerNetworkConfig, PeerRuntimeConfig},
+            runtime::CoreInstanceRuntimeConfig,
+        },
+        connectivity::manual::ManualEndpointResolver,
         host::testkit::{TestDns, TestHost, TestTcpSocket},
         listener::transport::AcceptedTransport,
-        proto::{common::StunInfo, peer_rpc::GetIpListResponse},
-        socket::{SocketContext, udp::PreferredIpv6Source},
+        proto::common::StunInfo,
+        socket::SocketContext,
     };
 
     #[cfg(feature = "wrapped-transport")]
@@ -280,51 +261,6 @@ mod portable_runtime {
 
     #[cfg(feature = "proxy-packet")]
     use crate::gateway::proxy::wrapped_transport::WrappedTransportKind;
-
-    #[async_trait]
-    impl ManualConnectorHost for TestHost {
-        async fn local_addr_for_remote(
-            &self,
-            remote_addr: SocketAddr,
-            _context: SocketContext,
-        ) -> anyhow::Result<SocketAddr> {
-            Ok(match remote_addr {
-                SocketAddr::V4(_) => "127.0.0.1:0".parse().unwrap(),
-                SocketAddr::V6(_) => "[::1]:0".parse().unwrap(),
-            })
-        }
-
-        async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
-            Ok(ManualInterfaceAddrs {
-                interface_ipv4s: vec![],
-                interface_ipv6s: vec![],
-                public_ipv6: None,
-            })
-        }
-    }
-
-    #[async_trait]
-    impl DirectConnectorHost for TestHost {
-        async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
-            GetIpListResponse::default()
-        }
-
-        fn mapped_listeners(&self) -> Vec<Url> {
-            Vec::new()
-        }
-
-        fn is_local_ip(&self, _ip: &IpAddr) -> bool {
-            false
-        }
-
-        async fn preferred_ipv6_source(
-            &self,
-            _ip: Ipv6Addr,
-            _context: SocketContext,
-        ) -> Option<PreferredIpv6Source> {
-            None
-        }
-    }
 
     fn test_config(network_name: &str) -> CoreInstanceConfig {
         let mut core = CoreConfig::default();
@@ -513,7 +449,7 @@ mod portable_runtime {
 
     #[cfg(feature = "management-server")]
     #[async_trait]
-    impl crate::management::ConfigPatchPersistence for RecordingConfigPatchPersistence {
+    impl crate::instance::ConfigPatchPersistence for RecordingConfigPatchPersistence {
         async fn persist(
             &self,
             _instance_id: uuid::Uuid,
@@ -752,180 +688,21 @@ mod portable_runtime {
         );
     }
 
-    #[cfg(all(feature = "proxy-packet", feature = "management-server"))]
-    #[tokio::test]
-    async fn process_management_rpc_resolves_and_calls_core_instance_directly() {
-        use crate::{
-            config::toml::TomlConfig,
-            instance::manager::{InstanceFactory, InstanceManager},
-            management::InstanceManagementRpc,
-        };
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-        use easytier_proto::{
-            api::config::{ConfigRpc, GetConfigRequest, InstanceConfigPatch, PatchConfigRequest},
-            api::instance::{
-                PeerManageRpc, ShowNodeInfoRequest,
-                instance_identifier::{InstanceSelector, Selector},
-            },
-            api::manage::{ManagedCredentialConfig, ManagedCredentialSet},
-            rpc_types::controller::BaseController,
-        };
-
-        struct ManagementTestFactory;
-
-        impl InstanceFactory for ManagementTestFactory {
-            type Instance = CoreInstance<TestHost>;
-            type CreateContext = ();
-            type Error = anyhow::Error;
-
-            fn create(
-                &self,
-                config: TomlConfig,
-                (): Self::CreateContext,
-            ) -> Result<Arc<Self::Instance>, Self::Error> {
-                let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-                let mut adapters = adapters(None, Arc::new(packet_sink));
-                adapters.config.force_exit_node = true;
-                adapters.config.public_ipv6_provider_supported = true;
-                adapters.config.easytier_version = "host-version".to_owned();
-                CoreInstance::from_toml(config, adapters)
-            }
-        }
-
-        let manager = Arc::new(InstanceManager::new(ManagementTestFactory, None));
-        let config = TomlConfig::new_from_str(
-            r#"
-instance_name = "managed-by-name"
-hostname = "core-owned-config"
-
-[network_identity]
-network_name = "managed-network"
-network_secret = "network-secret"
-"#,
-        )
-        .unwrap();
-        let instance = manager.create(config, ()).unwrap();
-        instance.start().await.unwrap();
-        let rpc = InstanceManagementRpc::<ManagementTestFactory>::new(manager);
-
-        let response = rpc
-            .show_node_info(
-                BaseController::default(),
-                ShowNodeInfoRequest {
-                    instance: Some(easytier_proto::api::instance::InstanceIdentifier {
-                        selector: Some(Selector::InstanceSelector(InstanceSelector {
-                            name: Some("managed-by-name".to_owned()),
-                        })),
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-
-        let node = response.node_info.unwrap();
-        assert_eq!(node.hostname, "core-owned-config");
-        assert!(node.config.contains("instance_name = \"managed-by-name\""));
-
-        let selector = || easytier_proto::api::instance::InstanceIdentifier {
-            selector: Some(Selector::InstanceSelector(InstanceSelector {
-                name: Some("managed-by-name".to_owned()),
-            })),
-        };
-        rpc.patch_config(
-            BaseController::default(),
-            PatchConfigRequest {
-                patch: Some(InstanceConfigPatch {
-                    hostname: Some("patched-in-core".to_owned()),
-                    dns: Some(easytier_proto::core_config::DnsConfigRaw {
-                        domain: Some("saved.test".to_owned()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                instance: Some(selector()),
-            },
-        )
-        .await
-        .unwrap();
-        let response = rpc
-            .get_config(
-                BaseController::default(),
-                GetConfigRequest {
-                    instance: Some(selector()),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            response.config.as_ref().unwrap().hostname.as_deref(),
-            Some("patched-in-core")
-        );
-        assert_eq!(
-            response.config.unwrap().dns.unwrap().domain.as_deref(),
-            Some("saved.test")
-        );
-        assert!(response.toml_config.contains("saved.test"));
-
-        let secret = BASE64_STANDARD.encode([9u8; 32]);
-        rpc.patch_config(
-            BaseController::default(),
-            PatchConfigRequest {
-                patch: Some(InstanceConfigPatch {
-                    managed_credentials: Some(ManagedCredentialSet {
-                        entries: vec![ManagedCredentialConfig {
-                            credential_id: "pathless".to_owned(),
-                            credential_secret: secret.clone(),
-                            expiry_unix: i64::MAX,
-                            ..Default::default()
-                        }],
-                    }),
-                    ..Default::default()
-                }),
-                instance: Some(selector()),
-            },
-        )
-        .await
-        .unwrap();
-        let response = rpc
-            .get_config(
-                BaseController::default(),
-                GetConfigRequest {
-                    instance: Some(selector()),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            response.config.unwrap().managed_credentials,
-            vec![ManagedCredentialConfig {
-                credential_id: "pathless".to_owned(),
-                credential_secret: secret,
-                expiry_unix: i64::MAX,
-                reusable: Some(true),
-                ..Default::default()
-            }]
-        );
-        let runtime = instance.runtime_config.snapshot();
-        assert!(runtime.services.proxy.enable_exit_node);
-        assert!(runtime.services.public_ipv6_provider.provider_supported);
-        assert_eq!(runtime.peer.easytier_version, "host-version");
-    }
-
     #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn config_patch_rejects_instance_before_host_startup_is_complete() {
         let instance = build_instance(test_config("not-ready-for-patch")).unwrap();
 
-        let error = crate::management::apply_config_patch(
-            &instance,
-            easytier_proto::api::config::InstanceConfigPatch {
-                hostname: Some("too-early".to_owned()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                easytier_proto::api::config::InstanceConfigPatch {
+                    hostname: Some("too-early".to_owned()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
 
         assert!(error.to_string().contains("instance is not ready"));
     }
@@ -957,16 +734,16 @@ network_secret = "network-secret"
             action: ConfigPatchAction::Clear as i32,
             ..Default::default()
         };
-        let failed = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                enable_manual_routes: Some(true),
-                routes: vec![add],
-                ..Default::default()
-            },
-            Some(&persistence),
-        )
-        .await;
+        let failed = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    enable_manual_routes: Some(true),
+                    routes: vec![add],
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await;
         assert!(failed.is_err());
         assert_eq!(instance.toml_config().unwrap().get_routes(), None);
         assert_eq!(
@@ -985,17 +762,17 @@ network_secret = "network-secret"
             (None, vec![add], Some(vec![route])),
             (None, vec![clear], None),
         ] {
-            crate::management::apply_config_patch(
-                &instance,
-                InstanceConfigPatch {
-                    enable_manual_routes: mode,
-                    routes: patches,
-                    ..Default::default()
-                },
-                Some(&persistence),
-            )
-            .await
-            .unwrap();
+            instance
+                .apply_config_patch(
+                    InstanceConfigPatch {
+                        enable_manual_routes: mode,
+                        routes: patches,
+                        ..Default::default()
+                    },
+                    Some(&persistence),
+                )
+                .await
+                .unwrap();
             assert_eq!(instance.toml_config().unwrap().get_routes(), expected);
             assert_eq!(
                 instance.runtime_config.snapshot().services.manual_routes,
@@ -1057,10 +834,10 @@ source = "web"
             fail: AtomicBool::new(true),
         };
 
-        let error =
-            crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                .await
-                .unwrap_err();
+        let error = instance
+            .apply_config_patch(patch.clone(), Some(&persistence))
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1083,7 +860,8 @@ source = "web"
         );
 
         persistence.fail.store(false, Ordering::Relaxed);
-        crate::management::apply_config_patch(&instance, patch, Some(&persistence))
+        instance
+            .apply_config_patch(patch, Some(&persistence))
             .await
             .unwrap();
 
@@ -1143,10 +921,10 @@ source = "web"
             fail: AtomicBool::new(true),
         };
 
-        let error =
-            crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                .await
-                .unwrap_err();
+        let error = instance
+            .apply_config_patch(patch.clone(), Some(&persistence))
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1156,7 +934,8 @@ source = "web"
         assert_eq!(instance.toml_config().unwrap().get_dns(), None);
 
         persistence.fail.store(false, Ordering::Relaxed);
-        crate::management::apply_config_patch(&instance, patch, Some(&persistence))
+        instance
+            .apply_config_patch(patch, Some(&persistence))
             .await
             .unwrap();
 
@@ -1216,32 +995,32 @@ source = "web"
             fail: AtomicBool::new(true),
         };
 
-        let error = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                vpn_portal_clients: vec![
-                    VpnPortalClientPatch {
-                        action: ConfigPatchAction::Remove as i32,
-                        client: Some(VpnPortalClientConfig {
-                            name: "alice".to_owned(),
-                            ..Default::default()
-                        }),
-                    },
-                    VpnPortalClientPatch {
-                        action: ConfigPatchAction::Add as i32,
-                        client: Some(VpnPortalClientConfig {
-                            name: "bob".to_owned(),
-                            virtual_ip: "10.82.0.3/24".to_owned(),
-                            ..Default::default()
-                        }),
-                    },
-                ],
-                ..Default::default()
-            },
-            Some(&persistence),
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    vpn_portal_clients: vec![
+                        VpnPortalClientPatch {
+                            action: ConfigPatchAction::Remove as i32,
+                            client: Some(VpnPortalClientConfig {
+                                name: "alice".to_owned(),
+                                ..Default::default()
+                            }),
+                        },
+                        VpnPortalClientPatch {
+                            action: ConfigPatchAction::Add as i32,
+                            client: Some(VpnPortalClientConfig {
+                                name: "bob".to_owned(),
+                                virtual_ip: "10.82.0.3/24".to_owned(),
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await
+            .unwrap_err();
 
         assert!(
             error
@@ -1259,44 +1038,44 @@ source = "web"
         assert!(persistence.writes.lock().unwrap().is_empty());
 
         persistence.fail.store(false, Ordering::Relaxed);
-        let error = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                vpn_portal_clients: vec![
-                    VpnPortalClientPatch {
-                        action: ConfigPatchAction::Remove as i32,
-                        client: Some(VpnPortalClientConfig {
-                            name: "alice".to_owned(),
-                            ..Default::default()
-                        }),
-                    },
-                    VpnPortalClientPatch {
-                        action: ConfigPatchAction::Add as i32,
-                        client: Some(VpnPortalClientConfig {
-                            name: "bob".to_owned(),
-                            virtual_ip: "10.82.0.3/24".to_owned(),
-                            ..Default::default()
-                        }),
-                    },
-                ],
-                ..Default::default()
-            },
-            Some(&persistence),
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    vpn_portal_clients: vec![
+                        VpnPortalClientPatch {
+                            action: ConfigPatchAction::Remove as i32,
+                            client: Some(VpnPortalClientConfig {
+                                name: "alice".to_owned(),
+                                ..Default::default()
+                            }),
+                        },
+                        VpnPortalClientPatch {
+                            action: ConfigPatchAction::Add as i32,
+                            client: Some(VpnPortalClientConfig {
+                                name: "bob".to_owned(),
+                                virtual_ip: "10.82.0.3/24".to_owned(),
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("injected portal update failure"));
 
-        crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                hostname: Some("after-rollback".to_owned()),
-                ..Default::default()
-            },
-            Some(&persistence),
-        )
-        .await
-        .unwrap();
+        instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    hostname: Some("after-rollback".to_owned()),
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await
+            .unwrap();
 
         {
             let persisted = persistence.writes.lock().unwrap();
@@ -1328,33 +1107,33 @@ source = "web"
         .unwrap();
         instance.start().await.unwrap();
 
-        let error = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                port_forwards: vec![PortForwardPatch {
-                    action: ConfigPatchAction::Add as i32,
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(
-                            "127.0.0.1:18080"
-                                .parse::<std::net::SocketAddr>()
-                                .unwrap()
-                                .into(),
-                        ),
-                        dst_addr: Some(
-                            "10.144.144.2:8080"
-                                .parse::<std::net::SocketAddr>()
-                                .unwrap()
-                                .into(),
-                        ),
-                        socket_type: SocketType::Tcp as i32,
-                    }),
-                }],
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    port_forwards: vec![PortForwardPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        cfg: Some(PortForwardConfigPb {
+                            bind_addr: Some(
+                                "127.0.0.1:18080"
+                                    .parse::<std::net::SocketAddr>()
+                                    .unwrap()
+                                    .into(),
+                            ),
+                            dst_addr: Some(
+                                "10.144.144.2:8080"
+                                    .parse::<std::net::SocketAddr>()
+                                    .unwrap()
+                                    .into(),
+                            ),
+                            socket_type: SocketType::Tcp as i32,
+                        }),
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
 
         assert!(
             error
@@ -1410,16 +1189,16 @@ virtual_ip = "10.82.0.2/24"
         .unwrap();
         instance.set_state(CoreInstanceState::Running);
 
-        let error = crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                ipv4: Some("10.82.0.2/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error = instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    ipv4: Some("10.82.0.2/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
 
         assert!(
             error.to_string().contains("unusable virtual IP"),
@@ -1463,37 +1242,37 @@ virtual_ip = "10.82.0.2/24"
         let instance = CoreInstance::from_toml(toml_config, host_adapters).unwrap();
         instance.start().await.unwrap();
 
-        crate::management::apply_config_patch(
-            &instance,
-            InstanceConfigPatch {
-                port_forwards: vec![PortForwardPatch {
-                    action: ConfigPatchAction::Add as i32,
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(
-                            "127.0.0.1:18080"
-                                .parse::<std::net::SocketAddr>()
-                                .unwrap()
-                                .into(),
-                        ),
-                        dst_addr: Some(
-                            "10.144.144.2:8080"
-                                .parse::<std::net::SocketAddr>()
-                                .unwrap()
-                                .into(),
-                        ),
-                        socket_type: SocketType::Tcp as i32,
-                    }),
-                }],
-                connectors: vec![UrlPatch {
-                    action: ConfigPatchAction::Add as i32,
-                    url: Some("quic://127.0.0.1:11010".parse::<url::Url>().unwrap().into()),
-                }],
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    port_forwards: vec![PortForwardPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        cfg: Some(PortForwardConfigPb {
+                            bind_addr: Some(
+                                "127.0.0.1:18080"
+                                    .parse::<std::net::SocketAddr>()
+                                    .unwrap()
+                                    .into(),
+                            ),
+                            dst_addr: Some(
+                                "10.144.144.2:8080"
+                                    .parse::<std::net::SocketAddr>()
+                                    .unwrap()
+                                    .into(),
+                            ),
+                            socket_type: SocketType::Tcp as i32,
+                        }),
+                    }],
+                    connectors: vec![UrlPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        url: Some("quic://127.0.0.1:11010".parse::<url::Url>().unwrap().into()),
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
 
         assert_eq!(instance.toml_config().unwrap().get_port_forwards().len(), 1);
         assert!(
@@ -1857,780 +1636,6 @@ virtual_ip = "10.82.0.2/24"
         assert_eq!(runtime_host.shutdown_calls.load(Ordering::Relaxed), 1);
     }
 
-    #[cfg(feature = "management-server")]
-    #[tokio::test]
-    async fn cancelled_delete_finishes_stop_and_keeps_wait_blocked() {
-        use std::{path::Path, path::PathBuf};
-
-        use crate::{
-            config::toml::TomlConfig,
-            instance::manager::InstanceFactory,
-            management::{
-                ConfigFileControl, ConfigFilePermission, ConfigFileStorage, InstanceManager,
-                InstanceMutationHooks, ProcessManagementRpc,
-            },
-        };
-        use easytier_proto::{
-            api::manage::{DeleteNetworkInstanceRequest, WebClientService},
-            rpc_types::controller::BaseController,
-        };
-
-        #[derive(Default)]
-        struct BlockingRuntimeHost {
-            shutdown_started: Notify,
-            shutdown_release: Notify,
-        }
-
-        #[async_trait]
-        impl InstanceRuntimeHost for BlockingRuntimeHost {
-            async fn prepare(
-                &self,
-                _packet_plane: Arc<CorePacketPlane>,
-            ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
-                Ok(None)
-            }
-
-            async fn shutdown(&self) {
-                self.shutdown_started.notify_one();
-                self.shutdown_release.notified().await;
-            }
-        }
-
-        struct BlockingFactory {
-            runtime_host: Arc<BlockingRuntimeHost>,
-            process_runtime: Arc<CoreProcessRuntime>,
-        }
-
-        impl InstanceFactory for BlockingFactory {
-            type Instance = CoreInstance<TestHost>;
-            type CreateContext = ();
-            type Error = anyhow::Error;
-
-            fn create(
-                &self,
-                config: TomlConfig,
-                (): Self::CreateContext,
-            ) -> Result<Arc<Self::Instance>, Self::Error> {
-                let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-                let mut adapters = adapters_with_process_runtime(
-                    None,
-                    Arc::new(packet_sink),
-                    self.process_runtime.clone(),
-                );
-                adapters.instance_runtime = self.runtime_host.clone();
-                CoreInstance::from_toml(config, adapters)
-            }
-        }
-
-        impl crate::management::ProcessRuntimeProvider for BlockingFactory {
-            fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
-                self.process_runtime.clone()
-            }
-        }
-
-        #[derive(Default)]
-        struct RecordingStorage(AtomicBool);
-
-        #[async_trait]
-        impl ConfigFileStorage for RecordingStorage {
-            async fn inspect(&self, path: &Path) -> ConfigFileControl {
-                ConfigFileControl::new(Some(path.to_owned()), ConfigFilePermission::default())
-            }
-
-            async fn read(&self, _path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-                Ok(None)
-            }
-
-            async fn write(&self, _path: &Path, _contents: &[u8]) -> anyhow::Result<()> {
-                Ok(())
-            }
-
-            async fn remove(&self, _path: &Path) -> anyhow::Result<()> {
-                self.0.store(true, Ordering::Release);
-                Ok(())
-            }
-        }
-
-        #[derive(Default)]
-        struct RecordingHooks(AtomicBool);
-
-        #[async_trait]
-        impl InstanceMutationHooks for RecordingHooks {
-            async fn post_remove_network_instances(
-                &self,
-                _instance_ids: &[uuid::Uuid],
-            ) -> Result<(), String> {
-                self.0.store(true, Ordering::Release);
-                Ok(())
-            }
-        }
-
-        let runtime_host = Arc::new(BlockingRuntimeHost::default());
-        let process_runtime = CoreProcessRuntime::new();
-        let instances = Arc::new(InstanceManager::new(
-            BlockingFactory {
-                runtime_host: runtime_host.clone(),
-                process_runtime,
-            },
-            Some(tokio::runtime::Handle::current()),
-        ));
-        let config = TomlConfig::default();
-        config.set_listeners(Vec::new());
-        let instance_id = config.get_id();
-        instances
-            .run_network_instance(
-                config,
-                ConfigFileControl::new(
-                    Some(PathBuf::from("cancelled-delete.toml")),
-                    ConfigFilePermission::default(),
-                ),
-            )
-            .unwrap();
-        let storage = Arc::new(RecordingStorage::default());
-        let hooks = Arc::new(RecordingHooks::default());
-        let rpc = ProcessManagementRpc::<BlockingFactory>::new(
-            instances.clone(),
-            hooks.clone(),
-            storage.clone(),
-        );
-
-        let deletion = tokio::spawn(async move {
-            rpc.delete_network_instance(
-                BaseController::default(),
-                DeleteNetworkInstanceRequest {
-                    inst_ids: vec![instance_id.into()],
-                },
-            )
-            .await
-        });
-        runtime_host.shutdown_started.notified().await;
-        deletion.abort();
-        assert!(deletion.await.unwrap_err().is_cancelled());
-
-        let mut wait = tokio::spawn({
-            let instances = instances.clone();
-            async move { instances.wait().await }
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut wait)
-                .await
-                .is_err()
-        );
-
-        runtime_host.shutdown_release.notify_one();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !storage.0.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), wait)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(hooks.0.load(Ordering::Acquire));
-        assert!(instances.instances().is_empty());
-    }
-
-    #[cfg(feature = "web-client")]
-    #[tokio::test]
-    async fn process_management_rpc_owns_instance_create_list_and_delete() {
-        use crate::{
-            config::toml::TomlConfig,
-            instance::manager::InstanceFactory,
-            management::{
-                InstanceManager, ProcessManagementRpc, UnsupportedConfigFileStorage,
-                register_web_client_rpc,
-            },
-            rpc::service_registry::ServiceRegistry,
-        };
-        use easytier_proto::{
-            api::manage::{
-                DeleteNetworkInstanceRequest, ListNetworkInstanceRequest, NetworkConfig,
-                NetworkingMethod, RunNetworkInstanceRequest, WebClientService,
-            },
-            common::RpcDescriptor,
-            rpc_types::controller::BaseController,
-        };
-
-        struct ManagementTestFactory(Arc<CoreProcessRuntime>);
-
-        impl InstanceFactory for ManagementTestFactory {
-            type Instance = CoreInstance<TestHost>;
-            type CreateContext = ();
-            type Error = anyhow::Error;
-
-            fn create(
-                &self,
-                config: TomlConfig,
-                (): Self::CreateContext,
-            ) -> Result<Arc<Self::Instance>, Self::Error> {
-                let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-                CoreInstance::from_toml(
-                    config,
-                    adapters_with_process_runtime(None, Arc::new(packet_sink), self.0.clone()),
-                )
-            }
-        }
-
-        impl crate::management::ProcessRuntimeProvider for ManagementTestFactory {
-            fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
-                self.0.clone()
-            }
-        }
-
-        let instances = Arc::new(InstanceManager::new(
-            ManagementTestFactory(CoreProcessRuntime::new()),
-            Some(tokio::runtime::Handle::current()),
-        ));
-        let registry = ServiceRegistry::new();
-        register_web_client_rpc(
-            instances.clone(),
-            &registry,
-            Arc::new(()),
-            Arc::new(UnsupportedConfigFileStorage),
-        );
-        assert_eq!(
-            registry.get_method_name(&RpcDescriptor {
-                domain_name: String::new(),
-                service_name: "ConfigRpc".to_owned(),
-                proto_name: "ConfigRpc".to_owned(),
-                method_index: 2,
-            }),
-            Some("get_config".to_owned())
-        );
-        assert_eq!(
-            registry.get_method_name(&RpcDescriptor {
-                domain_name: String::new(),
-                service_name: "WebClientService".to_owned(),
-                proto_name: "WebClientService".to_owned(),
-                method_index: 1,
-            }),
-            Some("validate_config".to_owned())
-        );
-        #[cfg(feature = "management-server")]
-        {
-            let services = ServiceRegistry::new();
-            crate::management::register_instance_management_rpc(
-                instances.clone(),
-                &services,
-                Arc::new(UnsupportedConfigFileStorage),
-            );
-            let method = services.get_method_name(&RpcDescriptor {
-                domain_name: String::new(),
-                service_name: "VpnPortalRpc".to_owned(),
-                proto_name: "VpnPortalRpc".to_owned(),
-                method_index: 1,
-            });
-            assert_eq!(method.is_some(), cfg!(feature = "vpn-portal"));
-        }
-        let rpc = ProcessManagementRpc::<ManagementTestFactory>::new(
-            instances.clone(),
-            Arc::new(()),
-            Arc::new(UnsupportedConfigFileStorage),
-        );
-        let created = rpc
-            .run_network_instance(
-                BaseController::default(),
-                RunNetworkInstanceRequest {
-                    config: Some(NetworkConfig {
-                        network_name: Some("managed-process-rpc".to_owned()),
-                        encryption_algorithm: Some("xor".to_owned()),
-                        networking_method: Some(NetworkingMethod::Standalone.into()),
-                        ..Default::default()
-                    }),
-                    overwrite: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-            .inst_id
-            .unwrap();
-
-        let listed = rpc
-            .list_network_instance(BaseController::default(), ListNetworkInstanceRequest {})
-            .await
-            .unwrap();
-        assert_eq!(listed.inst_ids, vec![created]);
-
-        let deleted = rpc
-            .delete_network_instance(
-                BaseController::default(),
-                DeleteNetworkInstanceRequest {
-                    inst_ids: vec![created],
-                },
-            )
-            .await
-            .unwrap();
-        assert!(deleted.remain_inst_ids.is_empty());
-        assert!(instances.instances().is_empty());
-    }
-
-    #[cfg(feature = "web-client")]
-    #[tokio::test]
-    async fn process_management_rpc_collects_only_requested_instances() {
-        use std::{collections::VecDeque, sync::Mutex as StdMutex};
-
-        use crate::{
-            config::toml::TomlConfig,
-            instance::manager::InstanceFactory,
-            management::{InstanceManager, ProcessManagementRpc, UnsupportedConfigFileStorage},
-        };
-        use easytier_proto::{
-            api::manage::{CollectNetworkInfoRequest, WebClientService},
-            rpc_types::controller::BaseController,
-        };
-
-        #[derive(Default)]
-        struct RecordingRuntimeHost {
-            collection_count: AtomicUsize,
-        }
-
-        #[async_trait]
-        impl InstanceRuntimeHost for RecordingRuntimeHost {
-            async fn prepare(
-                &self,
-                _packet_plane: Arc<CorePacketPlane>,
-            ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
-                Ok(None)
-            }
-
-            async fn shutdown(&self) {}
-
-            fn management_events(&self) -> Vec<String> {
-                self.collection_count.fetch_add(1, Ordering::Relaxed);
-                Vec::new()
-            }
-        }
-
-        struct RecordingFactory {
-            process_runtime: Arc<CoreProcessRuntime>,
-            runtime_hosts: StdMutex<VecDeque<Arc<RecordingRuntimeHost>>>,
-        }
-
-        impl InstanceFactory for RecordingFactory {
-            type Instance = CoreInstance<TestHost>;
-            type CreateContext = ();
-            type Error = anyhow::Error;
-
-            fn create(
-                &self,
-                config: TomlConfig,
-                (): Self::CreateContext,
-            ) -> Result<Arc<Self::Instance>, Self::Error> {
-                let runtime_host = self.runtime_hosts.lock().unwrap().pop_front().unwrap();
-                let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-                let mut adapters = adapters_with_process_runtime(
-                    None,
-                    Arc::new(packet_sink),
-                    self.process_runtime.clone(),
-                );
-                adapters.instance_runtime = runtime_host;
-                CoreInstance::from_toml(config, adapters)
-            }
-        }
-
-        let requested_runtime = Arc::new(RecordingRuntimeHost::default());
-        let unrequested_runtime = Arc::new(RecordingRuntimeHost::default());
-        let instances = Arc::new(InstanceManager::new(
-            RecordingFactory {
-                process_runtime: CoreProcessRuntime::new(),
-                runtime_hosts: StdMutex::new(VecDeque::from([
-                    requested_runtime.clone(),
-                    unrequested_runtime.clone(),
-                ])),
-            },
-            Some(tokio::runtime::Handle::current()),
-        ));
-        let requested_id = uuid::Uuid::new_v4();
-        let unrequested_id = uuid::Uuid::new_v4();
-        for instance_id in [requested_id, unrequested_id] {
-            let config = TomlConfig::new_from_str(
-                r#"[flags]
-encryption_algorithm = "xor""#,
-            )
-            .unwrap();
-            config.set_id(instance_id);
-            config.set_listeners(Vec::new());
-            instances
-                .create(config, ())
-                .unwrap()
-                .set_state(CoreInstanceState::Running);
-        }
-        let rpc = ProcessManagementRpc::<RecordingFactory>::new(
-            instances,
-            Arc::new(()),
-            Arc::new(UnsupportedConfigFileStorage),
-        );
-
-        let response = rpc
-            .collect_network_info(
-                BaseController::default(),
-                CollectNetworkInfoRequest {
-                    inst_ids: vec![
-                        requested_id.into(),
-                        requested_id.into(),
-                        uuid::Uuid::new_v4().into(),
-                    ],
-                },
-            )
-            .await
-            .unwrap();
-        let info = response.info.unwrap().map;
-        assert_eq!(info.len(), 1);
-        assert!(info.contains_key(&requested_id.to_string()));
-        assert_eq!(
-            requested_runtime.collection_count.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            unrequested_runtime.collection_count.load(Ordering::Relaxed),
-            0
-        );
-
-        let response = rpc
-            .collect_network_info(
-                BaseController::default(),
-                CollectNetworkInfoRequest::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.info.unwrap().map.len(), 2);
-        assert_eq!(
-            requested_runtime.collection_count.load(Ordering::Relaxed),
-            2
-        );
-        assert_eq!(
-            unrequested_runtime.collection_count.load(Ordering::Relaxed),
-            1
-        );
-    }
-
-    #[cfg(feature = "management-server")]
-    #[tokio::test]
-    async fn owned_selection_and_cleanup_share_the_canonical_transaction() {
-        use crate::{
-            config::toml::TomlConfig,
-            instance::manager::InstanceFactory,
-            management::{
-                ConfigFileControl, InstanceManager, InstanceMutationHooks, ProcessManagement,
-                UnsupportedConfigFileStorage,
-            },
-        };
-
-        struct ManagementTestFactory(Arc<CoreProcessRuntime>);
-
-        impl InstanceFactory for ManagementTestFactory {
-            type Instance = CoreInstance<TestHost>;
-            type CreateContext = ();
-            type Error = anyhow::Error;
-
-            fn create(
-                &self,
-                config: TomlConfig,
-                (): Self::CreateContext,
-            ) -> Result<Arc<Self::Instance>, Self::Error> {
-                let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-                CoreInstance::from_toml(
-                    config,
-                    adapters_with_process_runtime(None, Arc::new(packet_sink), self.0.clone()),
-                )
-            }
-        }
-
-        impl crate::management::ProcessRuntimeProvider for ManagementTestFactory {
-            fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
-                self.0.clone()
-            }
-        }
-
-        #[derive(Default)]
-        struct BlockingRemovalHook {
-            entered: Notify,
-            release: Notify,
-            removed: std::sync::Mutex<Vec<Vec<uuid::Uuid>>>,
-        }
-
-        #[async_trait]
-        impl InstanceMutationHooks for BlockingRemovalHook {
-            async fn post_remove_network_instances(
-                &self,
-                instance_ids: &[uuid::Uuid],
-            ) -> Result<(), String> {
-                self.removed.lock().unwrap().push(instance_ids.to_vec());
-                self.entered.notify_one();
-                self.release.notified().await;
-                Ok(())
-            }
-        }
-
-        let instances = Arc::new(InstanceManager::new(
-            ManagementTestFactory(CoreProcessRuntime::new()),
-            Some(tokio::runtime::Handle::current()),
-        ));
-        let config = TomlConfig::default();
-        config.set_listeners(Vec::new());
-        let instance_id = config.get_id();
-        instances
-            .run_network_instance(config, ConfigFileControl::STATIC_CONFIG)
-            .unwrap();
-        let hooks = Arc::new(BlockingRemovalHook::default());
-        let management = ProcessManagement::<ManagementTestFactory>::new(
-            instances.clone(),
-            hooks.clone(),
-            Arc::new(UnsupportedConfigFileStorage),
-        );
-
-        let deletion_management = management.clone();
-        let deletion = tokio::spawn(async move {
-            deletion_management
-                .delete_owned_network_instances(vec![instance_id, uuid::Uuid::new_v4()])
-                .await
-        });
-        hooks.entered.notified().await;
-        assert!(instances.mutation_lock().try_lock().is_err());
-        assert_eq!(
-            hooks.removed.lock().unwrap().as_slice(),
-            &[vec![instance_id]]
-        );
-        hooks.release.notify_one();
-
-        let result = deletion.await.unwrap().unwrap();
-        assert_eq!(result.removed_instance_ids, vec![instance_id]);
-        assert_eq!(hooks.removed.lock().unwrap().len(), 1);
-
-        let old_name = format!("old-{instance_id}");
-        let new_name = format!("new-{instance_id}");
-        let old_config = TomlConfig::default();
-        old_config.set_id(instance_id);
-        old_config.set_inst_name(old_name.clone());
-        old_config.set_listeners(Vec::new());
-        instances
-            .run_network_instance(old_config, ConfigFileControl::STATIC_CONFIG)
-            .unwrap();
-
-        let mutation_guard = instances.mutation_lock().lock_owned().await;
-        let deletion = management.delete_owned_network_instances_by_name(vec![old_name]);
-        tokio::pin!(deletion);
-        assert!(matches!(
-            futures::poll!(deletion.as_mut()),
-            std::task::Poll::Pending
-        ));
-
-        instances
-            .delete_network_instances([instance_id])
-            .await
-            .unwrap();
-        let new_config = TomlConfig::default();
-        new_config.set_id(instance_id);
-        new_config.set_inst_name(new_name.clone());
-        new_config.set_listeners(Vec::new());
-        instances
-            .run_network_instance(new_config, ConfigFileControl::STATIC_CONFIG)
-            .unwrap();
-
-        drop(mutation_guard);
-        hooks.release.notify_one();
-        let result = deletion.await.unwrap();
-        assert!(result.removed_instance_ids.is_empty());
-        assert_eq!(
-            instances
-                .instance(instance_id)
-                .map(|instance| instance.instance_name().to_owned())
-                .as_deref(),
-            Some(new_name.as_str())
-        );
-        assert_eq!(
-            hooks.removed.lock().unwrap().as_slice(),
-            &[vec![instance_id], Vec::new()]
-        );
-        instances
-            .delete_network_instances([instance_id])
-            .await
-            .unwrap();
-
-        let selection_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let selection_ran_for_call = selection_ran.clone();
-        let mutation_guard = instances.mutation_lock().lock_owned().await;
-        let deletion = management.delete_owned_network_instances_selected_by(move || {
-            selection_ran_for_call.store(true, std::sync::atomic::Ordering::Release);
-            Vec::new()
-        });
-        tokio::pin!(deletion);
-        assert!(matches!(
-            futures::poll!(deletion.as_mut()),
-            std::task::Poll::Pending
-        ));
-        assert!(!selection_ran.load(std::sync::atomic::Ordering::Acquire));
-        drop(mutation_guard);
-        hooks.release.notify_one();
-        deletion.await.unwrap();
-        assert!(selection_ran.load(std::sync::atomic::Ordering::Acquire));
-    }
-
-    #[cfg(feature = "management-server")]
-    #[tokio::test]
-    async fn process_management_rpc_rolls_back_instance_and_file_on_hook_failure() {
-        use std::{
-            collections::HashMap,
-            path::{Path, PathBuf},
-            sync::Mutex as StdMutex,
-        };
-
-        use crate::{
-            config::toml::TomlConfig,
-            instance::manager::InstanceFactory,
-            management::{
-                ConfigFileControl, ConfigFilePermission, ConfigFileStorage, InstanceManager,
-                InstanceMutationHooks, ProcessManagementRpc,
-            },
-        };
-        use easytier_proto::{
-            api::manage::{
-                NetworkConfig, NetworkingMethod, RunNetworkInstanceRequest, WebClientService,
-            },
-            rpc_types::controller::BaseController,
-        };
-
-        struct ManagementTestFactory(Arc<CoreProcessRuntime>);
-
-        impl InstanceFactory for ManagementTestFactory {
-            type Instance = CoreInstance<TestHost>;
-            type CreateContext = ();
-            type Error = anyhow::Error;
-
-            fn create(
-                &self,
-                config: TomlConfig,
-                (): Self::CreateContext,
-            ) -> Result<Arc<Self::Instance>, Self::Error> {
-                let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-                CoreInstance::from_toml(
-                    config,
-                    adapters_with_process_runtime(None, Arc::new(packet_sink), self.0.clone()),
-                )
-            }
-        }
-
-        impl crate::management::ProcessRuntimeProvider for ManagementTestFactory {
-            fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
-                self.0.clone()
-            }
-        }
-
-        #[derive(Default)]
-        struct MemoryStorage(StdMutex<HashMap<PathBuf, Vec<u8>>>);
-
-        #[async_trait]
-        impl ConfigFileStorage for MemoryStorage {
-            async fn inspect(&self, path: &Path) -> ConfigFileControl {
-                ConfigFileControl::new(Some(path.to_owned()), ConfigFilePermission::default())
-            }
-
-            async fn read(&self, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-                Ok(self.0.lock().unwrap().get(path).cloned())
-            }
-
-            async fn write(&self, path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .insert(path.to_owned(), contents.to_vec());
-                Ok(())
-            }
-
-            async fn remove(&self, path: &Path) -> anyhow::Result<()> {
-                self.0.lock().unwrap().remove(path);
-                Ok(())
-            }
-        }
-
-        struct RejectPostRun;
-
-        #[async_trait]
-        impl InstanceMutationHooks for RejectPostRun {
-            fn manages_remote_config_instances(&self) -> bool {
-                true
-            }
-
-            async fn post_run_network_instance(
-                &self,
-                _instance_id: &uuid::Uuid,
-            ) -> Result<(), String> {
-                Err("rejected for rollback test".to_owned())
-            }
-        }
-
-        let instances = Arc::new(InstanceManager::new(
-            ManagementTestFactory(CoreProcessRuntime::new()),
-            Some(tokio::runtime::Handle::current()),
-        ));
-        let storage = Arc::new(MemoryStorage::default());
-        let instance_id = uuid::Uuid::new_v4();
-        let config_path = PathBuf::from("managed-process-rpc.toml");
-        let original_file = b"original configuration".to_vec();
-        storage
-            .0
-            .lock()
-            .unwrap()
-            .insert(config_path.clone(), original_file.clone());
-        let original = TomlConfig::new_from_str(
-            r#"[flags]
-encryption_algorithm = "xor""#,
-        )
-        .unwrap();
-        original.set_id(instance_id);
-        original.set_inst_name("original-instance".to_owned());
-        original.set_listeners(Vec::new());
-        instances
-            .run_network_instance(
-                original,
-                ConfigFileControl::new(Some(config_path.clone()), ConfigFilePermission::default()),
-            )
-            .unwrap();
-        let rpc = ProcessManagementRpc::<ManagementTestFactory>::new(
-            instances.clone(),
-            Arc::new(RejectPostRun),
-            storage.clone(),
-        );
-
-        let result = rpc
-            .run_network_instance(
-                BaseController::default(),
-                RunNetworkInstanceRequest {
-                    inst_id: Some(instance_id.into()),
-                    config: Some(NetworkConfig {
-                        network_name: Some("replacement".to_owned()),
-                        encryption_algorithm: Some("xor".to_owned()),
-                        networking_method: Some(NetworkingMethod::Standalone.into()),
-                        ..Default::default()
-                    }),
-                    overwrite: true,
-                    ..Default::default()
-                },
-            )
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            instances
-                .instance(instance_id)
-                .map(|instance| instance.instance_name().to_owned())
-                .as_deref(),
-            Some("original-instance")
-        );
-        assert_eq!(
-            storage.0.lock().unwrap().get(&config_path),
-            Some(&original_file)
-        );
-        instances
-            .delete_network_instances([instance_id])
-            .await
-            .unwrap();
-    }
-
     #[tokio::test]
     async fn packet_plane_does_not_retain_core_instance() {
         let instance = build_instance(test_config("packet-plane-ownership")).unwrap();
@@ -2916,18 +1921,22 @@ encryption_algorithm = "xor""#,
             final_config.peer.runtime.core.node.hostname.as_deref(),
             Some(node.hostname.as_str())
         );
+        assert!(matches!(node.hostname.as_str(), "full" | "peer"));
+        #[cfg(feature = "proxy-packet")]
         match node.hostname.as_str() {
             "full" => assert_eq!(
                 instance
                     .gateway
-                    .proxy_cidr_table
+                    .packet_proxy
+                    .cidrs
                     .lookup_v4("198.51.100.42".parse().unwrap()),
                 Some("192.0.2.42".parse().unwrap())
             ),
             "peer" => assert_eq!(
                 instance
                     .gateway
-                    .proxy_cidr_table
+                    .packet_proxy
+                    .cidrs
                     .lookup_v4("10.20.30.42".parse().unwrap()),
                 Some("203.0.113.42".parse().unwrap())
             ),
@@ -3234,10 +2243,10 @@ encryption_algorithm = "xor""#,
             *host.reject_tcp_bind.lock().unwrap() = Some(added[1].bind_addr);
             let initial_binds = host.tcp_binds.load(Ordering::Relaxed);
 
-            let error =
-                crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                    .await
-                    .unwrap_err();
+            let error = instance
+                .apply_config_patch(patch.clone(), Some(&persistence))
+                .await
+                .unwrap_err();
 
             assert!(error.to_string().contains("test host rejected TCP bind"));
             assert_eq!(host.tcp_binds.load(Ordering::Relaxed), initial_binds + 2);
@@ -3256,7 +2265,8 @@ encryption_algorithm = "xor""#,
             assert_destination(&host, &mut connections, &original).await;
 
             *host.reject_tcp_bind.lock().unwrap() = None;
-            crate::management::apply_config_patch(&instance, patch, Some(&persistence))
+            instance
+                .apply_config_patch(patch, Some(&persistence))
                 .await
                 .unwrap();
             assert_eq!(host.active_tcp_listeners.load(Ordering::Relaxed), 3);
@@ -3280,10 +2290,10 @@ encryption_algorithm = "xor""#,
                 &[replacement.clone(), added.clone()],
             );
 
-            let error =
-                crate::management::apply_config_patch(&instance, patch.clone(), Some(&persistence))
-                    .await
-                    .unwrap_err();
+            let error = instance
+                .apply_config_patch(patch.clone(), Some(&persistence))
+                .await
+                .unwrap_err();
 
             assert!(
                 error
@@ -3305,7 +2315,8 @@ encryption_algorithm = "xor""#,
             assert_destination(&host, &mut connections, &original).await;
 
             persistence.fail.store(false, Ordering::Relaxed);
-            crate::management::apply_config_patch(&instance, patch, Some(&persistence))
+            instance
+                .apply_config_patch(patch, Some(&persistence))
                 .await
                 .unwrap();
             assert_eq!(host.active_tcp_listeners.load(Ordering::Relaxed), 2);

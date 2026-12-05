@@ -269,6 +269,17 @@ impl std::fmt::Debug for PeerSession {
     }
 }
 
+impl crate::packet::RelayEncryptor for PeerSession {
+    fn encrypt_payload(
+        &self,
+        sender: PeerId,
+        receiver: PeerId,
+        packet: &mut ZCPacket,
+    ) -> anyhow::Result<()> {
+        PeerSession::encrypt_payload(self, sender, receiver, packet)
+    }
+}
+
 impl PeerSession {
     pub fn new(
         peer_id: PeerId,

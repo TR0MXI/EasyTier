@@ -1,0 +1,957 @@
+//! 保存和更新从邻居同步的链路状态。
+
+use super::*;
+
+// 保存从各节点同步的路由状态。
+pub(super) struct SyncedRouteInfo {
+    pub(super) default_easytier_version: String,
+    pub(super) peer_infos: RwLock<OrderedHashMap<PeerId, RoutePeerInfo>>,
+    // 保留原始 protobuf 字节，使多跳转发也能传递未知字段。
+    pub(super) raw_peer_infos: DashMap<PeerId, RawRoutePeerInfo>,
+    pub(super) conn_map: RwLock<OrderedHashMap<PeerId, RouteConnInfo>>,
+    pub(super) foreign_network: DashMap<ForeignNetworkRouteInfoKey, ForeignNetworkRouteInfoEntry>,
+    pub(super) group_trust_map: DashMap<PeerId, HashMap<String, Vec<u8>>>,
+    pub(super) group_trust_map_cache: DashMap<PeerId, Arc<Vec<String>>>, // 此缓存与 group_trust_map 同步更新。
+    // 证明校验和凭证授权都会修改派生的组映射，读改写过程必须持有同一把锁。
+    pub(super) group_trust_update_lock: parking_lot::Mutex<()>,
+
+    // 按公钥字节索引所有管理节点发布的受信凭证。
+    pub(super) trusted_credential_pubkeys: RwLock<HashMap<Vec<u8>, TrustedCredentialPubkey>>,
+    // 将不可复用凭证的公钥映射到当前获准使用它的节点。
+    pub(super) non_reusable_credential_owners: DashMap<Vec<u8>, PeerId>,
+    // 持有同一不可复用凭证的节点仍参与同步和可达性计算，只有选为凭证持有者的节点才参与转发。
+    pub(super) suppressed_non_reusable_credential_peers: DashMap<PeerId, ()>,
+
+    pub(super) version: AtomicVersion,
+}
+
+impl Debug for SyncedRouteInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedRouteInfo")
+            .field("default_easytier_version", &self.default_easytier_version)
+            .field("peer_infos", &self.peer_infos)
+            .field("conn_map", &self.conn_map)
+            .field("foreign_network", &self.foreign_network)
+            .field("group_trust_map", &self.group_trust_map)
+            .field("version", &self.version.get())
+            .finish()
+    }
+}
+
+impl SyncedRouteInfo {
+    // 调用方须持有 group_trust_update_lock。
+    pub(super) fn set_peer_groups_locked(&self, peer_id: PeerId, groups: HashMap<String, Vec<u8>>) {
+        if groups.is_empty() {
+            self.group_trust_map.remove(&peer_id);
+            self.group_trust_map_cache.remove(&peer_id);
+            return;
+        }
+
+        let group_names = groups.keys().cloned().collect();
+        self.group_trust_map.insert(peer_id, groups);
+        self.group_trust_map_cache
+            .insert(peer_id, Arc::new(group_names));
+    }
+
+    // 调用方须持有 group_trust_update_lock。
+    fn get_proof_groups_locked(&self, peer_id: PeerId) -> HashMap<String, Vec<u8>> {
+        self.group_trust_map
+            .get(&peer_id)
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter(|(_, proof)| !proof.is_empty())
+                    .map(|(group, proof)| (group.clone(), proof.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn mark_credential_peer(info: &mut RoutePeerInfo, is_credential_peer: bool) {
+        let mut feature_flag = info.feature_flag.unwrap_or_default();
+        feature_flag.is_credential_peer = is_credential_peer;
+        info.feature_flag = Some(feature_flag);
+    }
+
+    pub(super) fn is_credential_peer_info(info: &RoutePeerInfo) -> bool {
+        info.feature_flag
+            .as_ref()
+            .map(|x| x.is_credential_peer)
+            .unwrap_or(false)
+    }
+
+    fn credential_is_reusable(info: &TrustedCredentialPubkey) -> bool {
+        info.reusable.unwrap_or(true)
+    }
+
+    fn credential_proof_is_valid(
+        &self,
+        raw_route_info: Option<&RawRoutePeerInfo>,
+        proof_idx: usize,
+        proof: &TrustedCredentialPubkeyProof,
+        network_secret: Option<&str>,
+    ) -> bool {
+        network_secret
+            .map(|secret| {
+                let Some(raw_route_info) = raw_route_info else {
+                    return proof.verify_credential_hmac(secret);
+                };
+                match raw_credential_bytes(raw_route_info, proof_idx) {
+                    Ok(Some(raw_credential_bytes)) => {
+                        proof.verify_credential_hmac_with_bytes(&raw_credential_bytes, secret)
+                    }
+                    Ok(None) | Err(_) => false,
+                }
+            })
+            .unwrap_or(true)
+    }
+
+    fn collect_trusted_credentials(
+        &self,
+        peer_infos: &OrderedHashMap<PeerId, RoutePeerInfo>,
+        network_secret: Option<&str>,
+        now: i64,
+    ) -> (
+        HashMap<Vec<u8>, TrustedCredentialPubkey>,
+        HashMap<Vec<u8>, TrustedKeyMetadata>,
+    ) {
+        let mut all_trusted = HashMap::new();
+        let mut global_trusted_keys = HashMap::new();
+
+        for (peer_id, info) in peer_infos.iter() {
+            if !self.is_admin_peer(info) {
+                continue;
+            }
+
+            if !info.noise_static_pubkey.is_empty() {
+                global_trusted_keys.insert(
+                    info.noise_static_pubkey.clone(),
+                    TrustedKeyMetadata {
+                        source: TrustedKeySource::OspfNode,
+                        expiry_unix: None,
+                    },
+                );
+            }
+
+            let raw_route_info = self.raw_peer_infos.get(peer_id);
+            let raw_route_info = raw_route_info.as_deref();
+
+            for (proof_idx, proof) in info.trusted_credential_pubkeys.iter().enumerate() {
+                if !self.credential_proof_is_valid(raw_route_info, proof_idx, proof, network_secret)
+                {
+                    continue;
+                }
+
+                let Some(credential) = proof.credential.as_ref() else {
+                    continue;
+                };
+                if credential.expiry_unix <= now {
+                    continue;
+                }
+
+                all_trusted
+                    .entry(credential.pubkey.clone())
+                    .or_insert_with(|| credential.clone());
+                global_trusted_keys.insert(
+                    credential.pubkey.clone(),
+                    TrustedKeyMetadata {
+                        source: TrustedKeySource::OspfCredential,
+                        expiry_unix: Some(credential.expiry_unix),
+                    },
+                );
+            }
+        }
+
+        (all_trusted, global_trusted_keys)
+    }
+
+    pub(super) fn replace_trusted_credential_pubkeys(
+        &self,
+        all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
+    ) -> HashSet<Vec<u8>> {
+        let mut trusted = self.trusted_credential_pubkeys.write();
+        let prev_trusted = trusted.keys().cloned().collect();
+        *trusted = all_trusted.clone();
+
+        prev_trusted
+    }
+
+    fn collect_non_reusable_credential_owners<F>(
+        &self,
+        peer_infos: &OrderedHashMap<PeerId, RoutePeerInfo>,
+        all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
+        mut is_peer_active: F,
+    ) -> (HashMap<Vec<u8>, PeerId>, BTreeSet<PeerId>)
+    where
+        F: FnMut(PeerId) -> bool,
+    {
+        let mut candidates: BTreeMap<Vec<u8>, BTreeSet<PeerId>> = BTreeMap::new();
+
+        for (peer_id, info) in peer_infos.iter() {
+            if info.noise_static_pubkey.is_empty() {
+                continue;
+            }
+
+            let Some(credential) = all_trusted.get(&info.noise_static_pubkey) else {
+                continue;
+            };
+            if Self::credential_is_reusable(credential) {
+                continue;
+            }
+            if !is_peer_active(*peer_id) {
+                continue;
+            }
+
+            candidates
+                .entry(info.noise_static_pubkey.clone())
+                .or_default()
+                .insert(*peer_id);
+        }
+
+        let mut active_owners = HashMap::new();
+        let mut duplicate_untrusted_peers = BTreeSet::new();
+
+        for (pubkey, candidate_peer_ids) in candidates {
+            let Some(owner_peer_id) = candidate_peer_ids.iter().next().copied() else {
+                continue;
+            };
+            active_owners.insert(pubkey, owner_peer_id);
+
+            duplicate_untrusted_peers.extend(
+                candidate_peer_ids
+                    .into_iter()
+                    .filter(|peer_id| *peer_id != owner_peer_id),
+            );
+        }
+
+        (active_owners, duplicate_untrusted_peers)
+    }
+
+    fn replace_non_reusable_credential_owners(&self, active_owners: HashMap<Vec<u8>, PeerId>) {
+        self.non_reusable_credential_owners
+            .retain(|pubkey, _| active_owners.contains_key(pubkey));
+
+        for (pubkey, peer_id) in active_owners {
+            self.non_reusable_credential_owners.insert(pubkey, peer_id);
+        }
+    }
+
+    fn replace_suppressed_non_reusable_credential_peers(
+        &self,
+        suppressed_peers: BTreeSet<PeerId>,
+    ) -> bool {
+        let current: BTreeSet<_> = self
+            .suppressed_non_reusable_credential_peers
+            .iter()
+            .map(|entry| *entry.key())
+            .collect();
+        if current == suppressed_peers {
+            return false;
+        }
+
+        self.suppressed_non_reusable_credential_peers
+            .retain(|peer_id, _| suppressed_peers.contains(peer_id));
+
+        for peer_id in suppressed_peers {
+            self.suppressed_non_reusable_credential_peers
+                .insert(peer_id, ());
+        }
+
+        self.version.inc();
+        true
+    }
+
+    pub(super) fn update_credential_groups(
+        &self,
+        peer_infos: &OrderedHashMap<PeerId, RoutePeerInfo>,
+        all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
+    ) {
+        let _group_trust_lock = self.group_trust_update_lock.lock();
+        for (_, info) in peer_infos.iter() {
+            if info.noise_static_pubkey.is_empty() {
+                continue;
+            }
+
+            let Some(credential) = all_trusted.get(&info.noise_static_pubkey) else {
+                continue;
+            };
+            let mut group_map = self.get_proof_groups_locked(info.peer_id);
+            for group in &credential.groups {
+                group_map.entry(group.clone()).or_default();
+            }
+            self.set_peer_groups_locked(info.peer_id, group_map);
+        }
+    }
+
+    fn collect_revoked_credential_peers(
+        peer_infos: &OrderedHashMap<PeerId, RoutePeerInfo>,
+        prev_trusted: &HashSet<Vec<u8>>,
+        all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
+    ) -> BTreeSet<PeerId> {
+        let mut untrusted_peers = BTreeSet::new();
+
+        for (peer_id, info) in peer_infos.iter() {
+            if info.noise_static_pubkey.is_empty() || info.version == 0 {
+                continue;
+            }
+
+            if prev_trusted.contains(&info.noise_static_pubkey)
+                && !all_trusted.contains_key(&info.noise_static_pubkey)
+            {
+                untrusted_peers.insert(*peer_id);
+            }
+        }
+
+        untrusted_peers
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_connected_peers<T: FromIterator<PeerId>>(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<T> {
+        self.conn_map
+            .read()
+            .get(&peer_id)
+            .map(|x| x.connected_peers.iter().copied().collect())
+    }
+
+    pub(super) fn route_snapshot(&self) -> OspfRouteSnapshot {
+        let version = self.version.get();
+        OspfRouteSnapshot {
+            peer_infos: self
+                .peer_infos
+                .read()
+                .iter()
+                .map(|(peer_id, info)| OspfPeerInfo {
+                    peer_id: *peer_id,
+                    info: info.clone(),
+                })
+                .collect(),
+            conn_map: self
+                .conn_map
+                .read()
+                .iter()
+                .map(|(peer_id, info)| OspfPeerConnInfo {
+                    peer_id: *peer_id,
+                    connected_peers: info.connected_peers.clone(),
+                })
+                .collect(),
+            suppressed_peer_ids: self
+                .suppressed_non_reusable_credential_peers
+                .iter()
+                .map(|entry| *entry.key())
+                .collect(),
+            version,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove_peer(&self, peer_id: PeerId) {
+        self.remove_peers([peer_id]);
+    }
+
+    pub(super) fn remove_peers<I>(&self, peer_ids: I)
+    where
+        I: IntoIterator<Item = PeerId>,
+    {
+        let peer_ids: HashSet<_> = peer_ids.into_iter().collect();
+        if peer_ids.is_empty() {
+            return;
+        }
+
+        for peer_id in &peer_ids {
+            tracing::warn!(?peer_id, "remove_peer from synced_route_info");
+        }
+
+        {
+            let mut peer_infos = self.peer_infos.write();
+            let mut conn_map = self.conn_map.write();
+            for peer_id in &peer_ids {
+                peer_infos.remove(peer_id);
+                conn_map.remove(peer_id);
+            }
+        }
+
+        {
+            let _group_trust_lock = self.group_trust_update_lock.lock();
+            for peer_id in &peer_ids {
+                self.group_trust_map.remove(peer_id);
+                self.group_trust_map_cache.remove(peer_id);
+            }
+            shrink_dashmap(&self.group_trust_map, None);
+            shrink_dashmap(&self.group_trust_map_cache, None);
+        }
+        for peer_id in &peer_ids {
+            self.raw_peer_infos.remove(peer_id);
+        }
+        self.foreign_network
+            .retain(|k, _| !peer_ids.contains(&k.peer_id));
+
+        shrink_dashmap(&self.raw_peer_infos, None);
+        shrink_dashmap(&self.foreign_network, None);
+        self.version.inc();
+    }
+
+    fn fill_empty_peer_info(&self, peer_ids: &BTreeSet<PeerId>) {
+        let mut need_inc_version = false;
+        for peer_id in peer_ids {
+            let guard = self.peer_infos.upgradable_read();
+            if !guard.contains_key(peer_id) {
+                let mut peer_info =
+                    new_route_peer_info_with_version(self.default_easytier_version.clone());
+                let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
+                peer_info.last_update = Some(Timestamp::now());
+                guard.insert(*peer_id, peer_info);
+                need_inc_version = true;
+            } else {
+                drop(guard);
+            }
+
+            let guard = self.conn_map.upgradable_read();
+            if !guard.contains_key(peer_id) {
+                let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
+                guard.insert(*peer_id, RouteConnInfo::default());
+                need_inc_version = true;
+            } else {
+                drop(guard);
+            }
+        }
+        if need_inc_version {
+            self.version.inc();
+        }
+    }
+
+    pub(super) fn get_peer_info_version_with_default(&self, peer_id: PeerId) -> Version {
+        self.peer_infos
+            .read()
+            .get(&peer_id)
+            .map(|x| x.version)
+            .unwrap_or(0)
+    }
+
+    fn check_duplicate_peer_id(
+        &self,
+        my_peer_id: PeerId,
+        my_peer_route_id: u64,
+        dst_peer_id: PeerId,
+        dst_peer_route_id: Option<u64>,
+        info: &RoutePeerInfo,
+    ) -> Result<(), Error> {
+        // 检查本节点标识是否冲突。
+        if info.peer_id == my_peer_id {
+            if info.peer_route_id != my_peer_route_id
+                && info.version > self.get_peer_info_version_with_default(info.peer_id)
+            {
+                // 对端提供的本节点信息版本比本地更高，说明本节点标识发生冲突。
+                panic!("my peer id is duplicated");
+            }
+        } else if info.peer_id == dst_peer_id {
+            let Some(dst_peer_route_id) = dst_peer_route_id else {
+                return Ok(());
+            };
+
+            if dst_peer_route_id != info.peer_route_id
+                && info.version < self.get_peer_info_version_with_default(info.peer_id)
+            {
+                // 对端提供的自身信息版本比已知版本更低，可能存在相同标识的另一节点。
+                return Err(Error::DuplicatePeerId);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn update_peer_infos(
+        &self,
+        my_peer_id: PeerId,
+        my_peer_route_id: u64,
+        dst_peer_id: PeerId,
+        peer_infos: &[RoutePeerInfo],
+        raw_peer_infos: &[RawRoutePeerInfo],
+    ) -> Result<(), Error> {
+        let mut need_inc_version = false;
+        for (idx, route_info) in peer_infos.iter().enumerate() {
+            let mut route_info = route_info.clone();
+            let raw_route_info = &raw_peer_infos[idx];
+            self.check_duplicate_peer_id(
+                my_peer_id,
+                my_peer_route_id,
+                dst_peer_id,
+                if route_info.peer_id == dst_peer_id {
+                    self.peer_infos
+                        .read()
+                        .get(&dst_peer_id)
+                        .map(|x| x.peer_route_id)
+                } else {
+                    None
+                },
+                &route_info,
+            )?;
+
+            let mut guard = self.peer_infos.write();
+            // 各节点时钟可能不同，接受更高版本时使用本地时间记录更新时间。
+            route_info.last_update = Some(Timestamp::now());
+            if guard
+                .get_mut(&route_info.peer_id)
+                .is_none_or(|old| route_info.version > old.version)
+            {
+                self.raw_peer_infos
+                    .insert(route_info.peer_id, raw_route_info.clone());
+                guard.insert(route_info.peer_id, route_info);
+                need_inc_version = true;
+            }
+        }
+        if need_inc_version {
+            self.version.inc();
+        }
+        Ok(())
+    }
+
+    fn update_conn_info_one_peer(
+        &self,
+        peer_id_version: &PeerIdVersion,
+        connected_peers: BTreeSet<PeerId>,
+    ) -> bool {
+        let mut guard = self.conn_map.write();
+        if guard
+            .get_mut(&peer_id_version.peer_id)
+            .is_none_or(|old| peer_id_version.version > old.version.get())
+        {
+            guard.insert(
+                peer_id_version.peer_id,
+                RouteConnInfo {
+                    connected_peers,
+                    version: peer_id_version.version.into(),
+                    last_update: SystemTime::now(),
+                },
+            );
+            return true;
+        }
+
+        false
+    }
+
+    pub(super) fn update_conn_info_with_bitmap(&self, conn_bitmap: &RouteConnBitmap) {
+        self.fill_empty_peer_info(&conn_bitmap.peer_ids.iter().map(|x| x.peer_id).collect());
+
+        let mut need_inc_version = false;
+
+        for (peer_idx, peer_id_version) in conn_bitmap.peer_ids.iter().enumerate() {
+            let connceted_peers = conn_bitmap.get_connected_peers(peer_idx);
+            self.fill_empty_peer_info(&connceted_peers);
+            need_inc_version |= self.update_conn_info_one_peer(peer_id_version, connceted_peers);
+        }
+        if need_inc_version {
+            self.version.inc();
+        }
+    }
+
+    pub(super) fn update_conn_info_with_list(&self, conn_peer_list: &RouteConnPeerList) {
+        let mut need_inc_version = false;
+
+        for peer_conn_info in &conn_peer_list.peer_conn_infos {
+            let Some(peer_id_version) = peer_conn_info.peer_id else {
+                continue;
+            };
+            let connected_peers: BTreeSet<PeerId> =
+                peer_conn_info.connected_peer_ids.iter().copied().collect();
+
+            self.fill_empty_peer_info(&connected_peers);
+            need_inc_version |= self.update_conn_info_one_peer(&peer_id_version, connected_peers);
+        }
+        if need_inc_version {
+            self.version.inc();
+        }
+    }
+
+    pub(super) fn update_conn_info(&self, conn_info: &ConnInfo) {
+        match conn_info {
+            ConnInfo::ConnBitmap(conn_bitmap) => {
+                self.update_conn_info_with_bitmap(conn_bitmap);
+            }
+            ConnInfo::ConnPeerList(conn_peer_list) => {
+                self.update_conn_info_with_list(conn_peer_list);
+            }
+        }
+    }
+
+    pub(super) fn update_foreign_network(
+        &self,
+        foreign_network: &RouteForeignNetworkInfos,
+    ) -> bool {
+        let mut changed = false;
+        for item in foreign_network.infos.iter().map(Clone::clone) {
+            let Some(key) = item.key else {
+                continue;
+            };
+            let Some(mut entry) = item.value else {
+                continue;
+            };
+
+            entry.last_update = Some(Timestamp::now());
+
+            self.foreign_network
+                .entry(key.clone())
+                .and_modify(|old_entry| {
+                    if entry.version > old_entry.version {
+                        *old_entry = entry.clone();
+                        changed = true;
+                    }
+                })
+                .or_insert_with(|| {
+                    changed = true;
+                    entry.clone()
+                });
+        }
+        changed
+    }
+
+    pub(super) fn update_my_peer_info(
+        &self,
+        my_peer_id: PeerId,
+        my_peer_route_id: u64,
+        context: &PeerSettings,
+        trust: &crate::peers::context::PeerTrust,
+        public_ipv6_addr_lease: Option<Ipv6Inet>,
+    ) -> bool {
+        let mut new = new_updated_self_route_peer_info(
+            my_peer_id,
+            my_peer_route_id,
+            context,
+            trust,
+            public_ipv6_addr_lease,
+        );
+        let mut guard = self.peer_infos.upgradable_read();
+        let old = guard.get(&my_peer_id);
+        let new_version = old.map(|x| x.version).unwrap_or(0) + 1;
+        let need_insert_new = if let Some(old) = old {
+            try_update_new_peer_info(old, &mut new)
+        } else {
+            true
+        };
+
+        if need_insert_new {
+            let acl_groups = if old.map(|x| x.groups != new.groups).unwrap_or(true) {
+                Some(new.groups.clone())
+            } else {
+                None
+            };
+
+            guard.with_upgraded(|peer_infos| {
+                new.last_update = Some(Timestamp::now());
+                new.version = new_version;
+                peer_infos.insert(my_peer_id, new)
+            });
+            drop(guard);
+
+            if let Some(acl_groups) = acl_groups {
+                self.update_my_group_trusts(my_peer_id, &acl_groups);
+            }
+
+            self.version.inc();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn update_my_conn_info(
+        &self,
+        my_peer_id: PeerId,
+        connected_peers: BTreeSet<PeerId>,
+    ) -> bool {
+        self.fill_empty_peer_info(&connected_peers);
+
+        let guard = self.conn_map.upgradable_read();
+        let my_conn_info = guard.get(&my_peer_id);
+        let new_version = my_conn_info.map(|x| x.version.get()).unwrap_or(0) + 1;
+
+        if my_conn_info.is_none_or(|old| old.connected_peers != connected_peers) {
+            let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
+            guard.insert(
+                my_peer_id,
+                RouteConnInfo {
+                    connected_peers,
+                    version: new_version.into(),
+                    last_update: SystemTime::now(),
+                },
+            );
+            self.version.inc();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn update_my_foreign_network(
+        &self,
+        my_peer_id: PeerId,
+        foreign_networks: ForeignNetworkRouteInfoMap,
+    ) -> bool {
+        let now = SystemTime::now();
+        let now_version = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as Version;
+        let mut updated = false;
+        for mut item in self
+            .foreign_network
+            .iter_mut()
+            .filter(|x| x.key().peer_id == my_peer_id)
+        {
+            let (key, entry) = item.pair_mut();
+            if let Some(mut new_entry) = foreign_networks.get_mut(key) {
+                assert!(!new_entry.foreign_peer_ids.is_empty());
+                if let Some(is_newer) = is_foreign_network_info_newer(&new_entry, entry) {
+                    let need_renew = is_newer
+                        || now
+                            .duration_since(entry.last_update.unwrap().try_into().unwrap())
+                            .unwrap_or(Duration::from_secs(0))
+                            > UPDATE_PEER_INFO_PERIOD;
+                    if need_renew {
+                        new_entry.version = std::cmp::max(new_entry.version + 1, now_version);
+                        *entry = new_entry.clone();
+                        updated = true;
+                    }
+                }
+                drop(new_entry);
+                foreign_networks.remove(key).unwrap();
+            } else if !item.foreign_peer_ids.is_empty() {
+                item.foreign_peer_ids.clear();
+                item.last_update = Some(Timestamp::now());
+                item.version = std::cmp::max(item.version + 1, now_version);
+                updated = true;
+            }
+        }
+
+        for item in foreign_networks.iter() {
+            assert!(!item.value().foreign_peer_ids.is_empty());
+            self.foreign_network
+                .entry(item.key().clone())
+                .and_modify(|old_entry| {
+                    if item.value().version > old_entry.version {
+                        *old_entry = item.value().clone();
+                    }
+                })
+                .or_insert_with(|| {
+                    let mut v = item.value().clone();
+                    v.version = now_version;
+                    v
+                });
+            updated = true;
+        }
+
+        if updated {
+            self.version.inc();
+        }
+
+        updated
+    }
+
+    pub(super) fn get_next_last_sync_succ_timestamp(&self) -> SystemTime {
+        let _peer_info_lock = self.peer_infos.read();
+        let _conn_info_lock = self.conn_map.read();
+        // TODO：将连接和外部网络信息也纳入锁保护。
+
+        SystemTime::now()
+    }
+
+    fn verify_and_update_group_trusts(
+        &self,
+        peer_infos: &[RoutePeerInfo],
+        local_group_declarations: &[PeerGroupIdentity],
+        trust_admin_groups_without_proof: bool,
+    ) {
+        let _group_trust_lock = self.group_trust_update_lock.lock();
+        let local_group_declarations = local_group_declarations
+            .iter()
+            .map(|g| (g.group_name.as_str(), g.group_secret.as_str()))
+            .collect::<std::collections::HashMap<&str, &str>>();
+
+        let verify_groups = |info: &RoutePeerInfo| -> HashMap<String, Vec<u8>> {
+            let mut trusted_groups_for_peer: HashMap<String, Vec<u8>> = HashMap::new();
+
+            for group_proof in &info.groups {
+                let name = &group_proof.group_name;
+                let proof_bytes = group_proof.group_proof.clone();
+
+                if let Some(&local_secret) =
+                    local_group_declarations.get(group_proof.group_name.as_str())
+                {
+                    if group_proof.verify(local_secret, info.peer_id) {
+                        trusted_groups_for_peer.insert(name.clone(), proof_bytes);
+                    } else {
+                        tracing::warn!(
+                            peer_id = info.peer_id,
+                            group = %group_proof.group_name,
+                            "Group proof verification failed"
+                        );
+                    }
+                }
+            }
+
+            if trust_admin_groups_without_proof && self.is_admin_peer(info) {
+                for group_proof in &info.groups {
+                    trusted_groups_for_peer
+                        .entry(group_proof.group_name.clone())
+                        .or_default();
+                }
+            }
+
+            trusted_groups_for_peer
+        };
+
+        for info in peer_infos {
+            match self.group_trust_map.entry(info.peer_id) {
+                dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                    let trusted_groups_for_peer = verify_groups(info);
+
+                    if trusted_groups_for_peer.is_empty() {
+                        entry.remove();
+                        self.group_trust_map_cache.remove(&info.peer_id);
+                    } else {
+                        let group_names = trusted_groups_for_peer.keys().cloned().collect();
+                        self.group_trust_map_cache
+                            .insert(info.peer_id, Arc::new(group_names));
+                        *entry.get_mut() = trusted_groups_for_peer;
+                    }
+                }
+                dashmap::mapref::entry::Entry::Vacant(entry) => {
+                    let trusted_groups_for_peer = verify_groups(info);
+
+                    if !trusted_groups_for_peer.is_empty() {
+                        let group_names = trusted_groups_for_peer.keys().cloned().collect();
+                        self.group_trust_map_cache
+                            .insert(info.peer_id, Arc::new(group_names));
+                        entry.insert(trusted_groups_for_peer);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn verify_and_update_current_group_trusts(
+        &self,
+        received_peer_infos: &[RoutePeerInfo],
+        local_group_declarations: &[PeerGroupIdentity],
+        trust_admin_groups_without_proof: bool,
+    ) {
+        let peer_ids: HashSet<_> = received_peer_infos
+            .iter()
+            .map(|info| info.peer_id)
+            .collect();
+        let peer_infos_guard = self.peer_infos.read();
+        let current_peer_infos: Vec<_> = peer_ids
+            .iter()
+            .filter_map(|peer_id| peer_infos_guard.get(peer_id).cloned())
+            .collect();
+        self.verify_and_update_group_trusts(
+            &current_peer_infos,
+            local_group_declarations,
+            trust_admin_groups_without_proof,
+        );
+        // 在更新派生的 ACL 缓存前持续锁住节点信息，防止另一次同步写入的新版本被旧缓存覆盖。
+        drop(peer_infos_guard);
+    }
+
+    pub(super) fn verify_and_update_all_current_group_trusts(
+        &self,
+        local_group_declarations: &[PeerGroupIdentity],
+        trust_admin_groups_without_proof: bool,
+    ) {
+        let peer_infos_guard = self.peer_infos.read();
+        let current_peer_infos: Vec<_> = peer_infos_guard
+            .iter()
+            .map(|(_, info)| info.clone())
+            .collect();
+        self.verify_and_update_group_trusts(
+            &current_peer_infos,
+            local_group_declarations,
+            trust_admin_groups_without_proof,
+        );
+        drop(peer_infos_guard);
+    }
+
+    fn update_my_group_trusts(&self, my_peer_id: PeerId, groups: &[PeerGroupInfo]) {
+        let _group_trust_lock = self.group_trust_update_lock.lock();
+        let mut my_group_map = HashMap::new();
+
+        for group in groups.iter() {
+            my_group_map.insert(group.group_name.clone(), group.group_proof.clone());
+        }
+
+        self.set_peer_groups_locked(my_peer_id, my_group_map);
+    }
+
+    /// 从持有网络密钥的管理节点收集受信凭证公钥并验证凭证节点，返回应移除的节点标识和更新本地信任状态所需的公钥元数据。
+    pub(super) fn verify_and_update_credential_trusts_with_active_peers_protecting<F>(
+        &self,
+        network_secret: Option<&str>,
+        is_peer_active: F,
+        protected_peer_id: Option<PeerId>,
+    ) -> (Vec<PeerId>, HashMap<Vec<u8>, TrustedKeyMetadata>, bool)
+    where
+        F: FnMut(PeerId) -> bool,
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let peer_infos = self.peer_infos.read();
+        let (all_trusted, global_trusted_keys) =
+            self.collect_trusted_credentials(&peer_infos, network_secret, now);
+        let prev_trusted = self.replace_trusted_credential_pubkeys(&all_trusted);
+        let (active_non_reusable_owners, mut duplicate_untrusted_peers) =
+            self.collect_non_reusable_credential_owners(&peer_infos, &all_trusted, is_peer_active);
+        if let Some(protected_peer_id) = protected_peer_id {
+            duplicate_untrusted_peers.remove(&protected_peer_id);
+        }
+        self.replace_non_reusable_credential_owners(active_non_reusable_owners);
+        let suppressed_changed =
+            self.replace_suppressed_non_reusable_credential_peers(duplicate_untrusted_peers);
+        self.update_credential_groups(&peer_infos, &all_trusted);
+
+        let mut untrusted_peers =
+            Self::collect_revoked_credential_peers(&peer_infos, &prev_trusted, &all_trusted);
+        if let Some(protected_peer_id) = protected_peer_id {
+            untrusted_peers.remove(&protected_peer_id);
+        }
+
+        // 从节点记录中移除不再受信的节点，使其退出路由图。
+        if !untrusted_peers.is_empty() {
+            drop(peer_infos); // 先释放读锁，再取得写锁。
+            for peer_id in &untrusted_peers {
+                tracing::warn!(?peer_id, "removing untrusted peer from route info");
+            }
+            self.remove_peers(untrusted_peers.iter().copied());
+        }
+
+        (
+            untrusted_peers.into_iter().collect(),
+            global_trusted_keys,
+            suppressed_changed,
+        )
+    }
+
+    fn is_admin_peer(&self, info: &RoutePeerInfo) -> bool {
+        if info.version == 0 {
+            return false;
+        }
+        !Self::is_credential_peer_info(info)
+    }
+
+    pub(super) fn get_credential_info_by_pubkey(
+        &self,
+        peer_pubkey: &[u8],
+    ) -> Option<TrustedCredentialPubkey> {
+        if peer_pubkey.is_empty() {
+            return None;
+        }
+        self.trusted_credential_pubkeys
+            .read()
+            .get(peer_pubkey)
+            .cloned()
+    }
+}

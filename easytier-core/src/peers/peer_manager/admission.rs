@@ -1,11 +1,11 @@
 //! 握手完成后的节点准入、外部网络分派和连接关闭。
+use super::PeerManagerCore;
 use super::{RecentTrafficTracker, random_peer_id};
 use crate::{
-    config::{NetworkIdentity, PeerId},
+    config::{NetworkIdentity, PeerConnId, PeerConnectionOrigin, PeerId},
     peers::{
-        PeerConnId, PeerConnectionOrigin,
         conn::{peer_conn::PeerConn, peer_map::PeerMap, peer_session::PeerSessionStore},
-        context::ArcPeerContext,
+        context::CorePeerContext,
         error::Error,
         foreign_network::{ForeignNetworkManager, client::ForeignNetworkClient},
         util::shrink_dashmap,
@@ -55,7 +55,7 @@ async fn add_new_peer_conn(
 }
 
 pub(super) fn check_resolved_remote_addr_not_from_virtual_network(
-    context: &ArcPeerContext,
+    settings: &crate::peers::context::PeerSettings,
     resolved_remote_addr: Option<ProtoUrl>,
 ) -> Result<(), Error> {
     let Some(remote_addr) = resolved_remote_addr.map(Url::from) else {
@@ -70,7 +70,7 @@ pub(super) fn check_resolved_remote_addr_not_from_virtual_network(
     };
 
     // 关闭 TUN 时虚拟网络的源 IP 会转换为回环地址，TCP、QUIC 和 KCP 代理监听器已过滤这些连接。
-    if ip.is_loopback() || !context.is_ip_in_same_network(&ip) {
+    if ip.is_loopback() || !settings.is_ip_in_same_network(&ip) {
         return Ok(());
     }
 
@@ -112,7 +112,7 @@ pub(crate) async fn close_peer_conn(
 
 pub(crate) struct PeerConnectionAdmission {
     my_peer_id: PeerId,
-    context: ArcPeerContext,
+    context: Arc<CorePeerContext>,
     peers: Arc<PeerMap>,
     foreign_network_client: Arc<ForeignNetworkClient>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
@@ -124,7 +124,7 @@ pub(crate) struct PeerConnectionAdmission {
 impl PeerConnectionAdmission {
     pub(super) fn new(
         my_peer_id: PeerId,
-        context: ArcPeerContext,
+        context: Arc<CorePeerContext>,
         peers: Arc<PeerMap>,
         foreign_network_client: Arc<ForeignNetworkClient>,
         foreign_network_manager: Arc<ForeignNetworkManager>,
@@ -160,7 +160,7 @@ impl PeerConnectionAdmission {
         peer.do_handshake_as_client().await?;
         let conn_id = peer.get_conn_id();
         let peer_id = peer.get_peer_id();
-        let local_identity = self.context.network_identity();
+        let local_identity = self.context.settings.network_identity();
         let is_local_network =
             peer.get_network_identity().network_name == local_identity.network_name;
         if origin == PeerConnectionOrigin::Attached && !is_local_network {
@@ -171,6 +171,7 @@ impl PeerConnectionAdmission {
         if is_local_network {
             let local_secure_mode = self
                 .context
+                .settings
                 .secure_mode()
                 .as_ref()
                 .map(|cfg| cfg.enabled)
@@ -202,7 +203,10 @@ impl PeerConnectionAdmission {
     ) -> Result<(PeerId, PeerConnId), Error> {
         tracing::info!("add tunnel as server start");
         let resolved_remote_addr = tunnel.info().and_then(|info| info.resolved_remote_addr);
-        check_resolved_remote_addr_not_from_virtual_network(&self.context, resolved_remote_addr)?;
+        check_resolved_remote_addr_not_from_virtual_network(
+            &self.context.settings,
+            resolved_remote_addr,
+        )?;
 
         let mut conn = PeerConn::new_with_peer_id_hint_and_origin(
             self.my_peer_id,
@@ -215,7 +219,7 @@ impl PeerConnectionAdmission {
         let mut reserved_peer_id_network_name = None;
         let handshake_ret = conn
             .do_handshake_as_server_ext(|peer, network_name: &str| {
-                if network_name == self.context.network_identity().network_name {
+                if network_name == self.context.settings.network_identity().network_name {
                     return Ok(());
                 }
 
@@ -254,7 +258,7 @@ impl PeerConnectionAdmission {
 
         let peer_identity = conn.get_network_identity();
         let peer_network_name = peer_identity.network_name.clone();
-        let local_identity = self.context.network_identity();
+        let local_identity = self.context.settings.network_identity();
         let is_local_network = peer_network_name == local_identity.network_name;
         if origin == PeerConnectionOrigin::Attached && !is_local_network {
             self.release_reserved_peer_id(&peer_network_name);
@@ -275,7 +279,10 @@ impl PeerConnectionAdmission {
         let foreign_network_allowed =
             conn.matches_local_network_secret() || trusted_foreign_credential;
 
-        if !is_local_network && self.context.flags().private_mode && !foreign_network_allowed {
+        if !is_local_network
+            && self.context.settings.flags().private_mode
+            && !foreign_network_allowed
+        {
             self.release_reserved_peer_id(&peer_network_name);
             return Err(Error::SecretKeyError(
                 "private mode is turned on, foreign network secret mismatch".to_string(),
@@ -285,6 +292,7 @@ impl PeerConnectionAdmission {
         let add_peer_ret = if is_local_network {
             let local_secure_mode = self
                 .context
+                .settings
                 .secure_mode()
                 .as_ref()
                 .map(|cfg| cfg.enabled)
@@ -316,5 +324,89 @@ impl PeerConnectionAdmission {
 
         tracing::info!("add tunnel as server done");
         Ok((peer_id, conn_id))
+    }
+}
+
+impl PeerManagerCore {
+    pub(crate) fn is_client_url_alive(&self, url: &Url) -> bool {
+        self.peers.is_client_url_alive(url) || self.foreign_network_client.is_client_url_alive(url)
+    }
+
+    /// 判断节点是否存在直接连接。
+    pub fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
+        if let Some(peer) = self.peers.get_peer_by_id(peer_id) {
+            peer.has_directly_connected_conn()
+        } else {
+            self.foreign_network_client.get_peer_map().has_peer(peer_id)
+        }
+    }
+
+    /// 将已拨通的隧道作为客户端接入。
+    pub async fn add_client_tunnel(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.add_client_tunnel_with_peer_id_hint(tunnel, PeerConnectionOrigin::Manual, None)
+            .await
+    }
+
+    pub(crate) async fn add_client_tunnel_with_peer_id_hint(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.peer_connection_admission
+            .add_client_tunnel_with_peer_id_hint(tunnel, origin, peer_id_hint)
+            .await
+    }
+
+    pub(crate) async fn add_attached_ring_client_tunnel(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.add_client_tunnel_with_peer_id_hint(tunnel, PeerConnectionOrigin::Attached, None)
+            .await
+    }
+
+    /// 将已接受的隧道作为服务端接入。
+    pub async fn add_tunnel_as_server(&self, tunnel: Box<dyn Tunnel>) -> Result<(), Error> {
+        self.add_tunnel_as_server_with_origin(tunnel, PeerConnectionOrigin::Listener)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn add_tunnel_as_server_with_origin(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.peer_connection_admission
+            .add_tunnel_as_server_with_origin(tunnel, origin)
+            .await
+    }
+
+    pub(crate) async fn add_attached_ring_tunnel_as_server(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+    ) -> Result<(PeerId, PeerConnId), Error> {
+        self.add_tunnel_as_server_with_origin(tunnel, PeerConnectionOrigin::Attached)
+            .await
+    }
+
+    /// 关闭指定节点的一条连接。
+    pub async fn close_peer_conn(
+        &self,
+        peer_id: PeerId,
+        conn_id: &PeerConnId,
+    ) -> Result<(), Error> {
+        close_peer_conn(
+            self.peers.as_ref(),
+            &self.foreign_network_client,
+            &self.foreign_network_manager,
+            peer_id,
+            conn_id,
+        )
+        .await
     }
 }

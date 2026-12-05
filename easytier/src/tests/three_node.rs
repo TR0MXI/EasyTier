@@ -10,11 +10,10 @@ use std::{
 #[cfg(feature = "wireguard")]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use easytier_core::{
-    connectivity::protocol::raw::TunnelDialer,
     foundation::stats::{LabelSet, LabelType, MetricName, MetricSnapshot},
     process_runtime::CoreProcessRuntime,
     socket::SocketListener,
-    tunnel::Tunnel,
+    tunnel::{Tunnel, TunnelDialer},
 };
 use rand::RngExt;
 use tokio::{net::UdpSocket, task::JoinSet};
@@ -2571,8 +2570,7 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
     .await;
 
     // 不重启实例，通过配置补丁动态添加第二个客户端
-    easytier_core::management::apply_config_patch(
-        &core,
+    core.apply_config_patch(
         InstanceConfigPatch {
             vpn_portal_clients: vec![VpnPortalClientPatch {
                 action: ConfigPatchAction::Add as i32,
@@ -2601,23 +2599,23 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
     );
 
     // 拒绝的补丁不能污染共享 TOML 模型：重复添加 client-b 必须整体失败
-    let error = easytier_core::management::apply_config_patch(
-        &core,
-        InstanceConfigPatch {
-            vpn_portal_clients: vec![VpnPortalClientPatch {
-                action: ConfigPatchAction::Add as i32,
-                client: Some(VpnPortalClientConfigPb {
-                    name: "client-b".to_owned(),
-                    virtual_ip: "10.144.144.9/24".to_owned(),
-                    groups: Vec::new(),
-                }),
-            }],
-            ..Default::default()
-        },
-        None,
-    )
-    .await
-    .unwrap_err();
+    let error = core
+        .apply_config_patch(
+            InstanceConfigPatch {
+                vpn_portal_clients: vec![VpnPortalClientPatch {
+                    action: ConfigPatchAction::Add as i32,
+                    client: Some(VpnPortalClientConfigPb {
+                        name: "client-b".to_owned(),
+                        virtual_ip: "10.144.144.9/24".to_owned(),
+                        groups: Vec::new(),
+                    }),
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -2664,8 +2662,7 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
     .await;
 
     // 动态移除 client-a：其会话被拆除，client-b 保持在线
-    easytier_core::management::apply_config_patch(
-        &core,
+    core.apply_config_patch(
         InstanceConfigPatch {
             vpn_portal_clients: vec![VpnPortalClientPatch {
                 action: ConfigPatchAction::Remove as i32,
@@ -3547,7 +3544,7 @@ async fn assert_peer_admission_blocked(inst: &Instance, url: url::Url) {
                     target,
                     Vec::new(),
                     easytier_core::socket::udp::UdpBindOptions::direct_connect(),
-                    easytier_core::connectivity::transport::UdpSessionMode::EasyTierMux,
+                    easytier_core::socket::udp::UdpSessionMode::EasyTierMux,
                 )
                 .await?,
             ),
@@ -5683,7 +5680,7 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
     )
     .await;
     for (index, inst) in insts.iter().enumerate() {
-        let info = easytier_core::management::network_instance_running_info(
+        let info = easytier_core::instance::network_instance_running_info(
             inst.get_core_instance().as_ref(),
         )
         .await
@@ -5692,16 +5689,16 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
             info.my_node_info.unwrap().virtual_ipv6,
             Some(addresses[index].into())
         );
-        easytier_core::management::apply_config_patch(
-            &inst.get_core_instance(),
-            easytier_proto::api::config::InstanceConfigPatch {
-                ipv6: Some("fd55::1/64".parse::<cidr::Ipv6Inet>().unwrap().into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
+        inst.get_core_instance()
+            .apply_config_patch(
+                easytier_proto::api::config::InstanceConfigPatch {
+                    ipv6: Some("fd55::1/64".parse::<cidr::Ipv6Inet>().unwrap().into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
         assert_eq!(inst.get_global_ctx().get_ipv6(), Some(addresses[index]));
         if static_ipv4 {
             assert_eq!(

@@ -13,14 +13,16 @@ use crate::{
     connectivity::{
         composite::{ConnectorEnvironment, ConnectorHostAdapter, ConnectorRuntime},
         manual::ExternalTunnelConnector,
-        transport::ConnectedByteStream,
     },
-    host::environment::{HostConnectorEnvironmentIo, local_addr_for_remote},
-    host::socket::{
-        HostSocketRuntime, HostTcpStream,
-        factory::{HostSocketBackend, HostSocketFactory},
-        listener::{HostTcpListener, HostTcpListenerBackend, HostTcpListenerFactory},
-        udp::HostUdpSocket,
+    host::{
+        connector::ConnectedByteStream,
+        environment::{HostConnectorEnvironmentIo, local_addr_for_remote},
+        socket::{
+            HostSocketRuntime, HostTcpStream,
+            factory::{HostSocketBackend, HostSocketFactory},
+            listener::{HostTcpListener, HostTcpListenerBackend, HostTcpListenerFactory},
+            udp::HostUdpSocket,
+        },
     },
     proto::peer_rpc::GetIpListResponse,
     socket::{
@@ -312,17 +314,15 @@ mod tests {
     };
 
     use crate::{
-        connectivity::{
-            direct::{DirectConnectorHost, DirectConnectorRpcHandler},
-            hole_punch::tcp::TcpHolePunchHost,
-            manual::ManualConnectorHost,
-            stun::StunInfoProvider,
-        },
-        host::socket::{
-            HostOperationId, HostSocketHandle, HostSocketIo, HostTcpIo,
-            factory::{HostSocketFactoryIo, HostTcpConnectResult, HostUdpBindResult},
-            listener::{HostTcpBindResult, HostTcpListenerIo},
-            udp::HostUdpIo,
+        connectivity::{direct::DirectConnectorRpcHandler, stun::StunInfoProvider},
+        host::{
+            connector::{DirectConnectorHost, ManualConnectorHost, TcpHolePunchHost},
+            socket::{
+                HostOperationId, HostSocketHandle, HostSocketIo, HostTcpIo,
+                factory::{HostSocketFactoryIo, HostTcpConnectResult, HostUdpBindResult},
+                listener::{HostTcpBindResult, HostTcpListenerIo},
+                udp::HostUdpIo,
+            },
         },
         proto::{
             common::StunInfo,

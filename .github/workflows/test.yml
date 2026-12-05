@@ -37,6 +37,15 @@ jobs:
 
       - run: node --test .github/scripts/*.test.js
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: python -m pip install -r script/core-layering-requirements.txt
+
+      - name: Check Core module dependencies
+        run: python script/check-core-layering.py
+
   pre_job:
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -45,7 +54,7 @@ jobs:
         ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
         ".config/nextest.toml",
         "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "easytier/**",
-        "easytier-core/**", "easytier-proto/**", "libs/**", "easytier-rpc-build/**",
+        "easytier-core/**", "easytier-management/**", "easytier-wasi/**", "easytier-proto/**", "libs/**", "easytier-rpc-build/**",
         "easytier-web/**", "easytier-gui/src-tauri/**",
         "tauri-plugin-vpnservice/**", "easytier-contrib/**",
         ".github/workflows/test.yml", ".github/actions/**"]
@@ -124,14 +133,26 @@ jobs:
         if: ${{ !cancelled() && needs.pre_job.outputs.full_build == 'true' }}
         run: cargo hack check --package easytier --each-feature --exclude-features macos-ne --verbose
 
+      - name: Check each Core feature
+        if: ${{ !cancelled() && needs.pre_job.outputs.full_build == 'true' }}
+        run: cargo hack check --locked --package easytier-core --each-feature
+
+      - name: Check supported Core configurations
+        if: ${{ !cancelled() }}
+        run: |
+          cargo check --locked -p easytier-core --lib
+          cargo check --locked -p easytier-core --lib --no-default-features
+          cargo check --locked -p easytier-core --lib --no-default-features --features management-server
+          cargo check --locked -p easytier-wasi --lib --target wasm32-wasip1 --no-default-features --features management,proxy-smoltcp-stack,wasi-crypto-offload,aes-gcm,tcp-hole-punch
+
       - name: Check standalone management server
         if: ${{ !cancelled() }}
-        run: cargo test -p easytier-core --no-default-features --features management-server --lib management
+        run: cargo test --locked -p easytier-management --no-default-features --features management-server --lib
 
       - name: Check WASI
         if: ${{ !cancelled() }}
         run: >-
-          cargo check --package easytier-core --lib --target wasm32-wasip1
+          cargo check --locked --package easytier-wasi --lib --target wasm32-wasip1
           --features management-rpc,proxy-smoltcp-stack,ring-crypto,wasi-crypto-offload
 
       - name: Check Cargo.lock is up to date
@@ -164,8 +185,8 @@ jobs:
       - name: Archive test
         run: >-
           cargo nextest archive --archive-file tests.tar.zst
-          --package easytier --package easytier-core --package easytier-utils --package easytier-discovery
-          --package easytier-smoltcp --features full
+          --package easytier --package easytier-core --package easytier-management --package easytier-wasi --package easytier-utils --package easytier-discovery
+          --package easytier-smoltcp --features full,easytier-wasi/proxy-smoltcp-stack
 
       - uses: actions/upload-artifact@v5
         with:

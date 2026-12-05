@@ -258,3 +258,57 @@ impl DnsRecordResolver for TestDns {
         Ok(Vec::new())
     }
 }
+
+use crate::{
+    host::connector::{DirectConnectorHost, ManualConnectorHost, ManualInterfaceAddrs},
+    proto::peer_rpc::GetIpListResponse,
+    socket::{SocketContext, udp::PreferredIpv6Source},
+};
+use async_trait::async_trait;
+use std::net::Ipv6Addr;
+use url::Url;
+
+#[async_trait]
+impl ManualConnectorHost for TestHost {
+    async fn local_addr_for_remote(
+        &self,
+        remote_addr: SocketAddr,
+        _context: SocketContext,
+    ) -> anyhow::Result<SocketAddr> {
+        Ok(match remote_addr {
+            SocketAddr::V4(_) => "127.0.0.1:0".parse().unwrap(),
+            SocketAddr::V6(_) => "[::1]:0".parse().unwrap(),
+        })
+    }
+
+    async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+        Ok(ManualInterfaceAddrs {
+            interface_ipv4s: vec![],
+            interface_ipv6s: vec![],
+            public_ipv6: None,
+        })
+    }
+}
+
+#[async_trait]
+impl DirectConnectorHost for TestHost {
+    async fn collect_ip_addrs(&self, _context: &SocketContext) -> GetIpListResponse {
+        GetIpListResponse::default()
+    }
+
+    fn mapped_listeners(&self) -> Vec<Url> {
+        Vec::new()
+    }
+
+    fn is_local_ip(&self, _ip: &IpAddr) -> bool {
+        false
+    }
+
+    async fn preferred_ipv6_source(
+        &self,
+        _ip: Ipv6Addr,
+        _context: SocketContext,
+    ) -> Option<PreferredIpv6Source> {
+        None
+    }
+}

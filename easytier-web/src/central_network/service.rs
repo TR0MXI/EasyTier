@@ -12,7 +12,7 @@ use easytier::{
     common::config::{ConfigLoader as _, NetworkConfig, TomlConfigLoader},
     proto::api::manage::CollectNetworkInfoResponse,
 };
-use easytier_core::management::remote_client::{RemoteClientError, RemoteClientManager as _};
+use easytier_management::remote_client::{RemoteClientError, RemoteClientManager as _};
 use futures::{StreamExt as _, TryStreamExt as _};
 use rand::{TryRng as _, rngs::SysRng};
 use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QueryOrder as _};
@@ -1730,7 +1730,7 @@ mod tests {
     #[tokio::test]
     async fn central_publication_preserves_direct_configs_and_removes_only_old_members() {
         use easytier::common::config::ConfigSource;
-        use easytier_core::management::remote_client::Storage as _;
+        use easytier_management::remote_client::Storage as _;
         let (service, user_id, _) = service().await;
         let device = Uuid::new_v4();
         register_device(&service, user_id, device).await;
@@ -1766,7 +1766,7 @@ mod tests {
             .db
             .list_network_configs(
                 (user_id, device),
-                easytier_core::management::remote_client::ListNetworkProps::All,
+                easytier_management::remote_client::ListNetworkProps::All,
             )
             .await
             .unwrap();
@@ -2927,7 +2927,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_publish_aggregates_networks_and_retries_deletion_after_restart() {
-        use easytier_core::management::remote_client::{ListNetworkProps, Storage as _};
+        use easytier_management::remote_client::{ListNetworkProps, Storage as _};
         let (service, user_id, _) = service().await;
         let device_id = Uuid::new_v4();
         register_device(&service, user_id, device_id).await;
@@ -3053,7 +3053,7 @@ mod tests {
 
     #[tokio::test]
     async fn removing_member_revokes_published_credentials_and_clears_its_configs() {
-        use easytier_core::management::remote_client::{
+        use easytier_management::remote_client::{
             ListNetworkProps, PersistentConfig as _, Storage as _,
         };
         let (service, user_id, _) = service().await;

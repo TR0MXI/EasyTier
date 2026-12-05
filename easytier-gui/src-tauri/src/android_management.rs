@@ -1,5 +1,5 @@
 //! Tauri adapter only; the repository schema and rules live in easytier-core.
-use easytier_core::management::application_snapshot::{
+use easytier_management::application_snapshot::{
     ApplicationSnapshot, SnapshotBackend, SnapshotRepository,
 };
 use std::sync::Arc;

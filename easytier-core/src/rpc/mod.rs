@@ -9,7 +9,7 @@ pub mod bidirect;
 pub mod client;
 pub(crate) mod dispatch;
 #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
-pub(crate) mod operation;
+pub mod operation;
 /// RPC 分片、压缩和封装。
 pub mod packet;
 /// 节点 RPC 服务端。

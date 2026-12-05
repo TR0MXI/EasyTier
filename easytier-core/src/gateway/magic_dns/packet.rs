@@ -124,13 +124,13 @@ impl MagicDnsResolverState {
 
 /// 持有安装在网卡过滤链中的 Magic DNS 解析器。关闭时注销过滤器，停止接收查询和交付新响应，然后取消并等待已提交的查询。已排队的响应继续保留。
 pub struct MagicDnsResolverRegistration {
-    pipeline: crate::peers::peer_manager::PipelineRegistrationGuard,
+    pipeline: crate::peers::pipeline::PipelineRegistrationGuard,
     state: Arc<MagicDnsResolverState>,
 }
 
 impl MagicDnsResolverRegistration {
     pub(crate) fn new(
-        pipeline: crate::peers::peer_manager::PipelineRegistrationGuard,
+        pipeline: crate::peers::pipeline::PipelineRegistrationGuard,
         state: Arc<MagicDnsResolverState>,
     ) -> Self {
         Self { pipeline, state }

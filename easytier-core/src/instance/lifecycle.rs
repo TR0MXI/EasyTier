@@ -53,7 +53,6 @@ where
     }
 
     async fn start_components(&self) -> anyhow::Result<()> {
-        #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.validate_before_start().await?;
         self.peer_manager
             .get_route()
@@ -70,33 +69,20 @@ where
         self.packet_egress.start(packet_receiver).await?;
         self.peer_manager.run().await.map_err(anyhow::Error::from)?;
         self.connectivity.start_dialers();
-        #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.start().await;
 
         let dhcp_host = self.instance_runtime.prepare(self.packet_plane()).await?;
-        #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
         self.gateway
-            .start_dhcp(dhcp_host, &self.runtime_config, self.peer_manager.clone())
+            .dhcp
+            .start(dhcp_host, &self.runtime_config, &self.peer_manager)
             .await?;
-        #[cfg(not(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6")))]
-        let _ = dhcp_host;
         self.gateway
-            .start_proxies(
-                #[cfg(feature = "proxy-packet")]
-                &self.runtime_config,
-                #[cfg(feature = "proxy-packet")]
-                self.runtime_handle(),
-            )
+            .start_proxies(&self.runtime_config, self.instance_runtime.as_ref())
             .await?;
         self.connectivity.start_udp_hole_punch().await?;
         self.peer_center.init().await;
         self.gateway
-            .start_gateways(
-                #[cfg(feature = "proxy-cidr-monitor")]
-                self.peer_manager.get_route(),
-                #[cfg(feature = "proxy-cidr-monitor")]
-                &self.runtime_config,
-            )
+            .start_gateways(&self.peer_manager, &self.runtime_config)
             .await?;
         Ok(())
     }
@@ -109,9 +95,7 @@ where
             );
         }
 
-        #[cfg(feature = "vpn-portal")]
         self.gateway.vpn_portal.stop().await;
-        #[cfg(feature = "public-ipv6-provider")]
         self.public_ipv6_provider.stop().await;
         self.gateway.stop_address_services().await;
         self.connectivity.stop_listening().await;

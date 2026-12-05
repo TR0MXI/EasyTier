@@ -8,9 +8,8 @@ use crate::{
     config::runtime::CoreRuntimeConfigStore,
     packet::{PacketType, ZCPacket, ZCPacketType},
     peers::{
-        PeerPacketFilter, PeerPacketFilterResult,
-        error::Error,
-        peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
+        PeerPacketFilter, PeerPacketFilterResult, error::Error, peer_manager::PeerPacketIo,
+        pipeline::PipelineRegistrationGuard,
     },
     tunnel::TunnelError,
 };

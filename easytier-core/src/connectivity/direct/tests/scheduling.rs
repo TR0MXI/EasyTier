@@ -1,4 +1,5 @@
 use crate::peers::peer_manager::PeerManagerCore;
+use crate::{host::connector::ManualConnectorHost, socket::udp::PreferredIpv6Source};
 use std::{
     collections::HashMap,
     sync::{
@@ -9,10 +10,10 @@ use std::{
 
 use super::super::*;
 use crate::{
-    config::peers::PeerNetworkConfig,
-    config::peers::PeerRuntimeSnapshot,
-    connectivity::{NoLocalListeners, manual::ManualInterfaceAddrs, stun::StunInfoCollector},
+    config::peers::{PeerNetworkConfig, PeerRuntimeSnapshot},
+    connectivity::{NoLocalListeners, stun::StunInfoCollector},
     host::{
+        connector::ManualInterfaceAddrs,
         packet::host_packet_channel,
         testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
     },

@@ -11,12 +11,14 @@ use async_trait::async_trait;
 
 use crate::{
     connectivity::{
-        direct::DirectConnectorHost,
-        hole_punch::HolePunchTunnelSink,
-        hole_punch::port_mapping::{UdpPortMappingPlatform, start_udp_port_mapping},
+        hole_punch::{
+            HolePunchTunnelSink,
+            port_mapping::{UdpPortMappingPlatform, start_udp_port_mapping},
+        },
         protocol::ClientProtocolUpgrader,
         stun::{StunInfoProvider, StunSocketMapper},
     },
+    host::connector::DirectConnectorHost,
     proto::peer_rpc::UdpHolePunchRpcServer,
     socket::{
         IpVersion, ListenerConnectionCounter, SocketContext,

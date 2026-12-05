@@ -10,7 +10,7 @@ use easytier::common::config::{
 use easytier::proto::api::config::VpnPortalClientPatch;
 use easytier::proto::common::Void;
 use easytier::proto::{api::manage::*, web::*};
-use easytier_core::management::remote_client::{
+use easytier_management::remote_client::{
     GetNetworkMetasResponse, ListNetworkInstanceIdsJsonResp, RemoteClientError, RemoteClientManager,
 };
 use sea_orm::DbErr;
@@ -892,10 +892,9 @@ mod tests {
 
         use easytier::{instance::factory::native_instance_manager, web_client::WebClient};
         use easytier_core::{
-            connectivity::protocol::raw::TunnelDialer,
             socket::SocketListener,
             tunnel::{
-                Tunnel,
+                Tunnel, TunnelDialer,
                 ring::{RING_TUNNEL_CAP, RingTunnel, create_ring_socket_pair},
             },
         };

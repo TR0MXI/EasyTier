@@ -25,6 +25,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 easytier = { workspace = true, default-features = true, features = ["tracing-log"] }
 easytier-core = { workspace = true, default-features = true }
+easytier-management = { workspace = true, features = ["management", "proxy-packet"] }
 
 async-trait.workspace = true
 log.workspace = true

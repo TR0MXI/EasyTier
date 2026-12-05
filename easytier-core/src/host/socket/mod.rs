@@ -183,7 +183,8 @@ impl HostSocketRuntime {
         }
     }
 
-    pub(crate) async fn run_operation<I, T>(
+    /// 提交宿主操作并等待完成通知；取消等待时同时取消宿主操作。
+    pub async fn run_operation<I, T>(
         &self,
         io: Arc<I>,
         submit: impl FnOnce(&I, HostOperationId) -> io::Result<()>,

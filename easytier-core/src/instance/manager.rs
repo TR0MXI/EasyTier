@@ -20,7 +20,7 @@ use crate::config::toml::TomlConfig;
 use crate::instance::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 use crate::process_runtime::CoreProcessRuntime;
 #[cfg(feature = "web-client")]
-use crate::{config::toml::ConfigSource, management::network_instance_running_info};
+use crate::{config::toml::ConfigSource, instance::network_instance_running_info};
 #[cfg(feature = "web-client")]
 use easytier_proto::api::manage::NetworkInstanceRunningInfo;
 
@@ -329,7 +329,8 @@ impl<F: InstanceFactory> InstanceManager<F> {
         }
     }
 
-    pub(crate) fn get(&self, instance_id: Uuid) -> Option<Arc<F::Instance>> {
+    /// 取得指定 UUID 的实例。
+    pub fn get(&self, instance_id: Uuid) -> Option<Arc<F::Instance>> {
         self.instances
             .lock()
             .expect("instance map lock poisoned")
@@ -337,7 +338,8 @@ impl<F: InstanceFactory> InstanceManager<F> {
             .cloned()
     }
 
-    pub(crate) fn list(&self) -> Vec<Arc<F::Instance>> {
+    /// 取得已注册实例的快照。
+    pub fn list(&self) -> Vec<Arc<F::Instance>> {
         self.instances
             .lock()
             .expect("instance map lock poisoned")
@@ -376,11 +378,13 @@ impl<F: InstanceFactory> InstanceManager<F> {
         }
     }
 
-    pub(crate) fn instance_state_generation(&self) -> usize {
+    /// 读取实例状态变更的当前版本。
+    pub fn instance_state_generation(&self) -> usize {
         self.instance_state_changes.generation()
     }
 
-    pub(crate) async fn wait_for_instance_state_change(&self, generation: usize) -> usize {
+    /// 等待实例状态版本变化，返回新版本。
+    pub async fn wait_for_instance_state_change(&self, generation: usize) -> usize {
         self.instance_state_changes
             .wait_for_change(generation)
             .await

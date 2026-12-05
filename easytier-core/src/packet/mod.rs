@@ -20,7 +20,15 @@ use bytes::Bytes;
 use bytes::BytesMut;
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::peers::conn::peer_session::PeerSession;
+/// 在连接写入端为中继包分配序号并加密载荷。
+pub(crate) trait RelayEncryptor: Send + Sync {
+    fn encrypt_payload(
+        &self,
+        sender: crate::config::PeerId,
+        receiver: crate::config::PeerId,
+        packet: &mut ZCPacket,
+    ) -> anyhow::Result<()>;
+}
 
 /// 不同封装层在包缓冲区中的起始位置。
 #[derive(Default, Debug)]
@@ -108,7 +116,7 @@ pub struct ZCPacket {
     #[allow(clippy::box_collection)]
     batch: Option<Box<Vec<ZCPacket>>>,
     /// 本地选定的中继会话，写入连接时才执行加密。
-    pub(crate) peer_session: Option<std::sync::Arc<PeerSession>>,
+    pub(crate) relay_encryptor: Option<std::sync::Arc<dyn RelayEncryptor>>,
 }
 
 impl std::fmt::Debug for ZCPacket {
@@ -118,7 +126,7 @@ impl std::fmt::Debug for ZCPacket {
             .field("packet_type", &self.packet_type)
             .field("flow_key", &self.flow_key)
             .field("batch", &self.batch)
-            .field("peer_session", &self.peer_session.is_some())
+            .field("relay_encryptor", &self.relay_encryptor.is_some())
             .finish()
     }
 }
@@ -199,7 +207,7 @@ impl ZCPacket {
             packet_type: ZCPacketType::NIC,
             flow_key: None,
             batch: None,
-            peer_session: None,
+            relay_encryptor: None,
         }
     }
 
@@ -210,7 +218,7 @@ impl ZCPacket {
             packet_type,
             flow_key: None,
             batch: None,
-            peer_session: None,
+            relay_encryptor: None,
         }
     }
 
@@ -468,7 +476,7 @@ impl ZCPacket {
             let mut packet = Self::new_from_buf(buf, target_packet_type);
             packet.flow_key = self.flow_key;
             packet.batch = self.batch.take();
-            packet.peer_session = self.peer_session.take();
+            packet.relay_encryptor = self.relay_encryptor.take();
             return packet;
         }
 
@@ -711,3 +719,5 @@ mod tests {
         assert!(packet.mut_wg_tunnel_header().is_none());
     }
 }
+
+pub(crate) mod traffic;

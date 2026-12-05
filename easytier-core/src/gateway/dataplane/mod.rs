@@ -37,8 +37,8 @@ use crate::{
     },
     packet::{PacketType, ZCPacket},
     peers::{
-        PeerPacketFilter, PeerPacketFilterResult,
-        peer_manager::{PeerPacketIo, PipelineRegistrationGuard},
+        PeerPacketFilter, PeerPacketFilterResult, peer_manager::PeerPacketIo,
+        pipeline::PipelineRegistrationGuard,
     },
     socket::{
         SocketContext,

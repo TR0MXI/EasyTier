@@ -1,39 +1,42 @@
+#[cfg(test)]
+use super::{BoxPeerPacketFilter, PipelineEntry, pipeline};
 use std::sync::Arc;
 
 use super::{
     PeerManagerCore,
     outbound::{PeerPacketEncoding, send_msg_internal},
-    pipeline::{PeerPacketPipeline, PeerPipelineEntry},
 };
 use crate::{
     config::PeerId,
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     packet::{
         PacketType, ZCPacket,
-        compressor::{Compressor as _, DefaultCompressor},
+        traffic::{TrafficKind, is_relay_data_packet_type, traffic_kind},
     },
     peers::{
-        PacketRecvChanReceiver, PeerPacketFilterResult, PeerPacketIngress,
-        acl::AclFilter,
+        PacketRecvChanReceiver, PeerPacketIngress,
         conn::peer_map::PeerMap,
-        context::{ArcPeerContext, PeerContext},
+        context::PeerSettings,
         foreign_network::{ForeignNetworkManager, client::ForeignNetworkClient},
+        local_delivery::{LocalPacketDelivery, WorkerPipeline},
         recv_packet_envelope_from_chan,
         relay_peer_map::RelayPeerMap,
-        route::{ArcRoute, NextHopPolicy},
-        traffic_metrics::{
-            TrafficKind, TrafficMetricRecorder, is_relay_data_packet_type, traffic_kind,
-        },
+        route::NextHopPolicy,
+        traffic_metrics::TrafficMetricRecorder,
     },
-    tunnel::encrypt::Encryptor,
 };
 
 impl PeerManagerCore {
     pub(super) fn start_peer_recv(&self) {
         let packet_recv = self.packet_recv.lock().take().unwrap();
-        let is_credential_node = self.context.network_identity().network_secret.is_none()
+        let is_credential_node = self
+            .context
+            .settings
+            .network_identity()
+            .network_secret
+            .is_none()
             && self.encoding.is_secure_mode_enabled;
-        let stats = self.context.stats_manager();
+        let stats = self.context.traffic.stats_manager();
         let labels =
             LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name.clone()));
         let counter = |name| stats.get_counter(name, labels.clone());
@@ -42,7 +45,7 @@ impl PeerManagerCore {
                 .then(|| self.encoding.encryptor.clone()),
             pipeline: self.packet_io.peer_packet_process_pipeline.clone(),
             acl_filter: self.acl_filter.clone(),
-            context: self.context.clone(),
+            settings: self.context.settings.clone(),
             route: self.route.clone(),
             traffic_metrics: self.traffic_metrics.clone(),
             self_rx_packets: counter(MetricName::TrafficPacketsSelfRx),
@@ -58,7 +61,7 @@ impl PeerManagerCore {
             relay_peer_map: self.relay_peer_map.clone(),
             foreign_network_manager: self.foreign_network_manager.clone(),
             encoding: self.encoding.clone(),
-            context: self.context.clone(),
+            settings: self.context.settings.clone(),
             is_credential_node,
             traffic_metrics: self.traffic_metrics.clone(),
             counters: PeerPacketRouterCounters {
@@ -91,19 +94,6 @@ struct PeerPacketRouterCounters {
     compress_tx_bytes_after: CounterHandle,
 }
 
-pub(in crate::peers) struct LocalPacketDelivery {
-    decryptor: Option<Arc<dyn Encryptor>>,
-    pipeline: PeerPacketPipeline,
-    acl_filter: Arc<AclFilter>,
-    context: ArcPeerContext,
-    route: ArcRoute,
-    traffic_metrics: Arc<TrafficMetricRecorder>,
-    self_rx_bytes: CounterHandle,
-    self_rx_packets: CounterHandle,
-    compress_rx_bytes_before: CounterHandle,
-    compress_rx_bytes_after: CounterHandle,
-}
-
 struct PeerPacketRouter {
     my_peer_id: PeerId,
     peers: Arc<PeerMap>,
@@ -112,7 +102,7 @@ struct PeerPacketRouter {
     relay_peer_map: Arc<RelayPeerMap>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
     encoding: PeerPacketEncoding,
-    context: ArcPeerContext,
+    settings: Arc<PeerSettings>,
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
@@ -121,13 +111,22 @@ struct PeerPacketRouter {
 
 impl PeerPacketRouter {
     async fn run(self, mut packet_recv: PacketRecvChanReceiver) {
+        let mut pipeline = WorkerPipeline::new(&self.local.pipeline);
         while let Ok(envelope) = recv_packet_envelope_from_chan(&mut packet_recv).await {
             let (packet, ingress) = envelope.into_parts();
-            self.handle_packet(packet, ingress).await;
+            self.handle_packet(packet, ingress, &mut pipeline).await;
+            if packet_recv.0.is_empty() {
+                pipeline.release();
+            }
         }
     }
 
-    async fn handle_packet(&self, mut ret: ZCPacket, ingress: PeerPacketIngress) {
+    async fn handle_packet(
+        &self,
+        mut ret: ZCPacket,
+        ingress: PeerPacketIngress,
+        pipeline: &mut WorkerPipeline<'_>,
+    ) {
         let Some(header) = ret.peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet, skip");
             return;
@@ -135,7 +134,7 @@ impl PeerPacketRouter {
         let foreign = header.packet_type == PacketType::ForeignNetworkPacket as u8;
         let to_peer_id = header.to_peer_id.get();
         if foreign || to_peer_id != self.my_peer_id {
-            if should_drop_relay_data(self.context.disable_relay_data(), &ret, ingress, || {
+            if should_drop_relay_data(self.settings.disable_relay_data(), &ret, ingress, || {
                 self.peers.has_direct_attached_peer(to_peer_id)
             }) {
                 tracing::debug!(?to_peer_id, connection = ?ingress.peer_connection(), "dropping disabled relay data");
@@ -158,7 +157,7 @@ impl PeerPacketRouter {
         }
         if to_peer_id == self.my_peer_id {
             for packet in ret.into_batch() {
-                self.handle_local_packet(packet).await;
+                self.handle_local_packet(packet, pipeline).await;
             }
             return;
         }
@@ -254,7 +253,7 @@ impl PeerPacketRouter {
         }
     }
 
-    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+    async fn handle_local_packet(&self, mut ret: ZCPacket, pipeline: &mut WorkerPipeline<'_>) {
         let wire_len = ret.buf_len();
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
@@ -279,72 +278,7 @@ impl PeerPacketRouter {
             }
         }
 
-        self.local.deliver(ret, wire_len).await;
-    }
-}
-
-impl LocalPacketDelivery {
-    pub(in crate::peers) async fn deliver(&self, mut ret: ZCPacket, buf_len: usize) {
-        let header = ret.peer_manager_header().unwrap();
-        let packet_type = header.packet_type;
-        let from_peer_id = header.from_peer_id.get();
-        if let Some(decryptor) = &self.decryptor
-            && let Err(err) = decryptor.decrypt(&mut ret)
-        {
-            tracing::error!(?err, "decrypt failed");
-            return;
-        }
-        self.self_rx_bytes.add(buf_len as u64);
-        self.self_rx_packets.inc();
-        self.traffic_metrics
-            .record_rx(from_peer_id, packet_type, buf_len as u64)
-            .await;
-        self.compress_rx_bytes_before.add(buf_len as u64);
-
-        let compressor = DefaultCompressor {};
-        if let Err(e) = compressor.decompress(&mut ret).await {
-            tracing::error!(?e, "decompress failed");
-            return;
-        }
-
-        self.compress_rx_bytes_after.add(ret.buf_len() as u64);
-
-        if !self.acl_filter.process_packet_with_acl(
-            &ret,
-            true,
-            self.context.ipv4().map(|x| x.address()),
-            |dst| self.context.is_ip_local_ipv6(&dst),
-            self.route.as_ref(),
-        ) {
-            return;
-        }
-
-        tracing::trace!(?ret, "try_process_packet_from_peer");
-        let pipelines = self.pipeline.load_full();
-        process_peer_packet(&pipelines, ret).await;
-    }
-}
-
-pub(super) async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) {
-    let mut first = Some((packet, pipelines.len()));
-    // 单包路径不分配此队列。
-    let mut pending = Vec::new();
-    'packets: while let Some((mut packet, next)) = first.take().or_else(|| pending.pop()) {
-        for (index, pipeline) in pipelines[..next].iter().enumerate().rev() {
-            let Some(filter) = pipeline.filter_if_active() else {
-                continue;
-            };
-            match filter.try_process_packet_from_peer(packet).await {
-                PeerPacketFilterResult::Consumed => continue 'packets,
-                PeerPacketFilterResult::Pass(next) => packet = next,
-                PeerPacketFilterResult::PassBatch(packets) => {
-                    // 每个包从产生它的过滤器之后继续处理。
-                    pending.extend(packets.into_iter().rev().map(|packet| (packet, index)));
-                    continue 'packets;
-                }
-            }
-        }
-        tracing::error!(?packet, "unhandled packet");
+        self.local.deliver(ret, wire_len, pipeline).await;
     }
 }
 
@@ -481,5 +415,21 @@ async fn try_handle_foreign_network_packet(
             MetricName::TrafficPacketsForeignForwardForwarded,
         );
         Err(packet)
+    }
+}
+
+impl PeerManagerCore {
+    #[cfg(test)]
+    /// 注册处理对端来包的过滤器，新注册的过滤器优先执行。
+    pub async fn add_packet_process_pipeline(&self, pipeline: BoxPeerPacketFilter) {
+        pipeline::append(
+            &self.packet_io.peer_packet_process_pipeline,
+            PipelineEntry::permanent(Arc::from(pipeline)),
+        );
+    }
+
+    #[cfg(feature = "proxy-packet")]
+    pub(crate) fn local_packet_sender(&self) -> crate::peers::PacketRecvChan {
+        self.peers.local_packet_sender()
     }
 }

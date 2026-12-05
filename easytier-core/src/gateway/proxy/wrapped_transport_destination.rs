@@ -13,8 +13,7 @@ use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    connectivity::direct::DirectConnectorHost,
-    connectivity::hole_punch::tcp::TcpHolePunchHost,
+    host::connector::{DirectConnectorHost, TcpHolePunchHost},
     peers::{acl::AclFilter, route::ArcRoute},
 };
 

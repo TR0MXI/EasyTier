@@ -36,3 +36,6 @@ impl LocalListenerUrls for NoLocalListeners {
         Vec::new()
     }
 }
+
+mod resolve;
+pub(crate) use resolve::resolve_url_addrs;

@@ -35,3 +35,12 @@ pub use virtual_socket::{
     UdpSocketPurpose, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
     VirtualUdpSocketFactory, send_v4_hole_punch_control_packet, send_v6_hole_punch_control_packet,
 };
+
+/// UDP 会话的分流方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpSessionMode {
+    /// 使用 EasyTier 的 UDP 复用协议。
+    EasyTierMux,
+    /// 按数据报特征识别上层协议。
+    Classified(UdpSessionProtocol),
+}

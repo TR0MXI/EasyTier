@@ -2,7 +2,8 @@ use std::{io::Write as _, path::Path};
 
 use atomic_write_file::{AtomicWriteFile, OpenOptions};
 
-use easytier_core::management::{ConfigFileControl, ConfigFilePermission, ConfigFileStorage};
+use easytier_core::instance::manager::{ConfigFileControl, ConfigFilePermission};
+use easytier_management::ConfigFileStorage;
 
 #[derive(Default)]
 pub(crate) struct NativeConfigFileStorage;

@@ -9,7 +9,7 @@ use tokio::runtime::{Builder, Runtime};
 struct FfiOwnedInstanceHooks;
 
 #[async_trait::async_trait]
-impl easytier_core::management::InstanceMutationHooks for FfiOwnedInstanceHooks {
+impl easytier_management::InstanceMutationHooks for FfiOwnedInstanceHooks {
     async fn post_remove_network_instances(
         &self,
         instance_ids: &[uuid::Uuid],
@@ -52,7 +52,7 @@ pub(crate) fn ffi_context() -> &'static FfiContext {
 }
 
 pub(crate) fn resolve_instance_id_by_name(inst_name: &str) -> Result<Option<uuid::Uuid>, String> {
-    easytier_core::management::resolve_optional_instance_by_name(
+    easytier_management::resolve_optional_instance_by_name(
         ffi_context().manager.as_ref(),
         inst_name,
     )

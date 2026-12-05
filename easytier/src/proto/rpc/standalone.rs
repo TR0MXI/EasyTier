@@ -1,12 +1,14 @@
 use easytier_core::{
     connectivity::protocol::raw::{
-        TcpTunnelDialer, TcpTunnelListener, TunnelDialer, UdpTunnelDialer, UdpTunnelListener,
+        TcpTunnelDialer, TcpTunnelListener, UdpTunnelDialer, UdpTunnelListener,
     },
     rpc::standalone::StandAloneClient,
-    socket::SocketListener,
-    socket::tcp::TcpBindOptions,
-    socket::udp::{UdpBindOptions, UdpSessionListenRequest},
-    tunnel::Tunnel,
+    socket::{
+        SocketListener,
+        tcp::TcpBindOptions,
+        udp::{UdpBindOptions, UdpSessionListenRequest},
+    },
+    tunnel::{Tunnel, TunnelDialer},
 };
 
 use crate::{
@@ -57,9 +59,7 @@ pub fn runtime_udp_tunnel_listener(
 
 #[cfg(test)]
 mod tests {
-    use easytier_core::{
-        connectivity::protocol::raw::TunnelDialer as _, socket::SocketListener as _,
-    };
+    use easytier_core::{socket::SocketListener as _, tunnel::TunnelDialer as _};
 
     use crate::proto::rpc::standalone::{
         StandAloneServer, runtime_rpc_dialer, runtime_rpc_listener, runtime_udp_tunnel_dialer,

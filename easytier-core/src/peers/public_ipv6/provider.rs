@@ -137,6 +137,42 @@ pub struct PublicIpv6ProviderService {
     closing: AtomicBool,
 }
 
+/// 实例使用的公网 IPv6 地址宿主。
+#[cfg(feature = "public-ipv6-provider")]
+pub type Ipv6HostAdapter = Option<Arc<dyn super::PublicIpv6Host>>;
+/// 停用提供方的构建不保留宿主引用。
+#[cfg(not(feature = "public-ipv6-provider"))]
+pub type Ipv6HostAdapter = ();
+/// 实例使用的前缀提供平台。
+#[cfg(feature = "public-ipv6-provider")]
+pub type ProviderAdapter = Option<Arc<dyn PublicIpv6ProviderPlatform>>;
+/// 停用提供方的构建不保留平台引用。
+#[cfg(not(feature = "public-ipv6-provider"))]
+pub type ProviderAdapter = ();
+
+#[cfg(not(feature = "public-ipv6-provider"))]
+pub(crate) struct PublicIpv6ProviderRuntime;
+
+#[cfg(not(feature = "public-ipv6-provider"))]
+impl PublicIpv6ProviderRuntime {
+    pub(crate) fn assemble(
+        config: &CoreRuntimeConfigStore,
+        _: Ipv6HostAdapter,
+        _: ProviderAdapter,
+        _: &Arc<dyn crate::events::CoreEventSink>,
+    ) -> (Arc<CorePublicIpv6Runtime>, Self) {
+        (
+            CorePublicIpv6Runtime::new(config.clone(), Arc::new(()), Arc::new(())),
+            Self,
+        )
+    }
+    pub(crate) async fn validate_before_start(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    pub(crate) async fn start(&self) {}
+    pub(crate) async fn stop(&self) {}
+}
+
 #[cfg(feature = "public-ipv6-provider")]
 pub(crate) struct PublicIpv6ProviderRuntime {
     service: Option<Arc<PublicIpv6ProviderService>>,
@@ -145,18 +181,27 @@ pub(crate) struct PublicIpv6ProviderRuntime {
 
 #[cfg(feature = "public-ipv6-provider")]
 impl PublicIpv6ProviderRuntime {
-    pub(crate) fn new(
-        platform: Option<Arc<dyn PublicIpv6ProviderPlatform>>,
-        runtime_config: CoreRuntimeConfigStore,
-        runtime: Arc<CorePublicIpv6Runtime>,
-    ) -> Self {
+    pub(crate) fn assemble(
+        config: &CoreRuntimeConfigStore,
+        host: Ipv6HostAdapter,
+        platform: ProviderAdapter,
+        events: &Arc<dyn crate::events::CoreEventSink>,
+    ) -> (Arc<CorePublicIpv6Runtime>, Self) {
+        let runtime = CorePublicIpv6Runtime::new(
+            config.clone(),
+            host.unwrap_or_else(|| Arc::new(())),
+            events.clone(),
+        );
         let service = platform.map(|platform| {
-            PublicIpv6ProviderService::new(platform, runtime_config.clone(), runtime)
+            PublicIpv6ProviderService::new(platform, config.clone(), runtime.clone())
         });
-        Self {
-            service,
-            runtime_config,
-        }
+        (
+            runtime,
+            Self {
+                service,
+                runtime_config: config.clone(),
+            },
+        )
     }
 
     pub(crate) async fn validate_before_start(&self) -> anyhow::Result<()> {

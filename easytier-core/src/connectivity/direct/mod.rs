@@ -15,20 +15,16 @@ use tokio::task::JoinSet;
 use url::{Host, Url};
 
 use crate::{
-    config::PeerId,
-    connectivity::peer::{DirectConnectorPeer, ManagedIpv6Lookup},
-    connectivity::stun::{StunInfoProvider, StunSocketMapper},
+    config::{PeerConnId, PeerId},
     connectivity::{
         LocalListenerUrls,
-        protocol::{
-            ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
-        },
-        transport::{self, ConnectedTransport, UdpSessionMode},
+        peer::{DirectConnectorPeer, ManagedIpv6Lookup},
+        protocol::ClientProtocolUpgrader,
+        stun::{StunInfoProvider, StunSocketMapper},
+        transport::{self, ConnectedTransport},
     },
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
-    peers::PeerConnId,
-    process_runtime::ProtectedTcpPortRegistry,
     proto::{
         common::Void,
         peer_rpc::{
@@ -39,19 +35,21 @@ use crate::{
     },
     socket::{
         IpVersion, SocketContext,
-        tcp::{TcpBindOptions, TcpSocketPurpose},
+        tcp::{ProtectedTcpPortRegistry, TcpBindOptions, TcpSocketPurpose},
         udp::{
-            PreferredIpv6Source, UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory,
+            UdpBindOptions, UdpSessionMode, VirtualUdpSocket, VirtualUdpSocketFactory,
             send_v4_hole_punch_control_packet, send_v6_hole_punch_control_packet,
         },
     },
-    tunnel::Tunnel,
+    tunnel::{
+        Tunnel,
+        protocol::{ProtocolTransport, protocol_transport, protocol_uses_udp},
+    },
 };
 
-use super::manual::{
-    ManualConnectorHost, collect_bind_addrs, convert_idn_to_ascii, resolve_remote_addr,
-    resolve_url_addrs,
-};
+use super::manual::{collect_bind_addrs, convert_idn_to_ascii, resolve_remote_addr};
+use crate::connectivity::resolve_url_addrs;
+use crate::host::connector::DirectConnectorHost;
 
 mod udp;
 
@@ -62,40 +60,6 @@ const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
 const MAX_IPV6_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 const MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
-
-/// 提供直连探测和拨号所需的宿主能力。
-#[async_trait]
-pub trait DirectConnectorHost: ManualConnectorHost {
-    /// 收集可用于直连的候选地址。
-    async fn collect_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse;
-
-    /// 收集可用于外部网络直连的地址。
-    async fn collect_foreign_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse {
-        self.collect_ip_addrs(context).await
-    }
-
-    /// 返回已映射到外部网络的监听端点。
-    fn mapped_listeners(&self) -> Vec<Url>;
-
-    /// 判断候选地址是否属于本机。
-    fn is_local_ip(&self, ip: &IpAddr) -> bool;
-
-    /// 查询目标对应的首选 IPv6 源地址。
-    async fn preferred_ipv6_source(
-        &self,
-        ip: Ipv6Addr,
-        context: SocketContext,
-    ) -> Option<PreferredIpv6Source>;
-
-    /// 查询连接外部网络节点时的首选 IPv6 源地址。
-    async fn preferred_foreign_ipv6_source(
-        &self,
-        ip: Ipv6Addr,
-        context: SocketContext,
-    ) -> Option<PreferredIpv6Source> {
-        self.preferred_ipv6_source(ip, context).await
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectTransport {
@@ -1102,7 +1066,7 @@ fn connector_addrs_from_request(
 
 fn mapped_listener_port(url: &Url) -> Option<u16> {
     url.port()
-        .or_else(|| crate::connectivity::protocol::protocol_default_port(url.scheme()))
+        .or_else(|| crate::tunnel::protocol::protocol_default_port(url.scheme()))
 }
 
 async fn resolve_mapped_listener_addrs(

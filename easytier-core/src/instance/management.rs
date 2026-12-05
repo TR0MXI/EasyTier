@@ -3,11 +3,11 @@ use std::{any::Any, net::IpAddr, sync::Arc};
 use url::Url;
 
 use crate::{
-    config::peers::AclWhitelistSnapshot,
+    config::{PeerConnId, peers::AclWhitelistSnapshot},
     connectivity::manual::ManualConnectorSnapshot,
     foundation::stats::MetricSnapshot,
     peers::{
-        PeerConnId, PeerSnapshot,
+        PeerSnapshot,
         credential_manager::{
             CredentialCreateOptions, CredentialInfo, CredentialUpsertOptions, GeneratedCredential,
         },

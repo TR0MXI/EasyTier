@@ -225,7 +225,7 @@ async fn fec_udp_frames_preserve_control_queue_capacity() {
                     new_data_packet(conn_id, &frame).unwrap(),
                     Default::default(),
                 )
-                .is_ok()
+                .is_none()
             );
         }
         let mut control = ZCPacket::new_with_payload(b"ping");
@@ -239,7 +239,7 @@ async fn fec_udp_frames_preserve_control_queue_capacity() {
                     new_data_packet(conn_id, control.tunnel_payload()).unwrap(),
                     Default::default(),
                 )
-                .is_ok()
+                .is_none()
             );
         }
 
@@ -1515,7 +1515,7 @@ async fn easy_tier_mux_udp_session_receives_only_peer_data_payloads() {
             new_data_packet(conn_id, b"wrong-peer").unwrap(),
             Default::default(),
         )
-        .is_err()
+        .is_some()
     );
     assert!(
         dispatch_data_packet(
@@ -1525,7 +1525,7 @@ async fn easy_tier_mux_udp_session_receives_only_peer_data_payloads() {
             new_data_packet(conn_id + 1, b"wrong-conn").unwrap(),
             Default::default(),
         )
-        .is_err()
+        .is_some()
     );
     assert!(
         dispatch_data_packet(
@@ -1535,7 +1535,7 @@ async fn easy_tier_mux_udp_session_receives_only_peer_data_payloads() {
             new_data_packet(conn_id, b"payload").unwrap(),
             Default::default(),
         )
-        .is_ok()
+        .is_none()
     );
 
     let mut buf = [0; 16];
@@ -1847,14 +1847,16 @@ async fn delayed_sack_send_failure_preserves_replacement() {
         .unwrap();
     assert!(*closed.borrow());
     drop(old);
-    dispatch_data_packet(
-        &sessions,
-        peer_addr,
-        key.conn_id,
-        new_data_packet(key.conn_id, b"new").unwrap(),
-        Default::default(),
-    )
-    .unwrap();
+    assert!(
+        dispatch_data_packet(
+            &sessions,
+            peer_addr,
+            key.conn_id,
+            new_data_packet(key.conn_id, b"new").unwrap(),
+            Default::default(),
+        )
+        .is_none()
+    );
     let len = tokio::time::timeout(Duration::from_secs(1), replacement.recv(&mut buf))
         .await
         .unwrap()
@@ -2175,7 +2177,7 @@ async fn sack_from_actual_remote_rekeys_pending_session_before_data_dispatch() {
             new_data_packet(conn_id, b"pre-sack").unwrap(),
             Default::default(),
         )
-        .is_err()
+        .is_some()
     );
     dispatch_sack_packet(
         &sessions,
@@ -2192,7 +2194,7 @@ async fn sack_from_actual_remote_rekeys_pending_session_before_data_dispatch() {
             new_data_packet(conn_id, b"payload").unwrap(),
             Default::default(),
         )
-        .is_ok()
+        .is_none()
     );
 
     assert!(sessions.contains_key(&actual_key));

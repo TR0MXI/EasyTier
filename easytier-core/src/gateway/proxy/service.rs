@@ -12,14 +12,12 @@ use tokio::sync::Mutex;
 
 use crate::{
     config::runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
-    connectivity::{
-        direct::DirectConnectorHost, hole_punch::tcp::TcpHolePunchHost, protocol::protocol_uses_udp,
-    },
     foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
+    host::connector::{DirectConnectorHost, TcpHolePunchHost},
     listener::RunningListenerRegistry,
     peers::peer_manager::PeerPacketIo,
-    process_runtime::ProtectedTcpPortRegistry,
-    socket::{IpVersion, SocketContext, udp::UdpBindOptions},
+    socket::{IpVersion, SocketContext, tcp::ProtectedTcpPortRegistry, udp::UdpBindOptions},
+    tunnel::protocol::protocol_uses_udp,
 };
 
 use super::{
@@ -247,8 +245,7 @@ where
     }
 }
 
-type CoreTcpProxy<H> =
-    TcpProxyService<PeerPacketIo, CoreProxyRuntime<H>, H, TcpSocketProxyConnector<H>>;
+type CoreTcpProxy<H> = TcpProxyService<CoreProxyRuntime<H>, H, TcpSocketProxyConnector<H>>;
 type CoreUdpProxyRuntime<H> = UdpSocketProxyRuntime<H, CoreProxyRuntime<H>>;
 type CoreUdpProxy<H> = UdpProxyService<PeerPacketIo, CoreUdpProxyRuntime<H>>;
 type CoreIcmpProxy<H> = IcmpProxyService<PeerPacketIo, CoreIcmpProxyRuntime<H>>;

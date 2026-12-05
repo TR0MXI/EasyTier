@@ -37,8 +37,8 @@ use crate::{
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
-        conn::fec::PeerConnFecMetrics,
         credential_manager::{CredentialManager, CredentialStorage},
+        fec_metrics::PeerConnFecMetrics,
         util::shrink_dashmap,
         whitelist::check_network_in_relay_whitelist,
     },
@@ -47,15 +47,6 @@ use crate::{
 
 pub(crate) const SECRET_PROOF_PREFIX: &[u8] = b"easytier secret proof";
 const PEER_EVENT_CAPACITY: usize = 100;
-
-#[derive(Debug, Clone)]
-#[allow(clippy::enum_variant_names)]
-pub(crate) enum PeerEvent {
-    PeerAdded(PeerId),
-    PeerRemoved(PeerId),
-    PeerConnAdded(easytier_proto::core_peer::peer::PeerConnInfo),
-    PeerConnRemoved(easytier_proto::core_peer::peer::PeerConnInfo),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
@@ -243,19 +234,47 @@ pub(crate) struct CorePeerContextAdapters {
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
 }
 
-/// 由实例运行资源和已提交的配置快照驱动的节点上下文。
+mod settings;
+mod traffic;
+mod trust;
+pub(crate) use settings::PeerSettings;
+pub(crate) use traffic::{PeerRateLimits, PeerTraffic};
+pub(crate) use trust::PeerTrust;
+
+pub(crate) struct PeerEvents {
+    subscribers: tokio::sync::broadcast::Sender<PeerContextEvent>,
+    host: Arc<dyn CoreEventSink>,
+}
+
+impl PeerEvents {
+    pub(crate) fn subscribe(&self) -> PeerContextEventSubscriber {
+        self.subscribers.subscribe()
+    }
+}
+
+impl CoreEventSink for PeerEvents {
+    fn emit(&self, event: CoreEvent) {
+        let local = match &event {
+            CoreEvent::PeerAdded(id) => Some(PeerContextEvent::PeerAdded(*id)),
+            CoreEvent::PeerRemoved(id) => Some(PeerContextEvent::PeerRemoved(*id)),
+            CoreEvent::PeerConnAdded(_) => Some(PeerContextEvent::PeerConnAdded),
+            CoreEvent::PeerConnRemoved(_) => Some(PeerContextEvent::PeerConnRemoved),
+            _ => None,
+        };
+        if let Some(local) = local {
+            let _ = self.subscribers.send(local);
+        }
+        self.host.emit(event);
+    }
+}
+
+/// 组装一个网络拥有的配置视图、信任状态、流量资源和事件。
 pub(crate) struct CorePeerContext {
-    config: CoreRuntimeConfigStore,
-    avoid_relay_data_preference: AtomicBool,
-    stun_info_source: Option<Arc<dyn PeerStunInfoSource>>,
-    public_ipv6_state: Arc<dyn PeerPublicIpv6State>,
-    limiter_state: Mutex<CoreLimiterState>,
-    stats_manager: Arc<StatsManager>,
-    credentials: Arc<CredentialManager>,
-    trusted_keys: Arc<TrustedKeyMapManager>,
-    send_queue_slots: Arc<Semaphore>,
-    peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
-    events: Arc<dyn CoreEventSink>,
+    pub(crate) settings: Arc<PeerSettings>,
+    pub(crate) trust: Arc<PeerTrust>,
+    pub(crate) traffic: Arc<PeerTraffic>,
+    pub(crate) events: Arc<PeerEvents>,
+    pub(crate) limits: Arc<dyn PeerRateLimits>,
 }
 
 impl CorePeerContext {
@@ -278,7 +297,12 @@ impl CorePeerContext {
         adapters: CorePeerContextAdapters,
         parent: &CorePeerContext,
     ) -> Self {
-        Self::new_with_stats_manager(config, Arc::new(()), adapters, parent.stats_manager())
+        Self::new_with_stats_manager(
+            config,
+            Arc::new(()),
+            adapters,
+            parent.traffic.stats_manager(),
+        )
     }
 
     fn new_with_stats_manager(
@@ -295,68 +319,30 @@ impl CorePeerContext {
                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
         );
         Self {
-            config,
-            avoid_relay_data_preference,
-            stun_info_source: adapters.stun_info_source,
-            public_ipv6_state,
-            limiter_state: Mutex::new(CoreLimiterState::default()),
-            stats_manager,
-            credentials,
-            trusted_keys: Arc::new(TrustedKeyMapManager::new()),
-            send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
-            peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
-            events: adapters.events,
-        }
-    }
-
-    fn snapshot(&self) -> Arc<PeerRuntimeSnapshot> {
-        self.config.snapshot().peer.clone()
-    }
-
-    pub(crate) fn runtime_config_store(&self) -> CoreRuntimeConfigStore {
-        self.config.clone()
-    }
-
-    pub fn stats_manager(&self) -> Arc<StatsManager> {
-        self.stats_manager.clone()
-    }
-
-    pub fn credential_manager(&self) -> Arc<CredentialManager> {
-        self.credentials.clone()
-    }
-
-    fn record_control_metric(
-        &self,
-        network_name: &str,
-        bytes: u64,
-        bytes_metric: MetricName,
-        packets_metric: MetricName,
-    ) {
-        let labels =
-            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.to_owned()));
-        self.stats_manager
-            .get_counter(bytes_metric, labels.clone())
-            .add(bytes);
-        self.stats_manager.get_counter(packets_metric, labels).inc();
-    }
-
-    fn get_or_create_limiter(&self, key: &str, bps: u64) -> Option<ArcByteLimiter> {
-        let mut state = self.limiter_state.lock().unwrap();
-        if state.stopped {
-            return None;
-        }
-        let manager = state.manager.get_or_insert_with(TokenBucketManager::new);
-        Some(manager.get_or_create(key, BucketConfig::with_default_capacity(bps)))
-    }
-
-    pub(crate) async fn stop(&self) {
-        let manager = {
-            let mut state = self.limiter_state.lock().unwrap();
-            state.stopped = true;
-            state.manager.take()
-        };
-        if let Some(manager) = manager {
-            manager.stop().await;
+            settings: Arc::new(PeerSettings {
+                config: config.clone(),
+                stun_info_source: adapters.stun_info_source,
+                public_ipv6_state,
+                avoid_relay_data_preference,
+            }),
+            trust: Arc::new(PeerTrust {
+                config: config.clone(),
+                credentials,
+                trusted_keys: Arc::new(TrustedKeyMapManager::new()),
+            }),
+            limits: Arc::new(traffic::PeerTrafficLimiters {
+                config: config.clone(),
+                limiter_state: Mutex::new(CoreLimiterState::default()),
+            }),
+            traffic: Arc::new(PeerTraffic {
+                config,
+                stats_manager,
+                send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
+            }),
+            events: Arc::new(PeerEvents {
+                subscribers: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
+                host: adapters.events,
+            }),
         }
     }
 }
@@ -500,513 +486,11 @@ impl PeerPacketPolicy {
     }
 }
 
-pub(crate) trait PeerContext: Send + Sync {
-    fn host_routing_policy(&self) -> HostRoutingPolicy {
-        HostRoutingPolicy::default()
-    }
-
-    fn network_identity(&self) -> NetworkIdentity;
-
-    fn send_queue_slots(&self) -> Option<Arc<Semaphore>> {
-        None
-    }
-
-    fn network_name(&self) -> String {
-        self.network_identity().network_name
-    }
-
-    fn flags(&self) -> Flags {
-        Flags::default()
-    }
-
-    fn packet_policy(&self) -> PeerPacketPolicy {
-        PeerPacketPolicy::from_flags(&self.flags())
-    }
-
-    fn disable_relay_data(&self) -> bool {
-        self.packet_policy().disable_relay_data
-    }
-
-    fn secure_mode(&self) -> Option<SecureModeConfig> {
-        None
-    }
-
-    fn stun_info(&self) -> StunInfo {
-        StunInfo::default()
-    }
-
-    fn instance_id(&self) -> uuid::Uuid {
-        uuid::Uuid::nil()
-    }
-
-    fn ipv4(&self) -> Option<Ipv4Inet> {
-        None
-    }
-
-    fn ipv6(&self) -> Option<Ipv6Inet> {
-        None
-    }
-
-    fn is_ip_local_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
-        self.ipv6()
-            .map(|addr| addr.address() == *ip)
-            .unwrap_or(false)
-    }
-
-    fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => self
-                .ipv4()
-                .map(|addr| addr.address() == *v4)
-                .unwrap_or(false),
-            IpAddr::V6(v6) => self.is_ip_local_ipv6(v6),
-        }
-    }
-
-    fn proxy_cidrs(&self) -> Vec<Ipv4Cidr> {
-        Vec::new()
-    }
-
-    fn proxy_networks(&self) -> Vec<ProxyNetworkConfig> {
-        Vec::new()
-    }
-
-    fn hostname(&self) -> String {
-        String::new()
-    }
-
-    fn feature_flags(&self) -> PeerFeatureFlag {
-        PeerFeatureFlag::default()
-    }
-
-    fn set_avoid_relay_data_preference(&self, _avoid_relay_data: bool) -> bool {
-        false
-    }
-
-    fn subscribe_runtime_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
-        None
-    }
-
-    fn easytier_version(&self) -> String {
-        env!("CARGO_PKG_VERSION").to_string()
-    }
-
-    fn ospf_update_my_foreign_network_interval_sec(&self) -> u64 {
-        10
-    }
-
-    fn max_direct_conns_per_peer_in_foreign_network(&self) -> usize {
-        3
-    }
-
-    fn hmac_secret_digest(&self) -> bool {
-        false
-    }
-
-    fn advertised_ipv6_public_addr_prefix(&self) -> Option<Ipv6Cidr> {
-        None
-    }
-
-    fn is_ip_in_same_network(&self, _ip: &IpAddr) -> bool {
-        false
-    }
-
-    fn peer_groups(&self, _peer_id: PeerId) -> Vec<PeerGroupInfo> {
-        Vec::new()
-    }
-
-    fn acl_group_declarations(&self) -> Vec<PeerGroupIdentity> {
-        Vec::new()
-    }
-
-    fn pinned_remote_static_pubkey(&self, _tunnel_info: Option<&TunnelInfo>) -> Option<String> {
-        None
-    }
-
-    fn secret_proof(&self, _challenge: &[u8]) -> Option<Hmac<Sha256>> {
-        None
-    }
-
-    fn secret_digest(&self, network_identity: &NetworkIdentity) -> Vec<u8> {
-        network_identity
-            .secret_digest()
-            .unwrap_or_default()
-            .to_vec()
-    }
-
-    fn is_pubkey_trusted(&self, _pubkey: &[u8], _network_name: &str) -> bool {
-        false
-    }
-
-    fn is_pubkey_trusted_with_source(
-        &self,
-        _pubkey: &[u8],
-        _network_name: &str,
-        _source: TrustedKeySource,
-    ) -> bool {
-        false
-    }
-
-    fn list_trusted_keys(&self, _network_name: &str) -> Vec<(Vec<u8>, TrustedKeyMetadata)> {
-        Vec::new()
-    }
-
-    fn trusted_credential_pubkeys(
-        &self,
-        _network_secret: &str,
-    ) -> Vec<TrustedCredentialPubkeyProof> {
-        Vec::new()
-    }
-
-    fn remove_expired_credentials(&self) -> bool {
-        false
-    }
-
-    fn issue_credential_changed(&self) {}
-
-    fn update_trusted_keys(&self, _keys: TrustedKeyMap, _network_name: &str) {}
-
-    fn remove_trusted_keys(&self, _network_name: &str) {}
-
-    fn record_control_tx(&self, _network_name: &str, _bytes: u64) {}
-
-    fn record_control_rx(&self, _network_name: &str, _bytes: u64) {}
-
-    fn udp_fec_metrics(&self) -> Option<PeerConnFecMetrics> {
-        None
-    }
-
-    /// Counts sends that this network's peer connections reject because
-    /// their ordinary send queue is full.
-    fn send_queue_full_counter(&self) -> Option<CounterHandle> {
-        None
-    }
-
-    fn recv_limiter(
-        &self,
-        _network_name: &str,
-        _is_foreign_network: bool,
-    ) -> Option<ArcByteLimiter> {
-        None
-    }
-
-    fn foreign_forward_limiter(&self, _network_name: &str) -> Option<ArcByteLimiter> {
-        None
-    }
-
-    fn issue_event(&self, _event: PeerEvent) {}
-
-    fn subscribe_peer_events(&self) -> Option<PeerContextEventSubscriber> {
-        None
-    }
-}
-
-pub(crate) type ArcPeerContext = Arc<dyn PeerContext>;
-
 pub(crate) fn secret_proof_from_secret(secret: &str, challenge: &[u8]) -> Option<Hmac<Sha256>> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(SECRET_PROOF_PREFIX);
     mac.update(challenge);
     Some(mac)
-}
-
-impl PeerContext for CorePeerContext {
-    fn max_direct_conns_per_peer_in_foreign_network(&self) -> usize {
-        self.snapshot().max_direct_conns_per_peer_in_foreign_network
-    }
-
-    fn network_identity(&self) -> NetworkIdentity {
-        self.snapshot().runtime.network_identity.clone()
-    }
-
-    fn send_queue_slots(&self) -> Option<Arc<Semaphore>> {
-        Some(self.send_queue_slots.clone())
-    }
-
-    fn flags(&self) -> Flags {
-        self.snapshot().flags.clone()
-    }
-
-    fn packet_policy(&self) -> PeerPacketPolicy {
-        self.config
-            .with_snapshot(|snapshot| PeerPacketPolicy::from_flags(&snapshot.peer.flags))
-    }
-
-    fn host_routing_policy(&self) -> HostRoutingPolicy {
-        self.snapshot().runtime.host_routing
-    }
-
-    fn secure_mode(&self) -> Option<SecureModeConfig> {
-        self.snapshot().runtime.secure_mode.clone()
-    }
-
-    fn stun_info(&self) -> StunInfo {
-        self.stun_info_source
-            .as_ref()
-            .map(|source| source.stun_info())
-            .unwrap_or_else(|| self.snapshot().runtime.stun_info.clone())
-    }
-
-    fn instance_id(&self) -> uuid::Uuid {
-        self.snapshot()
-            .runtime
-            .core
-            .node
-            .instance_id
-            .map(uuid::Uuid::from_bytes)
-            .unwrap_or_else(uuid::Uuid::nil)
-    }
-
-    fn ipv4(&self) -> Option<Ipv4Inet> {
-        self.config
-            .with_snapshot(|snapshot| snapshot.peer.runtime.core.routes.ipv4)
-    }
-
-    fn ipv6(&self) -> Option<Ipv6Inet> {
-        self.snapshot().runtime.core.routes.ipv6
-    }
-
-    fn is_ip_local_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
-        self.ipv6().is_some_and(|address| address.address() == *ip)
-            || self.public_ipv6_state.public_ipv6_lease_contains(ip)
-    }
-
-    fn proxy_cidrs(&self) -> Vec<Ipv4Cidr> {
-        self.snapshot()
-            .runtime
-            .core
-            .routes
-            .proxy_networks
-            .iter()
-            .filter_map(|proxy| checked_ipv4_cidr(proxy.mapped.unwrap_or(proxy.real)))
-            .collect()
-    }
-
-    fn proxy_networks(&self) -> Vec<ProxyNetworkConfig> {
-        self.snapshot().runtime.core.routes.proxy_networks.clone()
-    }
-
-    fn hostname(&self) -> String {
-        self.snapshot()
-            .runtime
-            .core
-            .node
-            .hostname
-            .clone()
-            .unwrap_or_default()
-    }
-
-    fn feature_flags(&self) -> PeerFeatureFlag {
-        let snapshot = self.snapshot();
-        let mut flags = snapshot.runtime.feature_flags;
-        flags.avoid_relay_data = snapshot.flags.disable_relay_data
-            || self.avoid_relay_data_preference.load(Ordering::Acquire);
-        flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
-        flags
-    }
-
-    fn set_avoid_relay_data_preference(&self, avoid_relay_data: bool) -> bool {
-        let before = self.feature_flags().avoid_relay_data;
-        self.avoid_relay_data_preference
-            .store(avoid_relay_data, Ordering::Release);
-        before != self.feature_flags().avoid_relay_data
-    }
-
-    fn subscribe_runtime_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
-        Some(self.config.subscribe_peer_runtime_changes())
-    }
-
-    fn easytier_version(&self) -> String {
-        self.snapshot().easytier_version.clone()
-    }
-
-    fn ospf_update_my_foreign_network_interval_sec(&self) -> u64 {
-        self.snapshot().ospf_update_my_foreign_network_interval_sec
-    }
-
-    fn hmac_secret_digest(&self) -> bool {
-        self.snapshot().hmac_secret_digest
-    }
-
-    fn advertised_ipv6_public_addr_prefix(&self) -> Option<Ipv6Cidr> {
-        self.public_ipv6_state.advertised_ipv6_public_addr_prefix()
-    }
-
-    fn is_ip_in_same_network(&self, ip: &IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(ip) => self.ipv4().is_some_and(|network| network.contains(ip)),
-            IpAddr::V6(ip) => self.ipv6().is_some_and(|network| network.contains(ip)),
-        }
-    }
-
-    fn pinned_remote_static_pubkey(&self, tunnel_info: Option<&TunnelInfo>) -> Option<String> {
-        let remote_url = tunnel_info
-            .and_then(|info| info.remote_addr.as_ref())?
-            .url
-            .parse::<url::Url>()
-            .ok()?;
-        self.snapshot()
-            .pinned_peers
-            .iter()
-            .find(|(uri, _)| *uri == remote_url)
-            .and_then(|(_, public_key)| public_key.clone())
-    }
-
-    fn secret_proof(&self, challenge: &[u8]) -> Option<Hmac<Sha256>> {
-        let snapshot = self.snapshot();
-        let secret = snapshot.runtime.network_identity.network_secret.as_ref()?;
-        secret_proof_from_secret(secret, challenge)
-    }
-
-    fn secret_digest(&self, network_identity: &NetworkIdentity) -> Vec<u8> {
-        let snapshot = self.snapshot();
-        if snapshot.hmac_secret_digest {
-            snapshot
-                .runtime
-                .network_identity
-                .network_secret
-                .as_deref()
-                .and_then(|secret| secret_proof_from_secret(secret, b"digest"))
-                .map(|mac| mac.finalize().into_bytes().to_vec())
-                .unwrap_or_default()
-        } else {
-            network_identity
-                .secret_digest()
-                .unwrap_or_default()
-                .to_vec()
-        }
-    }
-
-    fn peer_groups(&self, peer_id: PeerId) -> Vec<PeerGroupInfo> {
-        self.snapshot()
-            .peer_group_memberships
-            .iter()
-            .map(|group| {
-                PeerGroupInfo::generate_with_proof(
-                    group.group_name.clone(),
-                    group.group_secret.clone(),
-                    peer_id,
-                )
-            })
-            .collect()
-    }
-
-    fn acl_group_declarations(&self) -> Vec<PeerGroupIdentity> {
-        self.snapshot().acl_group_declarations.clone()
-    }
-
-    fn is_pubkey_trusted(&self, pubkey: &[u8], network_name: &str) -> bool {
-        if self.trusted_keys.verify_trusted_key(pubkey, network_name) {
-            return true;
-        }
-        network_name == self.snapshot().runtime.network_identity.network_name
-            && self.credentials.is_pubkey_trusted(pubkey)
-    }
-
-    fn is_pubkey_trusted_with_source(
-        &self,
-        pubkey: &[u8],
-        network_name: &str,
-        source: TrustedKeySource,
-    ) -> bool {
-        self.trusted_keys
-            .verify_trusted_key_with_source(pubkey, network_name, Some(source))
-    }
-
-    fn list_trusted_keys(&self, network_name: &str) -> Vec<(Vec<u8>, TrustedKeyMetadata)> {
-        self.trusted_keys.list_trusted_keys(network_name)
-    }
-
-    fn trusted_credential_pubkeys(
-        &self,
-        network_secret: &str,
-    ) -> Vec<TrustedCredentialPubkeyProof> {
-        self.credentials.get_trusted_pubkeys(network_secret)
-    }
-
-    fn remove_expired_credentials(&self) -> bool {
-        self.credentials.remove_expired_credentials()
-    }
-
-    fn issue_credential_changed(&self) {
-        self.events.emit(CoreEvent::CredentialChanged);
-    }
-
-    fn update_trusted_keys(&self, keys: TrustedKeyMap, network_name: &str) {
-        self.trusted_keys.update_trusted_keys(network_name, keys);
-    }
-
-    fn remove_trusted_keys(&self, network_name: &str) {
-        self.trusted_keys.remove_trusted_keys(network_name);
-    }
-
-    fn record_control_tx(&self, network_name: &str, bytes: u64) {
-        self.record_control_metric(
-            network_name,
-            bytes,
-            MetricName::TrafficControlBytesTx,
-            MetricName::TrafficControlPacketsTx,
-        );
-    }
-
-    fn record_control_rx(&self, network_name: &str, bytes: u64) {
-        self.record_control_metric(
-            network_name,
-            bytes,
-            MetricName::TrafficControlBytesRx,
-            MetricName::TrafficControlPacketsRx,
-        );
-    }
-
-    fn udp_fec_metrics(&self) -> Option<PeerConnFecMetrics> {
-        Some(PeerConnFecMetrics::new(
-            &self.stats_manager,
-            self.network_name(),
-        ))
-    }
-
-    fn send_queue_full_counter(&self) -> Option<CounterHandle> {
-        Some(self.stats_manager.get_counter(
-            MetricName::PeerSendQueueFull,
-            LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name())),
-        ))
-    }
-
-    fn recv_limiter(&self, network_name: &str, is_foreign_network: bool) -> Option<ArcByteLimiter> {
-        let limits = self.snapshot().traffic_limits();
-        let (key, bps) = if is_foreign_network && let Some(limit) = limits.foreign_relay_bps {
-            (format!("peer:foreign:{network_name}:recv"), limit)
-        } else {
-            ("peer:instance:recv".to_owned(), limits.instance_recv_bps?)
-        };
-        self.get_or_create_limiter(&key, bps)
-    }
-
-    fn foreign_forward_limiter(&self, network_name: &str) -> Option<ArcByteLimiter> {
-        let bps = self.snapshot().traffic_limits().foreign_relay_bps?;
-        self.get_or_create_limiter(&format!("peer:foreign:{network_name}:forward"), bps)
-    }
-
-    fn issue_event(&self, event: PeerEvent) {
-        let context_event = match &event {
-            PeerEvent::PeerAdded(peer_id) => PeerContextEvent::PeerAdded(*peer_id),
-            PeerEvent::PeerRemoved(peer_id) => PeerContextEvent::PeerRemoved(*peer_id),
-            PeerEvent::PeerConnAdded(_) => PeerContextEvent::PeerConnAdded,
-            PeerEvent::PeerConnRemoved(_) => PeerContextEvent::PeerConnRemoved,
-        };
-        let _ = self.peer_events.send(context_event);
-        let event = match event {
-            PeerEvent::PeerAdded(peer_id) => CoreEvent::PeerAdded(peer_id),
-            PeerEvent::PeerRemoved(peer_id) => CoreEvent::PeerRemoved(peer_id),
-            PeerEvent::PeerConnAdded(info) => CoreEvent::PeerConnAdded(info),
-            PeerEvent::PeerConnRemoved(info) => CoreEvent::PeerConnRemoved(info),
-        };
-        self.events.emit(event);
-    }
-
-    fn subscribe_peer_events(&self) -> Option<PeerContextEventSubscriber> {
-        Some(self.peer_events.subscribe())
-    }
 }
 
 #[cfg(test)]
@@ -1015,7 +499,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::config::runtime::{CoreRuntimeConfig, CoreRuntimeConfigStore};
-    use crate::peers::test_support::{NoopPeerContext, PeerContextTestExt};
+    use crate::peers::test_support::TestPeerConfig;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     impl PeerRuntimeSnapshot {
@@ -1026,14 +510,14 @@ pub(crate) mod tests {
 
     impl CorePeerContext {
         pub(crate) fn trusted_key_manager(&self) -> Arc<TrustedKeyMapManager> {
-            self.trusted_keys.clone()
+            self.trust.trusted_keys.clone()
         }
     }
 
-    impl PeerContextTestExt for CorePeerContext {
+    impl CorePeerContext {
         fn runtime_config(&self) -> PeerRuntimeConfig {
-            let mut runtime = self.snapshot().runtime.clone();
-            runtime.stun_info = self.stun_info();
+            let mut runtime = self.settings.snapshot().runtime.clone();
+            runtime.stun_info = self.settings.stun_info();
             runtime
         }
     }
@@ -1229,10 +713,11 @@ pub(crate) mod tests {
         let labels =
             LabelSet::new().with_label_type(LabelType::NetworkName("metrics-network".to_owned()));
 
-        PeerContext::record_control_tx(&context, "metrics-network", 128);
+        context.traffic.record_control_tx("metrics-network", 128);
 
         assert_eq!(
             context
+                .traffic
                 .stats_manager()
                 .get_metric(MetricName::TrafficControlBytesTx, &labels)
                 .unwrap()
@@ -1241,6 +726,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             context
+                .traffic
                 .stats_manager()
                 .get_metric(MetricName::TrafficControlPacketsTx, &labels)
                 .unwrap()
@@ -1313,19 +799,19 @@ pub(crate) mod tests {
             test_core_context_adapters(Arc::new(())),
         );
 
-        assert_eq!(context.hostname(), "before");
-        assert!(!context.feature_flags().avoid_relay_data);
+        assert_eq!(context.settings.hostname(), "before");
+        assert!(!context.settings.feature_flags().avoid_relay_data);
 
-        context.set_avoid_relay_data_preference(true);
-        assert!(context.feature_flags().avoid_relay_data);
+        context.settings.set_avoid_relay_data_preference(true);
+        assert!(context.settings.feature_flags().avoid_relay_data);
 
         config.update_peer(Arc::new(submitted_snapshot("after", true)));
-        context.set_avoid_relay_data_preference(false);
-        assert_eq!(context.hostname(), "after");
-        assert!(context.feature_flags().avoid_relay_data);
+        context.settings.set_avoid_relay_data_preference(false);
+        assert_eq!(context.settings.hostname(), "after");
+        assert!(context.settings.feature_flags().avoid_relay_data);
 
         config.update_peer(Arc::new(submitted_snapshot("after", false)));
-        assert!(!context.feature_flags().avoid_relay_data);
+        assert!(!context.settings.feature_flags().avoid_relay_data);
     }
 
     #[tokio::test]
@@ -1337,9 +823,9 @@ pub(crate) mod tests {
             Arc::new(()),
             test_core_context_adapters(sink.clone()),
         );
-        let mut events = context.subscribe_peer_events().unwrap();
+        let mut events = context.events.subscribe();
 
-        context.issue_event(PeerEvent::PeerAdded(7));
+        context.events.emit(CoreEvent::PeerAdded(7));
 
         assert_eq!(events.recv().await.unwrap(), PeerContextEvent::PeerAdded(7));
         assert!(matches!(
@@ -1367,11 +853,13 @@ pub(crate) mod tests {
             },
         );
 
-        context.update_trusted_keys(keys, "foreign");
-        context.issue_credential_changed();
+        context.trust.update_trusted_keys(keys, "foreign");
+        context
+            .events
+            .emit(crate::events::CoreEvent::CredentialChanged);
 
-        assert!(context.is_pubkey_trusted(&public_key, "foreign"));
-        assert_eq!(context.list_trusted_keys("foreign").len(), 1);
+        assert!(context.trust.is_pubkey_trusted(&public_key, "foreign"));
+        assert_eq!(context.trust.list_trusted_keys("foreign").len(), 1);
         assert!(events.credential_changed.load(Ordering::Acquire));
     }
 
@@ -1386,12 +874,12 @@ pub(crate) mod tests {
             test_core_context_adapters(Arc::new(())),
         );
 
-        let receive = context.recv_limiter("foreign", true).unwrap();
-        let receive_again = context.recv_limiter("foreign", true).unwrap();
-        let forward = context.foreign_forward_limiter("foreign").unwrap();
+        let receive = context.limits.recv_limiter("foreign", true).unwrap();
+        let receive_again = context.limits.recv_limiter("foreign", true).unwrap();
+        let forward = context.limits.foreign_forward_limiter("foreign").unwrap();
         assert!(Arc::ptr_eq(&receive, &receive_again));
         assert!(!Arc::ptr_eq(&receive, &forward));
-        context.stop().await;
+        context.limits.stop().await;
     }
 
     #[tokio::test]
@@ -1406,20 +894,22 @@ pub(crate) mod tests {
             test_core_context_adapters(Arc::new(())),
         );
 
-        assert!(context.recv_limiter("foreign", true).is_some());
-        assert!(context.foreign_forward_limiter("foreign").is_none());
-        context.stop().await;
+        assert!(context.limits.recv_limiter("foreign", true).is_some());
+        assert!(context.limits.foreign_forward_limiter("foreign").is_none());
+        context.limits.stop().await;
     }
 
     #[test]
     fn noop_peer_context_uses_runtime_secret_proof_prefix() {
-        let context = NoopPeerContext::new(NetworkIdentity {
+        let context = TestPeerConfig::new(NetworkIdentity {
             network_name: "net".to_string(),
             network_secret: Some("secret".to_string()),
             network_secret_digest: None,
-        });
+        })
+        .build();
 
         let proof = context
+            .settings
             .secret_proof(b"challenge")
             .unwrap()
             .finalize()
@@ -1434,43 +924,17 @@ pub(crate) mod tests {
         assert_eq!(proof, expected);
     }
 
-    struct RuntimeConfigContext {
-        instance_id: uuid::Uuid,
-    }
-
-    impl PeerContext for RuntimeConfigContext {
-        fn network_identity(&self) -> NetworkIdentity {
-            NetworkIdentity {
-                network_name: "net".to_string(),
-                network_secret: Some("secret".to_string()),
-                network_secret_digest: None,
-            }
-        }
-
-        fn instance_id(&self) -> uuid::Uuid {
-            self.instance_id
-        }
-
-        fn ipv4(&self) -> Option<Ipv4Inet> {
-            Some("10.1.0.1/24".parse().unwrap())
-        }
-
-        fn ipv6(&self) -> Option<Ipv6Inet> {
-            Some("2001:db8::1/64".parse().unwrap())
-        }
-
-        fn hostname(&self) -> String {
-            "node-a".to_string()
-        }
-    }
-
-    impl PeerContextTestExt for RuntimeConfigContext {}
-
     #[test]
     fn runtime_config_preserves_peer_context_snapshot() {
         let instance_id = uuid::Uuid::from_u128(0x11223344556677889900aabbccddeeff);
-        let context = RuntimeConfigContext { instance_id };
-
+        let mut snapshot = PeerRuntimeSnapshot::default();
+        snapshot.runtime.network_identity = NetworkIdentity::new("net".into(), "secret".into());
+        snapshot.runtime.core.node.instance_id = Some(*instance_id.as_bytes());
+        snapshot.runtime.core.node.network_name = "net".into();
+        snapshot.runtime.core.node.hostname = Some("node-a".into());
+        snapshot.runtime.core.routes.ipv4 = Some("10.1.0.1/24".parse().unwrap());
+        snapshot.runtime.core.routes.ipv6 = Some("2001:db8::1/64".parse().unwrap());
+        let context = TestPeerConfig(snapshot).build();
         let config = context.runtime_config();
 
         assert_eq!(config.network_identity.network_name, "net");
@@ -1547,31 +1011,57 @@ pub(crate) mod tests {
         let context = core_owned_context_with_acl(runtime.clone(), flags.clone(), None, Some(&acl));
 
         assert_eq!(context.runtime_config().core, runtime.core);
-        assert_eq!(context.network_identity(), runtime.network_identity);
-        assert_eq!(context.flags(), flags);
-        assert_eq!(context.instance_id(), instance_id);
-        assert_eq!(context.hostname(), "config-node");
-        assert_eq!(context.ipv4(), Some("10.20.0.7/16".parse().unwrap()));
-        assert_eq!(context.ipv6(), Some("2001:db8::7/64".parse().unwrap()));
-        assert!(context.is_ip_in_same_network(&"10.20.99.1".parse().unwrap()));
-        assert!(context.is_ip_in_same_network(&"2001:db8::99".parse().unwrap()));
-        assert!(!context.is_ip_in_same_network(&"10.21.0.1".parse().unwrap()));
         assert_eq!(
-            context.proxy_cidrs(),
+            context.settings.network_identity(),
+            runtime.network_identity
+        );
+        assert_eq!(context.settings.flags(), flags);
+        assert_eq!(context.settings.instance_id(), instance_id);
+        assert_eq!(context.settings.hostname(), "config-node");
+        assert_eq!(
+            context.settings.ipv4(),
+            Some("10.20.0.7/16".parse().unwrap())
+        );
+        assert_eq!(
+            context.settings.ipv6(),
+            Some("2001:db8::7/64".parse().unwrap())
+        );
+        assert!(
+            context
+                .settings
+                .is_ip_in_same_network(&"10.20.99.1".parse().unwrap())
+        );
+        assert!(
+            context
+                .settings
+                .is_ip_in_same_network(&"2001:db8::99".parse().unwrap())
+        );
+        assert!(
+            !context
+                .settings
+                .is_ip_in_same_network(&"10.21.0.1".parse().unwrap())
+        );
+        assert_eq!(
+            context.settings.proxy_cidrs(),
             vec![
                 "10.50.0.0/16".parse().unwrap(),
                 "10.60.0.0/16".parse().unwrap()
             ]
         );
-        assert!(context.secure_mode().unwrap().enabled);
-        assert!(context.host_routing_policy().local_exit_node_fallback);
+        assert!(context.settings.secure_mode().unwrap().enabled);
+        assert!(
+            context
+                .settings
+                .host_routing_policy()
+                .local_exit_node_fallback
+        );
 
-        let groups = context.peer_groups(7);
+        let groups = context.settings.peer_groups(7);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].group_name, "ops");
         assert!(groups[0].verify("group-secret", 7));
         assert_eq!(
-            context.acl_group_declarations(),
+            context.settings.acl_group_declarations(),
             vec![PeerGroupIdentity {
                 group_name: "ops".to_string(),
                 group_secret: "group-secret".to_string(),
@@ -1579,6 +1069,7 @@ pub(crate) mod tests {
         );
 
         let proof = context
+            .settings
             .secret_proof(b"challenge")
             .unwrap()
             .finalize()
@@ -1610,7 +1101,7 @@ pub(crate) mod tests {
             Some(Arc::new(TestStunInfoSource(live.clone()))),
         );
 
-        assert_eq!(context.stun_info(), live);
+        assert_eq!(context.settings.stun_info(), live);
         assert_eq!(context.runtime_config().stun_info, live);
     }
 
@@ -1667,21 +1158,25 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn core_owned_peer_context_publishes_peer_events_per_instance() {
         let context = core_context_with_routes(None, None);
-        let mut events = context.subscribe_peer_events().unwrap();
+        let mut events = context.events.subscribe();
 
-        context.issue_event(PeerEvent::PeerAdded(7));
+        context.events.emit(CoreEvent::PeerAdded(7));
         assert_eq!(events.recv().await.unwrap(), PeerContextEvent::PeerAdded(7));
-        context.issue_event(PeerEvent::PeerConnAdded(Default::default()));
+        context
+            .events
+            .emit(CoreEvent::PeerConnAdded(Default::default()));
         assert_eq!(
             events.recv().await.unwrap(),
             PeerContextEvent::PeerConnAdded
         );
-        context.issue_event(PeerEvent::PeerConnRemoved(Default::default()));
+        context
+            .events
+            .emit(CoreEvent::PeerConnRemoved(Default::default()));
         assert_eq!(
             events.recv().await.unwrap(),
             PeerContextEvent::PeerConnRemoved
         );
-        context.issue_event(PeerEvent::PeerRemoved(7));
+        context.events.emit(CoreEvent::PeerRemoved(7));
         assert_eq!(
             events.recv().await.unwrap(),
             PeerContextEvent::PeerRemoved(7)
@@ -1694,9 +1189,21 @@ pub(crate) mod tests {
             Some("10.20.0.7/0".parse().unwrap()),
             Some("2001:db8::7/128".parse().unwrap()),
         );
-        assert!(edges.is_ip_in_same_network(&"203.0.113.1".parse().unwrap()));
-        assert!(edges.is_ip_in_same_network(&"2001:db8::7".parse().unwrap()));
-        assert!(!edges.is_ip_in_same_network(&"2001:db8::8".parse().unwrap()));
+        assert!(
+            edges
+                .settings
+                .is_ip_in_same_network(&"203.0.113.1".parse().unwrap())
+        );
+        assert!(
+            edges
+                .settings
+                .is_ip_in_same_network(&"2001:db8::7".parse().unwrap())
+        );
+        assert!(
+            !edges
+                .settings
+                .is_ip_in_same_network(&"2001:db8::8".parse().unwrap())
+        );
     }
 
     #[test]

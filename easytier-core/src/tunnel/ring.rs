@@ -357,11 +357,19 @@ impl RingSink {
     }
 
     /// 尝试立即将包放入队列。
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the queued packet to the caller without allocating on backpressure"
+    )]
     pub fn try_send(&mut self, item: RingItem) -> Result<(), RingSinkSendError> {
         self.inner.try_send(item)
     }
 
     /// 尝试写入包，可使用队列预留容量；队列已满或关闭时返回错误。
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the queued packet to the caller without allocating on backpressure"
+    )]
     pub fn force_send(&mut self, item: RingItem) -> Result<(), RingSinkSendError> {
         self.inner.force_send(item)
     }

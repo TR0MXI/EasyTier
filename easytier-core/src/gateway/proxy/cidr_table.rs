@@ -1,4 +1,3 @@
-#[cfg(any(test, feature = "proxy-packet"))]
 use std::net::Ipv4Addr;
 
 use parking_lot::RwLock;
@@ -70,7 +69,6 @@ impl ProxyCidrTable {
         self.entries.read().is_empty()
     }
 
-    #[cfg(any(test, feature = "proxy-packet"))]
     pub fn lookup_v4(&self, ipv4: Ipv4Addr) -> Option<Ipv4Addr> {
         self.entries
             .read()
@@ -80,7 +78,6 @@ impl ProxyCidrTable {
 }
 
 impl ProxyCidrEntry {
-    #[cfg(any(test, feature = "proxy-packet"))]
     fn lookup_v4(&self, ipv4: Ipv4Addr) -> Option<Ipv4Addr> {
         if !self.mapped_cidr.contains(&ipv4) {
             return None;

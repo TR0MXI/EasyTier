@@ -149,7 +149,7 @@ full = [
 hotpath = []
 hotpath-alloc = ["hotpath"]
 hotpath-cpu = ["hotpath"]
-icmp-proxy = ["easytier-core/proxy-packet"]
+icmp-proxy = ["easytier-core/proxy-packet", "easytier-management?/proxy-packet"]
 jemalloc = ["dep:jemallocator"]
 jemalloc-prof = [
   "dep:jemalloc-ctl",
@@ -158,7 +158,7 @@ jemalloc-prof = [
   "jemalloc-sys/profiling",
   "jemalloc-sys/stats",
 ]
-kcp = ["dep:kcp-sys", "easytier-core/proxy-packet", "wrapped-transport"]
+kcp = ["dep:kcp-sys", "easytier-core/proxy-packet", "easytier-management?/proxy-packet", "wrapped-transport"]
 linux-netlink = ["dep:netlink-sys"]
 logging = []
 lzo = ["easytier-core/lzo", "easytier-proto/lzo"]
@@ -172,25 +172,26 @@ magic-dns = [
   "dep:zbus",
   "dns-resolver",
   "easytier-core/proxy-packet",
+  "easytier-management?/proxy-packet",
   "easytier-proto/magic-dns",
 ]
 management = [
   "dep:atomic-write-file",
-  "easytier-core/management",
+  "easytier-management/management",
   "easytier-proto/json-rpc",
   "easytier-proto/utils",
   "logging",
   "tokio/full",
   "web-client",
 ]
-management-rpc = ["easytier-core/management-rpc"]
+management-rpc = ["dep:easytier-management"]
 mimalloc = ["dep:mimalloc"]
 openssl-crypto = ["easytier-core/openssl-crypto"]
 proxy-cidr-monitor = ["easytier-core/proxy-cidr-monitor"]
 public-ipv6-provider = ["easytier-core/public-ipv6-provider", "linux-netlink"]
-quic = ["dep:easytier-utils", "dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:seahash", "easytier-core/proxy-packet", "easytier-proto/quic", "wrapped-transport"]
+quic = ["dep:easytier-utils", "dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:seahash", "easytier-core/proxy-packet", "easytier-management?/proxy-packet", "easytier-proto/quic", "wrapped-transport"]
 ring-crypto = ["easytier-core/ring-crypto"]
-smoltcp = ["easytier-core/proxy-smoltcp-stack"]
+smoltcp = ["easytier-core/proxy-smoltcp-stack", "easytier-management?/proxy-packet"]
 socks5 = ["smoltcp"]
 # Trust policy is opt-in, including when building with full features.
 system-certificates = ["easytier-core/system-certificates", "endpoint-discovery"]
@@ -205,8 +206,8 @@ upnp = [
   "dep:natpmp",
   "dep:xmltree",
 ]
-vpn-portal = ["easytier-core/vpn-portal"]
-web-client = ["easytier-core/web-client", "management-rpc"]
+vpn-portal = ["easytier-core/vpn-portal", "easytier-management?/vpn-portal"]
+web-client = ["easytier-management/web-client", "management-rpc"]
 websocket = [
   "dep:forwarded-header-value",
   "dep:http",
@@ -241,6 +242,7 @@ name = "packet_bytes_extraction"
 
 [dependencies]
 easytier-core.workspace = true
+easytier-management = {workspace = true, optional = true}
 easytier-proto = { workspace = true, features = ["api", "core"] }
 easytier-utils = { workspace = true, optional = true }
 git-version = "0.3.9"
