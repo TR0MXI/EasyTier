@@ -337,7 +337,7 @@ async fn batched_packets_are_filtered_and_delivered_as_individual_frames() {
                         let mut packet = ZCPacket::new_with_payload(payload);
                         packet.fill_peer_manager_hdr(1, destination, packet_type as u8);
                         if relay {
-                            packet.peer_session = Some(session.clone());
+                            packet.relay_encryptor = Some(session.clone());
                         }
                         packet
                     })
@@ -359,7 +359,7 @@ async fn batched_packets_are_filtered_and_delivered_as_individual_frames() {
                         assert_eq!(header.to_peer_id.get(), destination);
                         assert_eq!(header.packet_type, packet_type as u8);
                         assert_eq!(header.is_encrypted(), relay);
-                        assert!(packet.peer_session.is_none());
+                        assert!(packet.relay_encryptor.is_none());
                         if relay {
                             endpoint
                                 .decrypt_payload(1, destination, &mut packet)

@@ -151,7 +151,7 @@ impl TunnelFilter for PeerSessionTunnelFilter {
     type FilterOutput = ();
 
     fn before_send(&self, mut data: crate::tunnel::SinkItem) -> Option<crate::tunnel::SinkItem> {
-        let relay_session = data.peer_session.take();
+        let relay_session = data.relay_encryptor.take();
         if !self.enabled && relay_session.is_none() {
             return Some(data);
         }
@@ -170,8 +170,8 @@ impl TunnelFilter for PeerSessionTunnelFilter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let session_guard = self.session.load();
-        let session = if let Some(session) = relay_session.as_deref() {
-            session
+        let result = if let Some(session) = relay_session.as_deref() {
+            session.encrypt_payload(from_peer_id, to_peer_id, &mut data)
         } else {
             if from_peer_id != self.my_peer_id.load() || Some(to_peer_id) != self.peer_id.load() {
                 return Some(data);
@@ -179,9 +179,9 @@ impl TunnelFilter for PeerSessionTunnelFilter {
             let Some(session) = session_guard.as_deref() else {
                 return Some(data);
             };
-            session
+            session.encrypt_payload(from_peer_id, to_peer_id, &mut data)
         };
-        if let Err(e) = session.encrypt_payload(from_peer_id, to_peer_id, &mut data) {
+        if let Err(e) = result {
             tracing::warn!(
                 ?from_peer_id,
                 ?to_peer_id,
@@ -1725,7 +1725,7 @@ mod tests {
                 (0..207)
                     .map(|_| {
                         let mut fragment = packet(PacketType::RpcReq);
-                        fragment.peer_session = Some(session.clone());
+                        fragment.relay_encryptor = Some(session.clone());
                         fragment
                     })
                     .collect(),
@@ -1848,7 +1848,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 for _ in 0..10_000 {
                     let mut packet = template.clone();
-                    packet.peer_session = Some(session.clone());
+                    packet.relay_encryptor = Some(session.clone());
                     let encrypted = filter.before_send(std::hint::black_box(packet)).unwrap();
                     assert!(encrypted.peer_manager_header().unwrap().is_encrypted());
                     std::hint::black_box(encrypted);
@@ -1893,10 +1893,10 @@ mod tests {
         filter.set_session(session.clone());
         let mut packet = ZCPacket::new_with_payload(b"relay");
         packet.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
-        packet.peer_session = Some(session.clone());
+        packet.relay_encryptor = Some(session.clone());
 
         let encrypted = filter.before_send(packet).unwrap();
-        assert!(encrypted.peer_session.is_none());
+        assert!(encrypted.relay_encryptor.is_none());
         // 路由可能已切换为直连，转发已加密包时应避免再次分配 nonce 或重复加密。
         let mut encrypted = filter.before_send(encrypted).unwrap();
         receiver.decrypt_payload(1, 2, &mut encrypted).unwrap();
@@ -1904,7 +1904,7 @@ mod tests {
 
         let mut packet = ZCPacket::new_with_payload(b"invalid");
         packet.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
-        packet.peer_session = Some(session.clone());
+        packet.relay_encryptor = Some(session.clone());
         session.invalidate();
         assert!(filter.before_send(packet).is_none());
 
@@ -1943,7 +1943,7 @@ mod tests {
                 .map(|_| {
                     let mut packet = ZCPacket::new_with_payload(b"queued");
                     packet.fill_peer_manager_hdr(1, 3, PacketType::RpcReq as u8);
-                    packet.peer_session = Some(session.clone());
+                    packet.relay_encryptor = Some(session.clone());
                     packet
                 })
                 .collect(),

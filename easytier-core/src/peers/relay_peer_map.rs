@@ -248,7 +248,9 @@ impl RelayPeerMap {
             match self.ensure_session(dst_peer_id, policy.clone()).await {
                 Ok(session) => {
                     // 各分片到达连接写入端时才分配序号；清空待发送队列后同样如此。
-                    msg.for_each_packet_mut(|packet| packet.peer_session = Some(session.clone()));
+                    msg.for_each_packet_mut(|packet| {
+                        packet.relay_encryptor = Some(session.clone())
+                    });
                 }
                 Err(_) => {
                     // 握手进行中，暂存待发数据包。
@@ -286,7 +288,7 @@ impl RelayPeerMap {
         );
 
         for (mut pkt, policy) in packets {
-            pkt.peer_session = Some(session.clone());
+            pkt.relay_encryptor = Some(session.clone());
             let _ = self.send_via_next_hop(pkt, dst_peer_id, policy).await;
         }
     }
@@ -1076,7 +1078,7 @@ mod tests {
             let mut received = 0;
             for (sequence, mut packet) in packets.into_iter().enumerate() {
                 assert_eq!(packet.batch_len(), 1);
-                assert!(packet.peer_session.is_none());
+                assert!(packet.relay_encryptor.is_none());
                 let header = packet.peer_manager_header().unwrap();
                 assert_eq!(header.from_peer_id.get(), 1);
                 assert_eq!(header.to_peer_id.get(), 2);

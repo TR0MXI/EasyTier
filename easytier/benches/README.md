@@ -91,21 +91,32 @@ comes from paired runs, so it can differ from the ratio of the two columns.
 
 ### Core reorganization baseline
 
-Reference commit `f176322f`, Apple M5, macOS arm64, Rust 1.95.0. Release test binaries use thin LTO, one codegen unit and `proxy-smoltcp-stack`. Results are medians across six process runs, each with nine timed samples.
+Reference commit `f176322f`, Apple M5, macOS arm64, Rust 1.95.0. The
+release test binaries use thin LTO, one codegen unit and
+`proxy-smoltcp-stack`. Both include the same benchmark fixtures. The only
+production change in the candidate below is task 1.11.
 
-| Workload | Baseline (ns/op) |
-| --- | ---: |
-| txt_resolver | 561.0 |
-| proxy_ring | 13912.0 |
-| udp_nat_64 | 84.0 |
-| udp_nat_1200 | 104.5 |
-| smoltcp_echo | 26219.0 |
-| inbound_0 | 43.0 |
-| inbound_2 | 108.0 |
-| inbound_6 | 219.5 |
-| nic_outbound | 12767.0 |
-| relay_encrypt_64 | 108.0 |
-| relay_encrypt_1200 | 304.5 |
+| Workload | Baseline (ns/op) | Task 1.11 (ns/op) | Median paired change |
+| --- | ---: | ---: | ---: |
+| txt_resolver | 561 | 568.5 | +2.32% |
+| proxy_ring | 13912 | 13667 | −1.97% |
+| udp_nat_64 | 84 | 80 | −8.50% |
+| udp_nat_1200 | 104.5 | 99 | −4.44% |
+| smoltcp_echo | 26219 | 25814 | −1.32% |
+| inbound_0 | 43 | 44.5 | +3.46% |
+| inbound_2 | 108 | 109 | −1.43% |
+| inbound_6 | 219.5 | 223.5 | +2.20% |
+| nic_outbound | 12767 | 12989 | −0.54% |
+| relay_encrypt_64 | 108 | 108 | +2.29% |
+| relay_encrypt_1200 | 304.5 | 311.5 | +1.27% |
+
+The relay encryptor increases `size_of::<ZCPacket>()` from 120 to 128 bytes.
+A second run restricted to the connection writer's AES-GCM relay path used
+24 alternating pairs. The median paired changes were +1.05% for 64-byte
+packets (bootstrap 95% interval 0.00% to +4.21%) and +0.19% for 1200 bytes
+(−1.13% to +1.18%). We adopted the change on the basis of this measurement
+and the existing 5% latency gate. The connection writer still assigns sequence
+numbers, including when it encrypts batches.
 
 | Baseline operation | Result |
 | --- | ---: |

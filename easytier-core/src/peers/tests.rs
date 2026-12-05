@@ -174,7 +174,7 @@ async fn peer_conn_pingpong_continues_while_a_secure_relay_batch_drains() {
             let mut packet = ZCPacket::new_with_payload(&vec![sequence as u8; 1200]);
             packet.mut_payload()[..4].copy_from_slice(&sequence.to_le_bytes());
             packet.fill_peer_manager_hdr(1, destination, PacketType::RpcReq as u8);
-            packet.peer_session = Some(session.clone());
+            packet.relay_encryptor = Some(session.clone());
             packet
         })
         .collect();
