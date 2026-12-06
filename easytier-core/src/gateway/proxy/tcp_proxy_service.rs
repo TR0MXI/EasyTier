@@ -275,6 +275,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                         error = ?accept_ret.err(),
                         "nat tcp listener accept failed"
                     );
+                    crate::socket::retry::wait().await;
                     continue;
                 };
                 let Some(service) = service.upgrade() else {
@@ -327,6 +328,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                 let accept_ret = accept_stack.accept().await;
                 let Ok((socket_addr, src_stream)) = accept_ret else {
                     tracing::error!(error = ?accept_ret.err(), "smoltcp accept failed");
+                    crate::socket::retry::wait().await;
                     continue;
                 };
                 let Some(service) = service.upgrade() else {

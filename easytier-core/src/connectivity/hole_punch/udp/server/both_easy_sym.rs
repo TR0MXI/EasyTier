@@ -76,8 +76,9 @@ where
             .await
             .with_context(|| "failed to get udp port mapping")?;
 
+        const MAX_BOTH_EASY_SYM_SOCKETS: usize = 64;
         tracing::info!("send_punch_packet_hard_sym start");
-        let socket_count = request.udp_socket_count as usize;
+        let socket_count = (request.udp_socket_count as usize).clamp(1, MAX_BOTH_EASY_SYM_SOCKETS);
         let transaction_id = request.transaction_id;
 
         let udp_array = UdpSocketArray::new_with_context(

@@ -513,6 +513,7 @@ where
                         Ok(packet) => packet,
                         Err(error) => {
                             tracing::error!(?error, ?bind_addr, "UDP port-forward receive failed");
+                            crate::socket::retry::wait().await;
                             continue;
                         }
                     },

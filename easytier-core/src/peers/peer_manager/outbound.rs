@@ -433,7 +433,7 @@ impl PeerPacketIo {
         };
 
         if dst_peers.is_empty() {
-            tracing::info!("no peer id for ip: {}", ip_addr);
+            tracing::trace!("no peer id for ip: {}", ip_addr);
             return Ok(());
         }
 

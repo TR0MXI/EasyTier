@@ -44,12 +44,16 @@ where
             anyhow::bail!("send_punch_packet_easy_sym got zero len public ip");
         }
 
+        const MAX_EASY_SYM_PORT_COUNT: u32 = 256;
+        const MAX_SYM_PUBLIC_IPS: usize = 8;
+
         let base_port_num = request.base_port_num;
         anyhow::ensure!(
             (1..=u16::MAX as u32).contains(&base_port_num),
             "send_punch_packet_easy_sym invalid base port"
         );
-        let max_port_num = request.max_port_num.max(1);
+        let max_port_num = request.max_port_num.clamp(1, MAX_EASY_SYM_PORT_COUNT);
+        let public_ips = &request.public_ips[..request.public_ips.len().min(MAX_SYM_PUBLIC_IPS)];
         let port_start = if request.is_incremental {
             base_port_num.saturating_add(1)
         } else {
@@ -81,7 +85,7 @@ where
                 &ports,
                 listener.clone(),
                 request.transaction_id,
-                &request.public_ips,
+                public_ips,
                 0,
                 ports.len(),
             )
@@ -118,13 +122,15 @@ where
             max_k2 = (max_k2 * 2 / round).max(MAX_K1_FOR_RANDOM_HARD_SYM);
         }
 
+        const MAX_SYM_PUBLIC_IPS: usize = 8;
+        let public_ips = &request.public_ips[..request.public_ips.len().min(MAX_SYM_PUBLIC_IPS)];
         let mut next_port_index = 0;
         for _ in 0..2 {
             next_port_index = send_symmetric_hole_punch_packet(
                 &self.shuffled_port_vec,
                 listener.clone(),
                 request.transaction_id,
-                &request.public_ips,
+                public_ips,
                 last_port_index,
                 max_k2 as usize,
             )
@@ -151,6 +157,11 @@ where
     S: VirtualUdpSocket + 'static,
 {
     tracing::debug!("sending hard symmetric hole punching packet");
+    if ports.is_empty() || public_ips.is_empty() {
+        return Ok(0);
+    }
+    let punch_packet =
+        new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
     let mut sent_packets = 0;
     let mut cur_port_idx = port_start_idx;
     while sent_packets < max_packets {
@@ -158,8 +169,7 @@ where
         for pub_ip in public_ips {
             let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, port));
             for _ in 0..3 {
-                let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
-                udp.send_to(&packet.into_bytes(), addr).await?;
+                udp.send_to(&punch_packet, addr).await?;
             }
             sent_packets += 1;
         }

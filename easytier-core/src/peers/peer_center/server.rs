@@ -94,7 +94,7 @@ impl PeerCenterServer {
 impl PeerCenterRpc for PeerCenterServer {
     type Controller = BaseController;
 
-    #[tracing::instrument()]
+    #[tracing::instrument(skip(self, req))]
     async fn report_peers(
         &self,
         _: BaseController,
@@ -119,7 +119,7 @@ impl PeerCenterRpc for PeerCenterServer {
         Ok(ReportPeersResponse::default())
     }
 
-    #[tracing::instrument()]
+    #[tracing::instrument(skip(self, req))]
     async fn get_global_peer_map(
         &self,
         _: BaseController,

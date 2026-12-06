@@ -355,6 +355,15 @@ where
     Ok(listener)
 }
 
+const MAX_LISTENER_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+fn retry_backoff_delay(base: Duration, error_count: usize) -> Duration {
+    let shift = error_count.saturating_sub(1).min(16) as u32;
+    let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    let max_delay = base.max(MAX_LISTENER_RETRY_DELAY);
+    base.saturating_mul(multiplier).min(max_delay)
+}
+
 async fn run_listener<Accepted, H>(
     creator: ListenerCreatorArc<Accepted>,
     handler: Arc<H>,
@@ -368,6 +377,7 @@ async fn run_listener<Accepted, H>(
     H: AcceptedSocketHandler<Accepted> + ?Sized + 'static,
 {
     let mut listen_error_count: usize = 0;
+    let mut accept_error_count: usize = 0;
     loop {
         let registered_listener = match initial_listener.take() {
             Some(listener) => listener,
@@ -386,9 +396,22 @@ async fn run_listener<Accepted, H>(
                             retry_count: listen_error_count,
                             will_retry: true,
                         });
-                        tracing::error!(?error, ?listener, "listener listen error");
+                        if listen_error_count == 1 {
+                            tracing::error!(?error, ?listener, "listener listen error");
+                        } else {
+                            tracing::debug!(
+                                ?error,
+                                ?listener,
+                                retry_count = listen_error_count,
+                                "listener listen retry error"
+                            );
+                        }
                         drop(listener);
-                        crate::foundation::time::sleep(options.listen_retry_delay).await;
+                        crate::foundation::time::sleep(retry_backoff_delay(
+                            options.listen_retry_delay,
+                            listen_error_count,
+                        ))
+                        .await;
                         continue;
                     }
                 }
@@ -400,8 +423,12 @@ async fn run_listener<Accepted, H>(
         loop {
             let listener_url = listener.local_url();
             let accepted = match listener.accept().await {
-                Ok(accepted) => accepted,
+                Ok(accepted) => {
+                    accept_error_count = 0;
+                    accepted
+                }
                 Err(error) => {
+                    accept_error_count = accept_error_count.saturating_add(1);
                     events.emit(CoreEvent::ListenerAcceptFailed {
                         url: listener_url.clone(),
                         error: format!("{error:?}"),
@@ -427,7 +454,11 @@ async fn run_listener<Accepted, H>(
         }
         drop(listener);
         drop(registration);
-        crate::foundation::time::sleep(options.accept_retry_delay).await;
+        crate::foundation::time::sleep(retry_backoff_delay(
+            options.accept_retry_delay,
+            accept_error_count,
+        ))
+        .await;
     }
 }
 

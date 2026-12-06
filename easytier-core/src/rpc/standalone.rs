@@ -153,7 +153,6 @@ where
                     url = ?bound_listener.listener.local_url(),
                     "serve_loop exit unexpectedly"
                 );
-                println!("standalone serve_loop exit unexpectedly: {error:?}");
             }
 
             crate::foundation::time::sleep(Duration::from_secs(1)).await;

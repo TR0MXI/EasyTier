@@ -9,7 +9,7 @@ use std::{
 };
 
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::mpsc::{Receiver, Sender, channel},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -25,12 +25,14 @@ use super::{
     traits::{IcmpProxyRuntime, IcmpProxySocket, ProxyRuntimeError},
 };
 
+const ICMP_RESPONSE_CHANNEL_CAPACITY: usize = 256;
+
 pub struct IcmpProxyService<P: DatagramPeer, R: IcmpProxyRuntime + 'static> {
     packets: Arc<P>,
     runtime: Arc<R>,
     engine: Arc<IcmpProxyEngine>,
-    response_tx: UnboundedSender<ZCPacket>,
-    response_rx: parking_lot::Mutex<Option<UnboundedReceiver<ZCPacket>>>,
+    response_tx: Sender<ZCPacket>,
+    response_rx: parking_lot::Mutex<Option<Receiver<ZCPacket>>>,
     pipeline_guard: parking_lot::Mutex<Option<P::Registration>>,
     tasks: parking_lot::Mutex<JoinSet<()>>,
     socket: parking_lot::Mutex<Option<Arc<R::Socket>>>,
@@ -47,7 +49,7 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
         cidr_table: Arc<ProxyCidrTable>,
         fragment_timeout: Duration,
     ) -> Arc<Self> {
-        let (response_tx, response_rx) = unbounded_channel();
+        let (response_tx, response_rx) = channel(ICMP_RESPONSE_CHANNEL_CAPACITY);
         Arc::new(Self {
             packets,
             runtime,
@@ -169,6 +171,7 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
                     Ok(packet) => packet,
                     Err(err) => {
                         tracing::error!(?err, "receive ICMP packet failed");
+                        crate::socket::retry::wait().await;
                         continue;
                     }
                 };
@@ -218,8 +221,8 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
             }
             IcmpProxyAction::SendToPeer(packets) => {
                 for packet in packets {
-                    if let Err(err) = self.response_tx.send(packet) {
-                        tracing::error!(?err, "queue local ICMP response failed");
+                    if let Err(err) = self.response_tx.try_send(packet) {
+                        tracing::warn!(?err, "queue local ICMP response failed");
                     }
                 }
                 None
@@ -231,8 +234,8 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
 impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
     fn handle_socket_response(&self, peer_ip: Ipv4Addr, packet: &mut [u8]) {
         for response in self.engine.handle_socket_response(peer_ip, packet) {
-            if let Err(err) = self.response_tx.send(response) {
-                tracing::error!(?err, "queue ICMP socket response failed");
+            if let Err(err) = self.response_tx.try_send(response) {
+                tracing::warn!(?err, "queue ICMP socket response failed");
             }
         }
     }

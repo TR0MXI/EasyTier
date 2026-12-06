@@ -66,7 +66,7 @@ const fn max(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
 }
 
-const PAYLOAD_OFFSET_FOR_NIC_PACKET: usize = max(
+pub(crate) const PAYLOAD_OFFSET_FOR_NIC_PACKET: usize = max(
     max(TCP_TUNNEL_HEADER_SIZE, UDP_TUNNEL_HEADER_SIZE),
     WG_TUNNEL_HEADER_SIZE,
 ) + PEER_MANAGER_HEADER_SIZE;

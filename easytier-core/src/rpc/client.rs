@@ -10,7 +10,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{sync::oneshot, task::JoinSet};
 
 use crate::{
     config::PeerId,
@@ -41,8 +41,8 @@ use super::{RpcTransactId, Transport};
 
 static CUR_TID: LazyLock<AtomicI64> = LazyLock::new(|| AtomicI64::new(rand::random()));
 
-type RpcPacketSender = mpsc::UnboundedSender<RpcPacket>;
-type RpcPacketReceiver = mpsc::UnboundedReceiver<RpcPacket>;
+type RpcPacketSender = oneshot::Sender<RpcPacket>;
+type RpcPacketReceiver = oneshot::Receiver<RpcPacket>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct InflightRequestKey {
@@ -52,7 +52,7 @@ struct InflightRequestKey {
 }
 
 struct InflightRequest {
-    sender: RpcPacketSender,
+    sender: Option<RpcPacketSender>,
     merger: PacketMerger,
     start_time: crate::foundation::time::Instant,
 }
@@ -60,7 +60,7 @@ struct InflightRequest {
 impl std::fmt::Debug for InflightRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InflightRequest")
-            .field("sender", &self.sender)
+            .field("has_sender", &self.sender.is_some())
             .field("start_time", &self.start_time)
             .finish()
     }
@@ -74,9 +74,6 @@ struct InflightCleanup {
 impl Drop for InflightCleanup {
     fn drop(&mut self) {
         self.table.remove(&self.key);
-        if self.table.capacity() - self.table.len() > 4 {
-            self.table.shrink_to_fit();
-        }
     }
 }
 
@@ -157,10 +154,12 @@ impl Client {
         let mut tasks = self.tasks.lock();
 
         let peer_infos = self.peer_info.clone();
+        let inflight_cleanup = self.inflight_requests.clone();
         tasks.spawn(async move {
             loop {
                 crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
                 let now = crate::foundation::time::Instant::now();
+                let before = peer_infos.len();
                 peer_infos.retain(|_, v| {
                     if let Some(last_active) = v.last_active {
                         return now.duration_since(last_active)
@@ -168,7 +167,12 @@ impl Client {
                     }
                     true
                 });
-                peer_infos.shrink_to_fit();
+                if peer_infos.len() < before && peer_infos.capacity() > peer_infos.len() * 2 + 32 {
+                    peer_infos.shrink_to_fit();
+                }
+                if inflight_cleanup.capacity() > inflight_cleanup.len() * 2 + 128 {
+                    inflight_cleanup.shrink_to_fit();
+                }
             }
         });
 
@@ -210,11 +214,7 @@ impl Client {
                 };
 
                 let Some(mut inflight_request) = inflight_requests.get_mut(&key) else {
-                    tracing::warn!(
-                        ?key,
-                        ?inflight_requests,
-                        "No inflight request found for key"
-                    );
+                    tracing::warn!(?key, "No inflight request found for key");
                     continue;
                 };
 
@@ -223,14 +223,17 @@ impl Client {
                 let ret = inflight_request.merger.feed(packet);
                 match ret {
                     Ok(Some(rpc_packet)) => {
-                        if let Err(err) = inflight_request.sender.send(rpc_packet) {
+                        let sender = inflight_request.sender.take();
+                        drop(inflight_request);
+                        inflight_requests.remove(&key);
+                        if let Some(sender) = sender
+                            && let Err(err) = sender.send(rpc_packet)
+                        {
                             tracing::warn!(
                                 ?err,
                                 ?key,
                                 "RPC response receiver is gone, removing inflight request"
                             );
-                            drop(inflight_request);
-                            inflight_requests.remove(&key);
                         }
                     }
                     Ok(None) => {}
@@ -265,13 +268,13 @@ impl Client {
             async fn do_rpc(
                 &self,
                 packets: Vec<crate::packet::ZCPacket>,
-                rx: &mut RpcPacketReceiver,
+                rx: RpcPacketReceiver,
             ) -> Result<RpcPacket> {
                 self.zc_packet_sender
                     .send(crate::packet::ZCPacket::batch(packets))
                     .await?;
 
-                Ok(rx.recv().await.ok_or(TunnelError::Shutdown)?)
+                Ok(rx.await.map_err(|_| TunnelError::Shutdown)?)
             }
         }
 
@@ -288,25 +291,25 @@ impl Client {
             ) -> Result<Bytes> {
                 let start_time = crate::foundation::time::Instant::now();
                 let transaction_id = CUR_TID.fetch_add(1, Ordering::Relaxed);
-                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (tx, rx) = oneshot::channel();
                 let key = InflightRequestKey {
                     from_peer_id: self.from_peer_id,
                     to_peer_id: self.to_peer_id,
                     transaction_id,
                 };
                 let desc = self.service_descriptor();
-                let labels = RpcMetricLabels {
+                let labels = self.metrics.as_ref().map(|_| RpcMetricLabels {
                     network_name: self.domain_name.clone(),
                     src_peer_id: self.from_peer_id,
                     dst_peer_id: self.to_peer_id,
                     service_name: desc.name().to_string(),
                     method_name: method.name().to_string(),
-                };
+                });
 
                 self.inflight_requests.insert(
                     key.clone(),
                     InflightRequest {
-                        sender: tx,
+                        sender: Some(tx),
                         merger: PacketMerger::new(),
                         start_time,
                     },
@@ -316,8 +319,8 @@ impl Client {
                     key: key.clone(),
                 };
 
-                if let Some(metrics) = &self.metrics {
-                    metrics.client_tx(&labels);
+                if let (Some(metrics), Some(labels)) = (&self.metrics, &labels) {
+                    metrics.client_tx(labels);
                 }
 
                 let rpc_desc = RpcDescriptor {
@@ -342,12 +345,19 @@ impl Client {
                     .get(&self.to_peer_id)
                     .map(|v| v.clone())
                     .unwrap_or_default();
-                let (buf, c_algo) = compress_packet(
+                let raw_req = rpc_req.encode_to_vec();
+                let (buf, c_algo) = match compress_packet(
                     peer_info.compression_info.accepted_algo(),
-                    &rpc_req.encode_to_vec(),
+                    &raw_req,
                 )
                 .await
-                .unwrap();
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        tracing::warn!(?err, "RPC request compression failed, sending uncompressed");
+                        (raw_req, crate::proto::common::CompressionAlgoPb::None)
+                    }
+                };
 
                 let packets = build_rpc_packet(BuildRpcPacketArgs {
                     from_peer: self.from_peer_id,
@@ -363,13 +373,13 @@ impl Client {
                     },
                 });
                 let timeout_dur = std::time::Duration::from_millis(ctrl.timeout_ms() as u64);
-                let rpc_ret = timeout(timeout_dur, self.do_rpc(packets, &mut rx)).await;
+                let rpc_ret = timeout(timeout_dur, self.do_rpc(packets, rx)).await;
                 let mut rpc_packet = match rpc_ret {
                     Ok(Ok(packet)) => packet,
                     Ok(Err(err)) => {
-                        if let Some(metrics) = &self.metrics {
+                        if let (Some(metrics), Some(labels)) = (&self.metrics, &labels) {
                             metrics.client_error(
-                                &labels,
+                                labels,
                                 Some(format!("{:?}", err)),
                                 start_time.elapsed().as_millis() as u64,
                             );
@@ -378,9 +388,9 @@ impl Client {
                     }
                     Err(err) => {
                         let err = Error::from(err);
-                        if let Some(metrics) = &self.metrics {
+                        if let (Some(metrics), Some(labels)) = (&self.metrics, &labels) {
                             metrics.client_error(
-                                &labels,
+                                labels,
                                 Some(format!("{:?}", err)),
                                 start_time.elapsed().as_millis() as u64,
                             );
@@ -408,9 +418,9 @@ impl Client {
                 let rpc_resp = RpcResponse::decode(Bytes::from(rpc_packet.body))?;
 
                 if let Some(err) = &rpc_resp.error {
-                    if let Some(metrics) = &self.metrics {
+                    if let (Some(metrics), Some(labels)) = (&self.metrics, &labels) {
                         metrics.client_error(
-                            &labels,
+                            labels,
                             Some(format!("{:?}", err.error_kind)),
                             start_time.elapsed().as_millis() as u64,
                         );
@@ -421,8 +431,8 @@ impl Client {
                 let raw_output = Bytes::from(rpc_resp.response);
                 ctrl.set_raw_output(raw_output.clone());
 
-                if let Some(metrics) = &self.metrics {
-                    metrics.client_rx(&labels, start_time.elapsed().as_millis() as u64);
+                if let (Some(metrics), Some(labels)) = (&self.metrics, &labels) {
+                    metrics.client_rx(labels, start_time.elapsed().as_millis() as u64);
                 }
 
                 Ok(raw_output)

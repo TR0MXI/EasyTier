@@ -35,7 +35,7 @@ use super::{
     udp_socket_runtime::UdpSocketProxyRuntime,
 };
 
-const UDP_PROXY_SOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const UDP_PROXY_SOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(185);
 const PROXY_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn udp_proxy_bind_options(context: SocketContext) -> UdpBindOptions {

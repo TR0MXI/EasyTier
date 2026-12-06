@@ -9,8 +9,13 @@ import statistics
 import subprocess
 
 METRICS = (
-    "txt_resolver", "proxy_ring", "udp_nat_64", "udp_nat_1200", "smoltcp_echo",
-    "inbound_0", "inbound_2", "inbound_6", "nic_outbound",
+    "txt_resolver",
+    "bench_proxy_ring_delivery:proxy_ring",
+    "bench_proxy_ring_burst:proxy_ring",
+    "bench_proxy_routed_batch:proxy_ring",
+    "udp_nat_64", "udp_nat_1200", "udp_nat_reply_1200",
+    "ip_reassemble_8_frags", "rpc_merge_16_pieces", "framed_read_1400",
+    "smoltcp_echo", "inbound_0", "inbound_2", "inbound_6", "nic_outbound",
     "relay_encrypt_64", "relay_encrypt_1200",
 )
 
@@ -22,12 +27,28 @@ def measure(binary):
     )
     if result.returncode:
         raise SystemExit(result.stdout)
+    cur_test = None
+    grouped = {}
+    for line in result.stdout.splitlines():
+        m = re.match(r"test (\S+) \.\.\. (.*)", line)
+        if m:
+            cur_test = m.group(1).split("::")[-1]
+            rest = m.group(2)
+            m2 = re.search(r"\b([a-z0-9_]+)_ns (\d+)$", rest)
+            if m2:
+                key = f"{cur_test}:{m2.group(1)}" if m2.group(1) == "proxy_ring" else m2.group(1)
+                grouped.setdefault(key, []).append(int(m2.group(2)))
+            continue
+        m2 = re.match(r"([a-z0-9_]+)_ns (\d+)$", line.strip())
+        if m2 and cur_test:
+            key = f"{cur_test}:{m2.group(1)}" if m2.group(1) == "proxy_ring" else m2.group(1)
+            grouped.setdefault(key, []).append(int(m2.group(2)))
     medians = {}
     for name in METRICS:
-        samples = re.findall(rf"\b{name}_ns (\d+)$", result.stdout, re.MULTILINE)
+        samples = grouped.get(name, [])
         if len(samples) != 9:
             raise SystemExit(f"Expected nine {name} samples from {binary}\n{result.stdout}")
-        medians[name] = statistics.median(map(int, samples))
+        medians[name] = statistics.median(samples)
     return medians
 
 
@@ -46,13 +67,13 @@ def main():
         for label in order:
             runs[label].append(measure(getattr(args, label).resolve()))
     failed = False
-    print("workload             before ns/op   after ns/op   paired change")
+    print("workload                              before ns/op   after ns/op   paired change")
     for name in METRICS:
         before = [run[name] for run in runs["before"]]
         after = [run[name] for run in runs["after"]]
         change = 100 * (statistics.median(a / b for a, b in zip(after, before)) - 1)
         failed |= change > args.max_regression
-        print(f"{name:20s} {statistics.median(before):12.1f} {statistics.median(after):13.1f} {change:+13.2f}%")
+        print(f"{name:38s} {statistics.median(before):12.1f} {statistics.median(after):13.1f} {change:+13.2f}%")
     return int(failed)
 
 

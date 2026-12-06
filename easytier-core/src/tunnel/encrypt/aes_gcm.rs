@@ -72,7 +72,7 @@ impl Encryptor for AesGcmCipher {
         };
 
         if let Err(e) = rs {
-            println!("error: {:?}", e.to_string());
+            tracing::debug!(error = %e, "aes-gcm decrypt failed");
             return Err(Error::DecryptionFailed);
         }
 

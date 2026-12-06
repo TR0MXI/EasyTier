@@ -45,11 +45,13 @@ struct IcmpNatEntry {
 }
 
 const ICMP_ECHO_HEADER_LEN: usize = 8;
+const MAX_ICMP_NAT_ENTRIES: usize = 4096;
 
 #[derive(Debug)]
 pub struct IcmpProxyEngine {
     cidr_table: Arc<ProxyCidrTable>,
     nat_table: DashMap<IcmpNatKey, IcmpNatEntry>,
+    nat_capacity: super::map_capacity::MapCapacity,
     reassembler: IpReassembler,
 }
 
@@ -58,6 +60,7 @@ impl IcmpProxyEngine {
         Self {
             cidr_table,
             nat_table: DashMap::new(),
+            nat_capacity: super::map_capacity::MapCapacity::default(),
             reassembler: IpReassembler::new(fragment_timeout),
         }
     }
@@ -130,6 +133,13 @@ impl IcmpProxyEngine {
             identifier: request.echo_ident(),
             sequence: request.echo_seq_no(),
         };
+        if !self.nat_table.contains_key(&key) && self.nat_table.len() >= MAX_ICMP_NAT_ENTRIES {
+            tracing::warn!(
+                limit = MAX_ICMP_NAT_ENTRIES,
+                "dropping ICMP proxy packet because NAT table is full"
+            );
+            return IcmpProxyAction::SendToPeer(Vec::new());
+        }
         self.nat_table.insert(
             key,
             IcmpNatEntry {
@@ -204,7 +214,7 @@ impl IcmpProxyEngine {
     pub fn remove_expired_entries(&self, max_age: Duration) {
         self.nat_table
             .retain(|_, entry| entry.started_at.elapsed() < max_age);
-        self.nat_table.shrink_to_fit();
+        self.nat_capacity.shrink_if_sparse(&self.nat_table);
     }
 
     pub fn remove_expired_fragments(&self) {

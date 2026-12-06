@@ -22,10 +22,11 @@ use crate::{
 
 /// TCP 隧道缓冲分配使用的参考帧长。
 pub const TCP_MTU_BYTES: usize = 2000;
+const MIN_READ_SLAB_BYTES: usize = 32 * 1024;
 
-/// 容量小于下限时，为后续数据预留至少 `max_size` 字节的可写空间。
+/// 剩余可写空间小于下限时，为后续数据预留至少 `max_size` 字节的可写空间。
 pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
-    if buf.capacity() < min_size {
+    if buf.capacity().saturating_sub(buf.len()) < min_size {
         buf.reserve(max_size);
     }
 }
@@ -116,7 +117,9 @@ where
                 return Poll::Ready(Some(packet));
             }
 
-            reserve_buf(this.buf, *this.max_packet_size, *this.max_packet_size * 2);
+            let min_size = this.max_packet_size.saturating_add(TCP_TUNNEL_HEADER_SIZE);
+            let alloc_size = min_size.saturating_mul(4).max(MIN_READ_SLAB_BYTES);
+            reserve_buf(this.buf, min_size, alloc_size);
 
             match ready!(poll_read_buf(this.reader.as_mut(), cx, this.buf)) {
                 Ok(0) => return Poll::Ready(None),
@@ -144,7 +147,10 @@ impl ZCPacketToBytes for TcpZCPacketToBytes {
         let Some(header) = item.mut_tcp_tunnel_header() else {
             return Err(TunnelError::InvalidPacket("packet too short".to_owned()));
         };
-        header.len.set(tcp_len.try_into().unwrap());
+        let tcp_len_u32: u32 = tcp_len
+            .try_into()
+            .map_err(|_| TunnelError::ExceedMaxPacketSize(u32::MAX as usize, tcp_len))?;
+        header.len.set(tcp_len_u32);
 
         Ok(item.into_bytes())
     }
@@ -411,5 +417,37 @@ mod reader_tests {
         );
         assert_eq!(frames.next().await.unwrap().unwrap().payload(), b"second");
         assert!(frames.next().await.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "release performance baseline"]
+    async fn bench_framed_read_1400() {
+        let mut template = ZCPacket::new_with_payload(&vec![0x3cu8; 1400]);
+        template.fill_peer_manager_hdr(1, 2, 1);
+        let frame = TcpZCPacketToBytes.zcpacket_into_bytes(template).unwrap();
+        let frame_count = 2_000usize;
+        let mut wire = Vec::with_capacity(frame.len() * frame_count);
+        for _ in 0..frame_count {
+            wire.extend_from_slice(&frame);
+        }
+
+        let wire = Bytes::from(wire);
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            let mut frames = FramedReader::new(std::io::Cursor::new(wire.clone()), TCP_MTU_BYTES);
+            let mut count = 0usize;
+            while let Some(item) = frames.next().await {
+                let pkt = item.unwrap();
+                std::hint::black_box(pkt.payload().len());
+                count += 1;
+            }
+            assert_eq!(count, frame_count);
+            if sample > 0 {
+                println!(
+                    "framed_read_1400_ns {}",
+                    start.elapsed().as_nanos() / frame_count as u128
+                );
+            }
+        }
     }
 }

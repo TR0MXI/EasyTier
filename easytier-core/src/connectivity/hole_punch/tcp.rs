@@ -359,9 +359,11 @@ where
                     dst_peer_id,
                     "tcp hole punch initiator accepted and added server tunnel"
                 );
+                return Ok(());
             }
             Err(error) => {
                 tracing::error!(?error, "tcp hole punch accept error");
+                crate::socket::retry::wait().await;
             }
         }
     }
@@ -600,7 +602,7 @@ where
     P: TcpHolePunchPeerSource,
 {
     async fn punch_as_initiator(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
-        let mut backoff = BackOff::new(vec![1000, 1000, 4000, 8000]);
+        let mut backoff = BackOff::new(vec![1000, 1000, 4000, 8000, 16000, 32000, 60000]);
 
         loop {
             backoff.sleep_for_next_backoff().await;

@@ -1,11 +1,17 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use crate::foundation::time::Instant;
-use dashmap::DashMap;
+use ordered_hash_map::OrderedHashMap;
+use parking_lot::Mutex;
 pub use smoltcp::wire::IpProtocol;
 use smoltcp::wire::Ipv4Packet;
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
+const MAX_REASSEMBLER_PACKETS: usize = 1024;
+const MAX_REASSEMBLER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FRAGMENTS_PER_PACKET: usize = 128;
+const MAX_REASSEMBLED_PAYLOAD_LEN: usize = u16::MAX as usize - smoltcp::wire::IPV4_HEADER_LEN;
+
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
 struct IpReassemblerKey {
     source: Ipv4Addr,
     destination: Ipv4Addr,
@@ -14,13 +20,14 @@ struct IpReassemblerKey {
 
 #[derive(Debug, Clone)]
 struct IpFragment {
-    offset: u16,
+    offset: usize,
     data: Vec<u8>,
 }
 
 #[derive(Debug)]
 struct IpPacket {
-    total_length: Option<u16>,
+    total_length: Option<usize>,
+    received_bytes: usize,
     fragments: Vec<IpFragment>,
 }
 
@@ -28,15 +35,24 @@ impl IpPacket {
     fn new() -> Self {
         Self {
             total_length: None,
+            received_bytes: 0,
             fragments: Vec::new(),
         }
     }
 
-    fn add_fragment(&mut self, fragment: IpFragment) {
+    fn add_fragment(&mut self, fragment: IpFragment) -> usize {
+        if self.fragments.len() >= MAX_FRAGMENTS_PER_PACKET {
+            return 0;
+        }
+        let Some(fragment_end) = fragment.offset.checked_add(fragment.data.len()) else {
+            return 0;
+        };
+        if fragment.data.is_empty() || fragment_end > MAX_REASSEMBLED_PAYLOAD_LEN {
+            return 0;
+        }
         for existing in &self.fragments {
-            let existing_end = existing.offset + existing.data.len() as u16;
-            let fragment_end = fragment.offset + fragment.data.len() as u16;
-            if existing.offset <= fragment.offset && fragment.offset < existing_end {
+            let existing_end = existing.offset + existing.data.len();
+            if existing.offset < fragment_end && fragment.offset < existing_end {
                 tracing::trace!(
                     existing_offset = existing.offset,
                     fragment_offset = fragment.offset,
@@ -44,69 +60,89 @@ impl IpPacket {
                     fragment_len = fragment.data.len(),
                     "fragment overlap"
                 );
-                return;
-            }
-            if fragment.offset <= existing.offset && existing.offset < fragment_end {
-                tracing::trace!(
-                    existing_offset = existing.offset,
-                    fragment_offset = fragment.offset,
-                    existing_len = existing.data.len(),
-                    fragment_len = fragment.data.len(),
-                    "fragment overlap"
-                );
-                return;
+                return 0;
             }
         }
+        let added = fragment.data.len();
+        self.received_bytes += added;
         self.fragments.push(fragment);
+        added
     }
 
-    fn set_total_length(&mut self, total_length: u16) {
-        self.total_length = Some(total_length);
+    fn set_total_length(&mut self, total_length: usize) {
+        if total_length <= MAX_REASSEMBLED_PAYLOAD_LEN {
+            self.total_length = Some(total_length);
+        }
     }
 
     fn assemble(&mut self) -> Option<Vec<u8>> {
         let total_length = self.total_length?;
+        if self.received_bytes != total_length {
+            return None;
+        }
         self.fragments.sort_by_key(|fragment| fragment.offset);
 
-        let mut offset = 0;
-        let mut ret = Vec::with_capacity(total_length as usize);
+        let mut offset = 0usize;
         for fragment in &self.fragments {
             if fragment.offset != offset {
                 return None;
             }
+            offset += fragment.data.len();
+        }
+        if offset != total_length {
+            return None;
+        }
+
+        let mut ret = Vec::with_capacity(total_length);
+        for fragment in &self.fragments {
             ret.extend_from_slice(&fragment.data);
-            offset += fragment.data.len() as u16;
         }
-
-        (offset == total_length).then_some(ret)
-    }
-}
-
-impl<T: AsRef<[u8]> + ?Sized> From<&Ipv4Packet<&T>> for IpFragment {
-    fn from(packet: &Ipv4Packet<&T>) -> Self {
-        Self {
-            offset: packet.frag_offset(),
-            data: packet.payload().to_vec(),
-        }
+        Some(ret)
     }
 }
 
 #[derive(Debug)]
 struct IpReassemblerValue {
     packet: IpPacket,
-    timestamp: Instant,
+    created_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct IpReassemblerState {
+    packets: OrderedHashMap<IpReassemblerKey, IpReassemblerValue>,
+    total_bytes: usize,
+}
+
+impl IpReassemblerState {
+    fn evict_oldest(&mut self) {
+        if let Some(removed) = self.packets.pop_front() {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(removed.packet.received_bytes);
+        }
+    }
+
+    fn remove_expired(&mut self, now: Instant, timeout: Duration) {
+        while self
+            .packets
+            .front()
+            .is_some_and(|value| now.saturating_duration_since(value.created_at) > timeout)
+        {
+            self.evict_oldest();
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct IpReassembler {
-    packets: DashMap<IpReassemblerKey, IpReassemblerValue>,
+    state: Mutex<IpReassemblerState>,
     timeout: Duration,
 }
 
 impl IpReassembler {
     pub fn new(timeout: Duration) -> Self {
         Self {
-            packets: DashMap::new(),
+            state: Mutex::new(IpReassemblerState::default()),
             timeout,
         }
     }
@@ -123,13 +159,20 @@ impl IpReassembler {
         &self,
         packet: &Ipv4Packet<&T>,
     ) -> Option<Vec<u8>> {
-        let total_length = packet.total_len() - packet.header_len() as u16;
-        if total_length != packet.payload().len() as u16 {
+        let total_length = usize::from(packet.total_len()).checked_sub(usize::from(packet.header_len()))?;
+        let payload = packet.payload();
+        if total_length != payload.len() || payload.is_empty() {
             tracing::trace!(
                 ?total_length,
-                payload_len = ?packet.payload().len(),
+                payload_len = ?payload.len(),
                 "unexpected total length",
             );
+            return None;
+        }
+        let offset = usize::from(packet.frag_offset());
+        let fragment_end = offset.checked_add(payload.len())?;
+        if fragment_end > MAX_REASSEMBLED_PAYLOAD_LEN {
+            tracing::trace!(offset, payload_len = payload.len(), "fragment exceeds IPv4 payload bound");
             return None;
         }
 
@@ -138,39 +181,63 @@ impl IpReassembler {
             destination: packet.dst_addr(),
             id: packet.ident(),
         };
-        let fragment: IpFragment = packet.into();
+        let is_last = Self::is_last_fragment(packet);
+        let fragment = IpFragment {
+            offset,
+            data: payload.to_vec(),
+        };
 
-        tracing::trace!(?key, offset = fragment.offset, total_length, "add fragment");
+        tracing::trace!(?key, offset, total_length, "add fragment");
 
-        let mut entry = self.packets.entry(key.clone()).or_insert_with(|| {
-            let packet = IpPacket::new();
-            let timestamp = Instant::now();
-            IpReassemblerValue { packet, timestamp }
-        });
-        let value_mut = entry.value_mut();
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        state.remove_expired(now, self.timeout);
 
-        if Self::is_last_fragment(packet) {
-            value_mut
-                .packet
-                .set_total_length(total_length + fragment.offset);
+        if !state.packets.contains_key(&key) {
+            while state.packets.len() >= MAX_REASSEMBLER_PACKETS {
+                state.evict_oldest();
+            }
+            state.packets.insert(
+                key,
+                IpReassemblerValue {
+                    packet: IpPacket::new(),
+                    created_at: now,
+                },
+            );
         }
 
-        value_mut.packet.add_fragment(fragment);
-        if let Some(data) = value_mut.packet.assemble() {
-            drop(entry);
-            self.packets.remove(&key);
-            Some(data)
-        } else {
-            value_mut.timestamp = Instant::now();
-            None
+        let (added_bytes, assembled) = {
+            let value_mut = state
+                .packets
+                .get_mut(&key)
+                .expect("inserted reassembler entry should exist");
+            if is_last {
+                value_mut.packet.set_total_length(fragment_end);
+            }
+            let added = value_mut.packet.add_fragment(fragment);
+            let assembled = value_mut.packet.assemble();
+            (added, assembled)
+        };
+
+        state.total_bytes = state.total_bytes.saturating_add(added_bytes);
+        if let Some(data) = assembled {
+            if let Some(removed) = state.packets.remove(&key) {
+                state.total_bytes = state
+                    .total_bytes
+                    .saturating_sub(removed.packet.received_bytes);
+            }
+            return Some(data);
         }
+
+        while state.total_bytes > MAX_REASSEMBLER_BYTES && state.packets.len() > 1 {
+            state.evict_oldest();
+        }
+        None
     }
 
     pub fn remove_expired_packets(&self) {
-        let timeout = self.timeout;
-        self.packets
-            .retain(|_, value| value.timestamp.elapsed() <= timeout);
-        self.packets.shrink_to_fit();
+        let mut state = self.state.lock();
+        state.remove_expired(Instant::now(), self.timeout);
     }
 }
 
@@ -310,10 +377,62 @@ mod tests {
         }
 
         reassembler.remove_expired_packets();
-        assert_eq!(1, reassembler.packets.len());
+        assert_eq!(1, reassembler.state.lock().packets.len());
 
         std::thread::sleep(Duration::from_secs(2));
         reassembler.remove_expired_packets();
-        assert_eq!(0, reassembler.packets.len());
+        assert_eq!(0, reassembler.state.lock().packets.len());
+    }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_ip_reassemble_8_frags() {
+        let payload_len = 8 * 1200;
+        let payload_mtu = 1200;
+        let mut raw_buf = vec![0xab; smoltcp::wire::IPV4_HEADER_LEN + payload_len];
+        let mut fragments = Vec::new();
+        compose_ipv4_packet(
+            ComposeIpv4PacketArgs {
+                buf: &mut raw_buf,
+                src_v4: &Ipv4Addr::new(10, 1, 2, 3),
+                dst_v4: &Ipv4Addr::new(10, 1, 2, 4),
+                next_protocol: IpProtocol::Udp,
+                payload_len,
+                payload_mtu,
+                ip_id: 1,
+            },
+            |frag| {
+                fragments.push(frag.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        // 尾片先到以覆盖乱序重组开销。
+        fragments.reverse();
+
+        let reassembler = IpReassembler::new(Duration::from_secs(10));
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for iter in 0..10_000u32 {
+                let mut assembled = None;
+                for frag in &fragments {
+                    let mut raw = frag.clone();
+                    let id = (iter as u16).wrapping_add(1);
+                    raw[4] = (id >> 8) as u8;
+                    raw[5] = id as u8;
+                    let pkt = Ipv4Packet::new_checked(raw.as_slice()).unwrap();
+                    if let Some(done) = reassembler.add_fragment(&pkt) {
+                        assembled = Some(done);
+                    }
+                }
+                assert_eq!(std::hint::black_box(assembled).unwrap().len(), payload_len);
+            }
+            if sample > 0 {
+                println!(
+                    "ip_reassemble_8_frags_ns {}",
+                    start.elapsed().as_nanos() / 10_000
+                );
+            }
+        }
     }
 }

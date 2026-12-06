@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use prost::{Message as _, length_delimiter_len};
 
 use crate::{
@@ -30,6 +32,9 @@ pub async fn compress_packet(
         .ok()
         .filter(|algo| algo.is_available())
         .unwrap_or(CompressorAlgo::None);
+    if algo == CompressorAlgo::None {
+        return Ok((content.to_vec(), CompressionAlgoPb::None));
+    }
     let compressed = crate::packet::compressor::DefaultCompressor::new()
         .compress_raw(content, algo)
         .await
@@ -56,9 +61,22 @@ pub async fn decompress_packet(
         .map_err(Error::from)
 }
 
+const MAX_RPC_PIECES: u32 = 32 * 1024;
+const MAX_RPC_MERGER_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MergerIdentity {
+    from_peer: PeerId,
+    transaction_id: RpcTransactId,
+    total_pieces: u32,
+}
+
 pub(crate) struct PacketMerger {
-    first_piece: Option<RpcPacket>,
-    pieces: Vec<RpcPacket>,
+    identity: Option<MergerIdentity>,
+    header_piece: Option<RpcPacket>,
+    pieces: BTreeMap<u32, Vec<u8>>,
+    total_body_bytes: usize,
+    created_at: crate::foundation::time::Instant,
     last_updated: crate::foundation::time::Instant,
 }
 
@@ -68,32 +86,59 @@ impl Default for PacketMerger {
     }
 }
 
+pub(crate) enum FastPathPacket {
+    Ready(RpcPacket),
+    Fragment(RpcPacket),
+    MissingDescriptor(RpcPacket),
+}
+
 impl PacketMerger {
     pub fn new() -> Self {
+        let now = crate::foundation::time::Instant::now();
         Self {
-            first_piece: None,
-            pieces: Vec::new(),
-            last_updated: crate::foundation::time::Instant::now(),
+            identity: None,
+            header_piece: None,
+            pieces: BTreeMap::new(),
+            total_body_bytes: 0,
+            created_at: now,
+            last_updated: now,
         }
     }
 
-    fn try_merge_pieces(&self) -> Option<RpcPacket> {
-        if self.first_piece.is_none() || self.pieces.is_empty() {
+    pub(crate) fn try_fast_path(rpc_packet: RpcPacket) -> FastPathPacket {
+        let total_pieces = rpc_packet.total_pieces;
+        let piece_idx = rpc_packet.piece_idx;
+        if (total_pieces == 0 || total_pieces == 1) && piece_idx == 0 {
+            if total_pieces == 1 && rpc_packet.descriptor.is_none() {
+                return FastPathPacket::MissingDescriptor(rpc_packet);
+            }
+            return FastPathPacket::Ready(rpc_packet);
+        }
+        FastPathPacket::Fragment(rpc_packet)
+    }
+
+    fn reset(&mut self, identity: MergerIdentity, now: crate::foundation::time::Instant) {
+        self.identity = Some(identity);
+        self.header_piece = None;
+        self.pieces.clear();
+        self.total_body_bytes = 0;
+        self.created_at = now;
+        self.last_updated = now;
+    }
+
+    fn try_merge_pieces(&mut self) -> Option<RpcPacket> {
+        let identity = self.identity?;
+        if self.pieces.len() != identity.total_pieces as usize {
             return None;
         }
-
-        for p in &self.pieces {
-            if p.total_pieces == 0 {
-                return None;
-            }
+        let mut tmpl_packet = self.header_piece.take()?;
+        let mut body = Vec::with_capacity(self.total_body_bytes);
+        for (_, piece_body) in std::mem::take(&mut self.pieces) {
+            body.extend_from_slice(&piece_body);
         }
+        self.identity = None;
+        self.total_body_bytes = 0;
 
-        let mut body = Vec::new();
-        for p in &self.pieces {
-            body.extend_from_slice(&p.body);
-        }
-
-        let mut tmpl_packet = self.pieces[0].clone();
         tmpl_packet.total_pieces = 1;
         tmpl_packet.piece_idx = 0;
         tmpl_packet.body = body;
@@ -101,7 +146,7 @@ impl PacketMerger {
         Some(tmpl_packet)
     }
 
-    pub fn feed(&mut self, rpc_packet: RpcPacket) -> Result<Option<RpcPacket>, Error> {
+    pub fn feed(&mut self, mut rpc_packet: RpcPacket) -> Result<Option<RpcPacket>, Error> {
         let total_pieces = rpc_packet.total_pieces;
         let piece_idx = rpc_packet.piece_idx;
 
@@ -109,13 +154,13 @@ impl PacketMerger {
             return Ok(Some(rpc_packet));
         }
 
-        if rpc_packet.piece_idx == 0 && rpc_packet.descriptor.is_none() {
+        if piece_idx == 0 && rpc_packet.descriptor.is_none() {
             return Err(Error::MalformatRpcPacket(
                 "descriptor is missing".to_owned(),
             ));
         }
 
-        if total_pieces > 32 * 1024 || total_pieces == 0 {
+        if total_pieces > MAX_RPC_PIECES || total_pieces == 0 {
             return Err(Error::MalformatRpcPacket(format!(
                 "total_pieces is invalid: {}",
                 total_pieces
@@ -128,28 +173,55 @@ impl PacketMerger {
             ));
         }
 
-        if !matches!(
-            &self.first_piece,
-            Some(first)
-                if first.transaction_id == rpc_packet.transaction_id
-                    && first.from_peer == rpc_packet.from_peer
-        ) {
-            self.first_piece = Some(rpc_packet.clone());
-            self.pieces.clear();
-            tracing::trace!(?rpc_packet, "got first piece");
+        if total_pieces == 1 && piece_idx == 0 {
+            return Ok(Some(rpc_packet));
         }
 
-        self.pieces
-            .resize(total_pieces as usize, Default::default());
-        self.pieces[piece_idx as usize] = rpc_packet;
+        let now = crate::foundation::time::Instant::now();
+        let identity = MergerIdentity {
+            from_peer: rpc_packet.from_peer,
+            transaction_id: rpc_packet.transaction_id,
+            total_pieces,
+        };
+        if self.identity != Some(identity) {
+            tracing::trace!(?rpc_packet, "got first piece");
+            self.reset(identity, now);
+        }
 
-        self.last_updated = crate::foundation::time::Instant::now();
+        let new_len = rpc_packet.body.len();
+        let existing_len = self.pieces.get(&piece_idx).map_or(0, Vec::len);
+        let next_total_bytes = self
+            .total_body_bytes
+            .saturating_sub(existing_len)
+            .saturating_add(new_len);
+        if next_total_bytes > MAX_RPC_MERGER_BYTES {
+            return Err(Error::MalformatRpcPacket(format!(
+                "merged packet exceeds limit: {} > {}",
+                next_total_bytes, MAX_RPC_MERGER_BYTES
+            )));
+        }
+
+        let piece_body = std::mem::take(&mut rpc_packet.body);
+        if piece_idx == 0 {
+            self.header_piece = Some(rpc_packet);
+        }
+        self.pieces.insert(piece_idx, piece_body);
+        self.total_body_bytes = next_total_bytes;
+        self.last_updated = now;
 
         Ok(self.try_merge_pieces())
     }
 
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.total_body_bytes
+    }
+
     pub(crate) fn last_updated(&self) -> crate::foundation::time::Instant {
         self.last_updated
+    }
+
+    pub(crate) fn created_at(&self) -> crate::foundation::time::Instant {
+        self.created_at
     }
 }
 
@@ -321,5 +393,57 @@ mod tests {
 
         assert_eq!(content, b"rpc body");
         assert_eq!(algorithm, CompressionAlgoPb::None);
+    }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_rpc_merge_16_pieces() {
+        use super::PacketMerger;
+        use crate::proto::common::{RpcDescriptor, RpcPacket};
+
+        let desc = RpcDescriptor {
+            domain_name: "bench".to_owned(),
+            proto_name: "bench.proto".to_owned(),
+            service_name: "BenchService".to_owned(),
+            method_index: 1,
+        };
+        let total = 16u32;
+        let pieces: Vec<RpcPacket> = (0..total)
+            .map(|idx| RpcPacket {
+                from_peer: 1,
+                to_peer: 2,
+                transaction_id: 42,
+                descriptor: (idx == 0).then(|| desc.clone()),
+                body: vec![0x5a; 1024],
+                is_request: true,
+                total_pieces: total,
+                piece_idx: idx,
+                trace_id: 0,
+                compression_info: None,
+            })
+            .collect();
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..5_000 {
+                let mut merger = PacketMerger::new();
+                let mut merged = None;
+                for piece in &pieces {
+                    if let Some(pkt) = merger.feed(piece.clone()).unwrap() {
+                        merged = Some(pkt);
+                    }
+                }
+                assert_eq!(
+                    std::hint::black_box(merged).unwrap().body.len(),
+                    (total as usize) * 1024
+                );
+            }
+            if sample > 0 {
+                println!(
+                    "rpc_merge_16_pieces_ns {}",
+                    start.elapsed().as_nanos() / 5_000
+                );
+            }
+        }
     }
 }

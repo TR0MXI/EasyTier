@@ -3,7 +3,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -11,7 +11,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{StreamExt, TryStreamExt};
 use prost::Message;
-use tokio::task::JoinSet;
+use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::{
     foundation::{
@@ -35,7 +35,7 @@ use super::{
     Transport,
     dispatch::dispatch_request,
     packet::{
-        PacketMerger, accepted_compression_algo, build_rpc_packet, compress_packet,
+        FastPathPacket, PacketMerger, accepted_compression_algo, build_rpc_packet, compress_packet,
         decompress_packet,
     },
     service_registry::ServiceRegistry,
@@ -47,6 +47,10 @@ struct PacketMergerKey {
     transaction_id: i64,
 }
 
+const MAX_SERVER_MERGERS: usize = 256;
+const MAX_SERVER_MERGER_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INFLIGHT_SERVER_HANDLERS: usize = 512;
+
 /// 分派节点 RPC 请求并发送响应的服务端。
 pub struct Server {
     registry: Arc<ServiceRegistry>,
@@ -54,8 +58,10 @@ pub struct Server {
     transport: Mutex<Transport>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
+    handler_permits: Arc<Semaphore>,
     stopped: Arc<AtomicBool>,
     packet_mergers: Arc<DashMap<PacketMergerKey, PacketMerger>>,
+    packet_merger_bytes: Arc<AtomicUsize>,
     metrics: Option<ArcRpcMetrics>,
 }
 
@@ -81,8 +87,10 @@ impl Server {
             transport: Mutex::new(MpscTunnel::new(ring_b, None)),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             handler_tasks: Arc::new(Mutex::new(JoinSet::new())),
+            handler_permits: Arc::new(Semaphore::new(MAX_INFLIGHT_SERVER_HANDLERS)),
             stopped: Arc::new(AtomicBool::new(false)),
             packet_mergers: Arc::new(DashMap::with_shard_amount(small_map_shard_amount())),
+            packet_merger_bytes: Arc::new(AtomicUsize::new(0)),
             metrics: None,
         }
     }
@@ -141,10 +149,12 @@ impl Server {
         let mpsc = self.mpsc.lock().take().unwrap();
 
         let packet_merges = self.packet_mergers.clone();
+        let packet_merger_bytes = self.packet_merger_bytes.clone();
         let reg = self.registry.clone();
         let tunnel_info = tunnel_info.or_else(|| mpsc.tunnel_info());
         let metrics = self.metrics.clone();
         let handler_tasks_weak = Arc::downgrade(&handler_tasks);
+        let handler_permits = self.handler_permits.clone();
         let stopped = self.stopped.clone();
         self.tasks.lock().spawn(async move {
             let mut mpsc = mpsc;
@@ -178,18 +188,75 @@ impl Server {
                     continue;
                 }
 
-                let key = PacketMergerKey {
-                    from_peer_id: packet.from_peer,
-                    transaction_id: packet.transaction_id,
+                let merged_packet = match PacketMerger::try_fast_path(packet) {
+                    FastPathPacket::Ready(single_packet) => Ok(Some(single_packet)),
+                    FastPathPacket::MissingDescriptor(malformed) => {
+                        tracing::error!(?malformed, "received single-piece RPC packet without descriptor");
+                        continue;
+                    }
+                    FastPathPacket::Fragment(packet) => {
+                        let key = PacketMergerKey {
+                            from_peer_id: packet.from_peer,
+                            transaction_id: packet.transaction_id,
+                        };
+                        tracing::trace!(?key, ?packet, "Received fragmented request packet");
+
+                        let exists = packet_merges.contains_key(&key);
+                        if !exists && packet_merges.len() >= MAX_SERVER_MERGERS {
+                            tracing::warn!(
+                                ?key,
+                                limit = MAX_SERVER_MERGERS,
+                                "dropping RPC fragment because merger table is full"
+                            );
+                            continue;
+                        }
+                        if packet_merger_bytes.load(Ordering::Relaxed)
+                            .saturating_add(packet.body.len())
+                            > MAX_SERVER_MERGER_TOTAL_BYTES
+                        {
+                            tracing::warn!(
+                                ?key,
+                                limit = MAX_SERVER_MERGER_TOTAL_BYTES,
+                                "dropping RPC fragment because merger memory budget is full"
+                            );
+                            continue;
+                        }
+
+                        let (ret, byte_delta) = {
+                            let mut entry = packet_merges.entry(key.clone()).or_default();
+                            let before = entry.buffered_bytes();
+                            let ret = entry.feed(packet);
+                            let after = entry.buffered_bytes();
+                            (ret, after as isize - before as isize)
+                        };
+                        if byte_delta >= 0 {
+                            packet_merger_bytes.fetch_add(byte_delta as usize, Ordering::Relaxed);
+                        } else {
+                            packet_merger_bytes
+                                .fetch_sub(byte_delta.unsigned_abs(), Ordering::Relaxed);
+                        }
+                        if matches!(ret, Ok(Some(_)) | Err(_))
+                            && let Some((_, removed)) = packet_merges.remove(&key)
+                        {
+                            let leftover = removed.buffered_bytes();
+                            if leftover > 0 {
+                                packet_merger_bytes.fetch_sub(leftover, Ordering::Relaxed);
+                            }
+                        }
+                        ret
+                    }
                 };
 
-                tracing::trace!(?key, ?packet, "Received request packet");
-
-                let ret = packet_merges.entry(key.clone()).or_default().feed(packet);
-
-                match ret {
+                match merged_packet {
                     Ok(Some(packet)) => {
-                        packet_merges.remove(&key);
+                        let Ok(permit) = handler_permits.clone().try_acquire_owned() else {
+                            tracing::warn!(
+                                from_peer = packet.from_peer,
+                                transaction_id = packet.transaction_id,
+                                "dropping RPC request because inflight handler limit reached"
+                            );
+                            continue;
+                        };
                         let Some(handler_tasks) = handler_tasks_weak.upgrade() else {
                             tracing::error!("rpc server handler task set is dropped");
                             return;
@@ -198,13 +265,14 @@ impl Server {
                         if stopped.load(Ordering::Relaxed) {
                             return;
                         }
-                        handler_tasks.spawn(Self::handle_rpc(
-                            mpsc.get_sink(),
-                            packet,
-                            reg.clone(),
-                            tunnel_info.clone(),
-                            metrics.clone(),
-                        ));
+                        let sender = mpsc.get_sink();
+                        let reg = reg.clone();
+                        let tunnel_info = tunnel_info.clone();
+                        let metrics = metrics.clone();
+                        handler_tasks.spawn(async move {
+                            let _permit = permit;
+                            Self::handle_rpc(sender, packet, reg, tunnel_info, metrics).await;
+                        });
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -215,12 +283,28 @@ impl Server {
         });
 
         let packet_mergers = self.packet_mergers.clone();
+        let packet_merger_bytes = self.packet_merger_bytes.clone();
         self.tasks.lock().spawn(async move {
             loop {
                 crate::foundation::time::sleep(crate::foundation::time::Duration::from_secs(5))
                     .await;
-                packet_mergers.retain(|_, v| v.last_updated().elapsed().as_secs() < 10);
-                packet_mergers.shrink_to_fit();
+                let mut removed_bytes = 0usize;
+                let mut removed_count = 0usize;
+                packet_mergers.retain(|_, v| {
+                    let keep = v.last_updated().elapsed().as_secs() < 10
+                        && v.created_at().elapsed().as_secs() < 30;
+                    if !keep {
+                        removed_bytes = removed_bytes.saturating_add(v.buffered_bytes());
+                        removed_count += 1;
+                    }
+                    keep
+                });
+                if removed_bytes > 0 {
+                    packet_merger_bytes.fetch_sub(removed_bytes, Ordering::Relaxed);
+                }
+                if removed_count > 0 && packet_mergers.capacity() > packet_mergers.len() * 2 + 32 {
+                    packet_mergers.shrink_to_fit();
+                }
             }
         });
     }
@@ -259,17 +343,19 @@ impl Server {
             tracing::warn!("received RPC request without a descriptor");
             return;
         };
-        let method_name = reg.get_method_name(&desc).unwrap_or("<Nil>".to_owned());
-        let labels = RpcMetricLabels {
-            network_name: desc.domain_name.clone(),
-            src_peer_id: from_peer,
-            dst_peer_id: to_peer,
-            service_name: desc.service_name.clone(),
-            method_name,
-        };
+        let labels = metrics.as_ref().map(|_| {
+            let method_name = reg.get_method_name(&desc).unwrap_or("<Nil>".to_owned());
+            RpcMetricLabels {
+                network_name: desc.domain_name.clone(),
+                src_peer_id: from_peer,
+                dst_peer_id: to_peer,
+                service_name: desc.service_name.clone(),
+                method_name,
+            }
+        });
 
-        if let Some(metrics) = &metrics {
-            metrics.server_rx(&labels);
+        if let (Some(metrics), Some(labels)) = (&metrics, &labels) {
+            metrics.server_rx(labels);
         }
 
         let mut resp_msg = RpcResponse::default();
@@ -278,32 +364,39 @@ impl Server {
         let compression_info = packet.compression_info;
         let resp_bytes = Self::handle_rpc_request(packet, desc.clone(), reg, tunnel_info).await;
 
-        match &resp_bytes {
+        match resp_bytes {
             Ok(r) => {
-                resp_msg.response = r.clone().into();
-                if let Some(metrics) = &metrics {
-                    metrics.server_tx(&labels, now.elapsed().as_millis() as u64);
+                resp_msg.response = r.into();
+                if let (Some(metrics), Some(labels)) = (&metrics, &labels) {
+                    metrics.server_tx(labels, now.elapsed().as_millis() as u64);
                 }
             }
             Err(err) => {
-                resp_msg.error = Some(err.into());
-                if let Some(metrics) = &metrics {
+                if let (Some(metrics), Some(labels)) = (&metrics, &labels) {
                     metrics.server_error(
-                        &labels,
+                        labels,
                         Some(format!("{:?}", err)),
                         now.elapsed().as_millis() as u64,
                     );
                 }
+                resp_msg.error = Some((&err).into());
             }
         };
         resp_msg.runtime_us = now.elapsed().as_micros() as u64;
 
-        let (compressed_resp, algo) = compress_packet(
+        let raw_resp = resp_msg.encode_to_vec();
+        let (compressed_resp, algo) = match compress_packet(
             compression_info.unwrap_or_default().accepted_algo(),
-            &resp_msg.encode_to_vec(),
+            &raw_resp,
         )
         .await
-        .unwrap();
+        {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::warn!(?err, "RPC response compression failed, sending uncompressed");
+                (raw_resp, common::CompressionAlgoPb::None)
+            }
+        };
 
         let packets = build_rpc_packet(BuildRpcPacketArgs {
             from_peer: to_peer,

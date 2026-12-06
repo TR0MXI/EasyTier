@@ -368,7 +368,10 @@ pub(crate) fn listener_url_bind_device(url: &Url) -> Option<String> {
         if path.is_empty() {
             None
         } else {
-            Some(String::from_utf8(percent_decode_str(path).collect()).unwrap())
+            percent_decode_str(path)
+                .decode_utf8()
+                .ok()
+                .map(std::borrow::Cow::into_owned)
         }
     })
 }

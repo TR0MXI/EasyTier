@@ -50,15 +50,15 @@ impl ExternalTaskSignal {
     }
 
     pub fn notify(&self) {
-        self.version.fetch_add(1, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
     pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Relaxed)
+        self.version.load(Ordering::SeqCst)
     }
 
-    pub fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
 }
@@ -159,13 +159,20 @@ where
         loop {
             let peers_to_connect = launcher.collect_peers_need_task().await;
 
+            let peer_set = (peers_to_connect.len() > 8)
+                .then(|| peers_to_connect.iter().collect::<std::collections::HashSet<_>>());
             let mut to_remove = vec![];
             for item in peer_task_map.iter() {
-                if !peers_to_connect.contains(item.key()) || item.value().is_finished() {
+                let keep = match &peer_set {
+                    Some(set) => set.contains(item.key()),
+                    None => peers_to_connect.contains(item.key()),
+                };
+                if !keep || item.value().is_finished() {
                     to_remove.push(item.key().clone());
                 }
             }
 
+            let removed_any = !to_remove.is_empty();
             for key in to_remove {
                 if let Some((_, task)) = peer_task_map.remove(&key) {
                     task.abort();
@@ -187,6 +194,8 @@ where
                         }
                     }
                 }
+            }
+            if removed_any && peer_task_map.capacity() > peer_task_map.len() * 2 + 16 {
                 peer_task_map.shrink_to_fit();
             }
 
@@ -213,6 +222,7 @@ where
             if let Some(external_signal) = external_signal.as_ref() {
                 let notified = external_signal.notified();
                 tokio::pin!(notified);
+                notified.as_mut().enable();
                 let cur_version = external_signal.version();
                 if external_signal_version != Some(cur_version) {
                     external_signal_version = Some(cur_version);

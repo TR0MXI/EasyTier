@@ -187,6 +187,47 @@ impl UdpProxyEngine {
         self.nat_ids_capacity.shrink_if_sparse(&self.nat_ids);
     }
 
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn create_nat_entry(
+        &self,
+        nat_key: UdpNatKey,
+        from_peer_id: PeerId,
+        to_peer_id: PeerId,
+        real_dst_ip: Ipv4Addr,
+        origin_dst_ip: Ipv4Addr,
+        virtual_ipv4: Ipv4Addr,
+        deny_dst: SocketAddr,
+        runtime: &impl UdpProxyRuntime,
+    ) -> Option<Arc<UdpNatEntry>> {
+        const MAX_UDP_NAT_ENTRIES: usize = 4096;
+        match self.nat_table.entry(nat_key) {
+            Entry::Occupied(entry) => Some(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                if self.nat_ids.len() >= MAX_UDP_NAT_ENTRIES {
+                    tracing::warn!(
+                        limit = MAX_UDP_NAT_ENTRIES,
+                        "dropping UDP proxy packet because NAT table is full"
+                    );
+                    return None;
+                }
+                let denied = runtime.should_deny_udp_proxy(deny_dst);
+                let nat_entry = Arc::new(UdpNatEntry::new(
+                    from_peer_id,
+                    to_peer_id,
+                    nat_key.src_socket,
+                    real_dst_ip,
+                    origin_dst_ip,
+                    virtual_ipv4,
+                    denied,
+                ));
+                self.nat_ids.insert(nat_entry.id(), nat_key);
+                tracing::debug!(?nat_key, %real_dst_ip, "udp nat table entry created");
+                Some(entry.insert(nat_entry).clone())
+            }
+        }
+    }
+
     pub fn remove_entry(&self, entry_id: UdpNatEntryId) {
         if let Some((_, key)) = self.nat_ids.remove(&entry_id)
             && let Some((_, entry)) = self.nat_table.remove(&key)
@@ -268,23 +309,22 @@ impl UdpProxyEngine {
             SocketAddr::new(origin_dst_ip.into(), udp_packet.dst_port()),
         );
         let deny_dst = SocketAddr::new(real_dst_ip.into(), udp_packet.dst_port());
-        let nat_entry = match self.nat_table.entry(nat_key) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => {
-                let denied = runtime.should_deny_udp_proxy(deny_dst);
-                let nat_entry = Arc::new(UdpNatEntry::new(
-                    hdr.from_peer_id.get(),
-                    hdr.to_peer_id.get(),
-                    nat_key.src_socket,
-                    real_dst_ip,
-                    origin_dst_ip,
-                    virtual_ipv4,
-                    denied,
-                ));
-                self.nat_ids.insert(nat_entry.id(), nat_key);
-                tracing::info!(?packet, ?ipv4, ?udp_packet, "udp nat table entry created");
-                entry.insert(nat_entry).clone()
-            }
+        let nat_entry = if let Some(entry) = self.nat_table.get(&nat_key) {
+            entry.value().clone()
+        } else {
+            let Some(entry) = self.create_nat_entry(
+                nat_key,
+                hdr.from_peer_id.get(),
+                hdr.to_peer_id.get(),
+                real_dst_ip,
+                origin_dst_ip,
+                virtual_ipv4,
+                deny_dst,
+                runtime,
+            ) else {
+                return UdpProxyAction::Drop;
+            };
+            entry
         };
 
         if nat_entry.is_denied() {
@@ -369,10 +409,65 @@ fn compose_udp_ipv4_response(
 ) -> anyhow::Result<Vec<ZCPacket>> {
     assert_eq!(0, payload_mtu % 8);
 
-    let mut buf =
-        vec![0; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + payload.len()];
-    let udp_start = smoltcp::wire::IPV4_HEADER_LEN;
     let udp_len = smoltcp::wire::UDP_HEADER_LEN + payload.len();
+    let packet_len = smoltcp::wire::IPV4_HEADER_LEN + udp_len;
+    if udp_len <= payload_mtu {
+        let mut buf = bytes::BytesMut::with_capacity(
+            crate::packet::PAYLOAD_OFFSET_FOR_NIC_PACKET
+                + packet_len
+                + crate::packet::TAIL_RESERVED_SIZE,
+        );
+        buf.resize(
+            crate::packet::PAYLOAD_OFFSET_FOR_NIC_PACKET
+                + smoltcp::wire::IPV4_HEADER_LEN
+                + smoltcp::wire::UDP_HEADER_LEN,
+            0,
+        );
+        buf.extend_from_slice(payload);
+        let ip_slice = &mut buf[crate::packet::PAYLOAD_OFFSET_FOR_NIC_PACKET..];
+        {
+            let mut udp_packet =
+                UdpPacket::new_unchecked(&mut ip_slice[smoltcp::wire::IPV4_HEADER_LEN..]);
+            udp_packet.set_src_port(src_v4.port());
+            udp_packet.set_dst_port(nat_src_v4.port());
+            udp_packet.set_len(udp_len as u16);
+            udp_packet.fill_checksum(
+                &IpAddress::Ipv4(*src_v4.ip()),
+                &IpAddress::Ipv4(*nat_src_v4.ip()),
+            );
+        }
+        {
+            let mut ipv4_packet = Ipv4Packet::new_unchecked(ip_slice);
+            ipv4_packet.set_version(4);
+            ipv4_packet.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8);
+            ipv4_packet.set_total_len(packet_len as u16);
+            ipv4_packet.set_ident(ip_id);
+            ipv4_packet.clear_flags();
+            ipv4_packet.set_dont_frag(true);
+            ipv4_packet.set_frag_offset(0);
+            ipv4_packet.set_dscp(0);
+            ipv4_packet.set_ecn(0);
+            ipv4_packet.set_hop_limit(32);
+            ipv4_packet.set_src_addr(*src_v4.ip());
+            ipv4_packet.set_dst_addr(*nat_src_v4.ip());
+            ipv4_packet.set_next_header(IpProtocol::Udp);
+            ipv4_packet.fill_checksum();
+        }
+        let mut packet = ZCPacket::new_from_buf(buf, crate::packet::ZCPacketType::NIC);
+        packet.fill_peer_manager_hdr(
+            entry.my_peer_id,
+            entry.src_peer_id,
+            PacketType::Data as u8,
+        );
+        packet
+            .mut_peer_manager_header()
+            .expect("peer manager header")
+            .set_no_proxy(true);
+        return Ok(vec![packet]);
+    }
+
+    let mut buf = vec![0; packet_len];
+    let udp_start = smoltcp::wire::IPV4_HEADER_LEN;
     {
         let mut udp_packet = UdpPacket::new_unchecked(&mut buf[udp_start..udp_start + udp_len]);
         udp_packet.set_src_port(src_v4.port());
@@ -693,6 +788,61 @@ mod tests {
                         start.elapsed().as_nanos() / 100_000
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_udp_nat_reply() {
+        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
+            rules: vec![ProxyCidrRule {
+                cidr: "192.0.2.0/24".parse().unwrap(),
+                mapped_cidr: None,
+            }],
+        }));
+        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
+        let ctx = UdpProxyPeerContext {
+            virtual_ipv4: Some(Ipv4Addr::LOCALHOST),
+            enable_exit_node: false,
+            no_tun: false,
+        };
+        let runtime = TestRuntime::default();
+        let mut request = vec![0u8; 28 + 16];
+        let mut ip = Ipv4Packet::new_unchecked(&mut request);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(44);
+        ip.set_next_header(IpProtocol::Udp);
+        ip.set_src_addr(Ipv4Addr::new(10, 0, 0, 2));
+        ip.set_dst_addr(Ipv4Addr::new(192, 0, 2, 1));
+        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+        udp.set_len(24);
+        udp.set_src_port(8000);
+        udp.set_dst_port(9000);
+        let mut init = ZCPacket::new_with_payload(&request);
+        init.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        let UdpProxyAction::ForwardToSocket { entry_id, .. } =
+            engine.handle_peer_packet(init, ctx, &runtime)
+        else {
+            panic!("expected UDP forward");
+        };
+
+        let source: SocketAddr = "192.0.2.1:9000".parse().unwrap();
+        let reply = vec![0x5au8; 1200];
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..50_000 {
+                let packets = engine
+                    .handle_socket_response(entry_id, source, &reply, 1280)
+                    .unwrap();
+                assert_eq!(std::hint::black_box(packets).len(), 1);
+            }
+            if sample > 0 {
+                println!(
+                    "udp_nat_reply_1200_ns {}",
+                    start.elapsed().as_nanos() / 50_000
+                );
             }
         }
     }

@@ -229,17 +229,17 @@ impl TokenBucketManager {
         let buckets_clone = buckets.clone();
         let retain_task = tokio::spawn(async move {
             loop {
+                // 等待下次清理。
+                time::sleep(Duration::from_secs(5)).await;
                 // 只保留仍在使用的令牌桶。
                 let old_len = buckets_clone.len();
                 buckets_clone.retain(|_, bucket| Arc::<TokenBucket>::strong_count(bucket) > 1);
-                buckets_clone.shrink_to_fit();
-                // 等待下次清理。
-                time::sleep(Duration::from_secs(5)).await;
-                tracing::info!(
-                    "Retained buckets: {} ({} dropped)",
-                    buckets_clone.len(),
-                    old_len.saturating_sub(buckets_clone.len())
-                );
+                let new_len = buckets_clone.len();
+                let dropped = old_len.saturating_sub(new_len);
+                if dropped > 0 {
+                    buckets_clone.shrink_to_fit();
+                    tracing::trace!("Retained buckets: {} ({} dropped)", new_len, dropped);
+                }
             }
         });
 
@@ -251,6 +251,9 @@ impl TokenBucketManager {
 
     /// 取得指定键的令牌桶，首次访问时创建。
     pub fn get_or_create(&self, key: &str, cfg: BucketConfig) -> Arc<TokenBucket> {
+        if let Some(bucket) = self.buckets.get(key) {
+            return bucket.clone();
+        }
         self.buckets
             .entry(key.to_string())
             .or_insert_with(|| TokenBucket::new_from_cfg(cfg))
