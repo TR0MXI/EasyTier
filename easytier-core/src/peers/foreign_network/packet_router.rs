@@ -183,9 +183,8 @@ impl ForeignNetworkPacketRouter {
                     }
                 }
 
-                let gateway_peer_id = peer_map
-                    .get_gateway_peer_id(to_peer_id, NextHopPolicy::LeastHop)
-                    .await;
+                let gateway_peer_id =
+                    peer_map.get_gateway_peer_id(to_peer_id, NextHopPolicy::LeastHop);
 
                 match gateway_peer_id {
                     Some(peer_id) if peer_map.has_peer(peer_id) => {

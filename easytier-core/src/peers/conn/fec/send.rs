@@ -63,12 +63,16 @@ impl Tx {
         debug_assert_eq!(id, self.next_source);
         debug_assert!(self.batch_sources < BATCH_SIZE);
         self.expire(now);
-        let mut symbol = Vec::with_capacity(peer.len() + 2);
+        let mut symbol = if self.sources.len() == codec::WINDOW {
+            let mut reused = self.sources.pop_front().expect("window is full").symbol;
+            reused.clear();
+            reused.reserve(peer.len() + 2);
+            reused
+        } else {
+            Vec::with_capacity(peer.len() + 2)
+        };
         symbol.extend_from_slice(&(peer.len() as u16).to_le_bytes());
         symbol.extend_from_slice(peer);
-        if self.sources.len() == codec::WINDOW {
-            self.sources.pop_front();
-        }
         self.sources.push_back(Source {
             id,
             symbol,
@@ -121,17 +125,26 @@ impl Tx {
             self.batch_started = None;
             return Vec::new();
         };
+        let max_symbol_len = self
+            .sources
+            .iter()
+            .map(|source| source.symbol.len())
+            .max()
+            .unwrap_or(0);
         let mut repairs = Vec::with_capacity(count);
         for repair in self.next_repair..next_repair {
-            let symbol = codec::encode_repair(
-                repair,
-                self.sources.iter().map(|source| source.symbol.as_slice()),
-            );
-            repairs.push(wire::wrap_repair(
+            repairs.push(wire::wrap_repair_with(
                 first,
                 self.sources.len(),
                 repair,
-                &symbol,
+                max_symbol_len,
+                |out| {
+                    codec::encode_repair_into(
+                        repair,
+                        self.sources.iter().map(|source| source.symbol.as_slice()),
+                        out,
+                    );
+                },
             ));
         }
         self.next_repair = next_repair;

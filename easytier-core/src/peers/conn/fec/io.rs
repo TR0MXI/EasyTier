@@ -106,6 +106,63 @@ async fn write_one(
     }
 }
 
+async fn write_disabled_loop<F: TunnelFilter + 'static>(
+    receiver: &mut MpscTunnelReceiver,
+    sink: &mut Pin<Box<dyn ZCPacketSink>>,
+    filter: &F,
+    fec: &PeerConnFec,
+) -> Result<(), TunnelError> {
+    const DISABLED_BATCH_LIMIT: usize = 32;
+    loop {
+        if fec.closed() {
+            return Ok(());
+        }
+        let first = tokio::select! {
+            biased;
+            _ = fec.writer_wake.notified() => {
+                if fec.closed() {
+                    return Ok(());
+                }
+                continue;
+            }
+            packet = receiver.recv() => match packet {
+                Some(packet) => packet,
+                None => return Ok(()),
+            },
+        };
+
+        let flush_batch = async {
+            let mut fed = 0usize;
+            if let Some(packet) = filter.before_send(first) {
+                sink.feed(packet).await?;
+                fed += 1;
+            }
+            while fed < DISABLED_BATCH_LIMIT {
+                let Some(next) = receiver.try_recv() else {
+                    break;
+                };
+                if let Some(packet) = filter.before_send(next) {
+                    sink.feed(packet).await?;
+                    fed += 1;
+                }
+            }
+            if fed > 0 {
+                sink.flush().await?;
+            }
+            Ok::<(), TunnelError>(())
+        };
+
+        tokio::select! {
+            result = timeout(Duration::from_secs(7), flush_batch) => result??,
+            _ = fec.writer_wake.notified() => {
+                if fec.closed() {
+                    return Err(TunnelError::Shutdown);
+                }
+            }
+        }
+    }
+}
+
 async fn writer<F: TunnelFilter + 'static>(
     mut receiver: MpscTunnelReceiver,
     mut sink: Pin<Box<dyn ZCPacketSink>>,
@@ -119,6 +176,9 @@ async fn writer<F: TunnelFilter + 'static>(
             if fec.closed() {
                 return Ok(());
             }
+            if fec.is_disabled() {
+                return write_disabled_loop(&mut receiver, &mut sink, filter.as_ref(), &fec).await;
+            }
             let now = Instant::now();
             fec.expire(now);
             tx.expire(now);
@@ -126,13 +186,7 @@ async fn writer<F: TunnelFilter + 'static>(
                 for repair in tx.take_repairs(now) {
                     let bytes = repair.tunnel_payload().len() as u64;
                     write_one(&mut sink, repair, &fec, &mut tx).await?;
-                    let mut state = fec.state.lock();
-                    state.stats.tx_repairs += 1;
-                    state.stats.tx_repair_bytes += bytes;
-                    if let Some(metrics) = &state.metrics {
-                        metrics.tx_repairs.inc();
-                        metrics.tx_repair_bytes.add(bytes);
-                    }
+                    fec.record_tx_repair(bytes);
                 }
             }
             let next_deadline = tx.deadline().into_iter().chain(fec.deadline()).min();
@@ -154,13 +208,7 @@ async fn writer<F: TunnelFilter + 'static>(
                 let bytes = frame.tunnel_payload().len() as u64;
                 write_one(&mut sink, frame, &fec, &mut tx).await?;
                 tx.accepted(id, packet.tunnel_payload(), Instant::now());
-                let mut state = fec.state.lock();
-                state.stats.tx_sources += 1;
-                state.stats.tx_source_bytes += bytes;
-                if let Some(metrics) = &state.metrics {
-                    metrics.tx_sources.inc();
-                    metrics.tx_source_bytes.add(bytes);
-                }
+                fec.record_tx_source(bytes);
             } else {
                 write_one(&mut sink, packet, &fec, &mut tx).await?;
             }
@@ -206,6 +254,23 @@ impl<S: Stream<Item = StreamItem>> Stream for ReceiveFrames<S> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.project();
         let fec = &this.guard.0;
+        let phase = fec.phase();
+        if phase == super::Phase::Closed {
+            return Poll::Ready(None);
+        }
+        if phase == super::Phase::Disabled {
+            let Some(item) = futures::ready!(this.input.poll_next(cx)) else {
+                fec.close();
+                return Poll::Ready(None);
+            };
+            return Poll::Ready(Some(item.map(|packet| {
+                if wire::classify(&packet) == wire::FrameKind::Plain {
+                    Some(packet)
+                } else {
+                    fec.receive(packet, Instant::now())
+                }
+            })));
+        }
         fec.reader_wake.register(cx.waker());
         if fec.closed() {
             return Poll::Ready(None);

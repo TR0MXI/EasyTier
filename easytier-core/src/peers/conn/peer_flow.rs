@@ -1,14 +1,13 @@
 //! 有界的流与连接绑定，空闲或连接关闭时释放。
 
 use std::{
-    collections::hash_map::RandomState,
     hash::BuildHasher,
-    sync::{OnceLock, atomic::Ordering},
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::Duration,
 };
 
+use arc_swap::ArcSwapOption;
 use atomic_shim::AtomicU64;
-use easytier_utils::collections::SharedMap;
 use rapidhash::fast::RandomState as RapidRandomState;
 
 use crate::packet::FlowKey;
@@ -23,6 +22,8 @@ struct FlowBinding {
 
 impl FlowBinding {
     const EXPIRED: u64 = u64::MAX;
+    // 120s 空闲超时下，距上次续约不足 1s 时跳过 CAS，消除 >99.9% 的原子写争用。
+    const RENEW_THROTTLE_NS: u64 = 1_000_000_000;
 
     fn new(conn_id: PeerConnId, now: Instant) -> Self {
         Self {
@@ -32,6 +33,7 @@ impl FlowBinding {
         }
     }
 
+    #[inline]
     fn renew(&self, now: Instant) -> bool {
         let now = now.duration_since(self.created).as_nanos() as u64;
         let timeout = FlowBindings::IDLE_TIMEOUT.as_nanos() as u64;
@@ -40,7 +42,7 @@ impl FlowBinding {
             if last == Self::EXPIRED {
                 return false;
             }
-            if now <= last {
+            if now <= last || (now - last < Self::RENEW_THROTTLE_NS) {
                 return true;
             }
             // 替换过期绑定前先原子标记其失效。并发续约要么先取得绑定，要么观察到 EXPIRED，即使它使用了较早的时钟样本。
@@ -64,9 +66,9 @@ impl FlowBinding {
 
 #[derive(Default)]
 pub(super) struct FlowBindings {
-    hash: RandomState,
-    // 仅在对端发送带流键的流量时才建立映射表。
-    buckets: OnceLock<Box<SharedMap<usize, FlowBinding, RapidRandomState>>>,
+    hash: RapidRandomState,
+    // 仅在对端发送带流键的流量时才按需分配固定槽位表，热路径 O(1) 数组直寻址无哈希表开销。
+    buckets: OnceLock<Box<[ArcSwapOption<FlowBinding>]>>,
 }
 
 impl FlowBindings {
@@ -74,25 +76,34 @@ impl FlowBindings {
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
     // 哈希冲突的流共用绑定，直至桶空闲过期或连接关闭。
+    #[inline]
     pub fn bucket(&self, key: FlowKey) -> usize {
-        self.hash.hash_one(key) as usize % Self::BUCKETS
+        self.hash.hash_one(key) as usize & (Self::BUCKETS - 1)
     }
 
+    #[inline]
     pub fn active_conn(&self, bucket: usize) -> Option<PeerConnId> {
-        self.buckets.get()?.with_value(&bucket, |binding| {
-            binding.renew(Instant::now()).then_some(binding.conn_id)
-        })?
+        let buckets = self.buckets.get()?;
+        let guard = buckets[bucket].load();
+        let binding = guard.as_deref()?;
+        binding.renew(Instant::now()).then_some(binding.conn_id)
     }
 
     pub fn bind(&self, bucket: usize, conn_id: PeerConnId, now: Instant) {
-        self.buckets
-            .get_or_init(Box::default)
-            .insert(bucket, FlowBinding::new(conn_id, now));
+        let buckets = self.buckets.get_or_init(|| {
+            (0..Self::BUCKETS)
+                .map(|_| ArcSwapOption::empty())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        buckets[bucket].store(Some(Arc::new(FlowBinding::new(conn_id, now))));
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.buckets.get().map_or(0, |buckets| buckets.len())
+        self.buckets.get().map_or(0, |buckets| {
+            buckets.iter().filter(|slot| slot.load().is_some()).count()
+        })
     }
 }
 

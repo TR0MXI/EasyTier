@@ -17,6 +17,8 @@ use super::{
     pipeline::{self, NicPacketPipeline},
     should_mark_recent_traffic_for_fanout,
 };
+#[cfg(test)]
+use crate::proto::core_peer::peer::Route as CoreRoute;
 use crate::{
     config::{PeerId, peers::HostRoutingPolicy},
     packet::{CompressorAlgo, PacketType, ZCPacket, compressor::DefaultCompressor},
@@ -30,7 +32,6 @@ use crate::{
         route::ArcRoute,
         traffic_metrics::TrafficMetricRecorder,
     },
-    proto::core_peer::peer::Route as CoreRoute,
     tunnel::{TunnelError, encrypt::Encryptor},
 };
 
@@ -109,7 +110,7 @@ impl PeerPacketIo {
 
     #[cfg(feature = "proxy-packet")]
     pub(crate) async fn peer_for_ipv4(&self, ip: &Ipv4Addr) -> Option<PeerId> {
-        self.peers.get_peer_id_by_ipv4(ip).await
+        self.peers.get_peer_id_by_ipv4(ip)
     }
 
     fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
@@ -172,7 +173,7 @@ impl PeerPacketIo {
         dst_allows_input: impl Fn(crate::proto::common::PeerFeatureFlag) -> bool,
         next_hop_disables_relay: impl Fn(crate::proto::common::PeerFeatureFlag) -> bool,
     ) -> bool {
-        let Some(dst_peer_id) = self.route.get_peer_id_by_ip(dst_ip).await else {
+        let Some(dst_peer_id) = self.route.get_peer_id_by_ip(dst_ip) else {
             return false;
         };
         let Some(peer_info) = self.route.get_peer_info(dst_peer_id).await else {
@@ -187,11 +188,10 @@ impl PeerPacketIo {
             return false;
         }
 
-        let next_hop_policy = get_next_hop_policy(self.settings.flags().latency_first);
+        let next_hop_policy = get_next_hop_policy(self.settings.packet_policy().latency_first);
         let Some(next_hop_id) = self
             .route
             .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
-            .await
         else {
             return false;
         };
@@ -294,6 +294,7 @@ impl PeerPacketIo {
         ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
     }
 
+    #[cfg(test)]
     pub(super) fn select_ipv4_broadcast_peers<'a>(
         routes: impl IntoIterator<Item = &'a CoreRoute>,
         my_peer_id: PeerId,
@@ -310,11 +311,8 @@ impl PeerPacketIo {
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv4(ipv4_addr) {
-            dst_peers.extend(Self::select_ipv4_broadcast_peers(
-                &self.peers.list_route_infos().await,
-                self.my_peer_id,
-            ));
-        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr).await {
+            dst_peers.extend(self.peers.list_broadcast_peer_ids(true));
+        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr) {
             dst_peers.push(peer_id);
         } else if !self
             .settings
@@ -324,7 +322,7 @@ impl PeerPacketIo {
                 let IpAddr::V4(exit_node) = exit_node else {
                     continue;
                 };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await {
+                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node) {
                     dst_peers.push(peer_id);
                     is_exit_node = true;
                     break;
@@ -351,11 +349,11 @@ impl PeerPacketIo {
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
-            dst_peers.extend(self.peers.list_routes().await.iter().map(|x| *x.key()));
-        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr).await {
+            dst_peers.extend(self.peers.list_broadcast_peer_ids(false));
+        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr) {
             dst_peers.push(peer_id);
         } else if !ipv6_addr.is_unicast_link_local()
-            && let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id().await
+            && let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id()
         {
             dst_peers.push(peer_id);
         } else if !ipv6_addr.is_unicast_link_local() {
@@ -364,7 +362,7 @@ impl PeerPacketIo {
                 let IpAddr::V6(exit_node) = exit_node else {
                     continue;
                 };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
+                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node) {
                     dst_peers.push(peer_id);
                     is_exit_node = true;
                     break;
@@ -545,7 +543,6 @@ pub(crate) async fn send_msg_internal(
     let latency_first_gateway = if is_latency_first {
         peers
             .get_gateway_peer_id(dst_peer_id, policy.clone())
-            .await
             .filter(|gateway| *gateway != dst_peer_id)
     } else {
         None
@@ -571,7 +568,7 @@ pub(crate) async fn send_msg_internal(
             peers.send_msg_directly(msg, dst_peer_id).await
         } else if foreign_network_client.has_next_hop(dst_peer_id) {
             foreign_network_client.send_msg(msg, dst_peer_id).await
-        } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
+        } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()) {
             if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
                 relay_peer_map.send_msg(msg, dst_peer_id, policy).await
             } else {
@@ -582,9 +579,6 @@ pub(crate) async fn send_msg_internal(
                 );
                 Err(Error::RouteError(None))
             }
-        } else if foreign_network_client.has_next_hop(dst_peer_id) {
-            // 常规转发已成功时跳过外部网络查询。
-            foreign_network_client.send_msg(msg, dst_peer_id).await
         } else {
             tracing::debug!(?dst_peer_id, "no gateway for peer");
             Err(Error::RouteError(None))

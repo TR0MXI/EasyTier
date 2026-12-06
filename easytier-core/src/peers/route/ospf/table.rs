@@ -2,28 +2,26 @@
 
 use arc_swap::ArcSwap;
 use cidr::{IpCidr, Ipv4Cidr, Ipv6Cidr};
-use dashmap::DashMap;
+use parking_lot::Mutex;
 use petgraph::{
     Directed,
-    algo::dijkstra,
     graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences},
 };
 use prefix_trie::PrefixMap;
+use rapidhash::fast::RandomState as RapidRandomState;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::Add,
     sync::Arc,
 };
 
-use super::{AtomicVersion, Version, cidr_is_subset};
+use super::{Version, cidr_is_subset};
+#[cfg(test)]
+use crate::peers::route::NextHopPolicy;
 use crate::{
     config::PeerId,
-    foundation::small_map_shard_amount,
-    peers::{
-        route::{NextHopPolicy, RouteCostCalculatorInterface, graph_algo::dijkstra_with_first_hop},
-        util::shrink_dashmap,
-    },
+    peers::route::{RouteCostCalculatorInterface, graph_algo::dijkstra_with_first_hop},
     proto::{
         common::NatType,
         core_peer::peer::Route as CoreRouteInfo,
@@ -56,35 +54,37 @@ pub(super) struct OspfRouteSnapshot {
 
 impl OspfRouteSnapshot {
     fn lookup(&self) -> OspfRouteSnapshotLookup<'_> {
+        let mut peer_infos =
+            HashMap::with_capacity_and_hasher(self.peer_infos.len(), RapidRandomState::default());
+        for entry in &self.peer_infos {
+            peer_infos.insert(entry.peer_id, &entry.info);
+        }
+        let mut conn_map =
+            HashMap::with_capacity_and_hasher(self.conn_map.len(), RapidRandomState::default());
+        for entry in &self.conn_map {
+            conn_map.insert(entry.peer_id, entry);
+        }
         OspfRouteSnapshotLookup {
-            peer_infos: self
-                .peer_infos
-                .iter()
-                .map(|entry| (entry.peer_id, &entry.info))
-                .collect(),
-            conn_map: self
-                .conn_map
-                .iter()
-                .map(|entry| (entry.peer_id, entry))
-                .collect(),
+            peer_infos,
+            conn_map,
         }
     }
 }
 
 struct OspfRouteSnapshotLookup<'a> {
-    peer_infos: HashMap<PeerId, &'a RoutePeerInfo>,
-    conn_map: HashMap<PeerId, &'a OspfPeerConnInfo>,
+    peer_infos: HashMap<PeerId, &'a RoutePeerInfo, RapidRandomState>,
+    conn_map: HashMap<PeerId, &'a OspfPeerConnInfo, RapidRandomState>,
 }
 
-impl OspfRouteSnapshotLookup<'_> {
-    fn peer_info(&self, peer_id: PeerId) -> Option<&RoutePeerInfo> {
+impl<'a> OspfRouteSnapshotLookup<'a> {
+    fn peer_info(&self, peer_id: PeerId) -> Option<&'a RoutePeerInfo> {
         self.peer_infos.get(&peer_id).copied()
     }
 
-    fn connected_peers<T: FromIterator<PeerId>>(&self, peer_id: PeerId) -> Option<T> {
+    fn connected_peers(&self, peer_id: PeerId) -> Option<&'a BTreeSet<PeerId>> {
         self.conn_map
             .get(&peer_id)
-            .map(|entry| entry.connected_peers.iter().copied().collect())
+            .map(|entry| &entry.connected_peers)
     }
 
     fn get_avoid_relay_data(&self, peer_id: PeerId) -> bool {
@@ -97,95 +97,153 @@ impl OspfRouteSnapshotLookup<'_> {
 }
 
 type PeerGraph = Graph<PeerId, u64, Directed>;
-type PeerIdToNodeIdxMap = HashMap<PeerId, NodeIndex>;
+type PeerIdToNodeIdxMap = HashMap<PeerId, NodeIndex, RapidRandomState>;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct HopLatencyCost {
+    hop_cost: u64,
+    latency_cost: u64,
+}
+
+impl Add for HopLatencyCost {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            hop_cost: self.hop_cost.saturating_add(rhs.hop_cost),
+            latency_cost: self.latency_cost.saturating_add(rhs.latency_cost),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OspfNextHopInfo {
     pub next_hop_peer_id: PeerId,
     pub path_latency: i32,
     pub path_len: usize, // 路径包含起点和终点。
-    pub version: Version,
 }
 
-type NextHopMap = DashMap<PeerId, OspfNextHopInfo>;
+type NextHopMap = HashMap<PeerId, OspfNextHopInfo, RapidRandomState>;
 
-// 由同步状态的快照计算，用于查找下一跳。
+#[derive(Debug, Default)]
+struct OspfRouteTableData {
+    peer_infos: HashMap<PeerId, Arc<RoutePeerInfo>, RapidRandomState>,
+    next_hop_map: NextHopMap,
+    suppressed_peer_ids: HashSet<PeerId, RapidRandomState>,
+    ipv4_peer_id_map: HashMap<Ipv4Addr, PeerIdVersion, RapidRandomState>,
+    ipv6_peer_id_map: HashMap<Ipv6Addr, PeerIdVersion, RapidRandomState>,
+    cidr_peer_id_map: PrefixMap<Ipv4Cidr, PeerIdVersion>,
+    cidr_v6_peer_id_map: PrefixMap<Ipv6Cidr, PeerIdVersion>,
+    version: Version,
+}
+
+impl OspfRouteTableData {
+    #[inline]
+    fn get_topology_next_hop(&self, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
+        self.next_hop_map.get(&dst_peer_id).copied()
+    }
+
+    #[inline]
+    fn get_next_hop(&self, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
+        if self.suppressed_peer_ids.contains(&dst_peer_id) {
+            return None;
+        }
+        self.get_topology_next_hop(dst_peer_id)
+    }
+}
+
+// 由同步状态的快照原子发布，数据面只读查询完全无锁。
 #[derive(Debug)]
 pub(super) struct OspfRouteTable {
-    peer_infos: DashMap<PeerId, RoutePeerInfo>,
-    next_hop_map: NextHopMap,
-    suppressed_peer_ids: DashMap<PeerId, ()>,
-    ipv4_peer_id_map: DashMap<Ipv4Addr, PeerIdVersion>,
-    ipv6_peer_id_map: DashMap<Ipv6Addr, PeerIdVersion>,
-    cidr_peer_id_map: ArcSwap<PrefixMap<Ipv4Cidr, PeerIdVersion>>,
-    cidr_v6_peer_id_map: ArcSwap<PrefixMap<Ipv6Cidr, PeerIdVersion>>,
-    next_hop_map_version: AtomicVersion,
+    data: ArcSwap<OspfRouteTableData>,
+    build_lock: Mutex<()>,
 }
 
 impl OspfRouteTable {
     pub fn new() -> Self {
         OspfRouteTable {
-            peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
-            next_hop_map: DashMap::with_shard_amount(small_map_shard_amount()),
-            suppressed_peer_ids: DashMap::with_shard_amount(small_map_shard_amount()),
-            ipv4_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
-            ipv6_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
-            cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
-            cidr_v6_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
-            next_hop_map_version: AtomicVersion::new(),
+            data: ArcSwap::new(Arc::new(OspfRouteTableData::default())),
+            build_lock: Mutex::new(()),
         }
     }
 
+    #[inline]
     pub fn get_next_hop(&self, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
-        if self.suppressed_peer_ids.contains_key(&dst_peer_id) {
-            return None;
-        }
-        self.get_topology_next_hop(dst_peer_id)
+        self.data.load().get_next_hop(dst_peer_id)
     }
 
+    #[inline]
     pub fn get_topology_next_hop(&self, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
-        let cur_version = self.next_hop_map_version.get();
-        self.next_hop_map.get(&dst_peer_id).and_then(|x| {
-            if x.version >= cur_version {
-                Some(*x)
-            } else {
-                None
-            }
-        })
+        self.data.load().get_topology_next_hop(dst_peer_id)
     }
 
+    #[inline]
     pub fn peer_reachable(&self, peer_id: PeerId) -> bool {
         self.get_next_hop(peer_id).is_some()
     }
 
+    #[inline]
     pub fn topology_peer_reachable(&self, peer_id: PeerId) -> bool {
         self.get_topology_next_hop(peer_id).is_some()
     }
 
     pub fn get_udp_nat_type(&self, peer_id: PeerId) -> Option<NatType> {
-        self.peer_infos
+        self.data
+            .load()
+            .peer_infos
             .get(&peer_id)
             .map(|x| NatType::try_from(x.udp_nat_type).unwrap_or_default())
     }
 
     pub fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
-        self.peer_infos.get(&peer_id).map(|x| x.clone())
+        self.data
+            .load()
+            .peer_infos
+            .get(&peer_id)
+            .map(|x| (**x).clone())
     }
 
+    #[inline]
+    pub fn is_public_server(&self, peer_id: PeerId) -> Option<bool> {
+        self.data
+            .load()
+            .peer_infos
+            .get(&peer_id)
+            .map(|info| info.feature_flag.is_some_and(|flag| flag.is_public_server))
+    }
+
+    #[inline]
     pub fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
-        self.ipv4_peer_id_map.get(ipv4_addr).map(|p| p.peer_id)
+        self.data
+            .load()
+            .ipv4_peer_id_map
+            .get(ipv4_addr)
+            .map(|p| p.peer_id)
     }
 
+    #[inline]
     pub fn get_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
-        self.ipv6_peer_id_map.get(ipv6_addr).map(|p| p.peer_id)
+        self.data
+            .load()
+            .ipv6_peer_id_map
+            .get(ipv6_addr)
+            .map(|p| p.peer_id)
     }
 
-    fn sync_suppressed_peer_ids(&self, snapshot: &OspfRouteSnapshot) {
-        self.suppressed_peer_ids
-            .retain(|peer_id, _| snapshot.suppressed_peer_ids.contains(peer_id));
-        for peer_id in &snapshot.suppressed_peer_ids {
-            self.suppressed_peer_ids.insert(*peer_id, ());
+    pub fn list_broadcast_peer_ids(&self, my_peer_id: PeerId, ipv4_only: bool) -> Vec<PeerId> {
+        let data = self.data.load();
+        let mut peers = Vec::with_capacity(data.peer_infos.len());
+        for (&peer_id, info) in &data.peer_infos {
+            if peer_id == my_peer_id || data.get_next_hop(peer_id).is_none() {
+                continue;
+            }
+            if ipv4_only && info.ipv4_addr.is_none() {
+                continue;
+            }
+            peers.push(peer_id);
         }
+        peers
     }
 
     // 返回拓扑图和代表本节点的起点索引。
@@ -195,10 +253,12 @@ impl OspfRouteTable {
         lookup: &OspfRouteSnapshotLookup<'_>,
         cost_calc: &T,
     ) -> (PeerGraph, NodeIndex) {
-        let mut graph: PeerGraph = PeerGraph::new();
+        let node_cap = snapshot.peer_infos.len();
+        let mut graph: PeerGraph = PeerGraph::with_capacity(node_cap, node_cap.saturating_mul(4));
 
         let mut start_node_idx = None;
-        let mut peer_id_to_node_index = PeerIdToNodeIdxMap::new();
+        let mut peer_id_to_node_index =
+            PeerIdToNodeIdxMap::with_capacity_and_hasher(node_cap, RapidRandomState::default());
         for entry in &snapshot.peer_infos {
             let peer_id = entry.peer_id;
 
@@ -222,18 +282,19 @@ impl OspfRouteTable {
             if src_peer_id != my_peer_id && snapshot.suppressed_peer_ids.contains(&src_peer_id) {
                 continue;
             }
-            let connected_peers: BTreeSet<_> =
-                lookup.connected_peers(src_peer_id).unwrap_or_default();
+            let Some(connected_peers) = lookup.connected_peers(src_peer_id) else {
+                continue;
+            };
 
             // 对要求避免中继的节点提高所有出边的代价。
             let peer_avoid_relay_data = lookup.get_avoid_relay_data(src_peer_id);
 
-            for dst_peer_id in connected_peers.iter() {
-                let Some(dst_node_idx) = peer_id_to_node_index.get(dst_peer_id) else {
+            for &dst_peer_id in connected_peers {
+                let Some(dst_node_idx) = peer_id_to_node_index.get(&dst_peer_id) else {
                     continue;
                 };
 
-                let mut cost = cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as u64;
+                let mut cost = cost_calc.calculate_cost(src_peer_id, dst_peer_id) as u64;
                 if peer_avoid_relay_data {
                     cost += AVOID_RELAY_COST;
                 }
@@ -248,143 +309,104 @@ impl OspfRouteTable {
         )
     }
 
-    pub fn clean_expired_route_info(&self) {
-        let cur_version = self.next_hop_map_version.get();
-        self.next_hop_map.retain(|_, v| {
-            // 移除不可达节点的下一跳。
-            v.version >= cur_version
-        });
-        self.peer_infos.retain(|k, _| {
-            // 移除无法转发到的节点信息。
-            self.peer_reachable(*k)
-        });
-        self.ipv4_peer_id_map.retain(|_, v| {
-            // 移除无法转发到的节点的 IPv4 地址映射。
-            self.peer_reachable(v.peer_id)
-        });
-        self.ipv6_peer_id_map.retain(|_, v| {
-            // 移除无法转发到的节点的 IPv6 地址映射。
-            self.peer_reachable(v.peer_id)
-        });
-
-        shrink_dashmap(&self.peer_infos, None);
-        shrink_dashmap(&self.next_hop_map, None);
-        shrink_dashmap(&self.suppressed_peer_ids, None);
-        shrink_dashmap(&self.ipv4_peer_id_map, None);
-        shrink_dashmap(&self.ipv6_peer_id_map, None);
-    }
-
-    fn gen_next_hop_map_with_least_hop(
-        &self,
+    fn compute_next_hop_map_least_hop(
         graph: &PeerGraph,
-        start_node: &NodeIndex,
+        start_node: NodeIndex,
         version: Version,
-    ) {
-        if graph.node_weight(*start_node).is_none() {
+    ) -> NextHopMap {
+        if graph.node_weight(start_node).is_none() {
             tracing::warn!(
                 ?start_node,
                 version,
                 "invalid start node for least-hop route rebuild"
             );
-            return;
+            return NextHopMap::default();
         }
-        let normalize_edge_cost = |e: petgraph::graph::EdgeReference<u64>| {
-            if *e.weight() >= AVOID_RELAY_COST {
+        // 单遍字典序 Dijkstra：优先最少跳数（同时惩罚避免中继边），同跳数下选最低延迟。
+        let (costs, next_hops) = dijkstra_with_first_hop(graph, start_node, |e| {
+            let weight = *e.weight();
+            let hop_cost = if weight >= AVOID_RELAY_COST {
                 AVOID_RELAY_COST + 1
             } else {
                 1
+            };
+            HopLatencyCost {
+                hop_cost,
+                latency_cost: weight,
             }
-        };
-        // 首次运行 Dijkstra 算法，计算最少跳数。
-        let path_len_map = dijkstra(graph, *start_node, None, normalize_edge_cost);
+        });
 
-        // 构建仅包含最短跳数路径上的边和需要避免中继的边的子图。
-        let mut subgraph: PeerGraph = PeerGraph::new();
-        let mut start_node_idx = None;
-        for (node_idx, peer_id) in graph.node_references() {
-            let new_node_idx = subgraph.add_node(*peer_id);
-            if node_idx == *start_node {
-                start_node_idx = Some(new_node_idx);
-            }
-        }
-
-        for edge in graph.edge_references() {
-            let (src, tgt) = graph
-                .edge_endpoints(edge.id())
-                .expect("edge from graph.edge_references exists in graph");
-            let Some(src_path_len) = path_len_map.get(&src) else {
+        let mut map =
+            NextHopMap::with_capacity_and_hasher(next_hops.len(), RapidRandomState::default());
+        for (dst, (next_hop, path_len)) in next_hops {
+            let Some(&next_hop_peer_id) = graph.node_weight(next_hop) else {
                 continue;
             };
-            let Some(tgt_path_len) = path_len_map.get(&tgt) else {
+            let Some(&cost) = costs.get(&dst) else {
                 continue;
             };
-            if *src_path_len + normalize_edge_cost(edge) == *tgt_path_len {
-                subgraph.add_edge(src, tgt, *edge.weight());
-            }
+            let Some(&dst_peer_id) = graph.node_weight(dst) else {
+                continue;
+            };
+            map.insert(
+                dst_peer_id,
+                OspfNextHopInfo {
+                    next_hop_peer_id,
+                    path_latency: (cost.latency_cost % AVOID_RELAY_COST) as i32,
+                    path_len,
+                },
+            );
         }
-
-        // 再对子图运行 Dijkstra 算法，从最少跳数的路径中选取代价最低者。
-        if let Some(start_node_idx) = start_node_idx {
-            self.gen_next_hop_map_with_least_cost(&subgraph, &start_node_idx, version);
-        }
+        map
     }
 
-    fn gen_next_hop_map_with_least_cost(
-        &self,
+    fn compute_next_hop_map_least_cost(
         graph: &PeerGraph,
-        start_node: &NodeIndex,
+        start_node: NodeIndex,
         version: Version,
-    ) {
-        if graph.node_weight(*start_node).is_none() {
+    ) -> NextHopMap {
+        if graph.node_weight(start_node).is_none() {
             tracing::warn!(
                 ?start_node,
                 version,
                 "invalid start node for least-cost route rebuild"
             );
-            return;
+            return NextHopMap::default();
         }
-        let (costs, next_hops) = dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        let (costs, next_hops) = dijkstra_with_first_hop(graph, start_node, |e| *e.weight());
 
-        for (dst, (next_hop, path_len)) in next_hops.iter() {
-            let Some(&next_hop_peer_id) = graph.node_weight(*next_hop) else {
+        let mut map =
+            NextHopMap::with_capacity_and_hasher(next_hops.len(), RapidRandomState::default());
+        for (dst, (next_hop, path_len)) in next_hops {
+            let Some(&next_hop_peer_id) = graph.node_weight(next_hop) else {
                 continue;
             };
-            let Some(&cost) = costs.get(dst) else {
+            let Some(&cost) = costs.get(&dst) else {
                 continue;
             };
-            let Some(&dst_peer_id) = graph.node_weight(*dst) else {
+            let Some(&dst_peer_id) = graph.node_weight(dst) else {
                 continue;
             };
-            let info = OspfNextHopInfo {
-                next_hop_peer_id,
-                path_latency: (cost % AVOID_RELAY_COST) as i32,
-                path_len: *path_len,
-                version,
-            };
-            self.next_hop_map
-                .entry(dst_peer_id)
-                .and_modify(|x| {
-                    if x.version < version {
-                        *x = info;
-                    }
-                })
-                .or_insert(info);
+            map.insert(
+                dst_peer_id,
+                OspfNextHopInfo {
+                    next_hop_peer_id,
+                    path_latency: (cost % AVOID_RELAY_COST) as i32,
+                    path_len,
+                },
+            );
         }
-
-        self.next_hop_map_version.set_if_larger(version);
+        map
     }
 
-    pub fn build_from_snapshot<T: RouteCostCalculatorInterface>(
-        &self,
+    fn build_full_data(
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
-        policy: NextHopPolicy,
-        cost_calc: &T,
-    ) {
+        lookup: &OspfRouteSnapshotLookup<'_>,
+        next_hop_map: NextHopMap,
+        suppressed_peer_ids: HashSet<PeerId, RapidRandomState>,
+    ) -> OspfRouteTableData {
         let version = snapshot.version;
-        self.sync_suppressed_peer_ids(snapshot);
-        let lookup = snapshot.lookup();
-
         let local_proxy_cidrs = lookup
             .peer_info(my_peer_id)
             .into_iter()
@@ -392,58 +414,27 @@ impl OspfRouteTable {
             .filter_map(|cidr| cidr.parse::<IpCidr>().ok())
             .collect::<Vec<_>>();
 
-        // 建立下一跳映射。
-        let (graph, start_node) =
-            Self::build_peer_graph_from_snapshot(my_peer_id, snapshot, &lookup, cost_calc);
+        let reachable_cap = next_hop_map.len();
+        let mut peer_infos =
+            HashMap::with_capacity_and_hasher(reachable_cap, RapidRandomState::default());
+        let mut ipv4_peer_id_map: HashMap<Ipv4Addr, PeerIdVersion, RapidRandomState> =
+            HashMap::with_capacity_and_hasher(reachable_cap, RapidRandomState::default());
+        let mut ipv6_peer_id_map: HashMap<Ipv6Addr, PeerIdVersion, RapidRandomState> =
+            HashMap::with_capacity_and_hasher(reachable_cap, RapidRandomState::default());
+        let mut cidr_peer_id_map = PrefixMap::new();
+        let mut cidr_v6_peer_id_map = PrefixMap::new();
 
-        if graph.node_count() == 0 {
-            tracing::warn!("no peer in graph, cannot build next hop map");
-            self.next_hop_map_version.set_if_larger(version);
-            self.clean_expired_route_info();
-            return;
-        }
-        if start_node == NodeIndex::end() {
-            tracing::warn!(
-                ?my_peer_id,
-                version,
-                "my peer id is missing in graph, skip next-hop rebuild this round"
-            );
-            self.next_hop_map_version.set_if_larger(version);
-            self.clean_expired_route_info();
-            return;
-        }
-
-        if matches!(policy, NextHopPolicy::LeastHop) {
-            self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
-        } else {
-            self.gen_next_hop_map_with_least_cost(&graph, &start_node, version);
-        };
-
-        let mut new_cidr_prefix_trie = PrefixMap::new();
-        let mut new_cidr_v6_prefix_trie = PrefixMap::new();
-
-        // 只为可达节点建立节点信息、IP 地址和代理网段索引。
-        for item in self.next_hop_map.iter() {
-            if item.version < version {
-                // 下一跳记录已过期，该节点当前不可达。
+        for (&peer_id, new_next_hop) in &next_hop_map {
+            if suppressed_peer_ids.contains(&peer_id) {
                 continue;
             }
-
-            let peer_id = item.key();
-            if !self.peer_reachable(*peer_id) {
-                continue;
-            }
-
-            let Some(info) = lookup.peer_info(*peer_id).cloned() else {
+            let Some(info_ref) = lookup.peer_info(peer_id) else {
                 continue;
             };
+            let info = Arc::new(info_ref.clone());
+            peer_infos.insert(peer_id, Arc::clone(&info));
 
-            self.peer_infos.insert(*peer_id, info.clone());
-
-            let peer_id_and_version = PeerIdVersion {
-                peer_id: *peer_id,
-                version,
-            };
+            let peer_id_and_version = PeerIdVersion { peer_id, version };
 
             let is_new_peer_better = |old_peer: &PeerIdVersion| -> bool {
                 if peer_id_and_version.version > old_peer.version {
@@ -452,13 +443,16 @@ impl OspfRouteTable {
                 if peer_id_and_version.peer_id == old_peer.peer_id {
                     return false;
                 }
-                let old_next_hop = self.get_next_hop(old_peer.peer_id);
-                let new_next_hop = item.value();
+                let old_next_hop = if suppressed_peer_ids.contains(&old_peer.peer_id) {
+                    None
+                } else {
+                    next_hop_map.get(&old_peer.peer_id)
+                };
                 old_next_hop.is_none_or(|old| new_next_hop.path_len < old.path_len)
             };
 
             if let Some(ipv4_addr) = info.ipv4_addr {
-                self.ipv4_peer_id_map
+                ipv4_peer_id_map
                     .entry(ipv4_addr.into())
                     .and_modify(|v| {
                         if is_new_peer_better(v) {
@@ -469,7 +463,7 @@ impl OspfRouteTable {
             }
 
             if let Some(ipv6_addr) = info.ipv6_addr.and_then(|x| x.address) {
-                self.ipv6_peer_id_map
+                ipv6_peer_id_map
                     .entry(ipv6_addr.into())
                     .and_modify(|v| {
                         if is_new_peer_better(v) {
@@ -484,7 +478,7 @@ impl OspfRouteTable {
                 .as_ref()
                 .and_then(|addr| addr.address)
             {
-                self.ipv6_peer_id_map
+                ipv6_peer_id_map
                     .entry(ipv6_addr.into())
                     .and_modify(|v| {
                         if is_new_peer_better(v) {
@@ -494,13 +488,13 @@ impl OspfRouteTable {
                     .or_insert(peer_id_and_version);
             }
 
-            for cidr in info.proxy_cidrs.iter() {
+            for cidr in &info.proxy_cidrs {
                 let Ok(cidr) = cidr.parse::<IpCidr>() else {
                     tracing::warn!("invalid proxy cidr: {:?}, from peer: {:?}", cidr, peer_id);
                     continue;
                 };
 
-                if *peer_id != my_peer_id
+                if peer_id != my_peer_id
                     && local_proxy_cidrs
                         .iter()
                         .any(|local_cidr| cidr_is_subset(&cidr, local_cidr))
@@ -516,11 +510,11 @@ impl OspfRouteTable {
                 }
                 match cidr {
                     IpCidr::V4(cidr) => {
-                        new_cidr_prefix_trie
+                        cidr_peer_id_map
                             .entry(cidr)
                             .and_modify(|e| {
                                 // 本节点也拥有该网段时，优先保留本节点标识，以便检测转发环路。
-                                if *peer_id == my_peer_id || is_new_peer_better(e) {
+                                if peer_id == my_peer_id || is_new_peer_better(e) {
                                     *e = peer_id_and_version;
                                 }
                             })
@@ -528,11 +522,11 @@ impl OspfRouteTable {
                     }
 
                     IpCidr::V6(cidr) => {
-                        new_cidr_v6_prefix_trie
+                        cidr_v6_peer_id_map
                             .entry(cidr)
                             .and_modify(|e| {
                                 // 本节点也拥有该网段时，优先保留本节点标识，以便检测转发环路。
-                                if *peer_id == my_peer_id || is_new_peer_better(e) {
+                                if peer_id == my_peer_id || is_new_peer_better(e) {
                                     *e = peer_id_and_version;
                                 }
                             })
@@ -548,28 +542,137 @@ impl OspfRouteTable {
             }
         }
 
-        self.cidr_peer_id_map.store(Arc::new(new_cidr_prefix_trie));
-        self.cidr_v6_peer_id_map
-            .store(Arc::new(new_cidr_v6_prefix_trie));
-        tracing::trace!(
-            my_peer_id = my_peer_id,
-            cidrs = ?self.cidr_peer_id_map.load(),
-            cidrs_v6 = ?self.cidr_v6_peer_id_map.load(),
-            "update peer cidr map"
+        OspfRouteTableData {
+            peer_infos,
+            next_hop_map,
+            suppressed_peer_ids,
+            ipv4_peer_id_map,
+            ipv6_peer_id_map,
+            cidr_peer_id_map,
+            cidr_v6_peer_id_map,
+            version,
+        }
+    }
+
+    fn publish_data(&self, next: OspfRouteTableData) {
+        let _guard = self.build_lock.lock();
+        if self.data.load().version <= next.version {
+            self.data.store(Arc::new(next));
+        }
+    }
+
+    pub fn build_dual_from_snapshot<T: RouteCostCalculatorInterface>(
+        &self,
+        cost_table: &Self,
+        my_peer_id: PeerId,
+        snapshot: &OspfRouteSnapshot,
+        cost_calc: &T,
+    ) {
+        let lookup = snapshot.lookup();
+        let (graph, start_node) =
+            Self::build_peer_graph_from_snapshot(my_peer_id, snapshot, &lookup, cost_calc);
+        let suppressed: HashSet<PeerId, RapidRandomState> =
+            snapshot.suppressed_peer_ids.iter().copied().collect();
+
+        if graph.node_count() == 0 || start_node == NodeIndex::end() {
+            if graph.node_count() == 0 {
+                tracing::warn!("no peer in graph, cannot build next hop map");
+            } else {
+                tracing::warn!(
+                    ?my_peer_id,
+                    version = snapshot.version,
+                    "my peer id is missing in graph, skip next-hop rebuild this round"
+                );
+            }
+            self.publish_data(OspfRouteTableData {
+                suppressed_peer_ids: suppressed.clone(),
+                version: snapshot.version,
+                ..OspfRouteTableData::default()
+            });
+            cost_table.publish_data(OspfRouteTableData {
+                suppressed_peer_ids: suppressed,
+                version: snapshot.version,
+                ..OspfRouteTableData::default()
+            });
+            return;
+        }
+
+        let least_hop_map =
+            Self::compute_next_hop_map_least_hop(&graph, start_node, snapshot.version);
+        let least_cost_map =
+            Self::compute_next_hop_map_least_cost(&graph, start_node, snapshot.version);
+
+        let full_data = Self::build_full_data(
+            my_peer_id,
+            snapshot,
+            &lookup,
+            least_hop_map,
+            suppressed.clone(),
         );
-        self.clean_expired_route_info();
+        // `route_table_with_cost` 仅用于查询 `LeastCost` 下一跳，无需重复构建节点信息、IP 和 CIDR 索引。
+        let cost_only_data = OspfRouteTableData {
+            next_hop_map: least_cost_map,
+            suppressed_peer_ids: suppressed,
+            version: snapshot.version,
+            ..OspfRouteTableData::default()
+        };
+
+        self.publish_data(full_data);
+        cost_table.publish_data(cost_only_data);
+    }
+
+    #[cfg(test)]
+    pub fn build_from_snapshot<T: RouteCostCalculatorInterface>(
+        &self,
+        my_peer_id: PeerId,
+        snapshot: &OspfRouteSnapshot,
+        policy: NextHopPolicy,
+        cost_calc: &T,
+    ) {
+        let lookup = snapshot.lookup();
+        let (graph, start_node) =
+            Self::build_peer_graph_from_snapshot(my_peer_id, snapshot, &lookup, cost_calc);
+        let suppressed: HashSet<PeerId, RapidRandomState> =
+            snapshot.suppressed_peer_ids.iter().copied().collect();
+
+        if graph.node_count() == 0 || start_node == NodeIndex::end() {
+            if graph.node_count() == 0 {
+                tracing::warn!("no peer in graph, cannot build next hop map");
+            } else {
+                tracing::warn!(
+                    ?my_peer_id,
+                    version = snapshot.version,
+                    "my peer id is missing in graph, skip next-hop rebuild this round"
+                );
+            }
+            self.publish_data(OspfRouteTableData {
+                suppressed_peer_ids: suppressed,
+                version: snapshot.version,
+                ..OspfRouteTableData::default()
+            });
+            return;
+        }
+
+        let next_hop_map = if matches!(policy, NextHopPolicy::LeastHop) {
+            Self::compute_next_hop_map_least_hop(&graph, start_node, snapshot.version)
+        } else {
+            Self::compute_next_hop_map_least_cost(&graph, start_node, snapshot.version)
+        };
+
+        let full_data =
+            Self::build_full_data(my_peer_id, snapshot, &lookup, next_hop_map, suppressed);
+        self.publish_data(full_data);
     }
 
     pub fn get_peer_id_for_proxy(&self, ip: &IpAddr) -> Option<PeerId> {
+        let data = self.data.load();
         match ip {
-            IpAddr::V4(ipv4) => self
+            IpAddr::V4(ipv4) => data
                 .cidr_peer_id_map
-                .load()
                 .get_lpm(&Ipv4Cidr::new_host(*ipv4))
                 .map(|x| x.1.peer_id),
-            IpAddr::V6(ipv6) => self
+            IpAddr::V6(ipv6) => data
                 .cidr_v6_peer_id_map
-                .load()
                 .get_lpm(&Ipv6Cidr::new_host(*ipv6))
                 .map(|x| x.1.peer_id),
         }
@@ -580,16 +683,18 @@ impl OspfRouteTable {
         my_peer_id: PeerId,
         route_table_with_cost: &Self,
     ) -> Vec<CoreRouteInfo> {
-        let mut routes = Vec::new();
-        for item in self.peer_infos.iter() {
-            if *item.key() == my_peer_id {
+        let data = self.data.load();
+        let cost_data = route_table_with_cost.data.load();
+        let mut routes = Vec::with_capacity(data.peer_infos.len());
+        for (&peer_id, info) in &data.peer_infos {
+            if peer_id == my_peer_id {
                 continue;
             }
-            let Some(next_hop_peer) = self.get_next_hop(*item.key()) else {
+            let Some(next_hop_peer) = data.get_next_hop(peer_id) else {
                 continue;
             };
-            let next_hop_peer_latency_first = route_table_with_cost.get_next_hop(*item.key());
-            let mut route: CoreRouteInfo = item.value().clone().into();
+            let next_hop_peer_latency_first = cost_data.get_next_hop(peer_id);
+            let mut route: CoreRouteInfo = (**info).clone().into();
             route.next_hop_peer_id = next_hop_peer.next_hop_peer_id;
             route.cost = next_hop_peer.path_len as i32;
             route.path_latency = next_hop_peer.path_latency;
@@ -599,7 +704,7 @@ impl OspfRouteTable {
             route.cost_latency_first = next_hop_peer_latency_first.map(|x| x.path_len as i32);
             route.path_latency_latency_first = next_hop_peer_latency_first.map(|x| x.path_latency);
 
-            route.feature_flag = item.feature_flag;
+            route.feature_flag = info.feature_flag;
 
             routes.push(route);
         }
@@ -607,8 +712,9 @@ impl OspfRouteTable {
     }
 
     pub fn list_proxy_cidrs_excluding(&self, peer_id: PeerId) -> BTreeSet<Ipv4Cidr> {
-        self.cidr_peer_id_map
+        self.data
             .load()
+            .cidr_peer_id_map
             .iter()
             .filter(|(_, pv)| pv.peer_id != peer_id)
             .map(|(cidr, _)| cidr)

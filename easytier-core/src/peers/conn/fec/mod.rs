@@ -11,8 +11,12 @@ mod tests;
 #[cfg(test)]
 mod bench;
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
+use atomic_shim::AtomicU64;
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -37,12 +41,37 @@ const MAX_SYMBOL_SIZE: usize =
 const DELIVERY_WINDOW: usize = 1024;
 const EARLY_PACKET_LIMIT: usize = 32;
 
+const PHASE_MASK: u8 = 0b11;
+const FLAG_ENCODE_KCP: u8 = 0b100;
+const FLAG_ENCODE_QUIC: u8 = 0b1000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Phase {
-    Waiting,
-    Active,
-    Disabled,
-    Closed,
+    Waiting = 0,
+    Active = 1,
+    Disabled = 2,
+    Closed = 3,
+}
+
+impl Phase {
+    #[inline]
+    fn from_flags(flags: u8) -> Self {
+        match flags & PHASE_MASK {
+            0 => Self::Waiting,
+            1 => Self::Active,
+            2 => Self::Disabled,
+            _ => Self::Closed,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AtomicTxStats {
+    tx_sources: AtomicU64,
+    tx_source_bytes: AtomicU64,
+    tx_repairs: AtomicU64,
+    tx_repair_bytes: AtomicU64,
 }
 
 struct DeliveryWindow {
@@ -117,12 +146,27 @@ impl State {
 
 pub(crate) struct PeerConnFec {
     state: Mutex<State>,
+    phase_flags: AtomicU8,
+    tx_stats: AtomicTxStats,
+    metrics: Option<PeerConnFecMetrics>,
     writer_wake: Notify,
     reader_wake: AtomicWaker,
     local_features: Vec<String>,
 }
 
 impl PeerConnFec {
+    #[inline]
+    fn encode_phase_flags(phase: Phase, encode_kcp: bool, encode_quic: bool) -> u8 {
+        let mut bits = phase as u8;
+        if encode_kcp {
+            bits |= FLAG_ENCODE_KCP;
+        }
+        if encode_quic {
+            bits |= FLAG_ENCODE_QUIC;
+        }
+        bits
+    }
+
     pub(crate) fn new(flags: &Flags, metrics: Option<PeerConnFecMetrics>) -> Self {
         let mut local_features = vec![FEATURE.to_owned()];
         for (enabled, feature) in [
@@ -134,6 +178,11 @@ impl PeerConnFec {
                 local_features.push(feature.to_owned());
             }
         }
+        let initial_flags = Self::encode_phase_flags(
+            Phase::Waiting,
+            flags.enable_udp_fec_kcp,
+            flags.enable_udp_fec_quic,
+        );
         Self {
             state: Mutex::new(State {
                 phase: Phase::Waiting,
@@ -142,8 +191,11 @@ impl PeerConnFec {
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
                 stats: PeerConnFecStats::default(),
-                metrics,
+                metrics: metrics.clone(),
             }),
+            phase_flags: AtomicU8::new(initial_flags),
+            tx_stats: AtomicTxStats::default(),
+            metrics,
             writer_wake: Notify::new(),
             reader_wake: AtomicWaker::new(),
             local_features,
@@ -176,39 +228,85 @@ impl PeerConnFec {
             state.phase = Phase::Disabled;
             state.rx = None;
         }
+        let bits = Self::encode_phase_flags(state.phase, state.encode_kcp, state.encode_quic);
+        self.phase_flags.store(bits, Ordering::Release);
         drop(state);
         self.writer_wake.notify_one();
         self.reader_wake.wake();
     }
 
     pub(crate) fn stats(&self) -> PeerConnFecStats {
-        self.state.lock().stats
+        let mut stats = self.state.lock().stats;
+        stats.tx_sources = self.tx_stats.tx_sources.load(Ordering::Relaxed);
+        stats.tx_source_bytes = self.tx_stats.tx_source_bytes.load(Ordering::Relaxed);
+        stats.tx_repairs = self.tx_stats.tx_repairs.load(Ordering::Relaxed);
+        stats.tx_repair_bytes = self.tx_stats.tx_repair_bytes.load(Ordering::Relaxed);
+        stats
     }
 
+    #[inline]
+    fn record_tx_source(&self, bytes: u64) {
+        self.tx_stats.tx_sources.fetch_add(1, Ordering::Relaxed);
+        self.tx_stats
+            .tx_source_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        if let Some(metrics) = &self.metrics {
+            metrics.tx_sources.inc();
+            metrics.tx_source_bytes.add(bytes);
+        }
+    }
+
+    #[inline]
+    fn record_tx_repair(&self, bytes: u64) {
+        self.tx_stats.tx_repairs.fetch_add(1, Ordering::Relaxed);
+        self.tx_stats
+            .tx_repair_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        if let Some(metrics) = &self.metrics {
+            metrics.tx_repairs.inc();
+            metrics.tx_repair_bytes.add(bytes);
+        }
+    }
+
+    #[inline]
+    fn phase(&self) -> Phase {
+        Phase::from_flags(self.phase_flags.load(Ordering::Acquire))
+    }
+
+    #[inline]
     fn active(&self) -> bool {
-        self.state.lock().phase == Phase::Active
+        self.phase() == Phase::Active
     }
 
+    #[inline]
+    fn is_disabled(&self) -> bool {
+        self.phase() == Phase::Disabled
+    }
+
+    #[inline]
     fn should_encode(&self, packet: &ZCPacket) -> bool {
+        let bits = self.phase_flags.load(Ordering::Acquire);
+        if Phase::from_flags(bits) != Phase::Active {
+            return false;
+        }
         let Some(header) = packet.peer_manager_header() else {
             return false;
         };
-        let state = self.state.lock();
-        state.phase == Phase::Active
-            && match header.packet_type {
-                kind if kind == PacketType::Data as u8 => true,
-                kind if kind == PacketType::KcpSrc as u8 || kind == PacketType::KcpDst as u8 => {
-                    state.encode_kcp
-                }
-                kind if kind == PacketType::QuicSrc as u8 || kind == PacketType::QuicDst as u8 => {
-                    state.encode_quic
-                }
-                _ => false,
+        match header.packet_type {
+            kind if kind == PacketType::Data as u8 => true,
+            kind if kind == PacketType::KcpSrc as u8 || kind == PacketType::KcpDst as u8 => {
+                bits & FLAG_ENCODE_KCP != 0
             }
+            kind if kind == PacketType::QuicSrc as u8 || kind == PacketType::QuicDst as u8 => {
+                bits & FLAG_ENCODE_QUIC != 0
+            }
+            _ => false,
+        }
     }
 
+    #[inline]
     fn closed(&self) -> bool {
-        self.state.lock().phase == Phase::Closed
+        self.phase() == Phase::Closed
     }
 
     fn close(&self) {
@@ -219,6 +317,10 @@ impl PeerConnFec {
         state.phase = Phase::Closed;
         state.stats.active = false;
         state.rx = None;
+        self.phase_flags.store(
+            Self::encode_phase_flags(Phase::Closed, false, false),
+            Ordering::Release,
+        );
         drop(state);
         self.reader_wake.wake();
         self.writer_wake.notify_one();

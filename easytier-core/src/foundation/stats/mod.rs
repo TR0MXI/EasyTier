@@ -46,10 +46,13 @@ impl MetricData {
         }
     }
 
+    #[inline]
     fn touch(&self) {
         let current_epoch = self.activity_epoch.load(Ordering::Relaxed);
-        self.last_updated_epoch
-            .store(current_epoch, Ordering::Relaxed);
+        if self.last_updated_epoch.load(Ordering::Relaxed) != current_epoch {
+            self.last_updated_epoch
+                .store(current_epoch, Ordering::Relaxed);
+        }
     }
 
     fn last_updated_epoch(&self) -> u32 {
@@ -94,15 +97,11 @@ impl fmt::Display for MetricKey {
 #[derive(Clone)]
 pub struct CounterHandle {
     metric_data: Arc<MetricData>,
-    _key: MetricKey, // 保留原键以便调试。
 }
 
 impl CounterHandle {
-    fn new(metric_data: Arc<MetricData>, key: MetricKey) -> Self {
-        Self {
-            metric_data,
-            _key: key,
-        }
+    fn new(metric_data: Arc<MetricData>) -> Self {
+        Self { metric_data }
     }
 
     /// 将指定增量加到计数器上。
@@ -211,19 +210,22 @@ impl StatsManager {
     /// 按名称和标签取得计数器，首次使用时创建。
     pub fn get_counter(&self, name: MetricName, labels: LabelSet) -> CounterHandle {
         let key = MetricKey::new(name, labels);
+        if let Some(metric_data) = self.counters.get(&key) {
+            return CounterHandle::new(Arc::clone(metric_data.value()));
+        }
 
         let metric_data = self
             .counters
-            .entry(key.clone())
+            .entry(key)
             .or_insert_with(|| Arc::new(MetricData::new(Arc::clone(&self.activity_epoch))))
             .clone();
 
-        CounterHandle::new(metric_data, key)
+        CounterHandle::new(metric_data)
     }
 
     /// 采集所有指标的当前值。
     pub fn get_all_metrics(&self) -> Vec<MetricSnapshot> {
-        let mut metrics = Vec::new();
+        let mut metrics = Vec::with_capacity(self.counters.len());
 
         for entry in self.counters.iter() {
             let key = entry.key();
@@ -238,12 +240,12 @@ impl StatsManager {
             });
         }
 
-        // 按指标名称和标签排序，保证输出稳定。
+        // 按指标名称和标签切片零分配排序，保证输出稳定。
         metrics.sort_by(|a, b| {
             a.name
-                .to_string()
-                .cmp(&b.name.to_string())
-                .then_with(|| a.labels.to_key().cmp(&b.labels.to_key()))
+                .as_str()
+                .cmp(b.name.as_str())
+                .then_with(|| a.labels.cmp(&b.labels))
         });
 
         metrics
@@ -256,35 +258,35 @@ impl StatsManager {
 
     /// 按 Prometheus 文本格式导出指标。
     pub fn export_prometheus(&self) -> String {
+        use std::fmt::Write as _;
+
         let metrics = self.get_all_metrics();
         let mut output = String::new();
 
-        let mut current_metric = String::new();
+        let mut current_metric: Option<&'static str> = None;
 
         for metric in metrics {
-            let metric_name_str = metric.name.to_string();
-            if metric_name_str != current_metric {
-                if !current_metric.is_empty() {
+            let metric_name_str = metric.name.as_str();
+            if current_metric != Some(metric_name_str) {
+                if current_metric.is_some() {
                     output.push('\n');
                 }
-                output.push_str(&format!("# TYPE {} counter\n", metric_name_str));
-                current_metric = metric_name_str.clone();
+                let _ = writeln!(output, "# TYPE {metric_name_str} counter");
+                current_metric = Some(metric_name_str);
             }
 
             if metric.labels.labels().is_empty() {
-                output.push_str(&format!("{} {}\n", metric_name_str, metric.value));
+                let _ = writeln!(output, "{metric_name_str} {}", metric.value);
             } else {
-                let label_str = metric
-                    .labels
-                    .labels()
-                    .iter()
-                    .map(|l| format!("{}=\"{}\"", l.key, l.value))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                output.push_str(&format!(
-                    "{}{{{}}} {}\n",
-                    metric_name_str, label_str, metric.value
-                ));
+                output.push_str(metric_name_str);
+                output.push('{');
+                for (idx, l) in metric.labels.labels().iter().enumerate() {
+                    if idx > 0 {
+                        output.push(',');
+                    }
+                    let _ = write!(output, "{}=\"{}\"", l.key, l.value);
+                }
+                let _ = writeln!(output, "}} {}", metric.value);
             }
         }
 

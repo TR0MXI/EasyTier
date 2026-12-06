@@ -852,7 +852,6 @@ impl ForeignNetworkManager {
         Some(
             item.peer_map
                 .get_gateway_peer_id(peer_id, NextHopPolicy::LeastHop)
-                .await
                 .is_some(),
         )
     }

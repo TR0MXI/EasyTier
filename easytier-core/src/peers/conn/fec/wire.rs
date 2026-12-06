@@ -65,13 +65,28 @@ pub(super) fn wrap_source(id: u64, source: &ZCPacket) -> ZCPacket {
     ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
 }
 
+#[cfg(test)]
 pub(super) fn wrap_repair(first: u64, count: usize, repair: u32, symbol: &[u8]) -> ZCPacket {
-    let mut bytes = frame_buffer(REPAIR_HEADER_SIZE + symbol.len());
+    wrap_repair_with(first, count, repair, symbol.len(), |out| {
+        out.copy_from_slice(symbol);
+    })
+}
+
+pub(super) fn wrap_repair_with(
+    first: u64,
+    count: usize,
+    repair: u32,
+    symbol_len: usize,
+    fill: impl FnOnce(&mut [u8]),
+) -> ZCPacket {
+    let mut bytes = frame_buffer(REPAIR_HEADER_SIZE + symbol_len);
     bytes.put_u64_le(first);
     bytes.put_u8(REPAIR | count as u8);
     bytes.put_u8(0);
     bytes.put_u32_le(repair);
-    bytes.extend_from_slice(symbol);
+    let symbol_start = bytes.len();
+    bytes.resize(symbol_start + symbol_len, 0);
+    fill(&mut bytes[symbol_start..]);
     ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
 }
 

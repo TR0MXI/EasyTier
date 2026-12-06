@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
+use atomic_shim::AtomicU64;
 use crate::foundation::time::Instant;
 use dashmap::DashMap;
 use prost::Message;
@@ -30,21 +31,35 @@ const HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const HANDSHAKE_RETRY_BASE_MS: u64 = 200;
 const HANDSHAKE_MAX_ATTEMPTS: u32 = 3;
 const MAX_PENDING_PACKETS_PER_PEER: usize = 32;
+// 活跃时间戳每 1s 刷新一次，命中路径仅需共享读锁。
+const STATE_TOUCH_INTERVAL_MS: u64 = 1_000;
 
-#[derive(Clone)]
 pub struct RelayPeerState {
-    pub last_active_at: Instant,
+    pub last_active_ms: AtomicU64,
     pub failure_count: u32,
     pub next_retry_at: Option<Instant>,
 }
 
-impl Default for RelayPeerState {
-    fn default() -> Self {
+impl RelayPeerState {
+    fn new(now_ms: u64) -> Self {
         Self {
-            last_active_at: Instant::now(),
+            last_active_ms: AtomicU64::new(now_ms),
             failure_count: 0,
             next_retry_at: None,
         }
+    }
+
+    #[inline]
+    fn touch(&self, now_ms: u64) {
+        let prev = self.last_active_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= STATE_TOUCH_INTERVAL_MS {
+            self.last_active_ms.store(now_ms, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn last_active_ms(&self) -> u64 {
+        self.last_active_ms.load(Ordering::Relaxed)
     }
 }
 
@@ -58,6 +73,7 @@ pub struct RelayPeerMap {
     pending_handshakes: DashMap<PeerId, oneshot::Sender<ZCPacket>>,
     handshake_locks: DashMap<PeerId, Arc<Mutex<()>>>,
     pub(crate) pending_packets: DashMap<PeerId, Vec<(ZCPacket, NextHopPolicy)>>,
+    origin: Instant,
 
     is_secure_mode_enabled: bool,
 }
@@ -98,8 +114,31 @@ impl RelayPeerMap {
             pending_handshakes: DashMap::with_shard_amount(small_map_shard_amount()),
             handshake_locks: DashMap::with_shard_amount(small_map_shard_amount()),
             pending_packets: DashMap::with_shard_amount(small_map_shard_amount()),
+            origin: Instant::now(),
             is_secure_mode_enabled,
         })
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    fn touch_state(&self, peer_id: PeerId) {
+        let now_ms = self.now_ms();
+        if let Some(state) = self.states.get(&peer_id) {
+            state.touch(now_ms);
+            return;
+        }
+        let state = self
+            .states
+            .entry(peer_id)
+            .or_insert_with(|| RelayPeerState::new(now_ms));
+        state.touch(now_ms);
     }
 
     pub fn is_secure_mode_enabled(&self) -> bool {
@@ -187,23 +226,21 @@ impl RelayPeerMap {
             return self.send_via_next_hop(msg, dst_peer_id, policy).await;
         }
 
-        let now = Instant::now();
+        if !self.is_secure_mode_enabled() {
+            return self.send_via_next_hop(msg, dst_peer_id, policy).await;
+        }
 
-        self.states.entry(dst_peer_id).or_default().last_active_at = now;
+        self.touch_state(dst_peer_id);
 
-        if self.is_secure_mode_enabled() {
-            match self.ensure_session(dst_peer_id, policy.clone()).await {
-                Ok(session) => {
-                    // 各分片到达连接写入端时才分配序号；清空待发送队列后同样如此。
-                    msg.for_each_packet_mut(|packet| {
-                        packet.relay_encryptor = Some(session.clone())
-                    });
-                }
-                Err(_) => {
-                    // 握手进行中，暂存待发数据包。
-                    self.buffer_pending_packet(dst_peer_id, msg, policy);
-                    return Ok(());
-                }
+        match self.ensure_session(dst_peer_id, policy.clone()).await {
+            Ok(session) => {
+                // 各分片到达连接写入端时才分配序号；清空待发送队列后同样如此。
+                msg.for_each_packet_mut(|packet| packet.relay_encryptor = Some(session.clone()));
+            }
+            Err(_) => {
+                // 握手进行中，暂存待发数据包。
+                self.buffer_pending_packet(dst_peer_id, msg, policy);
+                return Ok(());
             }
         }
 
@@ -245,9 +282,10 @@ impl RelayPeerMap {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<Arc<PeerSession>, Error> {
-        let network = self.context.settings.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
-        if let Some(session) = self.peer_session_store.get(&key) {
+        if let Some(session) = self
+            .peer_session_store
+            .get_by_ref(&self.metric_network_name, dst_peer_id)
+        {
             return Ok(session);
         }
 
@@ -272,9 +310,10 @@ impl RelayPeerMap {
         policy: NextHopPolicy,
         _lock_guard: Option<OwnedMutexGuard<()>>,
     ) -> Result<(), Error> {
-        let network = self.context.settings.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), dst_peer_id);
-        if let Some(session) = self.peer_session_store.get(&key) {
+        if let Some(session) = self
+            .peer_session_store
+            .get_by_ref(&self.metric_network_name, dst_peer_id)
+        {
             self.flush_pending_packets(dst_peer_id, session).await;
             return Ok(());
         }
@@ -445,13 +484,21 @@ impl RelayPeerMap {
     }
 
     fn register_handshake_success(&self, dst_peer_id: PeerId) {
-        let mut entry = self.states.entry(dst_peer_id).or_default();
+        let now_ms = self.now_ms();
+        let mut entry = self
+            .states
+            .entry(dst_peer_id)
+            .or_insert_with(|| RelayPeerState::new(now_ms));
         entry.failure_count = 0;
         entry.next_retry_at = None;
     }
 
     fn register_handshake_failure(&self, dst_peer_id: PeerId, backoff: Duration) {
-        let mut entry = self.states.entry(dst_peer_id).or_default();
+        let now_ms = self.now_ms();
+        let mut entry = self
+            .states
+            .entry(dst_peer_id)
+            .or_insert_with(|| RelayPeerState::new(now_ms));
         entry.failure_count = entry.failure_count.saturating_add(1);
         entry.next_retry_at = Some(Instant::now() + backoff);
     }
@@ -638,9 +685,10 @@ impl RelayPeerMap {
         } else {
             NextHopPolicy::LeastHop
         };
-        let network = self.context.settings.network_identity();
-        let key = SessionKey::new(network.network_name.clone(), from_peer_id);
-        let Some(session) = self.peer_session_store.get(&key) else {
+        let Some(session) = self
+            .peer_session_store
+            .get_by_ref(&self.metric_network_name, from_peer_id)
+        else {
             tracing::debug!(
                 "relay session not found for peer {}, try handshake",
                 from_peer_id
@@ -648,18 +696,18 @@ impl RelayPeerMap {
             self.ensure_session(from_peer_id, handshake_policy).await?;
             return Ok(false);
         };
-        let now = Instant::now();
-        let mut entry = self.states.entry(from_peer_id).or_default();
-        entry.last_active_at = now;
+        // 先更新活跃时间并释放分片锁，再执行载荷解密。
+        self.touch_state(from_peer_id);
         session.decrypt_payload(from_peer_id, self.my_peer_id, packet)?;
         Ok(true)
     }
 
     pub fn evict_idle_sessions(&self, idle: Duration) {
-        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let idle_ms = idle.as_millis().min(u64::MAX as u128) as u64;
         let mut to_remove = Vec::new();
         for entry in self.states.iter() {
-            if now.duration_since(entry.last_active_at) > idle {
+            if idle.is_zero() || now_ms.saturating_sub(entry.last_active_ms()) > idle_ms {
                 to_remove.push(*entry.key());
             }
         }

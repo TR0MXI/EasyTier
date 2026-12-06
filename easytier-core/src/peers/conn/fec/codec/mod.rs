@@ -1,4 +1,4 @@
-use reed_solomon_erasure::galois_8::{div, mul, mul_slice_xor};
+use reed_solomon_erasure::galois_8::{div, mul_slice, mul_slice_xor};
 
 use crate::{
     foundation::time::{Duration, Instant},
@@ -22,7 +22,22 @@ pub(super) fn coefficient(repair: u32, index: usize) -> u8 {
     (value % 255 + 1) as u8
 }
 
+/// 将修复符号直接编码进已清零的目标缓冲区，避免中间 `Vec` 分配与拷贝。
+pub(super) fn encode_repair_into<'a, I>(repair: u32, sources: I, output: &mut [u8])
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    for (index, source) in sources.into_iter().enumerate() {
+        mul_slice_xor(
+            coefficient(repair, index),
+            source,
+            &mut output[..source.len()],
+        );
+    }
+}
+
 /// 符号由小端 u16 长度和一个完整节点包构成，较短的符号按末尾补零处理。
+#[cfg(test)]
 pub(super) fn encode_repair<'a, I>(repair: u32, sources: I) -> Vec<u8>
 where
     I: IntoIterator<Item = &'a [u8]>,
@@ -31,13 +46,7 @@ where
     let sources = sources.into_iter();
     let len = sources.clone().map(<[u8]>::len).max().unwrap_or(0);
     let mut output = vec![0; len];
-    for (index, source) in sources.enumerate() {
-        mul_slice_xor(
-            coefficient(repair, index),
-            source,
-            &mut output[..source.len()],
-        );
-    }
+    encode_repair_into(repair, sources, &mut output);
     output
 }
 
@@ -83,11 +92,17 @@ impl Row {
 
     fn normalize(&mut self, pivot: usize) {
         let factor = div(1, self.coefficients[pivot]);
-        for value in &mut self.coefficients {
-            *value = mul(*value, factor);
+        if factor == 1 {
+            return;
         }
-        for value in &mut self.data {
-            *value = mul(*value, factor);
+        let mut coeffs = [0u8; RECEIVE_WINDOW];
+        mul_slice(factor, &self.coefficients, &mut coeffs);
+        self.coefficients = coeffs;
+        let mut scratch = [0u8; 256];
+        for chunk in self.data.chunks_mut(scratch.len()) {
+            let out = &mut scratch[..chunk.len()];
+            mul_slice(factor, chunk, out);
+            chunk.copy_from_slice(out);
         }
     }
 }
@@ -101,6 +116,8 @@ pub(super) struct Decoder {
     // 逐出条目后，期限可能仍偏早；到期处理会根据剩余证据刷新期限。
     next_expiry: Option<Instant>,
     pending_recovered: bool,
+    // 当前窗口中由方程推导（非原始源包）的符号数量；用于判定 0% 丢包早退时 invalid_equations 是否为空操作。
+    derived_symbols: usize,
 }
 
 impl Decoder {
@@ -112,6 +129,7 @@ impl Decoder {
             highest: None,
             next_expiry: None,
             pending_recovered: false,
+            derived_symbols: 0,
         }
     }
 
@@ -142,6 +160,13 @@ impl Decoder {
     fn discard_slot(&mut self, slot: usize) {
         // 某列对应的符号若已被逐出且值未知，仅清空该列会改变方程，得到错误的恢复结果。
         self.rows.retain(|row| row.coefficients[slot] == 0);
+        if self.slots[slot]
+            .symbol
+            .as_ref()
+            .is_some_and(|symbol| !symbol.original)
+        {
+            self.derived_symbols -= 1;
+        }
         self.slots[slot] = Slot::default();
     }
 
@@ -192,6 +217,7 @@ impl Decoder {
                 slot.symbol = None;
             }
         }
+        self.derived_symbols = 0;
         self.pending_recovered = false;
     }
 
@@ -208,6 +234,9 @@ impl Decoder {
         };
         if let Some(symbol) = &mut self.slots[slot].symbol {
             if symbol.data[2..] == *peer {
+                if !symbol.original {
+                    self.derived_symbols -= 1;
+                }
                 symbol.original = true;
                 symbol.pending = false;
                 return;
@@ -254,10 +283,23 @@ impl Decoder {
             return;
         }
         // 含有过期证据的窗口不能重新启动旧恢复过程；交付去重记录的寿命长于这些解码槽位。
+        let mut all_original = self.rows.is_empty() && self.derived_symbols == 0;
         for id in first..=last {
-            if self.slot(id, now).is_none() {
+            let Some(slot_idx) = self.slot(id, now) else {
                 return;
+            };
+            if all_original
+                && !self.slots[slot_idx]
+                    .symbol
+                    .as_ref()
+                    .is_some_and(|s| s.original)
+            {
+                all_original = false;
             }
+        }
+        // 0% 丢包快路径：窗口内源符号已全部由原始包填满且无待解方程时，修复帧完全冗余。
+        if all_original {
+            return;
         }
         let mut row = Row {
             coefficients: [0; RECEIVE_WINDOW],
@@ -334,28 +376,45 @@ impl Decoder {
         if self.rows.iter().all(|row| row.coefficients[slot] == 0) {
             return Ok(());
         }
-        // 新源符号可能替代主元。移出相关行、代入并重新插入，以消除与后续主元的冲突。
-        // 此过程仅使用固定大小的栈上元数据，不复制符号载荷。
-        let mut rows: [Option<Row>; EQUATION_LIMIT] = std::array::from_fn(|_| self.rows.pop());
-        for row in rows.iter_mut().rev().filter_map(Option::take) {
-            let mut row = row;
-            let factor = row.coefficients[slot];
-            if factor != 0 {
-                row.add_data(
-                    factor,
-                    &self.slots[slot]
-                        .symbol
-                        .as_ref()
-                        .expect("substitute called only after installing slot symbol")
-                        .data,
+        // 仅移出与当前列有关的方程行代入并重新插入，其余无关行保持已约简状态不变。
+        let mut affected = Vec::new();
+        let mut write = 0;
+        for read in 0..self.rows.len() {
+            if self.rows[read].coefficients[slot] != 0 {
+                let row = std::mem::replace(
+                    &mut self.rows[read],
+                    Row {
+                        coefficients: [0; RECEIVE_WINDOW],
+                        data: Vec::new(),
+                        first: Instant::now(),
+                    },
                 );
-                row.first = row.first.min(
-                    self.slots[slot]
-                        .first
-                        .expect("active slot records first timestamp"),
-                );
-                row.coefficients[slot] = 0;
+                affected.push(row);
+            } else {
+                if write != read {
+                    self.rows.swap(write, read);
+                }
+                write += 1;
             }
+        }
+        self.rows.truncate(write);
+
+        for mut row in affected {
+            let factor = row.coefficients[slot];
+            row.add_data(
+                factor,
+                &self.slots[slot]
+                    .symbol
+                    .as_ref()
+                    .expect("substitute called only after installing slot symbol")
+                    .data,
+            );
+            row.first = row.first.min(
+                self.slots[slot]
+                    .first
+                    .expect("active slot records first timestamp"),
+            );
+            row.coefficients[slot] = 0;
             self.insert(row)?;
         }
         Ok(())
@@ -393,6 +452,7 @@ impl Decoder {
                 original: false,
                 pending: true,
             });
+            self.derived_symbols += 1;
             self.pending_recovered = true;
         }
         Ok(())
@@ -445,6 +505,9 @@ impl Decoder {
             let at = first + RECOVERY_LIFETIME;
             if at <= now {
                 self.rows.retain(|row| row.coefficients[index] == 0);
+                if slot.symbol.as_ref().is_some_and(|symbol| !symbol.original) {
+                    self.derived_symbols -= 1;
+                }
                 slot.symbol = None;
                 slot.expired = true;
             } else {

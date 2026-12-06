@@ -2,7 +2,7 @@ use crate::events::{CoreEvent, CoreEventSink};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -63,6 +63,7 @@ pub struct Peer {
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
     default_conn_update_lock: Arc<Mutex<()>>,
+    conn_count: Arc<AtomicUsize>,
     flow_bindings: FlowBindings,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
@@ -90,6 +91,7 @@ impl Peer {
         let peer_public_key_copy = peer_public_key.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
+        let conn_count = Arc::new(AtomicUsize::new(0));
         let data_active = Arc::new(AtomicBool::new(false));
 
         let conns_copy = conns.clone();
@@ -97,6 +99,7 @@ impl Peer {
         let connection_events = events.clone();
         let default_conn_copy = default_conn.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
+        let conn_count_copy = conn_count.clone();
         let close_event_listener = AbortOnDropHandle::new(tokio::spawn(
             async move {
                 loop {
@@ -116,6 +119,7 @@ impl Peer {
                                 let _update_guard = default_conn_update_lock_copy.lock();
                                 let removed_conn = conns_copy.remove(&ret);
                                 if let Some((_, conn)) = removed_conn.as_ref() {
+                                    conn_count_copy.fetch_sub(1, Ordering::Release);
                                     let cached_conn = default_conn_copy.load();
                                     if cached_conn
                                         .as_ref()
@@ -183,6 +187,7 @@ impl Peer {
             shutdown_notifier,
             default_conn,
             default_conn_update_lock,
+            conn_count,
             flow_bindings: FlowBindings::default(),
             data_active,
             peer_identity_type,
@@ -231,7 +236,13 @@ impl Peer {
             .map(|queue| queue.sender.clone());
         conn.start_recv_loop_with_data_queue(self.packet_recv_chan.clone(), data_sender);
         conn.start_pingpong();
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        if self
+            .conns
+            .insert(conn.get_conn_id(), Arc::new(conn))
+            .is_none()
+        {
+            self.conn_count.fetch_add(1, Ordering::Release);
+        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -277,6 +288,14 @@ impl Peer {
         let bucket = self.flow_bindings.bucket(key);
         let active_conn = || {
             let id = self.flow_bindings.active_conn(bucket)?;
+            let cached_default = self.default_conn.load();
+            if let Some(conn) = cached_default.as_ref()
+                && conn.get_conn_id() == id
+                && !conn.is_closed()
+            {
+                return Some(conn.clone());
+            }
+            drop(cached_default);
             let conn = self.conns.get(&id)?;
             (!conn.is_closed()).then(|| conn.value().clone())
         };
@@ -304,10 +323,14 @@ impl Peer {
 
     /// 仅在找不到可用连接时返回尚未发送的数据包。
     pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
-        if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
+        if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some()
+            && !self.data_active.load(Ordering::Relaxed)
+        {
             self.data_active.store(true, Ordering::Relaxed);
         }
-        if let Some(key) = msg.flow_key {
+        if let Some(key) = msg.flow_key
+            && self.conn_count.load(Ordering::Acquire) > 1
+        {
             let Some(conn) = self.select_flow_conn(key) else {
                 return Ok(Some(msg));
             };

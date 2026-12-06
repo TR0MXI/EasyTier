@@ -6,9 +6,9 @@ use std::{
 };
 
 use anyhow::Context;
+use arc_swap::ArcSwap;
 use dashmap::{DashMap, DashSet};
 use parking_lot::Mutex;
-use tokio::sync::RwLock;
 
 use crate::{
     config::PeerId,
@@ -44,7 +44,7 @@ pub struct PeerMap {
     data_workers: Option<Arc<PeerDataWorkers>>,
     // 握手结束后，仅在发布或移除节点时持有此锁。
     membership: Mutex<()>,
-    routes: RwLock<Vec<ArcRoute>>,
+    routes: ArcSwap<Vec<ArcRoute>>,
     alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
 }
 
@@ -66,7 +66,7 @@ impl PeerMap {
             packet_send,
             data_workers: None,
             membership: Mutex::new(()),
-            routes: RwLock::new(Vec::new()),
+            routes: ArcSwap::new(Arc::new(Vec::new())),
             alive_client_urls: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -202,7 +202,7 @@ impl PeerMap {
         Ok(())
     }
 
-    pub async fn get_gateway_peer_id(
+    pub fn get_gateway_peer_id(
         &self,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
@@ -219,10 +219,10 @@ impl PeerMap {
             return Some(dst_peer_id);
         }
 
-        for route in self.routes.read().await.iter() {
-            if let Some(gateway_peer_id) = route
-                .get_next_hop_with_policy(dst_peer_id, policy.clone())
-                .await
+        let routes = self.routes.load();
+        for route in routes.iter() {
+            if let Some(gateway_peer_id) =
+                route.get_next_hop_with_policy(dst_peer_id, policy.clone())
             {
                 // 外部网络的网关节点可能没有直连本节点。
                 return Some(gateway_peer_id);
@@ -236,8 +236,9 @@ impl PeerMap {
         &self,
         network_identity: &NetworkIdentity,
     ) -> Vec<PeerId> {
+        let routes = self.routes.load_full();
         let mut ret = Vec::new();
-        for route in self.routes.read().await.iter() {
+        for route in routes.iter() {
             let peers = route.list_peers_own_foreign_network(network_identity).await;
             ret.extend(peers);
         }
@@ -250,7 +251,7 @@ impl PeerMap {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error> {
-        let Some(gateway_peer_id) = self.get_gateway_peer_id(dst_peer_id, policy).await else {
+        let Some(gateway_peer_id) = self.get_gateway_peer_id(dst_peer_id, policy) else {
             return Err(Error::RouteError(Some(format!(
                 "peer map sengmsg no gateway for dst_peer_id: {}",
                 dst_peer_id
@@ -261,9 +262,10 @@ impl PeerMap {
         Ok(())
     }
 
-    pub async fn get_peer_id_by_ipv4(&self, ipv4: &Ipv4Addr) -> Option<PeerId> {
-        for route in self.routes.read().await.iter() {
-            let peer_id = route.get_peer_id_by_ipv4(ipv4).await;
+    pub fn get_peer_id_by_ipv4(&self, ipv4: &Ipv4Addr) -> Option<PeerId> {
+        let routes = self.routes.load();
+        for route in routes.iter() {
+            let peer_id = route.get_peer_id_by_ipv4(ipv4);
             if peer_id.is_some() {
                 return peer_id;
             }
@@ -271,18 +273,38 @@ impl PeerMap {
         None
     }
 
-    pub async fn get_peer_id_by_ipv6(&self, ipv6: &Ipv6Addr) -> Option<PeerId> {
-        for route in self.routes.read().await.iter() {
-            let peer_id = route.get_peer_id_by_ipv6(ipv6).await;
+    pub fn get_peer_id_by_ipv6(&self, ipv6: &Ipv6Addr) -> Option<PeerId> {
+        let routes = self.routes.load();
+        for route in routes.iter() {
+            let peer_id = route.get_peer_id_by_ipv6(ipv6);
             if peer_id.is_some() {
                 return peer_id;
             }
         }
         None
+    }
+
+    pub fn is_public_server(&self, peer_id: PeerId) -> Option<bool> {
+        let routes = self.routes.load();
+        for route in routes.iter() {
+            if let Some(is_public) = route.is_public_server(peer_id) {
+                return Some(is_public);
+            }
+        }
+        None
+    }
+
+    pub fn list_broadcast_peer_ids(&self, ipv4_only: bool) -> Vec<PeerId> {
+        let routes = self.routes.load();
+        if let Some(route) = routes.first() {
+            return route.list_broadcast_peer_ids(ipv4_only);
+        }
+        Vec::new()
     }
 
     pub async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
-        for route in self.routes.read().await.iter() {
+        let routes = self.routes.load_full();
+        for route in routes.iter() {
             if let Some(info) = route.get_peer_info(peer_id).await {
                 return Some(info);
             }
@@ -290,15 +312,14 @@ impl PeerMap {
         None
     }
 
-    pub async fn get_origin_my_peer_id(
+    pub fn get_origin_my_peer_id(
         &self,
         network_name: &str,
         foreign_my_peer_id: PeerId,
     ) -> Option<PeerId> {
-        for route in self.routes.read().await.iter() {
-            let origin_peer_id = route
-                .get_origin_my_peer_id(network_name, foreign_my_peer_id)
-                .await;
+        let routes = self.routes.load();
+        for route in routes.iter() {
+            let origin_peer_id = route.get_origin_my_peer_id(network_name, foreign_my_peer_id);
             if origin_peer_id.is_some() {
                 return origin_peer_id;
             }
@@ -395,19 +416,20 @@ impl PeerMap {
     }
 
     pub async fn add_route(&self, route: ArcRoute) {
-        let mut routes = self.routes.write().await;
-        routes.insert(0, route);
+        self.routes.rcu(move |existing| {
+            let mut next = Vec::with_capacity(existing.len() + 1);
+            next.push(route.clone());
+            next.extend(existing.iter().cloned());
+            next
+        });
     }
 
     pub(crate) async fn clear_resources(&self) {
         for peer_id in self.list_peers() {
             let _ = self.close_peer(peer_id).await;
         }
-        let routes = {
-            let mut routes = self.routes.write().await;
-            std::mem::take(&mut *routes)
-        };
-        for route in routes {
+        let routes = self.routes.swap(Arc::new(Vec::new()));
+        for route in routes.iter() {
             route.close().await;
         }
         self.alive_client_urls.lock().clear();
@@ -427,18 +449,9 @@ impl PeerMap {
         }
     }
 
-    pub async fn list_routes(&self) -> DashMap<PeerId, PeerId> {
-        let route_map = DashMap::new();
-        for route in self.routes.read().await.iter() {
-            for item in route.list_routes().await.iter() {
-                route_map.insert(item.peer_id, item.next_hop_peer_id);
-            }
-        }
-        route_map
-    }
-
     pub async fn list_route_infos(&self) -> Vec<CoreRoute> {
-        if let Some(route) = self.routes.read().await.iter().next() {
+        let routes = self.routes.load_full();
+        if let Some(route) = routes.first() {
             return route.list_routes().await;
         }
         vec![]
@@ -528,7 +541,7 @@ mod tests {
 
         async fn close(&self) {}
 
-        async fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {
+        fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {
             (peer_id == 2).then_some(3)
         }
 
@@ -602,7 +615,7 @@ mod tests {
                 assert!(peers.has_peer(2));
             }
             assert_eq!(
-                peers.get_gateway_peer_id(2, NextHopPolicy::LeastHop).await,
+                peers.get_gateway_peer_id(2, NextHopPolicy::LeastHop),
                 Some(next_hop)
             );
             for flow_key in [

@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use atomic_shim::AtomicU64;
+use crossbeam_utils::CachePadded;
 
 /// 在采样窗口中记录延迟的统计器。
 pub struct WindowLatency {
@@ -64,22 +65,30 @@ impl WindowLatency {
     }
 }
 
-/// 流量活跃时分别采样字节数和包数。
+/// 流量活跃时分别采样字节数和包数；读写按缓存行隔离避免收发伪共享。
 #[derive(Debug, Default)]
 pub struct Throughput {
-    tx_bytes: AtomicU64,
-    rx_bytes: AtomicU64,
-    tx_packets: AtomicU64,
-    rx_packets: AtomicU64,
+    tx: CachePadded<DirectionThroughput>,
+    rx: CachePadded<DirectionThroughput>,
+}
+
+#[derive(Debug, Default)]
+struct DirectionThroughput {
+    bytes: AtomicU64,
+    packets: AtomicU64,
 }
 
 impl Clone for Throughput {
     fn clone(&self) -> Self {
         Self {
-            tx_bytes: AtomicU64::new(self.tx_bytes()),
-            rx_bytes: AtomicU64::new(self.rx_bytes()),
-            tx_packets: AtomicU64::new(self.tx_packets()),
-            rx_packets: AtomicU64::new(self.rx_packets()),
+            tx: CachePadded::new(DirectionThroughput {
+                bytes: AtomicU64::new(self.tx_bytes()),
+                packets: AtomicU64::new(self.tx_packets()),
+            }),
+            rx: CachePadded::new(DirectionThroughput {
+                bytes: AtomicU64::new(self.rx_bytes()),
+                packets: AtomicU64::new(self.rx_packets()),
+            }),
         }
     }
 }
@@ -92,34 +101,34 @@ impl Throughput {
 
     /// 已发送字节数。
     pub fn tx_bytes(&self) -> u64 {
-        self.tx_bytes.load(Relaxed)
+        self.tx.bytes.load(Relaxed)
     }
 
     /// 已接收字节数。
     pub fn rx_bytes(&self) -> u64 {
-        self.rx_bytes.load(Relaxed)
+        self.rx.bytes.load(Relaxed)
     }
 
     /// 已发送包数。
     pub fn tx_packets(&self) -> u64 {
-        self.tx_packets.load(Relaxed)
+        self.tx.packets.load(Relaxed)
     }
 
     /// 已接收包数。
     pub fn rx_packets(&self) -> u64 {
-        self.rx_packets.load(Relaxed)
+        self.rx.packets.load(Relaxed)
     }
 
     /// 累计一次发送的字节数与包数。
     pub fn record_tx_bytes(&self, bytes: u64) {
-        self.tx_bytes.fetch_add(bytes, Relaxed);
-        self.tx_packets.fetch_add(1, Relaxed);
+        self.tx.bytes.fetch_add(bytes, Relaxed);
+        self.tx.packets.fetch_add(1, Relaxed);
     }
 
     /// 累计一次接收的字节数与包数。
     pub fn record_rx_bytes(&self, bytes: u64) {
-        self.rx_bytes.fetch_add(bytes, Relaxed);
-        self.rx_packets.fetch_add(1, Relaxed);
+        self.rx.bytes.fetch_add(bytes, Relaxed);
+        self.rx.packets.fetch_add(1, Relaxed);
     }
 }
 

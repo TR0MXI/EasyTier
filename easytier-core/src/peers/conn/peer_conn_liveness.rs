@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
 };
 
+use crossbeam_utils::CachePadded;
 use tokio::sync::Notify;
 
 use crate::tunnel::{SinkItem, StreamItem, filter::TunnelFilter};
@@ -20,7 +21,7 @@ struct PeerConnLivenessInner {
     next_token: AtomicU8,
     active_probe: AtomicU16,
     acknowledged_probe: AtomicU16,
-    pending_echo: AtomicU16,
+    pending_echo: CachePadded<AtomicU16>,
     echo_received: Notify,
 }
 
@@ -108,7 +109,11 @@ impl PeerConnLiveness {
             .store(Self::encode_probe(token), Ordering::Release);
     }
 
+    #[inline]
     fn take_echo(&self) -> Option<u8> {
+        if self.inner.pending_echo.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         let echo = self.inner.pending_echo.swap(0, Ordering::AcqRel);
         (echo != 0).then(|| Self::decode_probe(echo))
     }

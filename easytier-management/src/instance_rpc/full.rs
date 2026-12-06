@@ -306,7 +306,7 @@ where
                         .labels
                         .labels()
                         .iter()
-                        .map(|label| (label.key.clone(), label.value.clone()))
+                        .map(|label| (label.key.to_string(), label.value.clone()))
                         .collect(),
                 })
                 .collect(),

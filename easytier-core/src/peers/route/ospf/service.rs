@@ -1,6 +1,16 @@
 //! 维护本地链路状态、路由表和信任信息。
 
+use arc_swap::ArcSwap;
+use rapidhash::fast::RandomState as RapidRandomState;
+
 use super::*;
+
+#[derive(Debug, Default)]
+pub(super) struct ForeignNetworkRouteMaps {
+    pub(super) owner_map: HashMap<CoreNetworkIdentity, Vec<PeerId>, RapidRandomState>,
+    pub(super) my_peer_id_map:
+        HashMap<String, HashMap<PeerId, PeerId, RapidRandomState>, RapidRandomState>,
+}
 
 pub(super) struct PeerRouteServiceImpl {
     pub(super) my_peer_id: PeerId,
@@ -16,8 +26,7 @@ pub(super) struct PeerRouteServiceImpl {
     pub(super) cost_calculator: parking_lot::RwLock<Option<RouteCostCalculator>>,
     pub(super) route_table: OspfRouteTable,
     pub(super) route_table_with_cost: OspfRouteTable,
-    pub(super) foreign_network_owner_map: DashMap<CoreNetworkIdentity, Vec<PeerId>>,
-    pub(super) foreign_network_my_peer_id_map: DashMap<(String, PeerId), PeerId>,
+    pub(super) foreign_network_maps: ArcSwap<ForeignNetworkRouteMaps>,
     pub(super) synced_route_info: SyncedRouteInfo,
     pub(super) public_ipv6_service: parking_lot::Mutex<Weak<PublicIpv6Service>>,
     pub(super) self_public_ipv6_addr_lease: parking_lot::Mutex<Option<Ipv6Inet>>,
@@ -44,11 +53,7 @@ impl Debug for PeerRouteServiceImpl {
             .field("route_table", &self.route_table)
             .field("route_table_with_cost", &self.route_table_with_cost)
             .field("synced_route_info", &self.synced_route_info)
-            .field("foreign_network_owner_map", &self.foreign_network_owner_map)
-            .field(
-                "foreign_network_my_peer_id_map",
-                &self.foreign_network_my_peer_id_map,
-            )
+            .field("foreign_network_maps", &self.foreign_network_maps.load())
             .field("cached_local_conn_map", &self.cached_local_conn_map.lock())
             .finish()
     }
@@ -71,8 +76,7 @@ impl PeerRouteServiceImpl {
 
             route_table: OspfRouteTable::new(),
             route_table_with_cost: OspfRouteTable::new(),
-            foreign_network_owner_map: DashMap::with_shard_amount(small_map_shard_amount()),
-            foreign_network_my_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
+            foreign_network_maps: ArcSwap::new(Arc::new(ForeignNetworkRouteMaps::default())),
 
             synced_route_info: SyncedRouteInfo {
                 default_easytier_version: context.settings.easytier_version(),
@@ -478,17 +482,10 @@ impl PeerRouteServiceImpl {
             .expect("OSPF route cost calculator is always installed");
         let route_snapshot = self.local_route_snapshot();
 
-        self.route_table.build_from_snapshot(
+        self.route_table.build_dual_from_snapshot(
+            &self.route_table_with_cost,
             self.my_peer_id,
             &route_snapshot,
-            NextHopPolicy::LeastHop,
-            calc,
-        );
-
-        self.route_table_with_cost.build_from_snapshot(
-            self.my_peer_id,
-            &route_snapshot,
-            NextHopPolicy::LeastCost,
             calc,
         );
 
@@ -500,8 +497,7 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn update_foreign_network_owner_map(&self) {
-        self.foreign_network_my_peer_id_map.clear();
-        self.foreign_network_owner_map.clear();
+        let mut next = ForeignNetworkRouteMaps::default();
         for item in self.synced_route_info.foreign_network.iter() {
             let key = item.key();
             let entry = item.value();
@@ -522,16 +518,17 @@ impl PeerRouteServiceImpl {
                         .unwrap_or_default(),
                 ),
             };
-            self.foreign_network_owner_map
+            next.owner_map
                 .entry(network_identity)
                 .or_default()
                 .push(entry.my_peer_id_for_this_network);
 
-            self.foreign_network_my_peer_id_map.insert(
-                (key.network_name.clone(), entry.my_peer_id_for_this_network),
-                key.peer_id,
-            );
+            next.my_peer_id_map
+                .entry(key.network_name.clone())
+                .or_default()
+                .insert(entry.my_peer_id_for_this_network, key.peer_id);
         }
+        self.foreign_network_maps.store(Arc::new(next));
     }
 
     pub(super) fn cost_calculator_need_update(&self) -> bool {

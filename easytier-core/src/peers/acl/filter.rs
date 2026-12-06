@@ -678,7 +678,7 @@ mod tests {
         async fn close(&self) {
             unreachable!()
         }
-        async fn get_next_hop(&self, _: u32) -> Option<u32> {
+        fn get_next_hop(&self, _: u32) -> Option<u32> {
             unreachable!()
         }
         async fn list_routes(&self) -> Vec<crate::proto::core_peer::peer::Route> {

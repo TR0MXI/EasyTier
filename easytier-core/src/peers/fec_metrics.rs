@@ -2,6 +2,7 @@
 
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
 
+#[derive(Clone)]
 pub(crate) struct PeerConnFecMetrics {
     pub(super) tx_sources: CounterHandle,
     pub(super) tx_source_bytes: CounterHandle,

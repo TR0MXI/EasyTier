@@ -1,17 +1,25 @@
-use std::{future::Future, sync::Arc};
+#[cfg(test)]
+use std::time::Duration;
+use std::{
+    future::Future,
+    sync::{Arc, atomic::Ordering},
+};
 
+use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 use futures::future::BoxFuture;
 
 use crate::config::PeerId;
 use crate::foundation::small_map_shard_amount;
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
+use crate::foundation::time::Instant;
 use crate::packet::traffic::{TrafficKind, traffic_kind};
 use crate::packet::{PacketType, ZCPacket};
 use crate::peers::util::shrink_dashmap;
 use crate::proto::peer_rpc::RoutePeerInfo;
 
 pub const UNKNOWN_INSTANCE_ID: &str = "unknown";
+const DEFAULT_UNKNOWN_RETRY_COOLDOWN_MS: u64 = 3_000;
 
 #[derive(Clone, Copy)]
 pub enum InstanceLabelKind {
@@ -32,29 +40,46 @@ impl TrafficCounters {
     }
 }
 
-#[derive(Clone)]
 enum CachedPeerTrafficCounters {
-    Unknown(TrafficCounters),
+    Unknown {
+        counters: TrafficCounters,
+        next_retry_ms: AtomicU64,
+    },
     Resolved(TrafficCounters),
 }
 
 impl CachedPeerTrafficCounters {
     fn add_sample(&self, bytes: u64, packets: u64) {
         match self {
-            CachedPeerTrafficCounters::Unknown(counters)
+            CachedPeerTrafficCounters::Unknown { counters, .. }
             | CachedPeerTrafficCounters::Resolved(counters) => counters.add_sample(bytes, packets),
         }
     }
 
     fn counters(&self) -> TrafficCounters {
         match self {
-            CachedPeerTrafficCounters::Unknown(counters)
+            CachedPeerTrafficCounters::Unknown { counters, .. }
             | CachedPeerTrafficCounters::Resolved(counters) => counters.clone(),
         }
     }
 
     fn is_resolved(&self) -> bool {
         matches!(self, CachedPeerTrafficCounters::Resolved(_))
+    }
+
+    fn should_skip_retry(&self, now_ms: u64) -> bool {
+        match self {
+            CachedPeerTrafficCounters::Resolved(_) => true,
+            CachedPeerTrafficCounters::Unknown { next_retry_ms, .. } => {
+                now_ms < next_retry_ms.load(Ordering::Relaxed)
+            }
+        }
+    }
+
+    fn bump_retry_deadline(&self, now_ms: u64, cooldown_ms: u64) {
+        if let CachedPeerTrafficCounters::Unknown { next_retry_ms, .. } = self {
+            next_retry_ms.store(now_ms.saturating_add(cooldown_ms), Ordering::Relaxed);
+        }
     }
 }
 
@@ -66,6 +91,8 @@ pub struct LogicalTrafficMetrics {
     label_kind: InstanceLabelKind,
     total: TrafficCounters,
     per_peer: DashMap<PeerId, CachedPeerTrafficCounters>,
+    origin: Instant,
+    unknown_retry_cooldown_ms: u64,
 }
 
 impl LogicalTrafficMetrics {
@@ -91,7 +118,23 @@ impl LogicalTrafficMetrics {
             instance_packets_metric,
             label_kind,
             per_peer: DashMap::with_shard_amount(small_map_shard_amount()),
+            origin: Instant::now(),
+            unknown_retry_cooldown_ms: DEFAULT_UNKNOWN_RETRY_COOLDOWN_MS,
         }
+    }
+
+    #[cfg(test)]
+    fn with_unknown_retry_cooldown(mut self, cooldown: Duration) -> Self {
+        self.unknown_retry_cooldown_ms = cooldown.as_millis().min(u64::MAX as u128) as u64;
+        self
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_millis()
+            .min(u64::MAX as u128) as u64
     }
 
     pub async fn record_with_resolver<F, Fut>(&self, peer_id: PeerId, bytes: u64, resolver: F)
@@ -115,11 +158,22 @@ impl LogicalTrafficMetrics {
     {
         self.total.add_sample(bytes, packets);
 
-        if let Some(entry) = self.per_peer.get(&peer_id)
-            && entry.value().is_resolved()
-        {
-            entry.value().add_sample(bytes, packets);
-            return;
+        if let Some(entry) = self.per_peer.get(&peer_id) {
+            if entry.value().is_resolved() {
+                entry.value().add_sample(bytes, packets);
+                return;
+            }
+            if self.unknown_retry_cooldown_ms > 0 {
+                let now_ms = self.now_ms();
+                if entry.value().should_skip_retry(now_ms) {
+                    entry.value().add_sample(bytes, packets);
+                    return;
+                }
+                // 先推进冷却截止时刻，避免并发包同时涌入异步解析。
+                entry
+                    .value()
+                    .bump_retry_deadline(now_ms, self.unknown_retry_cooldown_ms);
+            }
         }
 
         let resolved_instance_id = resolver().await;
@@ -132,12 +186,19 @@ impl LogicalTrafficMetrics {
         peer_id: PeerId,
         resolved_instance_id: Option<&str>,
     ) -> TrafficCounters {
+        let now_ms = self.now_ms();
         match self.per_peer.entry(peer_id) {
             dashmap::Entry::Occupied(mut entry) => {
-                if entry.get().is_resolved() || resolved_instance_id.is_none() {
+                if entry.get().is_resolved() {
                     return entry.get().counters();
                 }
-                let counters = self.build_peer_counters(resolved_instance_id.unwrap());
+                let Some(instance_id) = resolved_instance_id else {
+                    entry
+                        .get()
+                        .bump_retry_deadline(now_ms, self.unknown_retry_cooldown_ms);
+                    return entry.get().counters();
+                };
+                let counters = self.build_peer_counters(instance_id);
                 entry.insert(CachedPeerTrafficCounters::Resolved(counters.clone()));
                 counters
             }
@@ -147,7 +208,12 @@ impl LogicalTrafficMetrics {
                 let cached = if resolved_instance_id.is_some() {
                     CachedPeerTrafficCounters::Resolved(counters.clone())
                 } else {
-                    CachedPeerTrafficCounters::Unknown(counters.clone())
+                    CachedPeerTrafficCounters::Unknown {
+                        counters: counters.clone(),
+                        next_retry_ms: AtomicU64::new(
+                            now_ms.saturating_add(self.unknown_retry_cooldown_ms),
+                        ),
+                    }
                 };
                 entry.insert(cached);
                 counters
@@ -396,7 +462,8 @@ mod tests {
             MetricName::TrafficBytesTxByInstance,
             MetricName::TrafficPacketsTxByInstance,
             InstanceLabelKind::To,
-        );
+        )
+        .with_unknown_retry_cooldown(Duration::ZERO);
         let peer_id = 42;
         let resolved_instance_id = "87ede5a2-9c3d-492d-9bbe-989b9d07e742";
 
@@ -485,7 +552,8 @@ mod tests {
             MetricName::TrafficBytesTxByInstance,
             MetricName::TrafficPacketsTxByInstance,
             InstanceLabelKind::To,
-        );
+        )
+        .with_unknown_retry_cooldown(Duration::ZERO);
         let peer_id = 42;
         let resolved_instance_id = "87ede5a2-9c3d-492d-9bbe-989b9d07e742";
 
@@ -555,5 +623,32 @@ mod tests {
         metrics.clear_peer_cache();
 
         assert_eq!(metrics.peer_cache_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn logical_traffic_metrics_throttles_unknown_peer_resolution() {
+        use std::sync::atomic::AtomicUsize;
+
+        let stats_mgr = Arc::new(StatsManager::new());
+        let metrics = LogicalTrafficMetrics::new(
+            stats_mgr,
+            "default".to_string(),
+            MetricName::TrafficBytesTx,
+            MetricName::TrafficPacketsTx,
+            MetricName::TrafficBytesTxByInstance,
+            MetricName::TrafficPacketsTxByInstance,
+            InstanceLabelKind::To,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..10 {
+            let calls = calls.clone();
+            metrics
+                .record_with_resolver(99, 64, move || async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    None
+                })
+                .await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

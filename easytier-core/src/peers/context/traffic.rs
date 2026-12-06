@@ -1,9 +1,53 @@
 use super::*;
+use crate::foundation::RapidDashMap;
+
+const MAX_CACHED_CONTROL_NETWORKS: usize = 128;
+
+#[derive(Clone)]
+struct ControlTrafficCounters {
+    tx_bytes: CounterHandle,
+    tx_packets: CounterHandle,
+    rx_bytes: CounterHandle,
+    rx_packets: CounterHandle,
+}
+
+impl ControlTrafficCounters {
+    fn new(stats_manager: &StatsManager, network_name: &str) -> Self {
+        let labels =
+            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.to_owned()));
+        Self {
+            tx_bytes: stats_manager.get_counter(MetricName::TrafficControlBytesTx, labels.clone()),
+            tx_packets: stats_manager
+                .get_counter(MetricName::TrafficControlPacketsTx, labels.clone()),
+            rx_bytes: stats_manager.get_counter(MetricName::TrafficControlBytesRx, labels.clone()),
+            rx_packets: stats_manager.get_counter(MetricName::TrafficControlPacketsRx, labels),
+        }
+    }
+}
 
 pub(crate) struct PeerTraffic {
     pub(super) config: CoreRuntimeConfigStore,
     pub(super) stats_manager: Arc<StatsManager>,
     pub(super) send_queue_slots: Arc<Semaphore>,
+    control_counters: RapidDashMap<String, ControlTrafficCounters>,
+}
+
+impl PeerTraffic {
+    pub(super) fn new(
+        config: CoreRuntimeConfigStore,
+        stats_manager: Arc<StatsManager>,
+        send_queue_slots: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            config,
+            stats_manager,
+            send_queue_slots,
+            control_counters: RapidDashMap::with_hasher_and_shard_amount(
+                Default::default(),
+                small_map_shard_amount(),
+            ),
+        }
+    }
 }
 
 pub(super) struct PeerTrafficLimiters {
@@ -63,21 +107,37 @@ impl PeerRateLimits for PeerTrafficLimiters {
 
 impl PeerTraffic {
     pub(crate) fn record_control_tx(&self, network_name: &str, bytes: u64) {
-        self.record_control_metric(
-            network_name,
-            bytes,
-            MetricName::TrafficControlBytesTx,
-            MetricName::TrafficControlPacketsTx,
-        );
+        if let Some(counters) = self.control_counters.get(network_name) {
+            counters.tx_bytes.add(bytes);
+            counters.tx_packets.inc();
+            return;
+        }
+        let counters = self.get_or_create_control_counters(network_name);
+        counters.tx_bytes.add(bytes);
+        counters.tx_packets.inc();
     }
 
     pub(crate) fn record_control_rx(&self, network_name: &str, bytes: u64) {
-        self.record_control_metric(
-            network_name,
-            bytes,
-            MetricName::TrafficControlBytesRx,
-            MetricName::TrafficControlPacketsRx,
-        );
+        if let Some(counters) = self.control_counters.get(network_name) {
+            counters.rx_bytes.add(bytes);
+            counters.rx_packets.inc();
+            return;
+        }
+        let counters = self.get_or_create_control_counters(network_name);
+        counters.rx_bytes.add(bytes);
+        counters.rx_packets.inc();
+    }
+
+    fn get_or_create_control_counters(&self, network_name: &str) -> ControlTrafficCounters {
+        let counters = ControlTrafficCounters::new(&self.stats_manager, network_name);
+        if self.control_counters.len() < MAX_CACHED_CONTROL_NETWORKS {
+            self.control_counters
+                .entry(network_name.to_owned())
+                .or_insert_with(|| counters.clone())
+                .clone()
+        } else {
+            counters
+        }
     }
 
     pub(crate) fn udp_fec_metrics(&self) -> PeerConnFecMetrics {
@@ -98,21 +158,6 @@ impl PeerTraffic {
     fn network_name(&self) -> String {
         self.config
             .with_snapshot(|v| v.peer.runtime.network_identity.network_name.clone())
-    }
-
-    fn record_control_metric(
-        &self,
-        network_name: &str,
-        bytes: u64,
-        bytes_metric: MetricName,
-        packets_metric: MetricName,
-    ) {
-        let labels =
-            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.to_owned()));
-        self.stats_manager
-            .get_counter(bytes_metric, labels.clone())
-            .add(bytes);
-        self.stats_manager.get_counter(packets_metric, labels).inc();
     }
 
     pub(crate) fn stats_manager(&self) -> Arc<StatsManager> {

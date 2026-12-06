@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::{BoxPeerPacketFilter, PipelineEntry, pipeline};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use super::{
     PeerManagerCore,
@@ -87,6 +87,39 @@ impl PeerManagerCore {
     }
 }
 
+const MAX_CACHED_FOREIGN_NETWORK_COUNTERS: usize = 256;
+
+#[derive(Clone)]
+struct ForeignForwardCounters {
+    rx_bytes: CounterHandle,
+    rx_packets: CounterHandle,
+    tx_bytes: CounterHandle,
+    tx_packets: CounterHandle,
+    forwarded_bytes: CounterHandle,
+    forwarded_packets: CounterHandle,
+}
+
+impl ForeignForwardCounters {
+    fn new(stats: &StatsManager, network_name: &str) -> Self {
+        let labels =
+            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.to_owned()));
+        Self {
+            rx_bytes: stats.get_counter(MetricName::TrafficBytesForeignForwardRx, labels.clone()),
+            rx_packets: stats
+                .get_counter(MetricName::TrafficPacketsForeignForwardRx, labels.clone()),
+            tx_bytes: stats.get_counter(MetricName::TrafficBytesForeignForwardTx, labels.clone()),
+            tx_packets: stats
+                .get_counter(MetricName::TrafficPacketsForeignForwardTx, labels.clone()),
+            forwarded_bytes: stats.get_counter(
+                MetricName::TrafficBytesForeignForwardForwarded,
+                labels.clone(),
+            ),
+            forwarded_packets: stats
+                .get_counter(MetricName::TrafficPacketsForeignForwardForwarded, labels),
+        }
+    }
+}
+
 struct PeerPacketRouterCounters {
     self_tx_packets: CounterHandle,
     self_tx_bytes: CounterHandle,
@@ -116,8 +149,9 @@ struct PeerPacketRouter {
 impl PeerPacketRouter {
     async fn run(self, mut packet_recv: PacketRecvChanReceiver) {
         let mut worker = self.local.worker();
+        let mut foreign_counters = HashMap::new();
         while let Ok(envelope) = recv_packet_envelope_from_chan(&mut packet_recv).await {
-            if let Some(batch) = self.route_packet(envelope).await {
+            if let Some(batch) = self.route_packet(envelope, &mut foreign_counters).await {
                 for packet in batch.into_batch() {
                     if let Some(local) = self.handle_relay(LocalPacket::new(packet)).await {
                         worker.deliver(local).await;
@@ -130,7 +164,11 @@ impl PeerPacketRouter {
         }
     }
 
-    async fn route_packet(&self, envelope: PeerPacketEnvelope) -> Option<ZCPacket> {
+    async fn route_packet(
+        &self,
+        envelope: PeerPacketEnvelope,
+        foreign_counters: &mut HashMap<String, ForeignForwardCounters>,
+    ) -> Option<ZCPacket> {
         let (mut ret, ingress) = envelope.into_parts();
         let Some(header) = ret.peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet, skip");
@@ -152,6 +190,7 @@ impl PeerPacketRouter {
                     &self.peers,
                     &self.foreign_network_manager,
                     self.stats_mgr.as_ref(),
+                    foreign_counters,
                 )
                 .await
                 {
@@ -332,6 +371,7 @@ async fn try_handle_foreign_network_packet(
     peer_map: &PeerMap,
     foreign_network_manager: &ForeignNetworkManager,
     stats_manager: &StatsManager,
+    foreign_counters: &mut HashMap<String, ForeignForwardCounters>,
 ) -> Result<(), ZCPacket> {
     let Some(pm_header) = packet.peer_manager_header() else {
         return Err(packet);
@@ -348,26 +388,24 @@ async fn try_handle_foreign_network_packet(
     let foreign_network_my_peer_id =
         foreign_network_manager.get_network_peer_id(&foreign_network_name);
 
-    let buf_len = packet.batch_buf_len();
+    let buf_len = packet.batch_buf_len() as u64;
     let packet_count = packet.batch_len() as u64;
-    let label_set =
-        LabelSet::new().with_label_type(LabelType::NetworkName(foreign_network_name.clone()));
-    let add_counter = move |bytes_metric, packets_metric| {
-        stats_manager
-            .get_counter(bytes_metric, label_set.clone())
-            .add(buf_len as u64);
-        stats_manager
-            .get_counter(packets_metric, label_set)
-            .add(packet_count);
+    let counters = if let Some(cached) = foreign_counters.get(&foreign_network_name) {
+        cached.clone()
+    } else {
+        let created = ForeignForwardCounters::new(stats_manager, &foreign_network_name);
+        if foreign_counters.len() >= MAX_CACHED_FOREIGN_NETWORK_COUNTERS {
+            foreign_counters.clear();
+        }
+        foreign_counters.insert(foreign_network_name.clone(), created.clone());
+        created
     };
 
     // 源端已将目的标识从外部网络中的本节点标识换为原网络标识。
     if to_peer_id == my_peer_id {
         // 解出发给本节点的外层封装，转发内部数据包。
-        add_counter(
-            MetricName::TrafficBytesForeignForwardRx,
-            MetricName::TrafficPacketsForeignForwardRx,
-        );
+        counters.rx_bytes.add(buf_len);
+        counters.rx_packets.add(packet_count);
         if let Err(e) = foreign_network_manager
             .forward_foreign_network_packet(
                 &foreign_network_name,
@@ -386,9 +424,8 @@ async fn try_handle_foreign_network_packet(
         Ok(())
     } else if Some(from_peer_id) == foreign_network_my_peer_id {
         // 将外部网络视角下的目的标识换为原网络的目的标识。
-        let Some(to_peer_id) = peer_map
-            .get_origin_my_peer_id(&foreign_network_name, to_peer_id)
-            .await
+        let Some(to_peer_id) =
+            peer_map.get_origin_my_peer_id(&foreign_network_name, to_peer_id)
         else {
             tracing::debug!(
                 ?foreign_network_name,
@@ -398,10 +435,8 @@ async fn try_handle_foreign_network_packet(
             return Err(packet);
         };
 
-        add_counter(
-            MetricName::TrafficBytesForeignForwardTx,
-            MetricName::TrafficPacketsForeignForwardTx,
-        );
+        counters.tx_bytes.add(buf_len);
+        counters.tx_packets.add(packet_count);
 
         // 将外部网络中的本节点标识替换为原网络标识。
         packet.for_each_packet_mut(|packet| {
@@ -424,10 +459,8 @@ async fn try_handle_foreign_network_packet(
         Ok(())
     } else {
         // 目的节点不是本地，先查询其原网络标识再转发。
-        add_counter(
-            MetricName::TrafficBytesForeignForwardForwarded,
-            MetricName::TrafficPacketsForeignForwardForwarded,
-        );
+        counters.forwarded_bytes.add(buf_len);
+        counters.forwarded_packets.add(packet_count);
         Err(packet)
     }
 }

@@ -84,16 +84,24 @@ pub trait Route {
     async fn open(&self, interface: RouteInterfaceBox) -> Result<u8, ()>;
     async fn close(&self);
 
-    async fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId>;
-    async fn get_next_hop_with_policy(
+    fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId>;
+    fn get_next_hop_with_policy(
         &self,
         peer_id: PeerId,
         _policy: NextHopPolicy,
     ) -> Option<PeerId> {
-        self.get_next_hop(peer_id).await
+        self.get_next_hop(peer_id)
     }
 
     async fn list_routes(&self) -> Vec<CoreRoute>;
+
+    fn list_broadcast_peer_ids(&self, _ipv4_only: bool) -> Vec<PeerId> {
+        Vec::new()
+    }
+
+    fn is_public_server(&self, _peer_id: PeerId) -> Option<bool> {
+        None
+    }
 
     // TODO：重构路由管理时移除此接口。
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr>;
@@ -108,7 +116,7 @@ pub trait Route {
         None
     }
 
-    async fn get_public_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
+    fn get_public_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
         None
     }
 
@@ -116,18 +124,18 @@ pub trait Route {
         ListPublicIpv6InfoResponse::default()
     }
 
-    async fn get_peer_id_by_ipv4(&self, _ipv4: &Ipv4Addr) -> Option<PeerId> {
+    fn get_peer_id_by_ipv4(&self, _ipv4: &Ipv4Addr) -> Option<PeerId> {
         None
     }
 
-    async fn get_peer_id_by_ipv6(&self, _ipv6: &Ipv6Addr) -> Option<PeerId> {
+    fn get_peer_id_by_ipv6(&self, _ipv6: &Ipv6Addr) -> Option<PeerId> {
         None
     }
 
-    async fn get_peer_id_by_ip(&self, ip: &std::net::IpAddr) -> Option<PeerId> {
+    fn get_peer_id_by_ip(&self, ip: &std::net::IpAddr) -> Option<PeerId> {
         match ip {
-            std::net::IpAddr::V4(v4) => self.get_peer_id_by_ipv4(v4).await,
-            std::net::IpAddr::V6(v6) => self.get_peer_id_by_ipv6(v6).await,
+            std::net::IpAddr::V4(v4) => self.get_peer_id_by_ipv4(v4),
+            std::net::IpAddr::V6(v6) => self.get_peer_id_by_ipv6(v6),
         }
     }
 
@@ -147,7 +155,7 @@ pub trait Route {
     }
 
     // 本节点在外部网络与本地网络使用不同的标识，此处取得本地网络中的标识。
-    async fn get_origin_my_peer_id(
+    fn get_origin_my_peer_id(
         &self,
         _network_name: &str,
         _foreign_my_peer_id: PeerId,
@@ -165,8 +173,8 @@ pub trait Route {
 
     async fn refresh_acl_groups(&self) {}
 
-    async fn get_peer_groups_by_ip(&self, ip: &std::net::IpAddr) -> Arc<Vec<String>> {
-        match self.get_peer_id_by_ip(ip).await {
+    fn get_peer_groups_by_ip(&self, ip: &std::net::IpAddr) -> Arc<Vec<String>> {
+        match self.get_peer_id_by_ip(ip) {
             Some(peer_id) => self.get_peer_groups(peer_id),
             None => Arc::new(Vec::new()),
         }
@@ -191,7 +199,7 @@ impl Route for DisabledRoute {
         panic!("mock route")
     }
 
-    async fn get_next_hop(&self, _peer_id: PeerId) -> Option<PeerId> {
+    fn get_next_hop(&self, _peer_id: PeerId) -> Option<PeerId> {
         panic!("mock route")
     }
 

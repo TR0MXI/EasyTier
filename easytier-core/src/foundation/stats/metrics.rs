@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -133,117 +133,96 @@ pub enum MetricName {
     PeerSendQueueFull,
 }
 
-impl fmt::Display for MetricName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl MetricName {
+    /// 返回指标名称对应的静态字符串。
+    pub const fn as_str(&self) -> &'static str {
         match self {
-            MetricName::PeerRpcClientTx => write!(f, "peer_rpc_client_tx"),
-            MetricName::PeerRpcClientRx => write!(f, "peer_rpc_client_rx"),
-            MetricName::PeerRpcServerTx => write!(f, "peer_rpc_server_tx"),
-            MetricName::PeerRpcServerRx => write!(f, "peer_rpc_server_rx"),
-            MetricName::PeerRpcDuration => write!(f, "peer_rpc_duration_ms"),
-            MetricName::PeerRpcErrors => write!(f, "peer_rpc_errors"),
+            MetricName::PeerRpcClientTx => "peer_rpc_client_tx",
+            MetricName::PeerRpcClientRx => "peer_rpc_client_rx",
+            MetricName::PeerRpcServerTx => "peer_rpc_server_tx",
+            MetricName::PeerRpcServerRx => "peer_rpc_server_rx",
+            MetricName::PeerRpcDuration => "peer_rpc_duration_ms",
+            MetricName::PeerRpcErrors => "peer_rpc_errors",
 
-            MetricName::TrafficBytesTx => write!(f, "traffic_bytes_tx"),
-            MetricName::TrafficBytesTxByInstance => write!(f, "traffic_bytes_tx_by_instance"),
-            MetricName::TrafficBytesRx => write!(f, "traffic_bytes_rx"),
-            MetricName::TrafficBytesRxByInstance => write!(f, "traffic_bytes_rx_by_instance"),
-            MetricName::TrafficControlBytesTx => write!(f, "traffic_control_bytes_tx"),
-            MetricName::TrafficControlBytesTxByInstance => {
-                write!(f, "traffic_control_bytes_tx_by_instance")
-            }
-            MetricName::TrafficControlBytesRx => write!(f, "traffic_control_bytes_rx"),
-            MetricName::TrafficControlBytesRxByInstance => {
-                write!(f, "traffic_control_bytes_rx_by_instance")
-            }
-            MetricName::TrafficBytesForwarded => write!(f, "traffic_bytes_forwarded"),
-            MetricName::TrafficControlBytesForwarded => {
-                write!(f, "traffic_control_bytes_forwarded")
-            }
-            MetricName::TrafficBytesSelfTx => write!(f, "traffic_bytes_self_tx"),
-            MetricName::TrafficBytesSelfRx => write!(f, "traffic_bytes_self_rx"),
-            MetricName::TrafficBytesForeignForwardRx => {
-                write!(f, "traffic_bytes_foreign_forward_rx")
-            }
-            MetricName::TrafficBytesForeignForwardTx => {
-                write!(f, "traffic_bytes_foreign_forward_tx")
-            }
+            MetricName::TrafficBytesTx => "traffic_bytes_tx",
+            MetricName::TrafficBytesTxByInstance => "traffic_bytes_tx_by_instance",
+            MetricName::TrafficBytesRx => "traffic_bytes_rx",
+            MetricName::TrafficBytesRxByInstance => "traffic_bytes_rx_by_instance",
+            MetricName::TrafficControlBytesTx => "traffic_control_bytes_tx",
+            MetricName::TrafficControlBytesTxByInstance => "traffic_control_bytes_tx_by_instance",
+            MetricName::TrafficControlBytesRx => "traffic_control_bytes_rx",
+            MetricName::TrafficControlBytesRxByInstance => "traffic_control_bytes_rx_by_instance",
+            MetricName::TrafficBytesForwarded => "traffic_bytes_forwarded",
+            MetricName::TrafficControlBytesForwarded => "traffic_control_bytes_forwarded",
+            MetricName::TrafficBytesSelfTx => "traffic_bytes_self_tx",
+            MetricName::TrafficBytesSelfRx => "traffic_bytes_self_rx",
+            MetricName::TrafficBytesForeignForwardRx => "traffic_bytes_foreign_forward_rx",
+            MetricName::TrafficBytesForeignForwardTx => "traffic_bytes_foreign_forward_tx",
             MetricName::TrafficBytesForeignForwardForwarded => {
-                write!(f, "traffic_bytes_foreign_forward_forwarded")
+                "traffic_bytes_foreign_forward_forwarded"
             }
 
-            MetricName::TrafficPacketsTx => write!(f, "traffic_packets_tx"),
-            MetricName::TrafficPacketsTxByInstance => {
-                write!(f, "traffic_packets_tx_by_instance")
-            }
-            MetricName::TrafficPacketsRx => write!(f, "traffic_packets_rx"),
-            MetricName::TrafficPacketsRxByInstance => {
-                write!(f, "traffic_packets_rx_by_instance")
-            }
-            MetricName::TrafficControlPacketsTx => write!(f, "traffic_control_packets_tx"),
+            MetricName::TrafficPacketsTx => "traffic_packets_tx",
+            MetricName::TrafficPacketsTxByInstance => "traffic_packets_tx_by_instance",
+            MetricName::TrafficPacketsRx => "traffic_packets_rx",
+            MetricName::TrafficPacketsRxByInstance => "traffic_packets_rx_by_instance",
+            MetricName::TrafficControlPacketsTx => "traffic_control_packets_tx",
             MetricName::TrafficControlPacketsTxByInstance => {
-                write!(f, "traffic_control_packets_tx_by_instance")
+                "traffic_control_packets_tx_by_instance"
             }
-            MetricName::TrafficControlPacketsRx => write!(f, "traffic_control_packets_rx"),
+            MetricName::TrafficControlPacketsRx => "traffic_control_packets_rx",
             MetricName::TrafficControlPacketsRxByInstance => {
-                write!(f, "traffic_control_packets_rx_by_instance")
+                "traffic_control_packets_rx_by_instance"
             }
-            MetricName::TrafficPacketsForwarded => write!(f, "traffic_packets_forwarded"),
-            MetricName::TrafficControlPacketsForwarded => {
-                write!(f, "traffic_control_packets_forwarded")
-            }
-            MetricName::TrafficPacketsSelfTx => write!(f, "traffic_packets_self_tx"),
-            MetricName::TrafficPacketsSelfRx => write!(f, "traffic_packets_self_rx"),
-            MetricName::TrafficPacketsForeignForwardRx => {
-                write!(f, "traffic_packets_foreign_forward_rx")
-            }
-            MetricName::TrafficPacketsForeignForwardTx => {
-                write!(f, "traffic_packets_foreign_forward_tx")
-            }
+            MetricName::TrafficPacketsForwarded => "traffic_packets_forwarded",
+            MetricName::TrafficControlPacketsForwarded => "traffic_control_packets_forwarded",
+            MetricName::TrafficPacketsSelfTx => "traffic_packets_self_tx",
+            MetricName::TrafficPacketsSelfRx => "traffic_packets_self_rx",
+            MetricName::TrafficPacketsForeignForwardRx => "traffic_packets_foreign_forward_rx",
+            MetricName::TrafficPacketsForeignForwardTx => "traffic_packets_foreign_forward_tx",
             MetricName::TrafficPacketsForeignForwardForwarded => {
-                write!(f, "traffic_packets_foreign_forward_forwarded")
+                "traffic_packets_foreign_forward_forwarded"
             }
 
-            MetricName::UdpFecSourcePacketsTx => write!(f, "udp_fec_source_packets_tx"),
-            MetricName::UdpFecSourceBytesTx => write!(f, "udp_fec_source_bytes_tx"),
-            MetricName::UdpFecRepairPacketsTx => write!(f, "udp_fec_repair_packets_tx"),
-            MetricName::UdpFecRepairBytesTx => write!(f, "udp_fec_repair_bytes_tx"),
-            MetricName::UdpFecSourcePacketsRx => write!(f, "udp_fec_source_packets_rx"),
-            MetricName::UdpFecSourceBytesRx => write!(f, "udp_fec_source_bytes_rx"),
-            MetricName::UdpFecRepairPacketsRx => write!(f, "udp_fec_repair_packets_rx"),
-            MetricName::UdpFecRepairBytesRx => write!(f, "udp_fec_repair_bytes_rx"),
-            MetricName::UdpFecPacketsRecovered => write!(f, "udp_fec_packets_recovered"),
+            MetricName::UdpFecSourcePacketsTx => "udp_fec_source_packets_tx",
+            MetricName::UdpFecSourceBytesTx => "udp_fec_source_bytes_tx",
+            MetricName::UdpFecRepairPacketsTx => "udp_fec_repair_packets_tx",
+            MetricName::UdpFecRepairBytesTx => "udp_fec_repair_bytes_tx",
+            MetricName::UdpFecSourcePacketsRx => "udp_fec_source_packets_rx",
+            MetricName::UdpFecSourceBytesRx => "udp_fec_source_bytes_rx",
+            MetricName::UdpFecRepairPacketsRx => "udp_fec_repair_packets_rx",
+            MetricName::UdpFecRepairBytesRx => "udp_fec_repair_bytes_rx",
+            MetricName::UdpFecPacketsRecovered => "udp_fec_packets_recovered",
 
-            MetricName::VpnPortalClientBytesTx => write!(f, "vpn_portal_client_bytes_tx"),
-            MetricName::VpnPortalClientBytesRx => write!(f, "vpn_portal_client_bytes_rx"),
-            MetricName::VpnPortalClientPacketsTx => {
-                write!(f, "vpn_portal_client_packets_tx")
-            }
-            MetricName::VpnPortalClientPacketsRx => {
-                write!(f, "vpn_portal_client_packets_rx")
-            }
+            MetricName::VpnPortalClientBytesTx => "vpn_portal_client_bytes_tx",
+            MetricName::VpnPortalClientBytesRx => "vpn_portal_client_bytes_rx",
+            MetricName::VpnPortalClientPacketsTx => "vpn_portal_client_packets_tx",
+            MetricName::VpnPortalClientPacketsRx => "vpn_portal_client_packets_rx",
 
-            MetricName::UdpBroadcastRelayPacketsCaptured => {
-                write!(f, "udp_broadcast_relay_packets_captured")
-            }
-            MetricName::UdpBroadcastRelayPacketsIgnored => {
-                write!(f, "udp_broadcast_relay_packets_ignored")
-            }
+            MetricName::UdpBroadcastRelayPacketsCaptured => "udp_broadcast_relay_packets_captured",
+            MetricName::UdpBroadcastRelayPacketsIgnored => "udp_broadcast_relay_packets_ignored",
             MetricName::UdpBroadcastRelayPacketsForwarded => {
-                write!(f, "udp_broadcast_relay_packets_forwarded")
+                "udp_broadcast_relay_packets_forwarded"
             }
             MetricName::UdpBroadcastRelayPacketsForwardFailed => {
-                write!(f, "udp_broadcast_relay_packets_forward_failed")
+                "udp_broadcast_relay_packets_forward_failed"
             }
 
-            MetricName::CompressionBytesRxBefore => write!(f, "compression_bytes_rx_before"),
-            MetricName::CompressionBytesRxAfter => write!(f, "compression_bytes_rx_after"),
-            MetricName::CompressionBytesTxBefore => write!(f, "compression_bytes_tx_before"),
-            MetricName::CompressionBytesTxAfter => write!(f, "compression_bytes_tx_after"),
+            MetricName::CompressionBytesRxBefore => "compression_bytes_rx_before",
+            MetricName::CompressionBytesRxAfter => "compression_bytes_rx_after",
+            MetricName::CompressionBytesTxBefore => "compression_bytes_tx_before",
+            MetricName::CompressionBytesTxAfter => "compression_bytes_tx_after",
 
-            MetricName::TcpProxyConnect => write!(f, "tcp_proxy_connect"),
+            MetricName::TcpProxyConnect => "tcp_proxy_connect",
 
-            MetricName::PeerSendQueueFull => write!(f, "peer_send_queue_full"),
+            MetricName::PeerSendQueueFull => "peer_send_queue_full",
         }
+    }
+}
+
+impl fmt::Display for MetricName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -349,17 +328,17 @@ impl LabelType {
 }
 
 /// 标识一条指标序列的标签键值对。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Label {
     /// 指标标签的键。
-    pub key: String,
+    pub key: Cow<'static, str>,
     /// 指标标签的值。
     pub value: String,
 }
 
 impl Label {
     /// 用给定的键和值创建标签。
-    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn new(key: impl Into<Cow<'static, str>>, value: impl Into<String>) -> Self {
         Self {
             key: key.into(),
             value: value.into(),
@@ -369,14 +348,14 @@ impl Label {
     /// 从预定义标签构造键值对。
     pub fn from_label_type(label_type: &LabelType) -> Self {
         Self {
-            key: label_type.key().to_string(),
+            key: Cow::Borrowed(label_type.key()),
             value: label_type.value(),
         }
     }
 }
 
 /// 一条指标序列的标签集合。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LabelSet {
     labels: Vec<Label>,
 }
@@ -387,23 +366,37 @@ impl LabelSet {
         Self { labels: Vec::new() }
     }
 
+    fn insert_sorted(&mut self, label: Label) {
+        let len = self.labels.len();
+        if len == 0 || self.labels[len - 1].key <= label.key {
+            self.labels.push(label);
+        } else {
+            let pos = self
+                .labels
+                .partition_point(|existing| existing.key <= label.key);
+            self.labels.insert(pos, label);
+        }
+    }
+
     /// 追加一个自定义标签。
-    pub fn with_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.labels.push(Label::new(key, value));
-        self.labels.sort_by(|a, b| a.key.cmp(&b.key)); // 按键排序，使标签的哈希值与插入顺序无关。
+    pub fn with_label(
+        mut self,
+        key: impl Into<Cow<'static, str>>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.insert_sorted(Label::new(key, value));
         self
     }
 
     /// 向集合添加预定义类型的标签。
     pub fn with_label_type(mut self, label_type: LabelType) -> Self {
-        self.labels.push(Label::from_label_type(&label_type));
-        self.labels.sort_by(|a, b| a.key.cmp(&b.key)); // 按键排序，使标签的哈希值与插入顺序无关。
+        self.insert_sorted(Label::from_label_type(&label_type));
         self
     }
 
     /// 从多个预定义标签创建标签集合。
     pub fn from_label_types(label_types: &[LabelType]) -> Self {
-        let mut labels = Vec::new();
+        let mut labels = Vec::with_capacity(label_types.len());
         for label_type in label_types {
             labels.push(Label::from_label_type(label_type));
         }

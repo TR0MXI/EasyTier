@@ -59,9 +59,7 @@ impl PeerRpcManagerTransport for RpcTransport {
             .ok_or_else(|| anyhow::anyhow!("peer map is gone"))?;
         // 路由信息尚未交换时无法判定节点角色，此处按公共服务器处理。
         let is_dst_peer_public_server = peers
-            .get_route_peer_info(dst_peer_id)
-            .await
-            .and_then(|x| x.feature_flag.map(|x| x.is_public_server))
+            .is_public_server(dst_peer_id)
             // 可以直接连接的目的节点按普通节点处理。
             .unwrap_or(!peers.has_peer(dst_peer_id));
         if !is_dst_peer_public_server && !self.is_secure_mode_enabled {

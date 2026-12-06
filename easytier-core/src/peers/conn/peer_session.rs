@@ -1,4 +1,6 @@
 use parking_lot::RwLock;
+use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -6,7 +8,7 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::anyhow;
-use crossbeam_utils::atomic::AtomicCell;
+use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 
 use crate::foundation::time::Instant;
@@ -15,6 +17,8 @@ use crate::tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSess
 use crate::{config::PeerId, packet::ZCPacket};
 
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+// 活跃会话时间戳每 1s 才原子刷新一次，消除热路径缓存行写脏与锁开销。
+const SESSION_TOUCH_INTERVAL_MS: u64 = 1_000;
 
 pub struct UpsertResponderSessionReturn {
     pub session: Arc<PeerSession>,
@@ -31,7 +35,7 @@ pub enum PeerSessionAction {
     Create,
 }
 
-#[derive(PartialEq, Clone, Eq, Hash, Debug)]
+#[derive(PartialEq, Clone, Eq, Debug)]
 pub struct SessionKey {
     network_name: String,
     peer_id: PeerId,
@@ -46,9 +50,65 @@ impl SessionKey {
     }
 }
 
+impl Hash for SessionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.network_name.as_str().hash(state);
+        self.peer_id.hash(state);
+    }
+}
+
+trait SessionKeyLookup {
+    fn network_name(&self) -> &str;
+    fn peer_id(&self) -> PeerId;
+}
+
+impl SessionKeyLookup for SessionKey {
+    fn network_name(&self) -> &str {
+        self.network_name.as_str()
+    }
+
+    fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+}
+
+struct SessionKeyRef<'a>(&'a str, PeerId);
+
+impl SessionKeyLookup for SessionKeyRef<'_> {
+    fn network_name(&self) -> &str {
+        self.0
+    }
+
+    fn peer_id(&self) -> PeerId {
+        self.1
+    }
+}
+
+impl<'a> Borrow<dyn SessionKeyLookup + 'a> for SessionKey {
+    fn borrow(&self) -> &(dyn SessionKeyLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn SessionKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.peer_id() == other.peer_id() && self.network_name() == other.network_name()
+    }
+}
+
+impl Eq for dyn SessionKeyLookup + '_ {}
+
+impl Hash for dyn SessionKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.network_name().hash(state);
+        self.peer_id().hash(state);
+    }
+}
+
 #[derive(Clone)]
 pub struct PeerSessionStore {
     sessions: Arc<DashMap<SessionKey, PeerSessionEntry>>,
+    origin: Instant,
 }
 
 pub(crate) struct NegotiatedPeerSession {
@@ -63,19 +123,23 @@ pub(crate) struct NegotiatedPeerSession {
 
 struct PeerSessionEntry {
     session: Arc<PeerSession>,
-    last_used_at: AtomicCell<Instant>,
+    last_used_ms: AtomicU64,
 }
 
 impl PeerSessionEntry {
-    fn new(session: Arc<PeerSession>) -> Self {
+    fn new(session: Arc<PeerSession>, now_ms: u64) -> Self {
         Self {
             session,
-            last_used_at: AtomicCell::new(Instant::now()),
+            last_used_ms: AtomicU64::new(now_ms),
         }
     }
 
-    fn touch(&self) {
-        self.last_used_at.store(Instant::now());
+    #[inline]
+    fn touch(&self, now_ms: u64) {
+        let prev = self.last_used_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= SESSION_TOUCH_INTERVAL_MS {
+            self.last_used_ms.store(now_ms, Ordering::Relaxed);
+        }
     }
 }
 
@@ -83,6 +147,7 @@ impl Default for PeerSessionStore {
     fn default() -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
+            origin: Instant::now(),
         }
     }
 }
@@ -92,16 +157,31 @@ impl PeerSessionStore {
         Self::default()
     }
 
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+
     pub fn get(&self, key: &SessionKey) -> Option<Arc<PeerSession>> {
+        self.get_by_ref(&key.network_name, key.peer_id)
+    }
+
+    /// 按借用的网络名称和节点标识查询有效会话，热路径零堆分配。
+    pub fn get_by_ref(&self, network_name: &str, peer_id: PeerId) -> Option<Arc<PeerSession>> {
+        let lookup = SessionKeyRef(network_name, peer_id);
+        let lookup_key: &dyn SessionKeyLookup = &lookup;
         let session = {
-            let entry = self.sessions.get(key)?;
-            entry.touch();
+            let entry = self.sessions.get(lookup_key)?;
+            entry.touch(self.now_ms());
             entry.session.clone()
         };
         if session.is_valid() {
             Some(session)
         } else {
-            self.sessions.remove(key);
+            self.sessions.remove(lookup_key);
             None
         }
     }
@@ -111,11 +191,14 @@ impl PeerSessionStore {
     }
 
     pub fn evict_unused_sessions_idle(&self, idle: Duration) {
-        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let idle_ms = idle.as_millis().min(u64::MAX as u128) as u64;
         self.sessions.retain(|_key, entry| {
             entry.session.is_valid()
                 && (Arc::strong_count(&entry.session) > 1
-                    || now.saturating_duration_since(entry.last_used_at.load()) < idle)
+                    || (!idle.is_zero()
+                        && now_ms.saturating_sub(entry.last_used_ms.load(Ordering::Relaxed))
+                            < idle_ms))
         });
         shrink_dashmap(&self.sessions, None);
     }
@@ -130,11 +213,12 @@ impl PeerSessionStore {
         peer_static_pubkey: Option<[u8; 32]>,
     ) -> Result<UpsertResponderSessionReturn, anyhow::Error> {
         tracing::event!(tracing::Level::INFO, ?key, "upsert_responder_session");
+        let now_ms = self.now_ms();
         let existing = self
             .sessions
             .get(key)
             .map(|v| {
-                v.touch();
+                v.touch(now_ms);
                 v.session.clone()
             })
             .filter(|s| s.is_valid());
@@ -152,8 +236,10 @@ impl PeerSessionStore {
                     recv_algorithm,
                     peer_static_pubkey,
                 ));
-                self.sessions
-                    .insert(key.clone(), PeerSessionEntry::new(session.clone()));
+                self.sessions.insert(
+                    key.clone(),
+                    PeerSessionEntry::new(session.clone(), self.now_ms()),
+                );
                 Ok(UpsertResponderSessionReturn {
                     session,
                     action: PeerSessionAction::Create,
@@ -225,19 +311,23 @@ impl PeerSessionStore {
                     drop(existing);
                     self.sessions.remove(key);
                 }
+                let now_ms = self.now_ms();
                 let session = {
                     let entry = self.sessions.entry(key.clone()).or_insert_with(|| {
-                        PeerSessionEntry::new(Arc::new(PeerSession::new(
-                            key.peer_id,
-                            root_key,
-                            b_session_generation,
-                            initial_epoch,
-                            send_algorithm.clone(),
-                            recv_algorithm.clone(),
-                            peer_static_pubkey,
-                        )))
+                        PeerSessionEntry::new(
+                            Arc::new(PeerSession::new(
+                                key.peer_id,
+                                root_key,
+                                b_session_generation,
+                                initial_epoch,
+                                send_algorithm.clone(),
+                                recv_algorithm.clone(),
+                                peer_static_pubkey,
+                            )),
+                            now_ms,
+                        )
                     });
-                    entry.touch();
+                    entry.touch(now_ms);
                     entry.session.clone()
                 };
                 session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
@@ -434,7 +524,8 @@ mod tests {
 
     impl PeerSessionStore {
         fn insert_session(&self, key: SessionKey, session: Arc<PeerSession>) {
-            self.sessions.insert(key, PeerSessionEntry::new(session));
+            self.sessions
+                .insert(key, PeerSessionEntry::new(session, self.now_ms()));
         }
     }
 
@@ -580,13 +671,23 @@ mod tests {
             None,
         ));
         store.insert_session(key.clone(), session);
-        let last_used_at = store.sessions.get(&key).unwrap().last_used_at.load();
+        let last_used_ms = store
+            .sessions
+            .get(&key)
+            .unwrap()
+            .last_used_ms
+            .load(Ordering::Relaxed);
 
         assert!(store.contains_valid(&key));
 
         assert_eq!(
-            store.sessions.get(&key).unwrap().last_used_at.load(),
-            last_used_at
+            store
+                .sessions
+                .get(&key)
+                .unwrap()
+                .last_used_ms
+                .load(Ordering::Relaxed),
+            last_used_ms
         );
     }
 }

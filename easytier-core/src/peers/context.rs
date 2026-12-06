@@ -221,11 +221,11 @@ impl CorePeerContext {
                 config: config.clone(),
                 limiter_state: Mutex::new(CoreLimiterState::default()),
             }),
-            traffic: Arc::new(PeerTraffic {
+            traffic: Arc::new(PeerTraffic::new(
                 config,
                 stats_manager,
-                send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
-            }),
+                Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
+            )),
             events: Arc::new(PeerEvents {
                 subscribers: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
                 host: adapters.events,

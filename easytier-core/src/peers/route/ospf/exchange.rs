@@ -359,8 +359,6 @@ impl PeerRouteServiceImpl {
         }
 
         self.refresh_credential_trusts_and_disconnect().await;
-        self.route_table.clean_expired_route_info();
-        self.route_table_with_cost.clean_expired_route_info();
     }
 
     fn build_sync_route_raw_req(

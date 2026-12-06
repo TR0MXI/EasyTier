@@ -30,7 +30,7 @@ where
     T: Route + Send + Sync + ?Sized,
 {
     async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>> {
-        Route::get_peer_groups_by_ip(self, ip).await
+        Route::get_peer_groups_by_ip(self, ip)
     }
 }
 

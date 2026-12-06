@@ -1,5 +1,5 @@
+use atomic_shim::AtomicU64;
 use dashmap::DashMap;
-use parking_lot::Mutex;
 use parking_lot::Mutex as StdMutex;
 use std::sync::{
     Arc,
@@ -31,20 +31,20 @@ pub(crate) type ArcByteLimiter = Arc<dyn ByteLimiter>;
 
 const MIN_FILL_RATE: u64 = 8_196;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
+const MAX_TAU_NS: u64 = u64::MAX / 2;
 
-/// 按需补充令牌的流量限速器。
+/// 基于无锁 GCRA（通用信元速率算法）实现的流量限速器。
 pub struct TokenBucket {
-    state: Mutex<BucketState>,
+    origin: Instant,
+    // 理论到达时间（相对 origin 的纳秒偏移）；tat <= offset_ns 表示满桶，tat == offset_ns + tau_ns 表示空桶。
+    tat_ns: AtomicU64,
+    tau_ns: u64,
+    ns_per_token: Option<u64>,
     config: BucketConfig,
+    #[cfg(any(test, feature = "test-utils"))]
+    metered_bytes: AtomicU64,
     stop_notifier: Notify,
     stopped: AtomicBool,
-}
-
-struct BucketState {
-    available_tokens: u64,
-    last_refill: Instant,
-    refill_remainder: u64,
-    metered_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -77,76 +77,109 @@ impl TokenBucket {
         config.capacity = config.capacity.max(1);
         config.fill_rate = config.fill_rate.max(1);
 
+        let tau_ns = (config.capacity as u128)
+            .saturating_mul(NANOS_PER_SECOND)
+            .div_ceil(config.fill_rate as u128)
+            .min(MAX_TAU_NS as u128) as u64;
+        let ns_per_token = if NANOS_PER_SECOND.is_multiple_of(config.fill_rate as u128) {
+            Some((NANOS_PER_SECOND / config.fill_rate as u128) as u64)
+        } else {
+            None
+        };
+
         Arc::new(Self {
-            state: Mutex::new(BucketState {
-                available_tokens: config.capacity,
-                last_refill: Instant::now(),
-                refill_remainder: 0,
-                metered_bytes: 0,
-            }),
+            origin: Instant::now(),
+            tat_ns: AtomicU64::new(0),
+            tau_ns,
+            ns_per_token,
             config,
+            #[cfg(any(test, feature = "test-utils"))]
+            metered_bytes: AtomicU64::new(0),
             stop_notifier: Notify::new(),
             stopped: AtomicBool::new(false),
         })
     }
 
-    /// 在持有状态锁时，根据上次补充以来的时长增加令牌。
-    fn refill(&self, state: &mut BucketState, now: Instant) {
-        let elapsed_nanos = now.saturating_duration_since(state.last_refill).as_nanos();
-        if elapsed_nanos == 0 {
-            return;
+    #[inline]
+    fn cost_ns(&self, tokens: u64) -> u64 {
+        if tokens >= self.config.capacity {
+            return self.tau_ns;
         }
-
-        state.last_refill = now;
-        if state.available_tokens == self.config.capacity {
-            state.refill_remainder = 0;
-            return;
-        }
-
-        let generated = (self.config.fill_rate as u128)
-            .saturating_mul(elapsed_nanos)
-            .saturating_add(state.refill_remainder as u128);
-        let tokens_to_add = generated / NANOS_PER_SECOND;
-        let refill_remainder = generated % NANOS_PER_SECOND;
-        let available_capacity = self.config.capacity - state.available_tokens;
-
-        if tokens_to_add >= available_capacity as u128 {
-            state.available_tokens = self.config.capacity;
-            state.refill_remainder = 0;
+        if let Some(ns_per_token) = self.ns_per_token {
+            tokens.saturating_mul(ns_per_token).min(self.tau_ns)
         } else {
-            state.available_tokens += tokens_to_add as u64;
-            state.refill_remainder = refill_remainder as u64;
+            (tokens as u128)
+                .saturating_mul(NANOS_PER_SECOND)
+                .div_ceil(self.config.fill_rate as u128)
+                .min(self.tau_ns as u128) as u64
         }
     }
 
+    #[inline]
+    fn offset_ns(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.origin)
+            .as_nanos()
+            .min((u64::MAX - self.tau_ns) as u128) as u64
+    }
+
     /// 尝试扣除令牌；成功返回真，令牌不足返回假。超过桶容量的单包按整桶扣费，桶满时仍可通过。因此连续超大包的有效速率最高可达标称速率乘以包长与桶容量之比。
+    #[inline]
     pub fn try_consume(&self, tokens: u64) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return true;
         }
-        let tokens = tokens.min(self.config.capacity);
-
-        let mut state = self.state.lock();
-        let now = Instant::now();
-        self.try_consume_locked(&mut state, tokens, now)
+        self.try_consume_at(tokens, Instant::now()).is_ok()
     }
 
-    /// 在给定时刻对已经加锁的状态扣费。正常路径在取得锁后读时钟，测试可重复使用同一时刻以观察未补充令牌的状态。
-    fn try_consume_locked(&self, state: &mut BucketState, tokens: u64, now: Instant) -> bool {
-        self.refill(state, now);
-        if state.available_tokens < tokens {
-            return false;
+    #[inline]
+    fn try_consume_at(&self, tokens: u64, now: Instant) -> Result<(), u64> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(());
         }
-
-        state.available_tokens -= tokens;
-        state.metered_bytes = state.metered_bytes.wrapping_add(tokens);
-        true
+        let tokens = tokens.min(self.config.capacity);
+        if tokens == 0 {
+            return Ok(());
+        }
+        let cost = self.cost_ns(tokens);
+        let offset_ns = self.offset_ns(now);
+        let limit = offset_ns + self.tau_ns;
+        let mut tat = self.tat_ns.load(Ordering::Relaxed);
+        loop {
+            let base = tat.max(offset_ns);
+            let new_tat = base.saturating_add(cost);
+            if new_tat > limit {
+                return Err(new_tat - limit);
+            }
+            match self.tat_ns.compare_exchange_weak(
+                tat,
+                new_tat,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    #[cfg(any(test, feature = "test-utils"))]
+                    self.metered_bytes.fetch_add(tokens, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(current) => tat = current,
+            }
+        }
     }
 
     /// 当前桶累计扣费的字节数，按 2 的 64 次方取模。
     #[cfg(any(test, feature = "test-utils"))]
     pub fn metered_bytes(&self) -> u64 {
-        self.state.lock().metered_bytes
+        self.metered_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn available_tokens_at(&self, now: Instant) -> u64 {
+        let offset_ns = self.offset_ns(now);
+        let tat = self.tat_ns.load(Ordering::Relaxed);
+        let unused_ns = (offset_ns + self.tau_ns).saturating_sub(tat.max(offset_ns));
+        let tokens = ((unused_ns as u128).saturating_mul(self.config.fill_rate as u128)
+            / NANOS_PER_SECOND) as u64;
+        tokens.min(self.config.capacity)
     }
 
     #[cfg(test)]
@@ -171,19 +204,9 @@ impl TokenBucket {
                 return;
             }
 
-            let sleep_dur = {
-                let mut state = self.state.lock();
-                if self.try_consume_locked(&mut state, tokens, Instant::now()) {
-                    return;
-                }
-
-                let deficit = tokens - state.available_tokens;
-                let required = deficit as u128 * NANOS_PER_SECOND;
-                let remaining = required - state.refill_remainder as u128;
-                let sleep_nanos = remaining
-                    .div_ceil(self.config.fill_rate as u128)
-                    .min(u64::MAX as u128) as u64;
-                Duration::from_nanos(sleep_nanos.max(1_000_000))
+            let sleep_dur = match self.try_consume_at(tokens, Instant::now()) {
+                Ok(()) => return,
+                Err(wait_ns) => Duration::from_nanos(wait_ns.max(1_000_000)),
             };
 
             tokio::select! {
@@ -312,11 +335,10 @@ mod tests {
     async fn test_initial_state() {
         let bucket = TokenBucket::new(1000, 1000);
         // 使用同一时刻执行两次扣减，避免任务调度期间补入新令牌。
-        let now = Instant::now();
-        let mut state = bucket.state.lock();
+        let now = bucket.origin;
 
-        assert!(bucket.try_consume_locked(&mut state, 1000, now));
-        assert!(!bucket.try_consume_locked(&mut state, 1, now));
+        assert!(bucket.try_consume_at(1000, now).is_ok());
+        assert!(bucket.try_consume_at(1, now).is_err());
     }
 
     /// 验证令牌扣除和余额不足时的行为。
@@ -325,19 +347,18 @@ mod tests {
         let bucket = TokenBucket::new(1500, 1000);
 
         // 固定各次调用的时间，确保中间不会补充令牌。
-        let now = Instant::now();
-        let mut state = bucket.state.lock();
-        state.metered_bytes = u64::MAX - 999;
+        let now = bucket.origin;
+        bucket.metered_bytes.store(u64::MAX - 999, Ordering::Relaxed);
 
-        assert!(bucket.try_consume_locked(&mut state, 1000, now));
-        assert_eq!(state.metered_bytes, 0);
+        assert!(bucket.try_consume_at(1000, now).is_ok());
+        assert_eq!(bucket.metered_bytes(), 0);
 
         // 只剩 500 个令牌，不足以接纳第二个包。
-        assert!(!bucket.try_consume_locked(&mut state, 600, now));
-        assert_eq!(state.metered_bytes, 0);
+        assert!(bucket.try_consume_at(600, now).is_err());
+        assert_eq!(bucket.metered_bytes(), 0);
 
-        assert!(bucket.try_consume_locked(&mut state, 500, now));
-        assert_eq!(state.metered_bytes, 500);
+        assert!(bucket.try_consume_at(500, now).is_ok());
+        assert_eq!(bucket.metered_bytes(), 500);
     }
 
     #[tokio::test]
@@ -369,11 +390,7 @@ mod tests {
 
         // 令牌会在下次扣减时按经过的时间惰性补充。
         sleep(Duration::from_millis(25)).await;
-        let tokens = {
-            let mut state = bucket.state.lock();
-            bucket.refill(&mut state, Instant::now());
-            state.available_tokens
-        };
+        let tokens = bucket.available_tokens_at(Instant::now());
         assert!(tokens > 0, "Expected some refilled tokens");
         assert!(
             tokens < bucket.config.capacity,
@@ -385,53 +402,47 @@ mod tests {
     #[test]
     fn test_refill_preserves_fractional_tokens() {
         let bucket = TokenBucket::new(100, 100);
-        let start = Instant::now();
-        let mut state = bucket.state.lock();
-        state.available_tokens = 0;
-        state.last_refill = start;
-        state.refill_remainder = 0;
+        let start = bucket.origin;
+        assert!(bucket.try_consume_at(100, start).is_ok());
 
         for step in 1..=10 {
-            bucket.refill(&mut state, start + Duration::from_millis(step * 15));
+            let _ = bucket.try_consume_at(1, start + Duration::from_millis(step * 15));
         }
 
-        assert_eq!(state.available_tokens, 15);
-        assert_eq!(state.refill_remainder, 0);
+        // 150ms 总计生成 15 个整数令牌，中间消耗 10 个后恰好剩 5 个，且无多余零头。
+        let end = start + Duration::from_millis(150);
+        assert_eq!(bucket.available_tokens_at(end), 5);
+        assert!(bucket.try_consume_at(5, end).is_ok());
+        assert!(bucket.try_consume_at(1, end).is_err());
     }
 
     #[test]
     fn test_refill_preserves_submicrosecond_time() {
         let bucket = TokenBucket::new(100, 1_000_000);
-        let start = Instant::now();
-        let mut state = bucket.state.lock();
-        state.available_tokens = 0;
-        state.last_refill = start;
-        state.refill_remainder = 0;
+        let start = bucket.origin;
+        assert!(bucket.try_consume_at(100, start).is_ok());
 
         for step in 1..=10 {
-            bucket.refill(&mut state, start + Duration::from_nanos(step * 1_500));
+            let _ = bucket.try_consume_at(1, start + Duration::from_nanos(step * 1_500));
         }
 
-        assert_eq!(state.available_tokens, 15);
-        assert_eq!(state.refill_remainder, 0);
+        let end = start + Duration::from_nanos(15_000);
+        assert_eq!(bucket.available_tokens_at(end), 5);
+        assert!(bucket.try_consume_at(5, end).is_ok());
+        assert!(bucket.try_consume_at(1, end).is_err());
     }
 
     #[test]
     fn test_refill_discards_excess_credit_at_capacity() {
         let bucket = TokenBucket::new(10, 10);
-        let start = Instant::now();
-        let mut state = bucket.state.lock();
-        state.available_tokens = 0;
-        state.last_refill = start;
+        let start = bucket.origin;
+        assert!(bucket.try_consume_at(10, start).is_ok());
 
         let refill_time = start + Duration::from_secs(2);
-        bucket.refill(&mut state, refill_time);
-        assert_eq!(state.available_tokens, 10);
-        assert_eq!(state.refill_remainder, 0);
-
-        state.available_tokens = 0;
-        bucket.refill(&mut state, refill_time);
-        assert_eq!(state.available_tokens, 0);
+        assert_eq!(bucket.available_tokens_at(refill_time), 10);
+        assert!(bucket.try_consume_at(10, refill_time).is_ok());
+        assert_eq!(bucket.available_tokens_at(refill_time), 0);
+        assert!(bucket.try_consume_at(1, refill_time).is_err());
     }
 
     /// 验证桶容量边界。
@@ -477,7 +488,7 @@ mod tests {
         }
 
         assert_eq!(consumed, 10_000);
-        assert_eq!(bucket.state.lock().available_tokens, 0);
+        assert_eq!(bucket.available_tokens_at(Instant::now()), 0);
     }
 
     /// 验证超过桶容量的单包扣费。
@@ -488,7 +499,7 @@ mod tests {
 
         // 超大包按一整桶令牌计费，因此满桶时也允许其通过。
         assert!(bucket.try_consume(1600));
-        assert_eq!(bucket.state.lock().available_tokens, 0);
+        assert_eq!(bucket.available_tokens_at(Instant::now()), 0);
 
         // 令牌不足一整桶时仍拒绝超大包。
         let bucket = TokenBucket::new(1500, 1);
@@ -506,7 +517,7 @@ mod tests {
     #[tokio::test]
     async fn test_consume_oversized_packet_in_chunks() {
         let bucket = TokenBucket::new(10, 1_000_000);
-        bucket.state.lock().metered_bytes = u64::MAX - 9;
+        bucket.metered_bytes.store(u64::MAX - 9, Ordering::Relaxed);
 
         timeout(Duration::from_millis(100), bucket.consume(25))
             .await
@@ -518,16 +529,23 @@ mod tests {
     #[test]
     fn test_refill_precision() {
         let bucket = TokenBucket::new(10_000, 10_000);
-        let start = Instant::now();
-        let mut state = bucket.state.lock();
-        state.available_tokens = 100;
-        state.last_refill = start;
-        state.refill_remainder = 0;
+        let start = bucket.origin;
+        assert!(bucket.try_consume_at(9_900, start).is_ok());
 
-        bucket.refill(&mut state, start + Duration::from_micros(1_234));
-
-        assert_eq!(state.available_tokens, 112);
-        assert_eq!(state.refill_remainder, 340_000_000);
+        let t1 = start + Duration::from_micros(1_234);
+        assert_eq!(bucket.available_tokens_at(t1), 112);
+        assert!(bucket.try_consume_at(112, t1).is_ok());
+        // 剩余 0.34 个令牌，再经过 65.999us 不足 1 个，经过 66us 恰好凑满 1 个。
+        assert!(
+            bucket
+                .try_consume_at(1, t1 + Duration::from_nanos(65_999))
+                .is_err()
+        );
+        assert!(
+            bucket
+                .try_consume_at(1, t1 + Duration::from_micros(66))
+                .is_ok()
+        );
     }
 
     #[test]

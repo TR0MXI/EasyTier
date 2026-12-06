@@ -360,14 +360,14 @@ impl Route for PeerRoute {
         self.stop().await;
     }
 
-    async fn get_next_hop(&self, dst_peer_id: PeerId) -> Option<PeerId> {
+    fn get_next_hop(&self, dst_peer_id: PeerId) -> Option<PeerId> {
         let route_table = &self.service_impl.route_table;
         route_table
             .get_next_hop(dst_peer_id)
             .map(|x| x.next_hop_peer_id)
     }
 
-    async fn get_next_hop_with_policy(
+    fn get_next_hop_with_policy(
         &self,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
@@ -388,6 +388,16 @@ impl Route for PeerRoute {
             .list_routes(self.my_peer_id, &self.service_impl.route_table_with_cost)
     }
 
+    fn list_broadcast_peer_ids(&self, ipv4_only: bool) -> Vec<PeerId> {
+        self.service_impl
+            .route_table
+            .list_broadcast_peer_ids(self.my_peer_id, ipv4_only)
+    }
+
+    fn is_public_server(&self, peer_id: PeerId) -> Option<bool> {
+        self.service_impl.route_table.is_public_server(peer_id)
+    }
+
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr> {
         self.service_impl
             .route_table
@@ -402,7 +412,7 @@ impl Route for PeerRoute {
         self.public_ipv6_service.my_addr()
     }
 
-    async fn get_public_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
+    fn get_public_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
         self.public_ipv6_service.provider_peer_id_for_client()
     }
 
@@ -437,7 +447,7 @@ impl Route for PeerRoute {
         }
     }
 
-    async fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
+    fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
         let route_table = &self.service_impl.route_table;
         if let Some(peer_id) = route_table.get_peer_id_by_ipv4(ipv4_addr) {
             return Some(peer_id);
@@ -461,7 +471,7 @@ impl Route for PeerRoute {
         None
     }
 
-    async fn get_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
+    fn get_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
         let route_table = &self.service_impl.route_table;
         if let Some(peer_id) = route_table.get_peer_id_by_ipv6(ipv6_addr) {
             return Some(peer_id);
@@ -531,21 +541,25 @@ impl Route for PeerRoute {
         network_identity: &CoreNetworkIdentity,
     ) -> Vec<PeerId> {
         self.service_impl
-            .foreign_network_owner_map
+            .foreign_network_maps
+            .load()
+            .owner_map
             .get(network_identity)
-            .map(|x| x.clone())
+            .cloned()
             .unwrap_or_default()
     }
 
-    async fn get_origin_my_peer_id(
+    fn get_origin_my_peer_id(
         &self,
         network_name: &str,
         foreign_my_peer_id: PeerId,
     ) -> Option<PeerId> {
         self.service_impl
-            .foreign_network_my_peer_id_map
-            .get(&(network_name.to_string(), foreign_my_peer_id))
-            .map(|x| *x)
+            .foreign_network_maps
+            .load()
+            .my_peer_id_map
+            .get(network_name)
+            .and_then(|peers| peers.get(&foreign_my_peer_id).copied())
     }
 
     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {

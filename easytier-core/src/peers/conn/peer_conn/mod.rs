@@ -113,6 +113,7 @@ struct NoiseHandshakeResult {
 
 pub struct PeerConnCloseNotify {
     conn_id: PeerConnId,
+    closed: AtomicBool,
     sender: SyncMutex<Option<broadcast::Sender<()>>>,
 }
 
@@ -121,11 +122,13 @@ impl PeerConnCloseNotify {
         let (sender, _) = broadcast::channel(1);
         Self {
             conn_id,
+            closed: AtomicBool::new(false),
             sender: SyncMutex::new(Some(sender)),
         }
     }
 
     fn notify_close(&self) {
+        self.closed.store(true, Ordering::Release);
         let sender = self.sender.lock().take();
         drop(sender);
     }
@@ -141,8 +144,9 @@ impl PeerConnCloseNotify {
         self.conn_id
     }
 
+    #[inline]
     pub fn is_closed(&self) -> bool {
-        self.sender.lock().is_none()
+        self.closed.load(Ordering::Acquire)
     }
 }
 

@@ -193,10 +193,12 @@ impl MpscTunnelReceiver {
             && let Some(max_queue_delay_us) = &self.max_queue_delay_us
         {
             let limit_us = max_queue_delay_us.load(Ordering::Relaxed);
-            let age = enqueued_at.elapsed();
-            if limit_us != 0 && age > Duration::from_micros(limit_us.into()) {
-                tracing::trace!(?age, limit_us, "dropping expired peer send packet");
-                return None;
+            if limit_us != 0 {
+                let age = enqueued_at.elapsed();
+                if age > Duration::from_micros(limit_us.into()) {
+                    tracing::trace!(?age, limit_us, "dropping expired peer send packet");
+                    return None;
+                }
             }
         }
 
@@ -207,7 +209,7 @@ impl MpscTunnelReceiver {
         Some(packet)
     }
 
-    fn try_recv(&mut self) -> Option<ZCPacket> {
+    pub(crate) fn try_recv(&mut self) -> Option<ZCPacket> {
         loop {
             if let Some(heartbeat) = &mut self.heartbeat
                 && let Ok(packet) = heartbeat.try_recv()
