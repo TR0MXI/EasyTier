@@ -373,7 +373,7 @@ where
     }
 
     fn runtime_ipv4(runtime_config: &CoreRuntimeConfigStore) -> Option<cidr::Ipv4Inet> {
-        runtime_config.snapshot().peer.runtime.core.routes.ipv4
+        runtime_config.with_snapshot(|cfg| cfg.peer.runtime.core.routes.ipv4)
     }
 
     pub(crate) fn is_local_virtual_ip(&self, ip: IpAddr) -> bool {

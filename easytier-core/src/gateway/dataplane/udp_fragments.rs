@@ -237,7 +237,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                let ip = Ipv4Packet::new_checked(bytes.as_slice()).unwrap();
+                let ip = Ipv4Packet::new_checked(bytes.as_ref()).unwrap();
                 assert!(ip.more_frags() || ip.frag_offset() != 0);
                 let last = !ip.more_frags();
                 // 延长旧路由的有效期，消除测试机调度差异。

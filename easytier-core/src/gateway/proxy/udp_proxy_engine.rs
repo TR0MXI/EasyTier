@@ -7,8 +7,9 @@ use std::{
     time::Duration,
 };
 
+use atomic_shim::AtomicU64;
 use bytes::{Buf, Bytes};
-use dashmap::{DashMap, mapref::entry::Entry};
+use dashmap::mapref::entry::Entry;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 
 use crate::{
@@ -64,12 +65,13 @@ pub struct UdpNatEntry {
     real_dst_ip: Ipv4Addr,
     mapped_dst_ip: Ipv4Addr,
     virtual_ipv4: Ipv4Addr,
-    last_active_time: parking_lot::Mutex<Instant>,
+    last_active_ms: AtomicU64,
     stopped: AtomicBool,
     denied: bool,
 }
 
 impl UdpNatEntry {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         src_peer_id: PeerId,
         my_peer_id: PeerId,
@@ -77,6 +79,7 @@ impl UdpNatEntry {
         real_dst_ip: Ipv4Addr,
         mapped_dst_ip: Ipv4Addr,
         virtual_ipv4: Ipv4Addr,
+        now_ms: u64,
         denied: bool,
     ) -> Self {
         Self {
@@ -87,7 +90,7 @@ impl UdpNatEntry {
             real_dst_ip,
             mapped_dst_ip,
             virtual_ipv4,
-            last_active_time: parking_lot::Mutex::new(Instant::now()),
+            last_active_ms: AtomicU64::new(now_ms),
             stopped: AtomicBool::new(false),
             denied,
         }
@@ -109,12 +112,17 @@ impl UdpNatEntry {
         self.stopped.load(Ordering::Relaxed)
     }
 
-    fn mark_active(&self) {
-        *self.last_active_time.lock() = Instant::now();
+    #[inline]
+    fn mark_active(&self, now_ms: u64) {
+        if self.last_active_ms.load(Ordering::Relaxed) != now_ms {
+            self.last_active_ms.store(now_ms, Ordering::Relaxed);
+        }
     }
 
-    fn is_active(&self, ttl: Duration) -> bool {
-        self.last_active_time.lock().elapsed() < ttl && !self.is_stopped()
+    #[inline]
+    fn is_active(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_active_ms.load(Ordering::Relaxed)) < ttl_ms
+            && !self.is_stopped()
     }
 }
 
@@ -139,11 +147,12 @@ pub enum UdpProxyAction {
 #[derive(Debug)]
 pub struct UdpProxyEngine {
     cidr_table: Arc<ProxyCidrTable>,
-    nat_table: DashMap<UdpNatKey, Arc<UdpNatEntry>>,
+    nat_table: RapidDashMap<UdpNatKey, Arc<UdpNatEntry>>,
     nat_ids: RapidDashMap<UdpNatEntryId, UdpNatKey>,
     nat_capacity: MapCapacity,
     nat_ids_capacity: MapCapacity,
     ip_reassembler: IpReassembler,
+    origin: Instant,
     entry_ttl: Duration,
     next_ip_id: AtomicU16,
 }
@@ -152,14 +161,20 @@ impl UdpProxyEngine {
     pub fn new(cidr_table: Arc<ProxyCidrTable>, fragment_timeout: Duration) -> Self {
         Self {
             cidr_table,
-            nat_table: DashMap::new(),
+            nat_table: RapidDashMap::default(),
             nat_ids: RapidDashMap::default(),
             nat_capacity: MapCapacity::default(),
             nat_ids_capacity: MapCapacity::default(),
             ip_reassembler: IpReassembler::new(fragment_timeout),
+            origin: Instant::now(),
             entry_ttl: Duration::from_secs(180),
             next_ip_id: AtomicU16::new(1),
         }
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
     }
 
     pub fn entry_ids(&self) -> Vec<UdpNatEntryId> {
@@ -168,8 +183,10 @@ impl UdpProxyEngine {
 
     pub fn remove_expired_entries(&self) -> Vec<UdpNatEntryId> {
         let mut removed = Vec::new();
+        let now_ms = self.now_ms();
+        let ttl_ms = self.entry_ttl.as_millis() as u64;
         self.nat_table.retain(|_, entry| {
-            if entry.is_active(self.entry_ttl) {
+            if entry.is_active(now_ms, ttl_ms) {
                 true
             } else {
                 tracing::info!(?entry, "udp nat table entry removed");
@@ -219,6 +236,7 @@ impl UdpProxyEngine {
                     real_dst_ip,
                     origin_dst_ip,
                     virtual_ipv4,
+                    self.now_ms(),
                     denied,
                 ));
                 self.nat_ids.insert(nat_entry.id(), nat_key);
@@ -309,8 +327,12 @@ impl UdpProxyEngine {
             SocketAddr::new(origin_dst_ip.into(), udp_packet.dst_port()),
         );
         let deny_dst = SocketAddr::new(real_dst_ip.into(), udp_packet.dst_port());
-        let nat_entry = if let Some(entry) = self.nat_table.get(&nat_key) {
-            entry.value().clone()
+        let (entry_id, is_denied) = if let Some(entry) = self.nat_table.get(&nat_key) {
+            let entry = entry.value();
+            if !entry.is_denied() {
+                entry.mark_active(self.now_ms());
+            }
+            (entry.id(), entry.is_denied())
         } else {
             let Some(entry) = self.create_nat_entry(
                 nat_key,
@@ -324,10 +346,10 @@ impl UdpProxyEngine {
             ) else {
                 return UdpProxyAction::Drop;
             };
-            entry
+            (entry.id(), entry.is_denied())
         };
 
-        if nat_entry.is_denied() {
+        if is_denied {
             tracing::debug!(
                 dst_port = udp_packet.dst_port(),
                 "dst socket is in running listeners, ignore it"
@@ -335,7 +357,6 @@ impl UdpProxyEngine {
             return UdpProxyAction::Drop;
         }
 
-        nat_entry.mark_active();
         // UDP 长度可以小于 IP 载荷。将原缓冲区交给套接字，并去掉 IP 选项和尾部填充。
         let len = udp_packet.payload().len();
         let payload = match reassembled {
@@ -350,7 +371,7 @@ impl UdpProxyEngine {
             }
         };
         UdpProxyAction::ForwardToSocket {
-            entry_id: nat_entry.id(),
+            entry_id,
             dst: dst_socket,
             payload,
         }
@@ -369,7 +390,7 @@ impl UdpProxyEngine {
         let Some(entry) = self.nat_table.get(&key).map(|entry| entry.clone()) else {
             return Ok(Vec::new());
         };
-        entry.mark_active();
+        entry.mark_active(self.now_ms());
 
         let SocketAddr::V4(mut src_v4) = src_socket else {
             return Ok(Vec::new());

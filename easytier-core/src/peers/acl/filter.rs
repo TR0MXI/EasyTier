@@ -1,16 +1,20 @@
+use atomic_shim::AtomicU64;
 use parking_lot::Mutex;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     net::IpAddr,
     sync::{Arc, atomic::AtomicBool},
 };
 
-use crate::foundation::time::Instant;
+use crate::foundation::{RapidDashMap, time::Instant};
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use easytier_proto::acl::{Acl, AclStats, Action, ChainType, Protocol};
 use tokio_util::task::AbortOnDropHandle;
+
+const DEFAULT_MAX_OUTBOUND_ALLOW_RECORDS: usize = 65_536;
+const OUTBOUND_ALLOW_TTL_MS: u64 = 30_000;
+const OUTBOUND_ALLOW_REFRESH_MS: u64 = 1_000;
 
 use crate::{
     packet::{
@@ -96,7 +100,9 @@ pub struct AclFilter {
     acl_enabled: Arc<AtomicBool>,
 
     // 跟踪已放行的出站包，以便放行对应入站响应。
-    outbound_allow_records: Arc<DashMap<OutboundAllowRecord, Instant>>,
+    outbound_allow_records: Arc<RapidDashMap<OutboundAllowRecord, AtomicU64>>,
+    outbound_allow_len: Arc<AtomicUsize>,
+    origin: Instant,
     #[allow(dead_code)]
     clean_task: Mutex<Option<AbortOnDropHandle<()>>>,
 }
@@ -109,20 +115,43 @@ impl Default for AclFilter {
 
 impl AclFilter {
     pub fn new() -> Self {
-        let outbound_allow_records = Arc::new(DashMap::new());
-        let record_clone = outbound_allow_records.clone();
         Self {
-            acl_processor: ArcSwap::from(Arc::new(AclProcessor::new(Acl::default()))),
+            acl_processor: ArcSwap::from(Arc::new(AclProcessor::new_disabled(None))),
             acl_enabled: Arc::new(AtomicBool::new(false)),
-            outbound_allow_records,
-            clean_task: Mutex::new(Some(AbortOnDropHandle::new(tokio::spawn(async move {
-                let max_life = std::time::Duration::from_secs(30);
-                loop {
-                    record_clone.retain(|_, v| v.elapsed() < max_life);
-                    crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
-                }
-            })))),
+            outbound_allow_records: Arc::default(),
+            outbound_allow_len: Arc::new(AtomicUsize::new(0)),
+            origin: Instant::now(),
+            clean_task: Mutex::new(None),
         }
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    fn start_cleanup_task_if_needed(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let mut guard = self.clean_task.lock();
+        if guard.is_some() {
+            return;
+        }
+        let records = self.outbound_allow_records.clone();
+        let len = self.outbound_allow_len.clone();
+        let origin = self.origin;
+        *guard = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            loop {
+                crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
+                let now_ms = origin.elapsed().as_millis() as u64;
+                records.retain(|_, v| {
+                    now_ms.saturating_sub(v.load(Ordering::Relaxed)) < OUTBOUND_ALLOW_TTL_MS
+                });
+                len.store(records.len(), Ordering::Relaxed);
+                records.shrink_to_fit();
+            }
+        })));
     }
 
     pub(crate) async fn stop_cleanup_task(&self) {
@@ -131,20 +160,32 @@ impl AclFilter {
             task.abort();
             let _ = task.await;
         }
+        // 同时释放处理器内部的周期清理任务，保留统计和连接跟踪状态。
+        let shared_state = self.acl_processor.load().get_shared_state();
+        self.acl_processor
+            .store(Arc::new(AclProcessor::new_disabled(Some(shared_state))));
     }
 
     /// 构建新处理器并原子切换规则，保留连接跟踪和限速状态。
     pub fn reload_rules(&self, acl_config: Option<&Acl>) {
         self.outbound_allow_records.clear();
+        self.outbound_allow_len.store(0, Ordering::Relaxed);
+
+        let current_processor = self.acl_processor.load();
+        let (conn_track, rate_limiters, stats) = current_processor.get_shared_state();
 
         let Some(acl_config) = acl_config else {
             self.acl_enabled.store(false, Ordering::Relaxed);
+            self.acl_processor.store(Arc::new(AclProcessor::new_disabled(Some((
+                conn_track,
+                rate_limiters,
+                stats,
+            )))));
+            if let Some(task) = self.clean_task.lock().take() {
+                task.abort();
+            }
             return;
         };
-
-        // 从当前处理器取得共享状态。
-        let current_processor = self.acl_processor.load();
-        let (conn_track, rate_limiters, stats) = current_processor.get_shared_state();
 
         // 将共享状态交给新处理器。
         let new_processor = AclProcessor::new_with_shared_state(
@@ -154,9 +195,10 @@ impl AclFilter {
             Some(stats),
         );
 
-        // 原子发布新处理器。
+        // 原子发布新处理器并按需启动清理任务。
         self.acl_processor.store(Arc::new(new_processor));
         self.acl_enabled.store(true, Ordering::Relaxed);
+        self.start_cleanup_task_if_needed();
 
         tracing::info!("ACL rules hot reloaded with preserved state (lock-free)");
     }
@@ -174,7 +216,7 @@ impl AclFilter {
 
         AclStats {
             global: global_stats.into_iter().collect(),
-            conn_track: conn_track.iter().map(|x| *x.value()).collect(),
+            conn_track: conn_track.snapshot_entries(),
             rules: rules_stats,
         }
     }
@@ -344,27 +386,44 @@ impl AclFilter {
         match acl_result.action {
             Action::Allow | Action::Noop => {
                 if matches!(chain_type, ChainType::Outbound) && can_use_allow_record {
-                    self.outbound_allow_records.insert(
-                        OutboundAllowRecord::new_from_outbound_packet(&packet_info),
-                        Instant::now(),
-                    );
+                    let record = OutboundAllowRecord::new_from_outbound_packet(&packet_info);
+                    let now_ms = self.now_ms();
+                    if let Some(existing) = self.outbound_allow_records.get(&record) {
+                        let prev = existing.value().load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(prev) >= OUTBOUND_ALLOW_REFRESH_MS {
+                            existing.value().store(now_ms, Ordering::Relaxed);
+                        }
+                    } else if self.outbound_allow_len.load(Ordering::Relaxed)
+                        < DEFAULT_MAX_OUTBOUND_ALLOW_RECORDS
+                        && self
+                            .outbound_allow_records
+                            .insert(record, AtomicU64::new(now_ms))
+                            .is_none()
+                    {
+                        self.outbound_allow_len.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 true
             }
             Action::Drop => {
                 if is_in && can_use_allow_record {
                     let record = OutboundAllowRecord::new_from_inbound_packet(&packet_info);
-                    let entry = self.outbound_allow_records.entry(record);
-                    if let dashmap::Entry::Occupied(mut entry) = entry {
-                        entry.insert(Instant::now());
-                        tracing::trace!(
-                            "ACL: Allowing {:?} packet from {} to {} because of existing allow record, chain_type: {:?}",
-                            packet_info.protocol,
-                            packet_info.src_ip,
-                            packet_info.dst_ip,
-                            chain_type,
-                        );
-                        return true;
+                    if let Some(entry) = self.outbound_allow_records.get(&record) {
+                        let now_ms = self.now_ms();
+                        let prev = entry.value().load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(prev) < OUTBOUND_ALLOW_TTL_MS {
+                            if now_ms.saturating_sub(prev) >= OUTBOUND_ALLOW_REFRESH_MS {
+                                entry.value().store(now_ms, Ordering::Relaxed);
+                            }
+                            tracing::trace!(
+                                "ACL: Allowing {:?} packet from {} to {} because of existing allow record, chain_type: {:?}",
+                                packet_info.protocol,
+                                packet_info.src_ip,
+                                packet_info.dst_ip,
+                                chain_type,
+                            );
+                            return true;
+                        }
                     }
                 }
 
@@ -817,6 +876,7 @@ mod tests {
     #[tokio::test]
     async fn reload_rules_clears_outbound_allow_records() {
         let filter = AclFilter::new();
+        assert!(filter.cleanup_task_is_stopped());
         filter.outbound_allow_records.insert(
             OutboundAllowRecord {
                 src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
@@ -825,11 +885,12 @@ mod tests {
                 dst_port: Some(80),
                 protocol: Protocol::Tcp,
             },
-            Instant::now(),
+            super::AtomicU64::new(0),
         );
         assert_eq!(filter.outbound_allow_records.len(), 1);
 
         filter.reload_rules(Some(&Acl::default()));
+        assert!(!filter.cleanup_task_is_stopped());
 
         assert_eq!(filter.outbound_allow_records.len(), 0);
 
@@ -841,11 +902,12 @@ mod tests {
                 dst_port: Some(443),
                 protocol: Protocol::Tcp,
             },
-            Instant::now(),
+            super::AtomicU64::new(0),
         );
         assert_eq!(filter.outbound_allow_records.len(), 1);
 
         filter.reload_rules(None);
+        assert!(filter.cleanup_task_is_stopped());
 
         assert_eq!(filter.outbound_allow_records.len(), 0);
     }

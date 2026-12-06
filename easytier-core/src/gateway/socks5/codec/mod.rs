@@ -6,7 +6,9 @@ use anyhow::Context;
 use std::fmt;
 use std::io;
 pub(crate) use target_addr::TargetAddr;
-pub(super) use target_addr::{AddrError, ToTargetAddr, read_address};
+#[cfg(test)]
+use target_addr::ToTargetAddr;
+pub(super) use target_addr::{AddrError, read_address};
 use thiserror::Error;
 
 use tokio::io::AsyncReadExt;
@@ -95,6 +97,7 @@ pub(crate) enum SocksError {
     AuthMethodUnacceptable(Vec<u8>),
     #[error("Unsupported SOCKS version `{0}`.")]
     UnsupportedSocksVersion(u8),
+    #[cfg(test)]
     #[error("Domain exceeded max sequence length")]
     ExceededMaxDomainLen(usize),
     #[error("Authentication failed `{0}`")]
@@ -150,6 +153,7 @@ impl ReplyError {
 }
 
 /// 编码 UDP 请求首部。依次写入两字节保留位（零）、一字节分片号、一字节地址类型、目标地址和两字节目标端口，其后是载荷。地址类型 1、3、4 分别表示 IPv4、域名、IPv6。
+#[cfg(test)]
 pub(super) fn new_udp_header<T: ToTargetAddr>(target_addr: T) -> Result<Vec<u8>> {
     let mut header = vec![
         0, 0, // 保留字段（RSV）。

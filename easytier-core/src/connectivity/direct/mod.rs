@@ -442,7 +442,14 @@ where
                     &mut tasks,
                 );
             }
-            let _ = tasks.join_all().await;
+            while let Some(result) = tasks.join_next().await {
+                if matches!(result, Ok(Ok(())))
+                    || self.peer_manager.has_directly_connected_conn(dst_peer_id)
+                {
+                    tasks.abort_all();
+                    return Ok(());
+                }
+            }
             if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
                 return Ok(());
             }
@@ -698,34 +705,38 @@ where
         dst_peer_id: PeerId,
         url: &Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
-        let socket = self
-            .host
-            .bind_udp(
-                UdpBindOptions::direct_connect()
-                    .with_context(
-                        self.options
-                            .udp_bind
-                            .context
-                            .clone()
-                            .with_ip_version(IpVersion::V4),
-                    )
-                    .with_local_addr(Some("0.0.0.0:0".parse().unwrap())),
-            )
-            .await?;
-        let connector_addr = self
-            .stun
-            .get_udp_port_mapping_with_socket(socket.clone())
-            .await?;
-        let _ = self
-            .remote_send_udp_hole_punch_packet(dst_peer_id, vec![connector_addr], None, url)
-            .await;
-        let remote_addr = resolve_literal_url(url, IpVersion::V4)?;
-        let connected = udp::connect_with_socket(self.host.clone(), socket, remote_addr).await?;
-        let tunnel = self
-            .protocol
-            .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
-            .await?;
-        self.admit(tunnel, dst_peer_id).await
+        crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+            let socket = self
+                .host
+                .bind_udp(
+                    UdpBindOptions::direct_connect()
+                        .with_context(
+                            self.options
+                                .udp_bind
+                                .context
+                                .clone()
+                                .with_ip_version(IpVersion::V4),
+                        )
+                        .with_local_addr(Some("0.0.0.0:0".parse().unwrap())),
+                )
+                .await?;
+            let connector_addr = self
+                .stun
+                .get_udp_port_mapping_with_socket(socket.clone())
+                .await?;
+            let _ = self
+                .remote_send_udp_hole_punch_packet(dst_peer_id, vec![connector_addr], None, url)
+                .await;
+            let remote_addr = resolve_literal_url(url, IpVersion::V4)?;
+            let connected =
+                udp::connect_with_socket(self.host.clone(), socket, remote_addr).await?;
+            let tunnel = self
+                .protocol
+                .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
+                .await?;
+            self.admit(tunnel, dst_peer_id).await
+        })
+        .await?
     }
 
     async fn connect_public_ipv6(
@@ -733,35 +744,44 @@ where
         dst_peer_id: PeerId,
         url: &Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
-        let (socket, remote_addr) = udp::bind_public_ipv6(
-            self.peer_manager.as_ref(),
-            self.host.as_ref(),
-            self.dns.as_ref(),
-            url,
-            self.options.udp_bind.context.clone(),
-        )
-        .await?;
-        let connector_ips = self.collect_ipv6_hole_punch_candidates().await?;
-        if !connector_ips.is_empty() {
-            let port = socket.local_addr()?.port();
-            let connector_addrs = connector_ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(IpAddr::V6(ip), port))
-                .collect();
-            let preferred_src = match url.host() {
-                Some(Host::Ipv6(ip)) => Some(ip),
-                _ => None,
-            };
-            let _ = self
-                .remote_send_udp_hole_punch_packet(dst_peer_id, connector_addrs, preferred_src, url)
-                .await;
-        }
-        let connected = udp::connect_with_socket(self.host.clone(), socket, remote_addr).await?;
-        let tunnel = self
-            .protocol
-            .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
+        crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+            let (socket, remote_addr) = udp::bind_public_ipv6(
+                self.peer_manager.as_ref(),
+                self.host.as_ref(),
+                self.dns.as_ref(),
+                url,
+                self.options.udp_bind.context.clone(),
+            )
             .await?;
-        self.admit(tunnel, dst_peer_id).await
+            let connector_ips = self.collect_ipv6_hole_punch_candidates().await?;
+            if !connector_ips.is_empty() {
+                let port = socket.local_addr()?.port();
+                let connector_addrs = connector_ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(IpAddr::V6(ip), port))
+                    .collect();
+                let preferred_src = match url.host() {
+                    Some(Host::Ipv6(ip)) => Some(ip),
+                    _ => None,
+                };
+                let _ = self
+                    .remote_send_udp_hole_punch_packet(
+                        dst_peer_id,
+                        connector_addrs,
+                        preferred_src,
+                        url,
+                    )
+                    .await;
+            }
+            let connected =
+                udp::connect_with_socket(self.host.clone(), socket, remote_addr).await?;
+            let tunnel = self
+                .protocol
+                .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
+                .await?;
+            self.admit(tunnel, dst_peer_id).await
+        })
+        .await?
     }
 
     async fn collect_ipv6_hole_punch_candidates(&self) -> anyhow::Result<Vec<Ipv6Addr>> {

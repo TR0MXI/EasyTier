@@ -468,6 +468,9 @@ async fn portable_peer_manager_builds_and_stops_from_normalized_config() {
     let route = core.route_algo_inst.ospf_route().unwrap();
     assert!(route.task_count() > 0);
     assert!(!core.stats_manager().cleanup_task_is_stopped());
+    assert!(core.acl_filter.cleanup_task_is_stopped());
+    core.acl_filter
+        .reload_rules(Some(&easytier_proto::acl::Acl::default()));
     assert!(!core.acl_filter.cleanup_task_is_stopped());
     core.clear_resources().await;
     assert_eq!(route.task_count(), 0);

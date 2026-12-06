@@ -170,6 +170,10 @@ impl CoreRuntimeConfigStore {
         self.inner.peer_changes.subscribe()
     }
 
+    pub(crate) fn peer_runtime_generation(&self) -> u64 {
+        *self.inner.peer_changes.borrow()
+    }
+
     /// 订阅服务配置版本的变化。
     pub fn subscribe_service_runtime_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.inner.service_changes.subscribe()

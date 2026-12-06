@@ -139,10 +139,9 @@ where
     H: DirectConnectorHost,
 {
     fn proxy_runtime_snapshot(&self) -> ProxyRuntimeSnapshot {
-        runtime_snapshot(
-            self.config.snapshot().as_ref(),
-            self.smoltcp_enabled.load(Ordering::Acquire),
-        )
+        let smoltcp_enabled = self.smoltcp_enabled.load(Ordering::Acquire);
+        self.config
+            .with_snapshot(|config| runtime_snapshot(config, smoltcp_enabled))
     }
 
     fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
@@ -198,7 +197,8 @@ where
     }
 
     fn udp_response_ipv4_mtu(&self) -> usize {
-        self.config.snapshot().services.proxy.udp_response_ipv4_mtu
+        self.config
+            .with_snapshot(|config| config.services.proxy.udp_response_ipv4_mtu)
     }
 }
 

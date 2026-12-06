@@ -103,6 +103,11 @@ pub trait Route {
         None
     }
 
+    /// 返回当前可达非公共服务器节点与本节点中的最小 PeerId；路由表为空时返回 None。
+    fn min_non_public_peer_id(&self) -> Option<PeerId> {
+        None
+    }
+
     // TODO：重构路由管理时移除此接口。
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr>;
 

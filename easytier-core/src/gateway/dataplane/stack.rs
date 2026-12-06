@@ -14,7 +14,7 @@ use tokio::{
 use crate::{
     foundation::task::reap_joinset_background,
     gateway::smoltcp::{BufferSize, Net, NetConfig, channel_device},
-    packet::ZCPacket,
+    packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
     peers::peer_manager::PeerPacketIo,
 };
 
@@ -38,8 +38,11 @@ impl SmoltcpPlane {
         // 分片偏移以 8 字节为单位。
         capabilities.max_transmission_unit = 1284;
         capabilities.medium = smoltcp::phy::Medium::Ip;
-        let (device, stack_sink, mut stack_stream) =
-            channel_device::ChannelDevice::new(capabilities);
+        let (device, stack_sink, mut stack_stream) = channel_device::ChannelDevice::with_tx_padding(
+            capabilities,
+            PAYLOAD_OFFSET_FOR_NIC_PACKET,
+            TAIL_RESERVED_SIZE,
+        );
 
         forward_tasks.spawn(async move {
             let mut packet_recv = packet_recv.lock().await;
@@ -54,8 +57,9 @@ impl SmoltcpPlane {
 
         forward_tasks.spawn(async move {
             while let Some(data) = stack_stream.recv().await {
-                let Ok(ipv4) = Ipv4Packet::new_checked(&data) else {
-                    tracing::error!(?data, "smoltcp emitted a non-IPv4 packet");
+                let packet = ZCPacket::new_from_buf(data, ZCPacketType::NIC);
+                let Ok(ipv4) = Ipv4Packet::new_checked(packet.payload()) else {
+                    tracing::error!(?packet, "smoltcp emitted a non-IPv4 packet");
                     continue;
                 };
                 let destination = ipv4.dst_addr();
@@ -64,11 +68,7 @@ impl SmoltcpPlane {
                     return;
                 };
                 if let Err(error) = packets
-                    .send_msg_by_ip(
-                        ZCPacket::new_with_payload(&data),
-                        IpAddr::V4(destination),
-                        false,
-                    )
+                    .send_msg_by_ip(packet, IpAddr::V4(destination), false)
                     .await
                 {
                     tracing::error!(?error, "deliver smoltcp packet to peer failed");

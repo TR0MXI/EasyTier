@@ -494,8 +494,7 @@ async fn existing_or_new_ordinary_connection_prevents_fallback() {
             tokio::time::advance(DIRECT_CONNECT_FALLBACK_DELAY).await;
             tokio::task::yield_now().await;
             assert!(attempts.try_recv().is_err());
-            task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
+            task.await.unwrap().unwrap();
             tokio::task::yield_now().await;
             assert_eq!(data.host.active.load(Ordering::Relaxed), 0);
         } else {

@@ -233,7 +233,9 @@ async fn udp_target_update_during_open_discards_old_flow() {
         test.adapter
             .udp_clients
             .iter()
-            .all(|entry| entry.key().forward == next)
+            .all(|entry| {
+                entry.key().bind_addr == next.bind_addr && entry.key().dst_addr == next.dst_addr
+            })
     );
     assert!(test.host.sockets.lock().unwrap()[1].upgrade().is_none());
     test.stop().await;
@@ -263,7 +265,8 @@ async fn udp_removal_waits_for_response_tasks_already_removed_from_map() {
     });
     let key = UdpClientKey {
         client_addr: "127.0.0.1:40000".parse().unwrap(),
-        forward,
+        bind_addr: forward.bind_addr,
+        dst_addr: forward.dst_addr,
     };
     test.adapter
         .udp_response_tasks

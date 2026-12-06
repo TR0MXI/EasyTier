@@ -446,11 +446,10 @@ impl PeerMap {
 
     pub async fn clean_peer_without_conn(&self) {
         for peer_id in self.list_peers() {
-            if self
-                .list_peer_conns(peer_id)
-                .await
-                .is_some_and(|conns| !conns.is_empty())
-            {
+            let Some(peer) = self.get_peer_by_id(peer_id) else {
+                continue;
+            };
+            if !peer.prune_closed_conns_and_is_empty().await {
                 continue;
             }
             // 异步存活检查后可能有新连接到达。

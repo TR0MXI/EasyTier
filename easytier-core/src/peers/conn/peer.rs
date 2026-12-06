@@ -389,6 +389,23 @@ impl Peer {
         ret
     }
 
+    /// 轻量清理已关闭连接并返回是否已无任何活跃连接，避免为活跃连接构造完整 `PeerConnInfo`。
+    pub async fn prune_closed_conns_and_is_empty(&self) -> bool {
+        let mut closed_ids = Vec::new();
+        let mut has_live = false;
+        for entry in self.conns.iter() {
+            if entry.value().is_closed() {
+                closed_ids.push(*entry.key());
+            } else {
+                has_live = true;
+            }
+        }
+        for conn_id in closed_ids {
+            let _ = self.close_peer_conn(&conn_id).await;
+        }
+        !has_live
+    }
+
     pub fn has_live_conns(&self) -> bool {
         if self
             .default_conn

@@ -122,7 +122,11 @@ impl Net {
         D: device::AsyncDevice + 'static,
         T: StackTimer,
     {
-        let mut buffer_device = BufferDevice::new(device.capabilities().clone());
+        let mut buffer_device = BufferDevice::new(
+            device.capabilities().clone(),
+            device.tx_headroom(),
+            device.tx_tailroom(),
+        );
         let mut iface = Interface::new(config.interface_config, &mut buffer_device, Instant::now());
         let ip_addr = config.ip_addr;
         iface.update_ip_addrs(|ip_addrs| {

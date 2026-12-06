@@ -33,10 +33,9 @@ use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashMap;
 use ordered_hash_map::OrderedHashMap;
 use parking_lot::{RwLock, lock_api::RwLockUpgradableReadGuard};
-use prost::Message;
 use tokio::{
     select,
-    sync::{Mutex, RwLock as AsyncRwLock},
+    sync::RwLock as AsyncRwLock,
     task::{JoinHandle, JoinSet},
 };
 
@@ -68,8 +67,8 @@ use crate::{
             PeerIdentityType, PublicIpv6AddrRpcServer, RouteForeignNetworkInfos,
             RouteForeignNetworkSummary, RoutePeerInfo, RoutePeerInfos, SyncRouteInfoError,
             SyncRouteInfoRequest, SyncRouteInfoResponse, TrustedCredentialPubkey,
-            TrustedCredentialPubkeyProof, route_foreign_network_infos,
-            route_foreign_network_summary, sync_route_info_request::ConnInfo,
+            route_foreign_network_infos, route_foreign_network_summary,
+            sync_route_info_request::ConnInfo,
         },
         rpc_types::{
             self,
@@ -82,8 +81,8 @@ use super::{
     DefaultRouteCostCalculator, ForeignNetworkRouteInfoMap, NextHopPolicy, Route,
     RouteCostCalculator, RouteInterfaceBox,
     route_peer_wire::{
-        self, RawRoutePeerInfo, extract_route_peer_infos, patch_credential_route_peer_info,
-        raw_credential_bytes, raw_route_peer_info,
+        self, RawRoutePeerInfo, extract_all_raw_credential_bytes, extract_route_peer_id,
+        extract_route_peer_infos, patch_credential_route_peer_info, raw_route_peer_info,
     },
 };
 

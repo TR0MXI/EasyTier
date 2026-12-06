@@ -99,6 +99,24 @@ impl WakerRegistry {
             waker.wake();
         }
     }
+
+    fn wake_operations(&self, operations: &[HostOperationId]) {
+        if operations.is_empty() {
+            return;
+        }
+        let mut to_wake = Vec::with_capacity(operations.len());
+        {
+            let mut registered = self.wakers.lock();
+            for op in operations {
+                if let Some(waker) = registered.remove(op) {
+                    to_wake.push(waker);
+                }
+            }
+        }
+        for waker in to_wake {
+            waker.wake();
+        }
+    }
 }
 
 pub(in crate::host) struct HostSocketRuntimeInner {
@@ -159,6 +177,15 @@ impl HostSocketRuntime {
         self.inner.wakers.wake_all();
     }
 
+    /// 仅唤醒已完成的指定操作标识，避免在大量并发套接字下触发全量惊群唤醒。
+    pub fn notify_operations(&self, operations: &[HostOperationId]) {
+        if operations.is_empty() {
+            return;
+        }
+        self.inner.completion_epoch.fetch_add(1, Ordering::SeqCst);
+        self.inner.wakers.wake_operations(operations);
+    }
+
     pub(in crate::host) fn next_operation(&self) -> HostOperationId {
         loop {
             let operation = NEXT_HOST_OPERATION.fetch_add(1, Ordering::Relaxed);
@@ -210,6 +237,7 @@ where
     io: Arc<I>,
     operation: HostOperationId,
     cancel: fn(&I, HostOperationId) -> io::Result<()>,
+    registered: bool,
     completed: bool,
 }
 
@@ -228,6 +256,7 @@ where
             io,
             operation,
             cancel,
+            registered: false,
             completed: false,
         }
     }
@@ -240,6 +269,7 @@ where
         let epoch = self.runtime.inner.completion_epoch.load(Ordering::SeqCst);
         match take(self.io.as_ref(), self.operation) {
             Poll::Pending => {
+                self.registered = true;
                 self.runtime
                     .register_pending(self.operation, epoch, context);
                 Poll::Pending
@@ -252,12 +282,18 @@ where
     }
 
     fn complete(&mut self) {
-        self.runtime.inner.wakers.remove(self.operation);
+        if self.registered {
+            self.runtime.inner.wakers.remove(self.operation);
+            self.registered = false;
+        }
         self.completed = true;
     }
 
     fn cancel(mut self) -> io::Result<()> {
-        self.runtime.inner.wakers.remove(self.operation);
+        if self.registered {
+            self.runtime.inner.wakers.remove(self.operation);
+            self.registered = false;
+        }
         self.completed = true;
         (self.cancel)(self.io.as_ref(), self.operation)
     }
@@ -271,7 +307,10 @@ where
         if self.completed {
             return;
         }
-        self.runtime.inner.wakers.remove(self.operation);
+        if self.registered {
+            self.runtime.inner.wakers.remove(self.operation);
+            self.registered = false;
+        }
         let _ = (self.cancel)(self.io.as_ref(), self.operation);
     }
 }

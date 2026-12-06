@@ -558,7 +558,12 @@ where
         inner: outbound,
         progress: &progress,
     };
-    let mut copy = pin!(tokio::io::copy_bidirectional(&mut inbound, &mut outbound));
+    let mut copy = pin!(tokio::io::copy_bidirectional_with_sizes(
+        &mut inbound,
+        &mut outbound,
+        64 * 1024,
+        64 * 1024,
+    ));
     let mut idle_deadline = Instant::now();
     let mut idle_timer = None;
 
@@ -1056,7 +1061,7 @@ mod tests {
 
         client.shutdown().await.unwrap();
         // The client never reads, so the relay cannot deliver the response.
-        let writer = tokio::spawn(async move { destination.write_all(&[7u8; 64 * 1024]).await });
+        let writer = tokio::spawn(async move { destination.write_all(&[7u8; 128 * 1024]).await });
 
         let finished = wait_released(task).await;
         assert_eq!(finished - start, HALF_CLOSE_IDLE_TIMEOUT);

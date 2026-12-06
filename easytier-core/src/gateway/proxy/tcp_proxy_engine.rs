@@ -2,15 +2,16 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use atomic_shim::AtomicU64;
 use cidr::Ipv4Inet;
 use crossbeam_utils::atomic::AtomicCell;
-use dashmap::{DashMap, mapref::entry::Entry};
-use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
+use dashmap::mapref::entry::Entry;
+use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 
 use crate::{
     foundation::RapidDashMap,
@@ -19,6 +20,92 @@ use crate::{
 };
 
 use super::{cidr_table::ProxyCidrTable, map_capacity::MapCapacity};
+
+#[inline]
+fn fold_ones_complement(mut sum: u32) -> u16 {
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum as u16
+}
+
+/// RFC 1624 增量校验和：仅按变更后的 IPv4 源/目地址 O(1) 更新 IPv4 首部校验和。
+#[inline]
+fn incremental_ipv4_checksum(
+    old_csum: u16,
+    old_src: Ipv4Addr,
+    new_src: Ipv4Addr,
+    old_dst: Ipv4Addr,
+    new_dst: Ipv4Addr,
+) -> u16 {
+    let old_src = old_src.to_bits();
+    let new_src = new_src.to_bits();
+    let old_dst = old_dst.to_bits();
+    let new_dst = new_dst.to_bits();
+    if old_src == new_src && old_dst == new_dst {
+        return old_csum;
+    }
+    let mut sum = u32::from(!old_csum);
+    if old_src != new_src {
+        sum += u32::from(!(old_src >> 16) as u16)
+            + u32::from(!(old_src as u16))
+            + u32::from((new_src >> 16) as u16)
+            + u32::from(new_src as u16);
+    }
+    if old_dst != new_dst {
+        sum += u32::from(!(old_dst >> 16) as u16)
+            + u32::from(!(old_dst as u16))
+            + u32::from((new_dst >> 16) as u16)
+            + u32::from(new_dst as u16);
+    }
+    !fold_ones_complement(sum)
+}
+
+/// RFC 1624 增量校验和：仅按变更后的 IPv4 伪首部地址与 TCP 端口 O(1) 更新 TCP 校验和。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn incremental_tcp_checksum(
+    old_csum: u16,
+    old_src_ip: Ipv4Addr,
+    new_src_ip: Ipv4Addr,
+    old_dst_ip: Ipv4Addr,
+    new_dst_ip: Ipv4Addr,
+    old_src_port: u16,
+    new_src_port: u16,
+    old_dst_port: u16,
+    new_dst_port: u16,
+) -> u16 {
+    let old_src_ip = old_src_ip.to_bits();
+    let new_src_ip = new_src_ip.to_bits();
+    let old_dst_ip = old_dst_ip.to_bits();
+    let new_dst_ip = new_dst_ip.to_bits();
+    if old_src_ip == new_src_ip
+        && old_dst_ip == new_dst_ip
+        && old_src_port == new_src_port
+        && old_dst_port == new_dst_port
+    {
+        return old_csum;
+    }
+    let mut sum = u32::from(!old_csum);
+    if old_src_ip != new_src_ip {
+        sum += u32::from(!(old_src_ip >> 16) as u16)
+            + u32::from(!(old_src_ip as u16))
+            + u32::from((new_src_ip >> 16) as u16)
+            + u32::from(new_src_ip as u16);
+    }
+    if old_dst_ip != new_dst_ip {
+        sum += u32::from(!(old_dst_ip >> 16) as u16)
+            + u32::from(!(old_dst_ip as u16))
+            + u32::from((new_dst_ip >> 16) as u16)
+            + u32::from(new_dst_ip as u16);
+    }
+    if old_src_port != new_src_port {
+        sum += u32::from(!old_src_port) + u32::from(new_src_port);
+    }
+    if old_dst_port != new_dst_port {
+        sum += u32::from(!old_dst_port) + u32::from(new_dst_port);
+    }
+    !fold_ones_complement(sum)
+}
 
 pub(crate) type TcpNatEntryId = uuid::Uuid;
 
@@ -86,6 +173,7 @@ pub(crate) struct TcpNatEntry {
     start_time: Instant,
     start_time_unix_secs: u64,
     state: AtomicCell<TcpNatEntryState>,
+    closed_at_ms: AtomicU64,
 }
 
 impl TcpNatEntry {
@@ -98,6 +186,7 @@ impl TcpNatEntry {
             start_time: Instant::now(),
             start_time_unix_secs: unix_timestamp(),
             state: AtomicCell::new(TcpNatEntryState::SynReceived),
+            closed_at_ms: AtomicU64::new(0),
         }
     }
 
@@ -166,8 +255,10 @@ pub(crate) struct TcpProxyEngine {
     cidr_table: Arc<ProxyCidrTable>,
     local_port: AtomicU16,
     next_translated_port: AtomicU16,
-    flow_map: DashMap<TcpNatFlowKey, Arc<TcpNatEntry>>,
-    translated_src_map: DashMap<SocketAddr, Arc<TcpNatEntry>>,
+    origin: Instant,
+    translated_src_count: AtomicUsize,
+    flow_map: RapidDashMap<TcpNatFlowKey, Arc<TcpNatEntry>>,
+    translated_src_map: RapidDashMap<SocketAddr, Arc<TcpNatEntry>>,
     conn_map: RapidDashMap<uuid::Uuid, Arc<TcpNatEntry>>,
     flow_capacity: MapCapacity,
     translated_src_capacity: MapCapacity,
@@ -180,13 +271,20 @@ impl TcpProxyEngine {
             cidr_table,
             local_port: AtomicU16::new(0),
             next_translated_port: AtomicU16::new(1),
-            flow_map: DashMap::new(),
-            translated_src_map: DashMap::new(),
+            origin: Instant::now(),
+            translated_src_count: AtomicUsize::new(0),
+            flow_map: RapidDashMap::default(),
+            translated_src_map: RapidDashMap::default(),
             conn_map: RapidDashMap::default(),
             flow_capacity: MapCapacity::default(),
             translated_src_capacity: MapCapacity::default(),
             conn_capacity: MapCapacity::default(),
         }
+    }
+
+    #[inline]
+    fn now_ms_nonzero(&self) -> u64 {
+        (self.origin.elapsed().as_millis() as u64).max(1)
     }
 
     pub fn set_local_port(&self, port: u16) {
@@ -219,6 +317,7 @@ impl TcpProxyEngine {
             };
             let entry = Arc::new(TcpNatEntry::new(flow, translated_src, real_dst));
             slot.insert(entry.clone());
+            self.translated_src_count.fetch_add(1, Ordering::Release);
             return Some(entry);
         }
         None
@@ -299,31 +398,59 @@ impl TcpProxyEngine {
             return TcpProxyPacketAction::Pass;
         }
 
-        let Ok(ip_packet) = Ipv4Packet::new_checked(packet.payload()) else {
-            return TcpProxyPacketAction::Pass;
-        };
-        if ip_packet.version() != 4 || ip_packet.next_header() != IpProtocol::Tcp {
-            return TcpProxyPacketAction::Pass;
-        }
-        // A peer can send bytes that are not a complete TCP header, such as a
-        // non-first IPv4 fragment. Leave them untouched instead of rewriting.
-        let Ok(tcp_packet) = TcpPacket::new_checked(ip_packet.payload()) else {
-            return TcpProxyPacketAction::Pass;
+        let is_exit_node = hdr.is_exit_node();
+        let (source_ip, source_port, dest_ip, dest_port, is_syn) = {
+            let Ok(ip_packet) = Ipv4Packet::new_checked(packet.payload()) else {
+                return TcpProxyPacketAction::Pass;
+            };
+            if ip_packet.version() != 4 || ip_packet.next_header() != IpProtocol::Tcp {
+                return TcpProxyPacketAction::Pass;
+            }
+            // A peer can send bytes that are not a complete TCP header, such as a
+            // non-first IPv4 fragment. Leave them untouched instead of rewriting.
+            let Ok(tcp_packet) = TcpPacket::new_checked(ip_packet.payload()) else {
+                return TcpProxyPacketAction::Pass;
+            };
+            (
+                ip_packet.src_addr(),
+                tcp_packet.src_port(),
+                ip_packet.dst_addr(),
+                tcp_packet.dst_port(),
+                tcp_packet.syn() && !tcp_packet.ack(),
+            )
         };
 
-        let source_ip = ip_packet.src_addr();
-        let source_port = tcp_packet.src_port();
-        let dest_ip = ip_packet.dst_addr();
-        let dest_port = tcp_packet.dst_port();
         let flow = TcpNatFlowKey {
             src: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
             mapped_dst: SocketAddr::V4(SocketAddrV4::new(dest_ip, dest_port)),
         };
-        let is_syn = tcp_packet.syn() && !tcp_packet.ack();
 
-        let Some(real_dst_ip) = self.real_dst_ip_for_mode(mode, dest_ip, hdr.is_exit_node(), &ctx)
-        else {
-            return TcpProxyPacketAction::Pass;
+        let (translated_src_port, new_syn) = if is_syn {
+            let Some(real_dst_ip) = self.real_dst_ip_for_mode(mode, dest_ip, is_exit_node, &ctx)
+            else {
+                return TcpProxyPacketAction::Pass;
+            };
+            let real_dst = SocketAddr::V4(SocketAddrV4::new(real_dst_ip, dest_port));
+            let Some((entry, new_syn)) = self.entry_for_syn(flow, real_dst) else {
+                tracing::error!(?flow, "tcp proxy translated source ports exhausted");
+                return TcpProxyPacketAction::Drop;
+            };
+            if new_syn {
+                tracing::info!(
+                    src = ?entry.src(),
+                    translated_src = ?entry.translated_src,
+                    real_dst = ?entry.real_dst(),
+                    mapped_dst = ?entry.mapped_dst(),
+                    "tcp syn received"
+                );
+            }
+            (entry.translated_src.port(), new_syn)
+        } else {
+            // 非 SYN 数据包直接命中流表，避免每次重扫 CIDR 表与克隆 Arc。
+            let Some(entry) = self.flow_map.get(&flow) else {
+                return TcpProxyPacketAction::Pass;
+            };
+            (entry.translated_src.port(), false)
         };
 
         let hdr = packet
@@ -331,47 +458,44 @@ impl TcpProxyEngine {
             .expect("peer manager header");
         hdr.packet_type = PacketType::Data as u8;
 
-        let payload_bytes = packet.mut_payload();
-        let (entry, new_syn) = if is_syn {
-            let real_dst = SocketAddr::V4(SocketAddrV4::new(real_dst_ip, dest_port));
-            let Some(entry) = self.entry_for_syn(flow, real_dst) else {
-                tracing::error!(?flow, "tcp proxy translated source ports exhausted");
-                return TcpProxyPacketAction::Drop;
-            };
-            entry
+        let new_source_ip = if !ctx.smoltcp_enabled && source_ip == local_ip {
+            Self::fake_local_ipv4(&local_inet)
         } else {
-            let Some(entry) = self.flow_map.get(&flow) else {
-                return TcpProxyPacketAction::Pass;
-            };
-            (entry.clone(), false)
+            source_ip
         };
-
-        if new_syn {
-            tracing::info!(
-                src = ?entry.src(),
-                translated_src = ?entry.translated_src,
-                real_dst = ?entry.real_dst(),
-                mapped_dst = ?entry.mapped_dst(),
-                "tcp syn received"
-            );
-        }
-
-        let mut ip_packet = Ipv4Packet::new_checked(payload_bytes).expect("checked ipv4 packet");
-        if !ctx.smoltcp_enabled && source_ip == local_ip {
-            ip_packet.set_src_addr(Self::fake_local_ipv4(&local_inet));
+        let payload_bytes = packet.mut_payload();
+        let mut ip_packet = Ipv4Packet::new_unchecked(payload_bytes);
+        let old_ip_csum = ip_packet.checksum();
+        if new_source_ip != source_ip {
+            ip_packet.set_src_addr(new_source_ip);
         }
         ip_packet.set_dst_addr(local_ip);
-        let source = ip_packet.src_addr();
+        ip_packet.set_checksum(incremental_ipv4_checksum(
+            old_ip_csum,
+            source_ip,
+            new_source_ip,
+            dest_ip,
+            local_ip,
+        ));
         {
-            let mut tcp_packet =
-                TcpPacket::new_checked(ip_packet.payload_mut()).expect("checked tcp packet");
-            tcp_packet.set_src_port(entry.translated_src.port());
+            let mut tcp_packet = TcpPacket::new_unchecked(ip_packet.payload_mut());
+            let old_tcp_csum = tcp_packet.checksum();
+            tcp_packet.set_src_port(translated_src_port);
             tcp_packet.set_dst_port(ctx.local_port);
-            tcp_packet.fill_checksum(&IpAddress::Ipv4(source), &IpAddress::Ipv4(local_ip));
+            tcp_packet.set_checksum(incremental_tcp_checksum(
+                old_tcp_csum,
+                source_ip,
+                new_source_ip,
+                dest_ip,
+                local_ip,
+                source_port,
+                translated_src_port,
+                dest_port,
+                ctx.local_port,
+            ));
         }
-        ip_packet.fill_checksum();
 
-        tracing::trace!(?source, ?local_ip, ?packet, "tcp packet after modified");
+        tracing::trace!(source = ?new_source_ip, ?local_ip, ?packet, "tcp packet after modified");
         TcpProxyPacketAction::Handled { new_syn }
     }
 
@@ -380,49 +504,53 @@ impl TcpProxyEngine {
         zc_packet: &mut ZCPacket,
         ctx: TcpProxyNicContext,
     ) -> bool {
+        if self.translated_src_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let Some(local_inet) = ctx.local_inet else {
             return false;
         };
         let local_ip = local_inet.address();
 
-        let data = zc_packet.payload();
-        let Ok(ip_packet) = Ipv4Packet::new_checked(data) else {
-            return false;
-        };
-        if ip_packet.version() != 4
-            || ip_packet.src_addr() != local_ip
-            || ip_packet.next_header() != IpProtocol::Tcp
-        {
-            return false;
-        }
+        let (orig_dst_ip, orig_dst_port) = {
+            let data = zc_packet.payload();
+            let Ok(ip_packet) = Ipv4Packet::new_checked(data) else {
+                return false;
+            };
+            if ip_packet.version() != 4
+                || ip_packet.src_addr() != local_ip
+                || ip_packet.next_header() != IpProtocol::Tcp
+            {
+                return false;
+            }
 
-        let Ok(tcp_packet) = TcpPacket::new_checked(ip_packet.payload()) else {
-            return false;
+            let Ok(tcp_packet) = TcpPacket::new_checked(ip_packet.payload()) else {
+                return false;
+            };
+            if tcp_packet.src_port() != ctx.local_port {
+                return false;
+            }
+            (ip_packet.dst_addr(), tcp_packet.dst_port())
         };
-        if tcp_packet.src_port() != ctx.local_port {
-            return false;
-        }
 
-        let mut dst_addr = SocketAddr::V4(SocketAddrV4::new(
-            ip_packet.dst_addr(),
-            tcp_packet.dst_port(),
-        ));
+        let mut dst_addr = SocketAddr::V4(SocketAddrV4::new(orig_dst_ip, orig_dst_port));
         let mut need_transform_dst = false;
 
-        if !ctx.smoltcp_enabled && dst_addr.ip() == Self::fake_local_ipv4(&local_inet) {
+        if !ctx.smoltcp_enabled && orig_dst_ip == Self::fake_local_ipv4(&local_inet) {
             dst_addr.set_ip(IpAddr::V4(local_ip));
             need_transform_dst = true;
         }
 
         tracing::trace!(?dst_addr, "tcp packet try find entry");
-        let Some(entry) = self.translated_src_map.get(&dst_addr) else {
-            return false;
-        };
-        let entry = entry.clone();
-        assert_eq!(entry.translated_src, dst_addr);
-
-        let IpAddr::V4(mapped_dst_ip) = entry.mapped_dst().ip() else {
-            panic!("v4 nat entry src ip is not v4");
+        let (mapped_dst_ip, real_dst_port, src_port) = {
+            let Some(entry) = self.translated_src_map.get(&dst_addr) else {
+                return false;
+            };
+            debug_assert_eq!(entry.translated_src, dst_addr);
+            let IpAddr::V4(mapped_dst_ip) = entry.mapped_dst().ip() else {
+                panic!("v4 nat entry src ip is not v4");
+            };
+            (mapped_dst_ip, entry.real_dst.port(), entry.src().port())
         };
 
         let hdr = zc_packet
@@ -433,24 +561,44 @@ impl TcpProxyEngine {
             hdr.to_peer_id = ctx.my_peer_id.into();
         }
 
-        let mut ip_packet =
-            Ipv4Packet::new_checked(zc_packet.mut_payload()).expect("checked ipv4 packet");
+        let new_dst_ip = if need_transform_dst {
+            local_ip
+        } else {
+            orig_dst_ip
+        };
+        let mut ip_packet = Ipv4Packet::new_unchecked(zc_packet.mut_payload());
+        let old_ip_csum = ip_packet.checksum();
         ip_packet.set_src_addr(mapped_dst_ip);
         if need_transform_dst {
             ip_packet.set_dst_addr(local_ip);
         }
-        let dst = ip_packet.dst_addr();
+        ip_packet.set_checksum(incremental_ipv4_checksum(
+            old_ip_csum,
+            local_ip,
+            mapped_dst_ip,
+            orig_dst_ip,
+            new_dst_ip,
+        ));
 
         {
-            let mut tcp_packet =
-                TcpPacket::new_checked(ip_packet.payload_mut()).expect("checked tcp packet");
-            tcp_packet.set_src_port(entry.real_dst.port());
-            tcp_packet.set_dst_port(entry.src().port());
-            tcp_packet.fill_checksum(&IpAddress::Ipv4(mapped_dst_ip), &IpAddress::Ipv4(dst));
+            let mut tcp_packet = TcpPacket::new_unchecked(ip_packet.payload_mut());
+            let old_tcp_csum = tcp_packet.checksum();
+            tcp_packet.set_src_port(real_dst_port);
+            tcp_packet.set_dst_port(src_port);
+            tcp_packet.set_checksum(incremental_tcp_checksum(
+                old_tcp_csum,
+                local_ip,
+                mapped_dst_ip,
+                orig_dst_ip,
+                new_dst_ip,
+                ctx.local_port,
+                real_dst_port,
+                orig_dst_port,
+                src_port,
+            ));
         }
-        ip_packet.fill_checksum();
 
-        tracing::trace!(?dst_addr, nat_entry = ?entry, packet = ?ip_packet, "tcp packet after modified");
+        tracing::trace!(?dst_addr, packet = ?ip_packet, "tcp packet after modified");
         true
     }
 
@@ -489,8 +637,22 @@ impl TcpProxyEngine {
     fn remove_indices(&self, entry: &TcpNatEntry) {
         self.flow_map
             .remove_if(&entry.flow, |_, current| current.id == entry.id);
-        self.translated_src_map
-            .remove_if(&entry.translated_src, |_, current| current.id == entry.id);
+        if self
+            .translated_src_map
+            .remove_if(&entry.translated_src, |_, current| current.id == entry.id)
+            .is_some()
+        {
+            self.translated_src_count.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    pub fn mark_entry_closed(&self, entry_id: TcpNatEntryId) {
+        if let Some(entry) = self.conn_map.get(&entry_id) {
+            entry.set_state(TcpNatEntryState::Closed);
+            entry
+                .closed_at_ms
+                .store(self.now_ms_nonzero(), Ordering::Release);
+        }
     }
 
     pub fn remove_entry(&self, entry_id: TcpNatEntryId) {
@@ -509,23 +671,45 @@ impl TcpProxyEngine {
         }
         self.flow_map.clear();
         self.translated_src_map.clear();
+        self.translated_src_count.store(0, Ordering::Release);
         self.conn_map.clear();
     }
 
     pub fn cleanup_expired_syn(&self, timeout: Duration) {
+        self.cleanup_expired_entries(timeout, Duration::from_secs(10));
+    }
+
+    pub fn cleanup_expired_entries(&self, syn_timeout: Duration, closed_retention: Duration) {
         self.flow_map.retain(|_, entry| {
-            let expired = entry.start_time.elapsed() > timeout
+            let expired = entry.start_time.elapsed() > syn_timeout
                 && entry
                     .state
                     .compare_exchange(TcpNatEntryState::SynReceived, TcpNatEntryState::Closed)
                     .is_ok();
             if expired {
                 tracing::warn!(?entry, "syn nat entry expired");
-                self.translated_src_map
-                    .remove_if(&entry.translated_src, |_, current| current.id == entry.id);
+                if self
+                    .translated_src_map
+                    .remove_if(&entry.translated_src, |_, current| current.id == entry.id)
+                    .is_some()
+                {
+                    self.translated_src_count.fetch_sub(1, Ordering::Release);
+                }
             }
             !expired
         });
+
+        let now_ms = self.now_ms_nonzero();
+        let retention_ms = closed_retention.as_millis() as u64;
+        self.conn_map.retain(|_, entry| {
+            let closed_at = entry.closed_at_ms.load(Ordering::Acquire);
+            let expired = closed_at != 0 && now_ms.saturating_sub(closed_at) >= retention_ms;
+            if expired {
+                self.remove_indices(entry);
+            }
+            !expired
+        });
+
         self.flow_capacity.shrink_if_sparse(&self.flow_map);
         self.translated_src_capacity
             .shrink_if_sparse(&self.translated_src_map);

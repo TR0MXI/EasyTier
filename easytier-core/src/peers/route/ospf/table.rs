@@ -213,6 +213,28 @@ impl OspfRouteTable {
             .map(|info| info.feature_flag.is_some_and(|flag| flag.is_public_server))
     }
 
+    /// 零克隆地计算本节点与所有可达非公共服务器节点中的最小 PeerId；若无可达远端节点则返回 None。
+    pub fn min_non_public_peer_id(&self, my_peer_id: PeerId) -> Option<PeerId> {
+        let data = self.data.load();
+        let mut has_remote_route = false;
+        let mut min_peer = my_peer_id;
+        for (&peer_id, info) in &data.peer_infos {
+            if peer_id == my_peer_id || data.get_next_hop(peer_id).is_none() {
+                continue;
+            }
+            has_remote_route = true;
+            if info
+                .feature_flag
+                .map(|flag| !flag.is_public_server)
+                .unwrap_or(true)
+                && peer_id < min_peer
+            {
+                min_peer = peer_id;
+            }
+        }
+        has_remote_route.then_some(min_peer)
+    }
+
     #[inline]
     pub fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
         self.data

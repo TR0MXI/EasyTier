@@ -1,4 +1,7 @@
-use super::{SocksError, consts};
+#[cfg(test)]
+use super::SocksError;
+use super::consts;
+#[cfg(test)]
 use consts::SOCKS5_ADDR_TYPE_IPV4;
 
 use anyhow::Context;
@@ -43,6 +46,7 @@ pub enum TargetAddr {
     Domain(String, u16),
 }
 
+#[cfg(test)]
 impl TargetAddr {
     pub fn to_be_bytes(&self) -> anyhow::Result<Vec<u8>> {
         let mut buf = vec![];

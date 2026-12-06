@@ -83,8 +83,17 @@ fn map_data_plane_error(error: DataPlaneError) -> SocksError {
     }
 }
 
+fn default_socks5_config() -> Arc<Config<AcceptAuthentication>> {
+    let mut config = Config::<AcceptAuthentication>::default();
+    config.set_request_timeout(10);
+    config.set_skip_auth(false);
+    config.set_allow_no_auth(true);
+    Arc::new(config)
+}
+
 async fn handle_socks5_stream<H, S>(
     stream: S,
+    config: Arc<Config<AcceptAuthentication>>,
     data_plane: Arc<DataPlaneRuntime<H>>,
     source_addr: SocketAddr,
     command_runtime: Arc<HostSocks5ServerRuntime<H>>,
@@ -92,16 +101,11 @@ async fn handle_socks5_stream<H, S>(
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
     S: VirtualTcpSocket,
 {
-    let mut config = Config::<AcceptAuthentication>::default();
-    config.set_request_timeout(10);
-    config.set_skip_auth(false);
-    config.set_allow_no_auth(true);
-
     let connector = Socks5DataPlaneConnector {
         data_plane,
         source_addr,
     };
-    let socket = Socks5Socket::new(stream, Arc::new(config), connector, command_runtime);
+    let socket = Socks5Socket::new(stream, config, connector, command_runtime);
     if let Err(error) = socket.upgrade_to_socks5().await {
         tracing::error!(?error, "SOCKS5 session failed");
     }
@@ -164,6 +168,7 @@ where
         ));
         let data_plane = self.data_plane.clone();
         let command_runtime = self.command_runtime.clone();
+        let socks5_config = default_socks5_config();
         let session_tasks = self.tasks.clone();
         self.tasks.lock().spawn(async move {
             loop {
@@ -172,6 +177,7 @@ where
                         tracing::info!(?source_addr, "accepted a SOCKS5 connection");
                         session_tasks.lock().spawn(handle_socks5_stream(
                             socket,
+                            socks5_config.clone(),
                             data_plane.clone(),
                             source_addr,
                             command_runtime.clone(),

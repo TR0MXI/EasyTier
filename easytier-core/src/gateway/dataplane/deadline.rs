@@ -2,10 +2,8 @@
 
 use std::{future::Future, time::Duration};
 
-use parking_lot::Mutex;
-
 use crate::foundation::time::Instant;
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::foundation::time;
@@ -55,43 +53,36 @@ impl DataPlaneDeadline {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum IoDeadlineState {
+    None,
+    Expired,
+    At(Instant),
+}
+
 pub(super) struct DataPlaneIoDeadline {
-    generation: watch::Sender<CancellationToken>,
-    timer: Mutex<Option<JoinHandle<()>>>,
+    deadline: watch::Sender<IoDeadlineState>,
 }
 
 impl Default for DataPlaneIoDeadline {
     fn default() -> Self {
         Self {
-            generation: watch::channel(CancellationToken::new()).0,
-            timer: Mutex::new(None),
+            deadline: watch::channel(IoDeadlineState::None).0,
         }
     }
 }
 
 impl DataPlaneIoDeadline {
     pub(super) fn set_timeout(&self, timeout: Option<Duration>) {
-        let mut timer = self.timer.lock();
-        if let Some(timer) = timer.take() {
-            timer.abort();
-        }
-
-        let expired = CancellationToken::new();
-        if let Some(timeout) = timeout {
-            if timeout.is_zero() {
-                expired.cancel();
-            } else {
-                if let Some(deadline) = time::Instant::now().checked_add(timeout) {
-                    let sleep = time::sleep_until(deadline);
-                    let expiration = expired.clone();
-                    *timer = Some(tokio::spawn(async move {
-                        sleep.await;
-                        expiration.cancel();
-                    }));
-                }
-            }
-        }
-        self.generation.send_replace(expired);
+        let next = match timeout {
+            None => IoDeadlineState::None,
+            Some(timeout) if timeout.is_zero() => IoDeadlineState::Expired,
+            Some(timeout) => match time::Instant::now().checked_add(timeout) {
+                Some(deadline) => IoDeadlineState::At(deadline),
+                None => IoDeadlineState::None,
+            },
+        };
+        self.deadline.send_replace(next);
     }
 
     pub(super) async fn run<T, E>(
@@ -102,39 +93,66 @@ impl DataPlaneIoDeadline {
     where
         E: Into<DataPlaneError>,
     {
-        let mut deadline = self.generation.subscribe();
+        let mut deadline_rx = self.deadline.subscribe();
         tokio::pin!(future);
         loop {
-            let expired = deadline.borrow_and_update().clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    return Err(DataPlaneError::new(
-                        super::DataPlaneErrorKind::Cancelled,
-                        "data-plane operation cancelled",
-                    ));
-                }
-                changed = deadline.changed() => {
-                    if changed.is_err() {
+            let state = *deadline_rx.borrow_and_update();
+            match state {
+                IoDeadlineState::Expired => {
+                    if cancel.is_cancelled() {
                         return Err(DataPlaneError::new(
-                            super::DataPlaneErrorKind::HandleClosed,
-                            "data-plane resource is closed",
+                            super::DataPlaneErrorKind::Cancelled,
+                            "data-plane operation cancelled",
                         ));
                     }
-                }
-                _ = expired.cancelled() => {
                     return Err(DataPlaneError::deadline_exceeded());
                 }
-                result = &mut future => return result.map_err(Into::into),
+                IoDeadlineState::None => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(DataPlaneError::new(
+                                super::DataPlaneErrorKind::Cancelled,
+                                "data-plane operation cancelled",
+                            ));
+                        }
+                        changed = deadline_rx.changed() => {
+                            if changed.is_err() {
+                                return Err(DataPlaneError::new(
+                                    super::DataPlaneErrorKind::HandleClosed,
+                                    "data-plane resource is closed",
+                                ));
+                            }
+                        }
+                        result = &mut future => return result.map_err(Into::into),
+                    }
+                }
+                IoDeadlineState::At(instant) => {
+                    let sleep = time::sleep_until(instant);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(DataPlaneError::new(
+                                super::DataPlaneErrorKind::Cancelled,
+                                "data-plane operation cancelled",
+                            ));
+                        }
+                        changed = deadline_rx.changed() => {
+                            if changed.is_err() {
+                                return Err(DataPlaneError::new(
+                                    super::DataPlaneErrorKind::HandleClosed,
+                                    "data-plane resource is closed",
+                                ));
+                            }
+                        }
+                        _ = &mut sleep => {
+                            return Err(DataPlaneError::deadline_exceeded());
+                        }
+                        result = &mut future => return result.map_err(Into::into),
+                    }
+                }
             }
-        }
-    }
-}
-
-impl Drop for DataPlaneIoDeadline {
-    fn drop(&mut self) {
-        if let Some(timer) = self.timer.get_mut().take() {
-            timer.abort();
         }
     }
 }

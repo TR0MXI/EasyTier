@@ -9,7 +9,10 @@ use super::{
 use futures::{FutureExt, SinkExt, StreamExt, stream::iter};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use smoltcp::{
-    iface::{Context, Interface, SocketHandle as SmolSocketHandle, SocketSet},
+    iface::{
+        Context, Interface, PollIngressSingleResult, PollResult, SocketHandle as SmolSocketHandle,
+        SocketSet,
+    },
     socket::{AnySocket, Socket, tcp},
     time::{Duration, Instant},
     wire::{
@@ -18,7 +21,7 @@ use smoltcp::{
     },
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     future::Future,
     io,
     sync::Arc,
@@ -111,19 +114,21 @@ fn tcp_syn_endpoints(packet: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
     ))
 }
 
-fn tcp_tuple_exists(
+fn rebuild_active_tcp_tuples(
     sockets: &SocketSet<'_>,
-    remote_endpoint: IpEndpoint,
-    local_endpoint: IpEndpoint,
-) -> bool {
-    sockets.iter().any(|(_, socket)| {
+    active_tcp_tuples: &mut HashSet<(IpEndpoint, IpEndpoint)>,
+) {
+    active_tcp_tuples.clear();
+    for (_, socket) in sockets.iter() {
         let Socket::Tcp(socket) = socket else {
-            return false;
+            continue;
         };
-        socket.state() != smoltcp::socket::tcp::State::Closed
-            && socket.remote_endpoint() == Some(remote_endpoint)
-            && socket.local_endpoint() == Some(local_endpoint)
-    })
+        if socket.state() != smoltcp::socket::tcp::State::Closed
+            && let (Some(remote), Some(local)) = (socket.remote_endpoint(), socket.local_endpoint())
+        {
+            active_tcp_tuples.insert((remote, local));
+        }
+    }
 }
 
 fn tcp_listener_connection_ready(state: tcp::State) -> bool {
@@ -136,6 +141,7 @@ fn prepare_tcp_listener_socket(
     listeners: &mut TcpListenerRegistry,
     sockets: &mut SocketSet<'static>,
     socket_allocator: &SocketAllocator,
+    active_tcp_tuples: &mut HashSet<(IpEndpoint, IpEndpoint)>,
 ) -> bool {
     let Some(listener) = listeners
         .entries
@@ -147,8 +153,11 @@ fn prepare_tcp_listener_socket(
     if listener.pending.len() >= TCP_LISTENER_MAX_PENDING {
         return false;
     }
+    if socket_allocator.take_tcp_tuples_dirty() {
+        rebuild_active_tcp_tuples(sockets, active_tcp_tuples);
+    }
     // 拒绝的 SYN 无需全局查找。待接队列已满时，重传包仍可匹配已有套接字，无需新建监听套接字。
-    if tcp_tuple_exists(sockets, remote_endpoint, local_endpoint) {
+    if active_tcp_tuples.contains(&(remote_endpoint, local_endpoint)) {
         return false;
     }
     // 此套接字仅用于当前包。若 smoltcp 未将其绑定到 SYN 的四元组，update_tcp_listeners 会将其移除。
@@ -172,6 +181,8 @@ fn prepare_tcp_listener_socket(
 fn update_tcp_listeners(
     listeners: &mut TcpListenerRegistry,
     sockets: &mut SocketSet<'static>,
+    socket_allocator: &SocketAllocator,
+    aborted_closed: &mut HashSet<SmolSocketHandle>,
 ) -> Vec<Waker> {
     let mut wakers = Vec::new();
     for listener in &mut listeners.entries {
@@ -182,7 +193,8 @@ fn update_tcp_listeners(
             let state = sockets.get::<tcp::Socket>(handle).state();
             if matches!(state, tcp::State::Closed | tcp::State::Listen) {
                 listener.pending.swap_remove(index);
-                sockets.remove(handle);
+                aborted_closed.remove(&handle);
+                socket_allocator.remove_tcp_socket(sockets, handle);
                 continue;
             }
             if tcp_listener_connection_ready(state) {
@@ -232,6 +244,8 @@ async fn run<T: StackTimer>(
     let mut ingress_open = true;
     let mut closing = Vec::<ClosingTcpSocket>::new();
     let mut closed = Vec::new();
+    let mut active_tcp_tuples = HashSet::<(IpEndpoint, IpEndpoint)>::new();
+    let mut aborted_closed = HashSet::<SmolSocketHandle>::new();
     pin!(timer);
 
     loop {
@@ -291,18 +305,33 @@ async fn run<T: StackTimer>(
         let mut sockets = socket_allocator.sockets().lock();
         let recv_count = device.available_recv_queue().min(recv_buf.len());
         let mut listener_wakers = Vec::new();
+        let mut state_changed = false;
         for packet in recv_buf.drain(..recv_count) {
+            let syn_endpoints = if listeners.entries.is_empty() {
+                None
+            } else {
+                tcp_syn_endpoints(&packet)
+            };
             let listener_socket_added =
-                if let Some((remote_endpoint, local_endpoint)) = tcp_syn_endpoints(&packet) {
+                if let Some((remote_endpoint, local_endpoint)) = syn_endpoints {
                     // 提供通用监听套接字前推进计时器、回收过期待接套接字，并保持数据包顺序。
-                    iface.poll(now, &mut device, &mut sockets);
-                    listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
+                    if iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged
+                    {
+                        state_changed = true;
+                    }
+                    listener_wakers.extend(update_tcp_listeners(
+                        &mut listeners,
+                        &mut sockets,
+                        &socket_allocator,
+                        &mut aborted_closed,
+                    ));
                     prepare_tcp_listener_socket(
                         remote_endpoint,
                         local_endpoint,
                         &mut listeners,
                         &mut sockets,
                         &socket_allocator,
+                        &mut active_tcp_tuples,
                     )
                 } else {
                     false
@@ -310,35 +339,72 @@ async fn run<T: StackTimer>(
             device.push_recv_queue(std::iter::once(packet));
             if listener_socket_added {
                 // 在分派下一包前，将通用监听套接字绑定到当前 SYN。
-                iface.poll_ingress_single(now, &mut device, &mut sockets);
-                listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
+                if iface.poll_ingress_single(now, &mut device, &mut sockets)
+                    == PollIngressSingleResult::SocketStateChanged
+                {
+                    state_changed = true;
+                }
+                listener_wakers.extend(update_tcp_listeners(
+                    &mut listeners,
+                    &mut sockets,
+                    &socket_allocator,
+                    &mut aborted_closed,
+                ));
+                if let Some(endpoints) = syn_endpoints {
+                    active_tcp_tuples.insert(endpoints);
+                }
             }
         }
 
-        iface.poll(now, &mut device, &mut sockets);
-        listener_wakers.extend(update_tcp_listeners(&mut listeners, &mut sockets));
-
-        if prepare_tcp_close(now, &closing, &mut sockets) {
-            iface.poll(now, &mut device, &mut sockets);
+        if iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged {
+            state_changed = true;
         }
-        let mut index = 0;
-        while index < closing.len() {
-            let socket = sockets.get::<tcp::Socket>(*closing[index].handle);
-            // Closed 状态仍可能需要发送 RST。TIME-WAIT 状态也须保留，以确认对端重传的 FIN。
-            if socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none() {
-                closed.push(closing.swap_remove(index));
-            } else {
-                index += 1;
-            }
+        if !listeners.entries.is_empty() {
+            listener_wakers.extend(update_tcp_listeners(
+                &mut listeners,
+                &mut sockets,
+                &socket_allocator,
+                &mut aborted_closed,
+            ));
         }
 
-        // 显式唤醒所有已关闭的套接字，避免 smoltcp 遗漏唤醒。
-        for (_, socket) in sockets.iter_mut() {
-            if let Socket::Tcp(tcp) = socket
-                && tcp.state() == smoltcp::socket::tcp::State::Closed
+        if !closing.is_empty() {
+            if prepare_tcp_close(now, &closing, &mut sockets)
+                && iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged
             {
-                tcp.abort();
+                state_changed = true;
             }
+            let mut index = 0;
+            while index < closing.len() {
+                let handle = *closing[index].handle;
+                let socket = sockets.get::<tcp::Socket>(handle);
+                // Closed 状态仍可能需要发送 RST。TIME-WAIT 状态也须保留，以确认对端重传的 FIN。
+                if socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none() {
+                    aborted_closed.remove(&handle);
+                    closed.push(closing.swap_remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+        }
+
+        // 仅在存在 TCP 套接字且本轮状态有变化时扫描已关闭连接并唤醒一次，避免每轮全量遍历。
+        if state_changed && socket_allocator.tcp_socket_count() > 0 {
+            let mut any_closed = false;
+            for (handle, socket) in sockets.iter_mut() {
+                if let Socket::Tcp(tcp) = socket
+                    && tcp.state() == smoltcp::socket::tcp::State::Closed
+                    && aborted_closed.insert(handle)
+                {
+                    tcp.abort();
+                    any_closed = true;
+                }
+            }
+            if any_closed {
+                socket_allocator.mark_tcp_tuples_dirty();
+            }
+        } else if !aborted_closed.is_empty() && socket_allocator.tcp_socket_count() == 0 {
+            aborted_closed.clear();
         }
         drop(sockets);
         drop(listeners);
@@ -489,13 +555,13 @@ impl Reactor {
             };
             if matches!(state, tcp::State::Closed | tcp::State::Listen) {
                 listener.pending.swap_remove(index);
-                sockets.remove(handle);
+                self.socket_allocator.remove_tcp_socket(&mut sockets, handle);
                 continue;
             }
             if tcp_listener_connection_ready(state) {
                 let handle = listener.pending.swap_remove(index);
                 let (Some(remote_endpoint), Some(local_endpoint)) = endpoints else {
-                    sockets.remove(handle);
+                    self.socket_allocator.remove_tcp_socket(&mut sockets, handle);
                     return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
                 };
                 drop(sockets);
@@ -529,7 +595,7 @@ impl Reactor {
         let listener = listeners.entries.swap_remove(index);
         let mut sockets = self.socket_allocator.sockets().lock();
         for handle in listener.pending {
-            sockets.remove(handle);
+            self.socket_allocator.remove_tcp_socket(&mut sockets, handle);
         }
     }
     #[cfg(test)]

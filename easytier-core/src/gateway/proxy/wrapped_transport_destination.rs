@@ -6,18 +6,19 @@ use std::{
     },
 };
 
-use dashmap::DashMap;
 use guarden::defer;
 use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    foundation::RapidDashMap,
     host::connector::{DirectConnectorHost, TcpHolePunchHost},
     peers::{acl::AclFilter, route::ArcRoute},
 };
 
 use super::{
     cidr_table::ProxyCidrTable,
+    map_capacity::MapCapacity,
     service::{CoreProxyRuntime, ProxyNetwork},
     tcp_proxy_engine::{TcpNatEntrySnapshot, TcpNatEntryState},
     tcp_socket_connector::TcpSocketProxyConnector,
@@ -124,7 +125,8 @@ where
     cidr_table: Arc<ProxyCidrTable>,
     route: ArcRoute,
     acl: Arc<AclFilter>,
-    entries: DashMap<uuid::Uuid, Arc<DestinationEntry>>,
+    entries: RapidDashMap<uuid::Uuid, Arc<DestinationEntry>>,
+    entries_capacity: MapCapacity,
     run: Mutex<Option<DestinationRun>>,
     active: AtomicBool,
     enabled: AtomicU8,
@@ -156,7 +158,8 @@ where
             cidr_table: network.cidr_table.clone(),
             route: network.route.clone(),
             acl: network.acl.clone(),
-            entries: DashMap::new(),
+            entries: RapidDashMap::default(),
+            entries_capacity: MapCapacity::default(),
             run: Mutex::new(None),
             active: AtomicBool::new(false),
             enabled: AtomicU8::new(0),
@@ -282,9 +285,7 @@ where
 
     fn remove_entry(&self, id: uuid::Uuid) {
         self.entries.remove(&id);
-        if self.entries.capacity() - self.entries.len() > 16 {
-            self.entries.shrink_to_fit();
-        }
+        self.entries_capacity.shrink_if_sparse(&self.entries);
     }
 }
 

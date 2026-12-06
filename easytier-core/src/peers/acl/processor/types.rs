@@ -1,14 +1,21 @@
 use std::{
-    collections::HashSet,
-    net::IpAddr,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 use atomic_shim::AtomicU64;
-use dashmap::DashMap;
 use easytier_proto::acl::*;
 
 use crate::foundation::{RapidDashMap, time::Instant, token_bucket::TokenBucket};
+
+/// 连接跟踪表默认容量上限。
+pub(crate) const DEFAULT_MAX_CONN_TRACK: usize = 65_536;
+/// 粗粒度时间戳懒刷新的最小间隔（毫秒）。
+pub(crate) const TIMESTAMP_REFRESH_INTERVAL_MS: u64 = 1_000;
 
 // 限速键直接保存匹配字段，避免分配字符串。
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -26,10 +33,188 @@ impl RateLimitKey {
     }
 }
 
-/// 带最近更新时间的限速器记录。
+/// 带粗粒度单调时间戳的限速器记录。
 pub struct RateLimitValue {
     pub token_bucket: Arc<TokenBucket>,
-    pub last_update: Instant,
+    pub last_update_ms: AtomicU64,
+}
+
+impl RateLimitValue {
+    pub fn new(burst: u64, rate: u64, now_ms: u64) -> Self {
+        Self {
+            token_bucket: TokenBucket::new(burst, rate),
+            last_update_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    #[inline]
+    pub fn touch(&self, now_ms: u64) {
+        let prev = self.last_update_ms.load(Relaxed);
+        if now_ms.saturating_sub(prev) >= TIMESTAMP_REFRESH_INTERVAL_MS {
+            self.last_update_ms.store(now_ms, Relaxed);
+        }
+    }
+}
+
+/// 零分配五元组连接跟踪键。
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub struct ConnTrackKey {
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub protocol: i32,
+}
+
+impl ConnTrackKey {
+    #[inline]
+    pub fn from_packet_info(packet_info: &PacketInfo) -> Self {
+        Self {
+            src_ip: packet_info.src_ip,
+            dst_ip: packet_info.dst_ip,
+            src_port: packet_info.src_port.unwrap_or(0),
+            dst_port: packet_info.dst_port.unwrap_or(0),
+            protocol: packet_info.protocol as i32,
+        }
+    }
+}
+
+/// 单条连接跟踪状态，热路径更新全部通过原子字段在共享读锁下完成。
+pub struct TrackedConn {
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    protocol: i32,
+    created_at_unix: u64,
+    created_at_ms: u64,
+    last_seen_ms: AtomicU64,
+    packet_count: AtomicU64,
+    byte_count: AtomicU64,
+    state: AtomicI32,
+}
+
+impl TrackedConn {
+    fn new(key: ConnTrackKey, now_ms: u64, packet_size: usize) -> Self {
+        let created_at_unix = crate::foundation::time::unix_timestamp();
+        Self {
+            src_ip: key.src_ip,
+            dst_ip: key.dst_ip,
+            src_port: key.src_port,
+            dst_port: key.dst_port,
+            protocol: key.protocol,
+            created_at_unix,
+            created_at_ms: now_ms,
+            last_seen_ms: AtomicU64::new(now_ms),
+            packet_count: AtomicU64::new(1),
+            byte_count: AtomicU64::new(packet_size as u64),
+            state: AtomicI32::new(ConnState::New as i32),
+        }
+    }
+
+    #[inline]
+    fn record_hit(&self, now_ms: u64, packet_size: usize) {
+        self.packet_count.fetch_add(1, Relaxed);
+        self.byte_count.fetch_add(packet_size as u64, Relaxed);
+        if self.state.load(Relaxed) != ConnState::Established as i32 {
+            self.state.store(ConnState::Established as i32, Relaxed);
+        }
+        let prev = self.last_seen_ms.load(Relaxed);
+        if now_ms.saturating_sub(prev) >= TIMESTAMP_REFRESH_INTERVAL_MS {
+            self.last_seen_ms.store(now_ms, Relaxed);
+        }
+    }
+
+    pub fn to_proto_entry(&self) -> ConnTrackEntry {
+        let last_seen_ms = self.last_seen_ms.load(Relaxed);
+        let elapsed_secs = last_seen_ms.saturating_sub(self.created_at_ms) / 1_000;
+        ConnTrackEntry {
+            src_addr: Some(SocketAddr::new(self.src_ip, self.src_port).into()),
+            dst_addr: Some(SocketAddr::new(self.dst_ip, self.dst_port).into()),
+            protocol: self.protocol,
+            state: self.state.load(Relaxed),
+            created_at: self.created_at_unix,
+            last_seen: self.created_at_unix.saturating_add(elapsed_secs),
+            packet_count: self.packet_count.load(Relaxed),
+            byte_count: self.byte_count.load(Relaxed),
+        }
+    }
+}
+
+/// 有界连接跟踪表，使用单调时钟与五元组键，命中路径仅持分片读锁。
+pub struct ConnTrackTable {
+    entries: RapidDashMap<ConnTrackKey, TrackedConn>,
+    len: AtomicUsize,
+    max_entries: usize,
+    origin: Instant,
+}
+
+impl Default for ConnTrackTable {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_CONN_TRACK)
+    }
+}
+
+impl ConnTrackTable {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: RapidDashMap::default(),
+            len: AtomicUsize::new(0),
+            max_entries,
+            origin: Instant::now(),
+        }
+    }
+
+    #[inline]
+    pub fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 更新或新建连接跟踪状态。
+    pub fn touch(&self, key: ConnTrackKey, packet_size: usize) {
+        let now_ms = self.now_ms();
+        if let Some(entry) = self.entries.get(&key) {
+            entry.record_hit(now_ms, packet_size);
+            return;
+        }
+
+        if self.len.load(Relaxed) >= self.max_entries {
+            return;
+        }
+
+        match self.entries.entry(key) {
+            dashmap::Entry::Occupied(entry) => {
+                entry.get().record_hit(now_ms, packet_size);
+            }
+            dashmap::Entry::Vacant(slot) => {
+                slot.insert(TrackedConn::new(key, now_ms, packet_size));
+                self.len.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// 清除超过指定秒数未活跃的连接记录。
+    pub fn cleanup_expired(&self, timeout_secs: u64) {
+        let now_ms = self.now_ms();
+        let timeout_ms = timeout_secs.saturating_mul(1_000);
+        self.entries
+            .retain(|_, entry| now_ms.saturating_sub(entry.last_seen_ms.load(Relaxed)) <= timeout_ms);
+        self.len.store(self.entries.len(), Relaxed);
+        self.entries.shrink_to_fit();
+    }
+
+    pub fn snapshot_entries(&self) -> Vec<ConnTrackEntry> {
+        self.entries
+            .iter()
+            .map(|entry| entry.value().to_proto_entry())
+            .collect()
+    }
 }
 
 // 使用数值规则标识，避免分配字符串。
@@ -64,6 +249,7 @@ pub(super) struct RuleCounters {
 }
 
 impl RuleCounters {
+    #[inline]
     pub(super) fn record(&self, packet_size: usize) {
         self.packet_count.fetch_add(1, Relaxed);
         self.byte_count.fetch_add(packet_size as u64, Relaxed);
@@ -127,16 +313,25 @@ impl AclCacheKey {
     }
 }
 
-// 带访问时间戳的缓存项，供 LRU 清理。
-#[derive(Debug, Clone)]
+// 带粗粒度访问时间戳与直接限速器引用的缓存项，命中时无需持写锁或二次查表。
 pub(crate) struct AclCacheEntry {
     pub matched_rule: RuleId,
-    pub last_access: Instant,
-    // 记录匹配规则是否需要重新执行有状态检查。
-    pub conn_track_key: Option<String>,
-    pub rate_limit_keys: Vec<RateLimitKey>,
-    pub acl_result: Option<AclResult>,
+    pub last_access_ms: AtomicU64,
+    // 记录匹配规则是否需要执行有状态连接跟踪。
+    pub conn_track_key: Option<ConnTrackKey>,
+    pub rate_limiters: Vec<Arc<RateLimitValue>>,
+    pub acl_result: AclResult,
     pub(super) rule_stats: Arc<RuleCounters>,
+}
+
+impl AclCacheEntry {
+    #[inline]
+    pub(crate) fn touch(&self, now_ms: u64) {
+        let prev = self.last_access_ms.load(Relaxed);
+        if now_ms.saturating_sub(prev) >= TIMESTAMP_REFRESH_INTERVAL_MS {
+            self.last_access_ms.store(now_ms, Relaxed);
+        }
+    }
 }
 
 // ACL 匹配所用的数据包信息。
@@ -207,57 +402,161 @@ impl AclLogContext {
     }
 }
 
+/// 固定数组实现的无锁 ACL 统计计数器，消除热路径哈希表查找与写锁。
+pub struct AclStatsCounters {
+    counters: [AtomicU64; AclStatKey::COUNT],
+}
+
+impl Default for AclStatsCounters {
+    fn default() -> Self {
+        Self {
+            counters: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl AclStatsCounters {
+    #[inline]
+    pub fn increment(&self, key: AclStatKey) {
+        self.counters[key as usize].fetch_add(1, Relaxed);
+    }
+
+    #[inline]
+    pub fn get(&self, key: AclStatKey) -> u64 {
+        self.counters[key as usize].load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.counters
+            .iter()
+            .filter(|counter| counter.load(Relaxed) > 0)
+            .count()
+    }
+
+    pub fn to_map(&self) -> HashMap<String, u64> {
+        let mut stats = HashMap::new();
+        for key in AclStatKey::ALL {
+            let value = self.get(key);
+            if value > 0 {
+                stats.insert(key.as_str().to_owned(), value);
+            }
+        }
+        stats
+    }
+}
+
 pub type SharedState = (
-    Arc<DashMap<String, ConnTrackEntry>>,
-    Arc<RapidDashMap<RateLimitKey, RateLimitValue>>,
-    Arc<RapidDashMap<AclStatKey, u64>>,
+    Arc<ConnTrackTable>,
+    Arc<RapidDashMap<RateLimitKey, Arc<RateLimitValue>>>,
+    Arc<AclStatsCounters>,
 );
 
 // 根据规则和连接状态处理数据包。
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[repr(usize)]
 pub enum AclStatKey {
     // 缓存统计。
-    CacheHits,
-    CacheSize,
-    CacheMaxSize,
-    RuleMatches,
-    DefaultAllows,
-    DefaultDrops,
+    CacheHits = 0,
+    CacheSize = 1,
+    CacheMaxSize = 2,
+    RuleMatches = 3,
+    DefaultAllows = 4,
+    DefaultDrops = 5,
 
     // 全局数据包统计。
-    PacketsTotal,
-    PacketsAllowed,
-    PacketsDropped,
-    PacketsNoop,
+    PacketsTotal = 6,
+    PacketsAllowed = 7,
+    PacketsDropped = 8,
+    PacketsNoop = 9,
 
     // 按链统计。
-    InboundPacketsTotal,
-    InboundPacketsAllowed,
-    InboundPacketsDropped,
-    InboundPacketsNoop,
+    InboundPacketsTotal = 10,
+    InboundPacketsAllowed = 11,
+    InboundPacketsDropped = 12,
+    InboundPacketsNoop = 13,
 
-    OutboundPacketsTotal,
-    OutboundPacketsAllowed,
-    OutboundPacketsDropped,
-    OutboundPacketsNoop,
+    OutboundPacketsTotal = 14,
+    OutboundPacketsAllowed = 15,
+    OutboundPacketsDropped = 16,
+    OutboundPacketsNoop = 17,
 
-    ForwardPacketsTotal,
-    ForwardPacketsAllowed,
-    ForwardPacketsDropped,
-    ForwardPacketsNoop,
+    ForwardPacketsTotal = 18,
+    ForwardPacketsAllowed = 19,
+    ForwardPacketsDropped = 20,
+    ForwardPacketsNoop = 21,
 
-    UnknownPacketsTotal,
-    UnknownPacketsAllowed,
-    UnknownPacketsDropped,
-    UnknownPacketsNoop,
+    UnknownPacketsTotal = 22,
+    UnknownPacketsAllowed = 23,
+    UnknownPacketsDropped = 24,
+    UnknownPacketsNoop = 25,
 }
 
 impl AclStatKey {
-    pub fn as_str(&self) -> String {
-        format!("{:?}", self)
+    pub const COUNT: usize = 26;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::CacheHits,
+        Self::CacheSize,
+        Self::CacheMaxSize,
+        Self::RuleMatches,
+        Self::DefaultAllows,
+        Self::DefaultDrops,
+        Self::PacketsTotal,
+        Self::PacketsAllowed,
+        Self::PacketsDropped,
+        Self::PacketsNoop,
+        Self::InboundPacketsTotal,
+        Self::InboundPacketsAllowed,
+        Self::InboundPacketsDropped,
+        Self::InboundPacketsNoop,
+        Self::OutboundPacketsTotal,
+        Self::OutboundPacketsAllowed,
+        Self::OutboundPacketsDropped,
+        Self::OutboundPacketsNoop,
+        Self::ForwardPacketsTotal,
+        Self::ForwardPacketsAllowed,
+        Self::ForwardPacketsDropped,
+        Self::ForwardPacketsNoop,
+        Self::UnknownPacketsTotal,
+        Self::UnknownPacketsAllowed,
+        Self::UnknownPacketsDropped,
+        Self::UnknownPacketsNoop,
+    ];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::CacheHits => "CacheHits",
+            Self::CacheSize => "CacheSize",
+            Self::CacheMaxSize => "CacheMaxSize",
+            Self::RuleMatches => "RuleMatches",
+            Self::DefaultAllows => "DefaultAllows",
+            Self::DefaultDrops => "DefaultDrops",
+            Self::PacketsTotal => "PacketsTotal",
+            Self::PacketsAllowed => "PacketsAllowed",
+            Self::PacketsDropped => "PacketsDropped",
+            Self::PacketsNoop => "PacketsNoop",
+            Self::InboundPacketsTotal => "InboundPacketsTotal",
+            Self::InboundPacketsAllowed => "InboundPacketsAllowed",
+            Self::InboundPacketsDropped => "InboundPacketsDropped",
+            Self::InboundPacketsNoop => "InboundPacketsNoop",
+            Self::OutboundPacketsTotal => "OutboundPacketsTotal",
+            Self::OutboundPacketsAllowed => "OutboundPacketsAllowed",
+            Self::OutboundPacketsDropped => "OutboundPacketsDropped",
+            Self::OutboundPacketsNoop => "OutboundPacketsNoop",
+            Self::ForwardPacketsTotal => "ForwardPacketsTotal",
+            Self::ForwardPacketsAllowed => "ForwardPacketsAllowed",
+            Self::ForwardPacketsDropped => "ForwardPacketsDropped",
+            Self::ForwardPacketsNoop => "ForwardPacketsNoop",
+            Self::UnknownPacketsTotal => "UnknownPacketsTotal",
+            Self::UnknownPacketsAllowed => "UnknownPacketsAllowed",
+            Self::UnknownPacketsDropped => "UnknownPacketsDropped",
+            Self::UnknownPacketsNoop => "UnknownPacketsNoop",
+        }
     }
 
+    #[inline]
     pub fn from_chain_and_action(chain_type: ChainType, stat_type: AclStatType) -> Self {
         match (chain_type, stat_type) {
             (ChainType::Inbound, AclStatType::Total) => AclStatKey::InboundPacketsTotal,

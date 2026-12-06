@@ -109,6 +109,10 @@ impl PeerSettings {
         self.config.subscribe_peer_runtime_changes()
     }
 
+    pub(crate) fn runtime_generation(&self) -> u64 {
+        self.config.peer_runtime_generation()
+    }
+
     pub(crate) fn easytier_version(&self) -> String {
         self.snapshot().easytier_version.clone()
     }

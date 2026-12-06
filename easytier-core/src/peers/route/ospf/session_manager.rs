@@ -46,8 +46,8 @@ impl OspfRouteRpc for RouteSessionManager {
             let r = extract_route_peer_infos(&raw_input).map_err(anyhow::Error::new)?;
             let raw_matches_decoded = r.len() == decoded.len()
                 && r.iter().zip(&decoded).all(|(raw, decoded)| {
-                    RoutePeerInfo::decode(raw.clone())
-                        .map(|raw_decoded| raw_decoded.peer_id == decoded.peer_id)
+                    extract_route_peer_id(raw)
+                        .map(|peer_id| peer_id == decoded.peer_id)
                         .unwrap_or(false)
                 });
             if !raw_matches_decoded {
@@ -520,13 +520,11 @@ impl RouteSessionManager {
         }
 
         if need_update_route_table || foreign_network_changed {
-            service_impl.update_route_table_and_cached_local_conn_bitmap();
-            service_impl.update_foreign_network_owner_map();
-            if need_update_route_table
-                && let Some(public_ipv6_service) = service_impl.public_ipv6_service()
-            {
-                public_ipv6_service.handle_route_change();
-            }
+            // need_update_route_table 分支中 refresh_credential_trusts_with_current_topology 已重建路由表，此处不再重复重建。
+            self.update_foreign_network_and_ipv6(
+                &service_impl,
+                need_update_route_table,
+            );
         }
 
         tracing::debug!(
@@ -566,5 +564,18 @@ impl RouteSessionManager {
             missing_peer_ids,
             missing_conn_peer_ids,
         })
+    }
+
+    fn update_foreign_network_and_ipv6(
+        &self,
+        service_impl: &PeerRouteServiceImpl,
+        route_table_updated: bool,
+    ) {
+        service_impl.update_foreign_network_owner_map();
+        if route_table_updated
+            && let Some(public_ipv6_service) = service_impl.public_ipv6_service()
+        {
+            public_ipv6_service.handle_route_change();
+        }
     }
 }

@@ -1,51 +1,38 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use bytes::BytesMut;
 use tokio::sync::{Mutex, mpsc};
-use tokio::task::JoinSet;
 
 use crate::packet::ZCPacket;
 
 use easytier_smoltcp::{BufferSize, Net, NetConfig, TcpListener, channel_device};
 
 pub struct SmolTcpStack {
-    ingress_tx: mpsc::Sender<ZCPacket>,
+    ingress_tx: mpsc::Sender<std::io::Result<BytesMut>>,
     local_port: u16,
-    output_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    output_rx: Mutex<Option<mpsc::Receiver<BytesMut>>>,
     listener: Mutex<TcpListener>,
     _net: Net,
-    tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
 }
 
 impl SmolTcpStack {
+    #[cfg(test)]
     pub async fn new(local_ip: Ipv4Addr, local_port: u16) -> anyhow::Result<Arc<Self>> {
-        let tasks = Arc::new(parking_lot::Mutex::new(JoinSet::new()));
+        Self::new_with_tx_padding(local_ip, local_port, 0, 0).await
+    }
+
+    pub async fn new_with_tx_padding(
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        tx_headroom: usize,
+        tx_tailroom: usize,
+    ) -> anyhow::Result<Arc<Self>> {
         let mut cap = smoltcp::phy::DeviceCapabilities::default();
         cap.max_transmission_unit = 1280;
         cap.medium = smoltcp::phy::Medium::Ip;
-        let (dev, stack_sink, stack_stream) = channel_device::ChannelDevice::new(cap);
-
-        let (ingress_tx, mut ingress_rx) = mpsc::channel::<ZCPacket>(1000);
-        tasks.lock().spawn(async move {
-            while let Some(packet) = ingress_rx.recv().await {
-                tracing::trace!(
-                    target: "easytier_core::gateway::stack",
-                    ?packet,
-                    "receive from peer send to smoltcp packet"
-                );
-                if let Err(err) = stack_sink.send(Ok(packet.payload_bytes())).await {
-                    tracing::error!(
-                        target: "easytier_core::gateway::stack",
-                        ?err,
-                        "send to smoltcp stack failed"
-                    );
-                }
-            }
-            tracing::error!(
-                target: "easytier_core::gateway::stack",
-                "smoltcp stack sink exited"
-            );
-        });
+        let (dev, stack_sink, stack_stream) =
+            channel_device::ChannelDevice::with_tx_padding(cap, tx_headroom, tx_tailroom);
 
         let interface_config = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
         let net = Net::with_timer(
@@ -55,8 +42,8 @@ impl SmolTcpStack {
                 format!("{local_ip}/24").parse().unwrap(),
                 vec![format!("{local_ip}").parse().unwrap()],
                 Some(BufferSize {
-                    tcp_rx_size: 1024 * 16,
-                    tcp_tx_size: 1024 * 16,
+                    tcp_rx_size: 1024 * 128,
+                    tcp_tx_size: 1024 * 128,
                     ..Default::default()
                 }),
             ),
@@ -69,12 +56,11 @@ impl SmolTcpStack {
             .map_err(|error| anyhow::anyhow!("bind smoltcp listener failed: {error}"))?;
 
         Ok(Arc::new(Self {
-            ingress_tx,
+            ingress_tx: stack_sink,
             local_port,
             output_rx: Mutex::new(Some(stack_stream)),
             listener: Mutex::new(listener),
             _net: net,
-            tasks,
         }))
     }
 
@@ -84,12 +70,12 @@ impl SmolTcpStack {
 
     pub async fn send_ingress(&self, packet: ZCPacket) -> anyhow::Result<()> {
         self.ingress_tx
-            .send(packet)
+            .send(Ok(packet.payload_bytes()))
             .await
             .map_err(|err| anyhow::anyhow!("send to smoltcp ingress failed: {:?}", err))
     }
 
-    pub async fn take_output_rx(&self) -> anyhow::Result<mpsc::Receiver<Vec<u8>>> {
+    pub async fn take_output_rx(&self) -> anyhow::Result<mpsc::Receiver<BytesMut>> {
         self.output_rx
             .lock()
             .await
@@ -111,12 +97,6 @@ impl SmolTcpStack {
             "smol tcp listener accepted"
         );
         Ok((src, stream))
-    }
-}
-
-impl Drop for SmolTcpStack {
-    fn drop(&mut self) {
-        self.tasks.lock().abort_all();
     }
 }
 

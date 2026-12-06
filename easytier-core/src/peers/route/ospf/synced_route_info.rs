@@ -2,12 +2,29 @@
 
 use super::*;
 
+use std::hash::{Hash, Hasher};
+
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedCredentialsCacheEntry {
+    pub(super) version: Version,
+    pub(super) secret_hash: u64,
+    pub(super) valid_indices: Vec<bool>,
+}
+
+fn hash_network_secret(secret: &str) -> u64 {
+    let mut hasher = rapidhash::fast::RapidHasher::default();
+    secret.hash(&mut hasher);
+    hasher.finish()
+}
+
 // 保存从各节点同步的路由状态。
 pub(super) struct SyncedRouteInfo {
     pub(super) default_easytier_version: String,
     pub(super) peer_infos: RwLock<OrderedHashMap<PeerId, RoutePeerInfo>>,
     // 保留原始 protobuf 字节，使多跳转发也能传递未知字段。
     pub(super) raw_peer_infos: DashMap<PeerId, RawRoutePeerInfo>,
+    // 按 (peer_id, version, secret_hash) 缓存凭证证明的 HMAC 验签结果，避免每次同步重算。
+    pub(super) verified_credentials_cache: DashMap<PeerId, VerifiedCredentialsCacheEntry>,
     pub(super) conn_map: RwLock<OrderedHashMap<PeerId, RouteConnInfo>>,
     pub(super) foreign_network: DashMap<ForeignNetworkRouteInfoKey, ForeignNetworkRouteInfoEntry>,
     pub(super) group_trust_map: DashMap<PeerId, HashMap<String, Vec<u8>>>,
@@ -84,26 +101,65 @@ impl SyncedRouteInfo {
         info.reusable.unwrap_or(true)
     }
 
-    fn credential_proof_is_valid(
+    fn verify_peer_credential_proofs(
         &self,
-        raw_route_info: Option<&RawRoutePeerInfo>,
-        proof_idx: usize,
-        proof: &TrustedCredentialPubkeyProof,
+        peer_id: PeerId,
+        info: &RoutePeerInfo,
         network_secret: Option<&str>,
-    ) -> bool {
-        network_secret
-            .map(|secret| {
-                let Some(raw_route_info) = raw_route_info else {
-                    return proof.verify_credential_hmac(secret);
-                };
-                match raw_credential_bytes(raw_route_info, proof_idx) {
-                    Ok(Some(raw_credential_bytes)) => {
-                        proof.verify_credential_hmac_with_bytes(&raw_credential_bytes, secret)
-                    }
-                    Ok(None) | Err(_) => false,
-                }
-            })
-            .unwrap_or(true)
+    ) -> Vec<bool> {
+        let proof_count = info.trusted_credential_pubkeys.len();
+        if proof_count == 0 {
+            return Vec::new();
+        }
+        let Some(secret) = network_secret else {
+            return vec![true; proof_count];
+        };
+
+        let secret_hash = hash_network_secret(secret);
+        if let Some(cached) = self.verified_credentials_cache.get(&peer_id)
+            && cached.version == info.version
+            && cached.secret_hash == secret_hash
+            && cached.valid_indices.len() == proof_count
+        {
+            return cached.valid_indices.clone();
+        }
+
+        let raw_route_info = self.raw_peer_infos.get(&peer_id);
+        let raw_credentials = raw_route_info
+            .as_deref()
+            .map(extract_all_raw_credential_bytes);
+
+        let valid_indices: Vec<bool> = match raw_credentials {
+            None => info
+                .trusted_credential_pubkeys
+                .iter()
+                .map(|proof| proof.verify_credential_hmac(secret))
+                .collect(),
+            Some(Err(_)) => vec![false; proof_count],
+            Some(Ok(raw_list)) => info
+                .trusted_credential_pubkeys
+                .iter()
+                .enumerate()
+                .map(|(idx, proof)| {
+                    raw_list
+                        .get(idx)
+                        .and_then(|opt| opt.as_ref())
+                        .is_some_and(|raw_bytes| {
+                            proof.verify_credential_hmac_with_bytes(raw_bytes, secret)
+                        })
+                })
+                .collect(),
+        };
+
+        self.verified_credentials_cache.insert(
+            peer_id,
+            VerifiedCredentialsCacheEntry {
+                version: info.version,
+                secret_hash,
+                valid_indices: valid_indices.clone(),
+            },
+        );
+        valid_indices
     }
 
     fn collect_trusted_credentials(
@@ -133,12 +189,13 @@ impl SyncedRouteInfo {
                 );
             }
 
-            let raw_route_info = self.raw_peer_infos.get(peer_id);
-            let raw_route_info = raw_route_info.as_deref();
-
-            for (proof_idx, proof) in info.trusted_credential_pubkeys.iter().enumerate() {
-                if !self.credential_proof_is_valid(raw_route_info, proof_idx, proof, network_secret)
-                {
+            let valid_indices = self.verify_peer_credential_proofs(*peer_id, info, network_secret);
+            for (proof, is_valid) in info
+                .trusted_credential_pubkeys
+                .iter()
+                .zip(valid_indices)
+            {
+                if !is_valid {
                     continue;
                 }
 
@@ -384,11 +441,13 @@ impl SyncedRouteInfo {
         }
         for peer_id in &peer_ids {
             self.raw_peer_infos.remove(peer_id);
+            self.verified_credentials_cache.remove(peer_id);
         }
         self.foreign_network
             .retain(|k, _| !peer_ids.contains(&k.peer_id));
 
         shrink_dashmap(&self.raw_peer_infos, None);
+        shrink_dashmap(&self.verified_credentials_cache, None);
         shrink_dashmap(&self.foreign_network, None);
         self.version.inc();
     }
@@ -498,6 +557,7 @@ impl SyncedRouteInfo {
             {
                 self.raw_peer_infos
                     .insert(route_info.peer_id, raw_route_info.clone());
+                self.verified_credentials_cache.remove(&route_info.peer_id);
                 guard.insert(route_info.peer_id, route_info);
                 need_inc_version = true;
             }

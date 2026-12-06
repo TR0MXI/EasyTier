@@ -1,9 +1,18 @@
 //! 维护本地链路状态、路由表和信任信息。
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use rapidhash::fast::RandomState as RapidRandomState;
 
 use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MyPeerInfoInputFingerprint {
+    settings_generation: u64,
+    udp_nat_type: i32,
+    tcp_nat_type: i32,
+    credentials_generation: u64,
+    public_ipv6_lease: Option<Ipv6Inet>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct ForeignNetworkRouteMaps {
@@ -21,7 +30,7 @@ pub(super) struct PeerRouteServiceImpl {
     pub(super) stopped: AtomicBool,
     pub(super) session_operation: AsyncRwLock<()>,
 
-    pub(super) interface: Mutex<Option<RouteInterfaceBox>>,
+    pub(super) interface: ArcSwapOption<RouteInterfaceBox>,
 
     pub(super) cost_calculator: parking_lot::RwLock<Option<RouteCostCalculator>>,
     pub(super) route_table: OspfRouteTable,
@@ -30,6 +39,7 @@ pub(super) struct PeerRouteServiceImpl {
     pub(super) synced_route_info: SyncedRouteInfo,
     pub(super) public_ipv6_service: parking_lot::Mutex<Weak<PublicIpv6Service>>,
     pub(super) self_public_ipv6_addr_lease: parking_lot::Mutex<Option<Ipv6Inet>>,
+    last_my_peer_info_inputs: parking_lot::Mutex<Option<(MyPeerInfoInputFingerprint, Instant)>>,
     pub(super) cached_local_conn_map: parking_lot::Mutex<RouteConnBitmap>,
     cached_local_conn_map_version: AtomicVersion,
     pub(super) cached_interface_peer_snapshot: parking_lot::Mutex<Arc<InterfacePeerSnapshot>>,
@@ -70,7 +80,7 @@ impl PeerRouteServiceImpl {
             stopped: AtomicBool::new(false),
             session_operation: AsyncRwLock::new(()),
 
-            interface: Mutex::new(None),
+            interface: ArcSwapOption::empty(),
 
             cost_calculator: parking_lot::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
@@ -82,6 +92,7 @@ impl PeerRouteServiceImpl {
                 default_easytier_version: context.settings.easytier_version(),
                 peer_infos: RwLock::new(OrderedHashMap::new()),
                 raw_peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
+                verified_credentials_cache: DashMap::with_shard_amount(small_map_shard_amount()),
                 conn_map: RwLock::new(OrderedHashMap::new()),
                 foreign_network: DashMap::with_shard_amount(small_map_shard_amount()),
                 group_trust_map: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -96,6 +107,7 @@ impl PeerRouteServiceImpl {
             },
             public_ipv6_service: parking_lot::Mutex::new(Weak::new()),
             self_public_ipv6_addr_lease: parking_lot::Mutex::new(None),
+            last_my_peer_info_inputs: parking_lot::Mutex::new(None),
             cached_local_conn_map: parking_lot::Mutex::new(RouteConnBitmap::default()),
             cached_local_conn_map_version: AtomicVersion::new(),
             cached_interface_peer_snapshot: parking_lot::Mutex::new(Arc::new(
@@ -192,9 +204,9 @@ impl PeerRouteServiceImpl {
     }
 
     async fn interface_peer_snapshot_uncached(&self) -> InterfacePeerSnapshot {
-        let interface = self.interface.lock().await;
-        let interface = interface
-            .as_ref()
+        let interface = self
+            .interface
+            .load_full()
             .expect("OSPF route interface must be installed before snapshots");
 
         let peers: BTreeSet<_> = interface.list_peers().await.into_iter().collect();
@@ -246,9 +258,7 @@ impl PeerRouteServiceImpl {
         }
 
         self.interface
-            .lock()
-            .await
-            .as_ref()
+            .load_full()
             .expect("OSPF route interface must be installed before queries")
             .get_peer_identity_type(peer_id)
             .await
@@ -264,9 +274,7 @@ impl PeerRouteServiceImpl {
         }
 
         self.interface
-            .lock()
-            .await
-            .as_ref()
+            .load_full()
             .expect("OSPF route interface must be installed before queries")
             .get_peer_public_key(peer_id)
             .await
@@ -376,13 +384,41 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn update_my_peer_info(&self) -> bool {
-        self.synced_route_info.update_my_peer_info(
+        let lease = *self.self_public_ipv6_addr_lease.lock();
+        let stun_info = self.settings.stun_info();
+        let (credentials_generation, earliest_expiry_unix) = self.trust.credentials_fingerprint();
+        let fingerprint = MyPeerInfoInputFingerprint {
+            settings_generation: self.settings.runtime_generation(),
+            udp_nat_type: stun_info.udp_nat_type,
+            tcp_nat_type: stun_info.tcp_nat_type,
+            credentials_generation,
+            public_ipv6_lease: lease,
+        };
+        let now_unix = crate::foundation::time::unix_timestamp() as i64;
+        if earliest_expiry_unix > now_unix {
+            let cached = self.last_my_peer_info_inputs.lock();
+            if let Some((prev, built_at)) = *cached
+                && prev == fingerprint
+                && built_at.elapsed() < UPDATE_PEER_INFO_PERIOD
+                && self
+                    .synced_route_info
+                    .peer_infos
+                    .read()
+                    .contains_key(&self.my_peer_id)
+            {
+                return false;
+            }
+        }
+
+        let updated = self.synced_route_info.update_my_peer_info(
             self.my_peer_id,
             self.my_peer_route_id,
             &self.settings,
             &self.trust,
-            *self.self_public_ipv6_addr_lease.lock(),
-        )
+            lease,
+        );
+        *self.last_my_peer_info_inputs.lock() = Some((fingerprint, Instant::now()));
+        updated
     }
 
     pub(super) async fn update_my_conn_info(&self) -> bool {
@@ -394,8 +430,7 @@ impl PeerRouteServiceImpl {
         if generation_applied {
             let need_periodic_requery = self
                 .interface
-                .lock()
-                .await
+                .load()
                 .as_ref()
                 .map(|x| x.need_periodic_requery_peers())
                 .unwrap_or(false);
@@ -439,9 +474,7 @@ impl PeerRouteServiceImpl {
 
         let foreign_networks = self
             .interface
-            .lock()
-            .await
-            .as_ref()
+            .load_full()
             .expect("OSPF route interface must be installed before updates")
             .list_foreign_networks()
             .await;
@@ -545,11 +578,16 @@ impl PeerRouteServiceImpl {
 
     pub(super) fn update_route_table_and_cached_local_conn_bitmap(&self) {
         self.update_peer_info_last_update();
-
-        // 先更新路由表，以便过滤不可达的节点。
+        // 连接位图改为按需惰性构建，避免在纯 ConnPeerList 同步或多次更新时做无用功。
         self.update_route_table();
+    }
 
+    /// 仅在需要发送或估算 `RouteConnBitmap` 时惰性构建连接位图，并按实际边 O(E) 填充。
+    pub(super) fn ensure_cached_local_conn_map(&self) {
         let synced_version = self.synced_route_info.version.get();
+        if self.cached_local_conn_map_version.get() >= synced_version && synced_version != 0 {
+            return;
+        }
 
         // 对目标节点取并集，使连接位图包含所有直连节点。
         let mut all_peer_ids: BTreeMap<PeerId, Version> = BTreeMap::new();
@@ -563,7 +601,8 @@ impl PeerRouteServiceImpl {
                 })
                 .or_insert(version);
         };
-        for item in self.synced_route_info.conn_map.read().iter() {
+        let locked_conn_map = self.synced_route_info.conn_map.read();
+        for item in locked_conn_map.iter() {
             let src_peer_id = *item.0;
             if !self.route_table.topology_peer_reachable(src_peer_id) {
                 continue;
@@ -574,40 +613,39 @@ impl PeerRouteServiceImpl {
             }
         }
 
-        let mut conn_bitmap = RouteConnBitmap {
-            bitmap: vec![0; (all_peer_ids.len() * all_peer_ids.len()).div_ceil(8)],
-            peer_ids: all_peer_ids
-                .iter()
-                .map(|x| PeerIdVersion {
-                    peer_id: *x.0,
-                    version: *x.1,
-                })
-                .collect(),
-        };
+        let peer_count = all_peer_ids.len();
+        let mut peer_to_idx =
+            HashMap::with_capacity_and_hasher(peer_count, RapidRandomState::default());
+        let peer_ids: Vec<PeerIdVersion> = all_peer_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, (&peer_id, &version))| {
+                peer_to_idx.insert(peer_id, idx);
+                PeerIdVersion { peer_id, version }
+            })
+            .collect();
 
-        let locked_conn_map = self.synced_route_info.conn_map.read();
-        let all_peer_ids = &conn_bitmap.peer_ids;
-        for (peer_idx, peer_id_version) in all_peer_ids.iter().enumerate() {
+        let mut bitmap = vec![0u8; (peer_count * peer_count).div_ceil(8)];
+        for (peer_idx, peer_id_version) in peer_ids.iter().enumerate() {
             let Some(connected) = locked_conn_map.get(&peer_id_version.peer_id) else {
                 continue;
             };
-
-            for (idx, other_peer_id_version) in all_peer_ids.iter().enumerate() {
-                if connected
-                    .connected_peers
-                    .contains(&other_peer_id_version.peer_id)
-                {
-                    let bit_idx = peer_idx * all_peer_ids.len() + idx;
-                    conn_bitmap.bitmap[bit_idx / 8] |= 1 << (bit_idx % 8);
+            let row_offset = peer_idx * peer_count;
+            for dst_peer_id in &connected.connected_peers {
+                if let Some(&idx) = peer_to_idx.get(dst_peer_id) {
+                    let bit_idx = row_offset + idx;
+                    bitmap[bit_idx / 8] |= 1 << (bit_idx % 8);
                 }
             }
         }
         drop(locked_conn_map);
 
+        let conn_bitmap = RouteConnBitmap { bitmap, peer_ids };
         let mut locked = self.cached_local_conn_map.lock();
-        if self
-            .cached_local_conn_map_version
-            .set_if_larger(synced_version)
+        if synced_version == 0
+            || self
+                .cached_local_conn_map_version
+                .set_if_larger(synced_version)
         {
             *locked = conn_bitmap;
         }
@@ -617,14 +655,10 @@ impl PeerRouteServiceImpl {
         let my_peer_info_updated = self.update_my_peer_info();
         let my_conn_info_updated = self.update_my_conn_info().await;
         let my_foreign_network_updated = self.update_my_foreign_network().await;
-        let mut untrusted_changed = false;
-        if my_peer_info_updated || my_conn_info_updated {
-            untrusted_changed = self.refresh_credential_trusts_and_disconnect().await;
-        }
-
         let mut public_ipv6_state_updated = false;
-        if my_peer_info_updated || my_conn_info_updated || untrusted_changed {
-            self.update_route_table_and_cached_local_conn_bitmap();
+        if my_peer_info_updated || my_conn_info_updated {
+            // refresh_credential_trusts_and_disconnect 内部已按当前拓扑重建过路由表，避免重复重建。
+            let _ = self.refresh_credential_trusts_and_disconnect().await;
             self.update_foreign_network_owner_map();
             public_ipv6_state_updated = self.notify_public_ipv6_route_change();
         }
@@ -653,7 +687,6 @@ impl PeerRouteServiceImpl {
 
         let mut public_ipv6_state_updated = false;
         if my_peer_info_updated || !untrusted.is_empty() {
-            self.update_route_table_and_cached_local_conn_bitmap();
             self.update_foreign_network_owner_map();
             public_ipv6_state_updated = self.notify_public_ipv6_route_change();
         }
@@ -699,8 +732,7 @@ impl PeerRouteServiceImpl {
             return;
         }
 
-        let interface = self.interface.lock().await;
-        let Some(interface) = interface.as_ref() else {
+        let Some(interface) = self.interface.load_full() else {
             return;
         };
 

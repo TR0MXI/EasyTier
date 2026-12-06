@@ -218,15 +218,17 @@ async fn peer_relay_projection_reconciles_forwarded_row_without_interface_change
     let service_impl = test_peer_relay_service_impl(1);
     let peers = Arc::new(Mutex::new(vec![2, 4]));
     let list_peers_calls = Arc::new(AtomicU32::new(0));
-    *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        peers,
-        peer_identity_types: Arc::new(Mutex::new(HashMap::from([
-            (2, Some(PeerIdentityType::Credential)),
-            (4, Some(PeerIdentityType::Credential)),
-        ]))),
-        list_peers_calls: list_peers_calls.clone(),
-        get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-    }));
+    service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers,
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([
+                (2, Some(PeerIdentityType::Credential)),
+                (4, Some(PeerIdentityType::Credential)),
+            ]))),
+            list_peers_calls: list_peers_calls.clone(),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }))));
     install_peer_info(&service_impl, 2, vec![2; 32], false);
     install_credential_grant(&service_impl, vec![2; 32], true);
 

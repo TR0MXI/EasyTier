@@ -250,15 +250,18 @@ async fn test_route_with_admin_peer(
         Arc::new(TestPublicIpv6Runtime),
         peer_rpc.clone(),
     );
-    *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        peers: Arc::new(Mutex::new(vec![2])),
-        peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-            2,
-            Some(PeerIdentityType::Admin),
-        )]))),
-        list_peers_calls: Arc::new(AtomicU32::new(0)),
-        get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-    }));
+    route
+        .service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers: Arc::new(Mutex::new(vec![2])),
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
+                2,
+                Some(PeerIdentityType::Admin),
+            )]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }))));
     (route, peer_rpc)
 }
 
@@ -269,12 +272,14 @@ async fn interface_peer_cache_refreshes_only_when_marked_dirty() {
     let peer_identity_types = Arc::new(Mutex::new(HashMap::new()));
     let list_peers_calls = Arc::new(AtomicU32::new(0));
     let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
-    *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        peers: peers.clone(),
-        peer_identity_types,
-        list_peers_calls: list_peers_calls.clone(),
-        get_peer_identity_type_calls,
-    }));
+    service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers: peers.clone(),
+            peer_identity_types,
+            list_peers_calls: list_peers_calls.clone(),
+            get_peer_identity_type_calls,
+        }))));
 
     let first: BTreeSet<_> = service_impl.list_peers_from_interface().await;
     let second: BTreeSet<_> = service_impl.list_peers_from_interface().await;
@@ -298,12 +303,14 @@ async fn update_my_conn_info_skips_interface_scan_when_topology_is_unchanged() {
     let peer_identity_types = Arc::new(Mutex::new(HashMap::new()));
     let list_peers_calls = Arc::new(AtomicU32::new(0));
     let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
-    *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        peers: peers.clone(),
-        peer_identity_types,
-        list_peers_calls: list_peers_calls.clone(),
-        get_peer_identity_type_calls: get_peer_identity_type_calls.clone(),
-    }));
+    service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers: peers.clone(),
+            peer_identity_types,
+            list_peers_calls: list_peers_calls.clone(),
+            get_peer_identity_type_calls: get_peer_identity_type_calls.clone(),
+        }))));
 
     assert!(service_impl.update_my_conn_info().await);
     assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
@@ -382,15 +389,17 @@ async fn shutdown_withdrawal_preserves_local_physical_routes() {
 #[tokio::test]
 async fn empty_self_conn_info_round_trips_through_list_and_bitmap() {
     let source = test_service_impl(1);
-    *source.interface.lock().await = Some(Box::new(CountingInterface {
-        peers: Arc::new(Mutex::new(vec![2])),
-        peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-            2,
-            Some(PeerIdentityType::Admin),
-        )]))),
-        list_peers_calls: Arc::new(AtomicU32::new(0)),
-        get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-    }));
+    source
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers: Arc::new(Mutex::new(vec![2])),
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
+                2,
+                Some(PeerIdentityType::Admin),
+            )]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }))));
     assert!(source.update_my_infos().await);
     source
         .self_conn_info_withdrawn
@@ -449,10 +458,12 @@ async fn empty_self_conn_info_round_trips_through_list_and_bitmap() {
 async fn periodic_requery_without_peer_change_keeps_route_version_stable() {
     let service_impl = test_peer_relay_service_impl(1);
     let list_peers_calls = Arc::new(AtomicU32::new(0));
-    *service_impl.interface.lock().await = Some(Box::new(PeriodicRequeryInterface {
-        peers: vec![2],
-        list_peers_calls: list_peers_calls.clone(),
-    }));
+    service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(PeriodicRequeryInterface {
+            peers: vec![2],
+            list_peers_calls: list_peers_calls.clone(),
+        }))));
 
     assert!(service_impl.update_my_conn_info().await);
     let route_version = service_impl.synced_route_info.version.get();
@@ -471,12 +482,14 @@ async fn enabling_peer_relay_refreshes_authenticated_interface_metadata() {
         (3, Some(PeerIdentityType::Credential)),
     ])));
     let list_peers_calls = Arc::new(AtomicU32::new(0));
-    *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        peers: Arc::new(Mutex::new(vec![2, 3])),
-        peer_identity_types,
-        list_peers_calls: list_peers_calls.clone(),
-        get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-    }));
+    service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers: Arc::new(Mutex::new(vec![2, 3])),
+            peer_identity_types,
+            list_peers_calls: list_peers_calls.clone(),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }))));
     install_peer_info(&service_impl, 2, vec![2; 32], false);
     install_credential_grant(&service_impl, vec![2; 32], true);
     install_conn_row(&service_impl, 2, [3]);
@@ -516,12 +529,14 @@ async fn get_peer_identity_type_reuses_snapshot_until_topology_changes() {
     ])));
     let list_peers_calls = Arc::new(AtomicU32::new(0));
     let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
-    *service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        peers: peers.clone(),
-        peer_identity_types: peer_identity_types.clone(),
-        list_peers_calls: list_peers_calls.clone(),
-        get_peer_identity_type_calls: get_peer_identity_type_calls.clone(),
-    }));
+    service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers: peers.clone(),
+            peer_identity_types: peer_identity_types.clone(),
+            list_peers_calls: list_peers_calls.clone(),
+            get_peer_identity_type_calls: get_peer_identity_type_calls.clone(),
+        }))));
 
     assert_eq!(
         service_impl.get_peer_identity_type_from_interface(2).await,
@@ -735,15 +750,18 @@ async fn initiator_sync_creates_session_and_marks_contact() {
         peer_rpc,
     );
     let peers = Arc::new(Mutex::new(vec![2]));
-    *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        peers,
-        peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-            2,
-            Some(PeerIdentityType::Admin),
-        )]))),
-        list_peers_calls: Arc::new(AtomicU32::new(0)),
-        get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-    }));
+    route
+        .service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers,
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
+                2,
+                Some(PeerIdentityType::Admin),
+            )]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }))));
 
     route
         .session_mgr
@@ -776,15 +794,18 @@ async fn stale_non_initiator_sync_does_not_create_session() {
         peer_rpc,
     );
     let peers = Arc::new(Mutex::new(vec![2]));
-    *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
-        peers,
-        peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-            2,
-            Some(PeerIdentityType::Admin),
-        )]))),
-        list_peers_calls: Arc::new(AtomicU32::new(0)),
-        get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-    }));
+    route
+        .service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers,
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
+                2,
+                Some(PeerIdentityType::Admin),
+            )]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }))));
 
     let result = route
         .session_mgr
@@ -928,10 +949,13 @@ async fn stop_waits_for_in_flight_route_sync_before_draining_sessions() {
     );
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    *route.service_impl.interface.lock().await = Some(Box::new(BlockingInterface {
-        entered: entered.clone(),
-        release: release.clone(),
-    }));
+    route
+        .service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(BlockingInterface {
+            entered: entered.clone(),
+            release: release.clone(),
+        }))));
 
     let sync_task = tokio::spawn({
         let session_mgr = route.session_mgr.clone();

@@ -107,11 +107,18 @@ impl PeerCenterRpc for PeerCenterServer {
 
         let data = &self.data;
         let mut state = data.state.write();
+        let now = crate::foundation::time::Instant::now();
+        if let Some(existing) = state.peer_infos.get_mut(&my_peer_id)
+            && existing.peer_info == peers
+        {
+            existing.update_time = now;
+            return Ok(ReportPeersResponse::default());
+        }
         state.peer_infos.insert(
             my_peer_id,
             PeerCenterInfoEntry {
                 peer_info: peers,
-                update_time: crate::foundation::time::Instant::now(),
+                update_time: now,
             },
         );
         state.digest = PeerCenterServer::calc_global_digest_data(&state.peer_infos);

@@ -3,11 +3,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::Ipv6Addr,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering},
     time::{Duration, SystemTime},
 };
 
+use atomic_shim::AtomicU64;
 use cidr::{Ipv6Cidr, Ipv6Inet};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::{
     config::PeerId,
@@ -63,14 +65,19 @@ struct PublicIpv6ClientState {
     last_error: Option<String>,
 }
 
+const NO_GATEWAY_PEER_ID: u64 = u64::MAX;
+
 pub(crate) struct PublicIpv6Service {
     runtime: Arc<dyn PublicIpv6Runtime>,
     peer_rpc: Weak<PeerRpcManager>,
     route_control: Arc<dyn PublicIpv6RouteControl>,
     sync_trigger: Arc<dyn PublicIpv6SyncTrigger>,
 
+    lease_op_lock: AsyncMutex<()>,
     provider_state: parking_lot::Mutex<Option<PublicIpv6ProviderState>>,
     client_state: parking_lot::Mutex<Option<PublicIpv6ClientState>>,
+    cached_gateway_peer_id: AtomicU64,
+    client_wakeup: Notify,
     route_cache: parking_lot::Mutex<BTreeSet<Ipv6Inet>>,
     pub(super) my_addr_cache: parking_lot::Mutex<Option<Ipv6Inet>>,
 }
@@ -87,8 +94,11 @@ impl PublicIpv6Service {
             peer_rpc,
             route_control,
             sync_trigger,
+            lease_op_lock: AsyncMutex::new(()),
             provider_state: parking_lot::Mutex::new(None),
             client_state: parking_lot::Mutex::new(None),
+            cached_gateway_peer_id: AtomicU64::new(NO_GATEWAY_PEER_ID),
+            client_wakeup: Notify::new(),
             route_cache: parking_lot::Mutex::new(BTreeSet::new()),
             my_addr_cache: parking_lot::Mutex::new(None),
         }
@@ -130,6 +140,12 @@ impl PublicIpv6Service {
         if *guard == next {
             return false;
         }
+        let gateway = next
+            .as_ref()
+            .map(|state| u64::from(state.provider.peer_id))
+            .unwrap_or(NO_GATEWAY_PEER_ID);
+        self.cached_gateway_peer_id
+            .store(gateway, Ordering::Release);
         *guard = next;
         true
     }
@@ -250,6 +266,7 @@ impl PublicIpv6Service {
         } else {
             self.reconcile_runtime_from_snapshot(&peers);
         }
+        self.client_wakeup.notify_one();
         peer_info_changed
     }
 
@@ -325,6 +342,7 @@ impl PublicIpv6Service {
         renew_only: bool,
         requested_addr: Option<Ipv6Inet>,
     ) -> Result<PublicIpv6ProviderLease, String> {
+        let _lease_guard = self.lease_op_lock.lock().await;
         let provider = self
             .selected_provider()
             .ok_or_else(|| "no active ipv6 public address provider".to_string())?;
@@ -587,11 +605,19 @@ impl PublicIpv6Service {
     }
 
     pub async fn client_routine(self: Arc<Self>) {
+        if !self.runtime.ipv6_public_addr_auto() {
+            // 未开启自动公网 IPv6 租约时无需启动 5s 轮询任务。
+            let _ = self.sync_client_state().await;
+            return;
+        }
         loop {
             if self.sync_client_state().await {
                 self.sync_trigger.sync_now("sync_public_ipv6_client_state");
             }
-            crate::foundation::time::sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                _ = crate::foundation::time::sleep(Duration::from_secs(5)) => {}
+                _ = self.client_wakeup.notified() => {}
+            }
         }
     }
 
@@ -603,9 +629,10 @@ impl PublicIpv6Service {
         *self.my_addr_cache.lock()
     }
 
+    #[inline]
     pub fn provider_peer_id_for_client(&self) -> Option<PeerId> {
-        self.current_client_state()
-            .map(|state| state.provider.peer_id)
+        let raw = self.cached_gateway_peer_id.load(Ordering::Acquire);
+        (raw != NO_GATEWAY_PEER_ID).then_some(raw as PeerId)
     }
 
     pub fn local_provider_state(

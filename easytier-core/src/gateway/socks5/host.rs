@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::{
-    codec::{AddrError, Result, SocksError, TargetAddr, new_udp_header, parse_udp_request},
+    codec::{AddrError, Result, SocksError, TargetAddr, consts, parse_udp_request},
     server::{Socks5ServerRuntime, Socks5UdpAssociation},
 };
 
@@ -184,6 +184,23 @@ where
     }
 }
 
+/// SOCKS5 IPv6 UDP 响应头长度：RSV(2) + FRAG(1) + ATYP(1) + IPv6(16) + PORT(2)。
+const SOCKS5_UDP_IPV6_HEADER_LEN: usize = 22;
+
+#[inline]
+fn write_ipv6_udp_header(dst: &mut [u8; SOCKS5_UDP_IPV6_HEADER_LEN], remote: SocketAddr) {
+    let ipv6 = match remote {
+        SocketAddr::V4(v4) => v4.ip().to_ipv6_mapped(),
+        SocketAddr::V6(v6) => *v6.ip(),
+    };
+    dst[0] = 0;
+    dst[1] = 0;
+    dst[2] = 0;
+    dst[3] = consts::SOCKS5_ADDR_TYPE_IPV6;
+    dst[4..20].copy_from_slice(&ipv6.octets());
+    dst[20..22].copy_from_slice(&remote.port().to_be_bytes());
+}
+
 async fn transfer_responses<H>(
     association: &HostSocks5UdpAssociation<H>,
     outbound: &H::Socket,
@@ -191,16 +208,24 @@ async fn transfer_responses<H>(
 where
     H: VirtualUdpSocketFactory,
 {
-    let mut buffer = vec![0u8; 0x10000];
+    let mut buffer = vec![0u8; SOCKS5_UDP_IPV6_HEADER_LEN + 0x10000];
     loop {
-        let (size, remote) = outbound.recv_from(&mut buffer).await?;
+        let (size, remote) = outbound
+            .recv_from(&mut buffer[SOCKS5_UDP_IPV6_HEADER_LEN..])
+            .await?;
         let client = *association.client.lock();
         let Some(client) = client else {
             continue;
         };
-        let mut data = new_udp_header(ipv4_mapped_addr(remote))?;
-        data.extend_from_slice(&buffer[..size]);
-        association.inbound.send_to(&data, client).await?;
+        let header: &mut [u8; SOCKS5_UDP_IPV6_HEADER_LEN] = (&mut buffer
+            [..SOCKS5_UDP_IPV6_HEADER_LEN])
+            .try_into()
+            .expect("fixed socks5 udp ipv6 header slice");
+        write_ipv6_udp_header(header, remote);
+        association
+            .inbound
+            .send_to(&buffer[..SOCKS5_UDP_IPV6_HEADER_LEN + size], client)
+            .await?;
     }
 }
 
@@ -213,6 +238,7 @@ fn ipv4_mapped_addr(mut address: SocketAddr) -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
+    use super::super::codec::new_udp_header;
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};

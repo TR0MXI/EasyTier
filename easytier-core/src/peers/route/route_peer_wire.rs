@@ -13,6 +13,7 @@ use crate::proto::peer_rpc::{RoutePeerInfo, SyncRouteInfoRequest};
 
 const SYNC_ROUTE_PEER_INFOS_TAG: u32 = 4;
 const ROUTE_PEER_INFOS_ITEM_TAG: u32 = 1;
+const ROUTE_PEER_INFO_PEER_ID_TAG: u32 = 1;
 const ROUTE_PEER_INFO_PROXY_CIDRS_TAG: u32 = 5;
 const ROUTE_PEER_INFO_FEATURE_FLAG_TAG: u32 = 11;
 const ROUTE_PEER_INFO_CREDENTIAL_PROOF_TAG: u32 = 19;
@@ -225,26 +226,63 @@ pub(crate) fn patch_credential_route_peer_info(
     )?))
 }
 
+/// 仅扫描 wire 格式的 tag 1 (peer_id) 并验证其余字段结构合法，避免二次完整反序列化 `RoutePeerInfo`。
+pub(crate) fn extract_route_peer_id(raw: &[u8]) -> Result<u32> {
+    let mut input = raw;
+    let mut peer_id = 0u32;
+    while !input.is_empty() {
+        let (tag, wire_type) = decode_key(&mut input)?;
+        if tag == ROUTE_PEER_INFO_PEER_ID_TAG {
+            if wire_type != WireType::Varint {
+                return Err(WireError::WrongWireType {
+                    tag,
+                    actual: wire_type,
+                    expected: WireType::Varint,
+                });
+            }
+            peer_id = decode_varint(&mut input)? as u32;
+        } else {
+            skip_field(wire_type, tag, &mut input, DecodeContext::default())?;
+        }
+    }
+    Ok(peer_id)
+}
+
+/// 单遍提取所有凭证证明的原始字节（O(K)），消除按索引重复解析整条消息的 O(K^2) 开销。
+pub(crate) fn extract_all_raw_credential_bytes(
+    raw_route_info: &RawRoutePeerInfo,
+) -> Result<Vec<Option<Bytes>>> {
+    let proofs = length_delimited_fields(raw_route_info, ROUTE_PEER_INFO_CREDENTIAL_PROOF_TAG)?;
+    let mut results = Vec::with_capacity(proofs.len());
+    for proof in proofs {
+        let credentials = length_delimited_fields(proof, CREDENTIAL_PROOF_CREDENTIAL_TAG)?;
+        if credentials.is_empty() {
+            results.push(None);
+            continue;
+        }
+        if credentials.len() == 1 {
+            results.push(Some(Bytes::copy_from_slice(credentials[0])));
+            continue;
+        }
+        let total_len = credentials.iter().map(|value| value.len()).sum();
+        let mut merged = Vec::with_capacity(total_len);
+        for credential in credentials {
+            merged.extend_from_slice(credential);
+        }
+        results.push(Some(Bytes::from(merged)));
+    }
+    Ok(results)
+}
+
+#[cfg(test)]
 pub(crate) fn raw_credential_bytes(
     raw_route_info: &RawRoutePeerInfo,
     proof_idx: usize,
 ) -> Result<Option<Bytes>> {
-    let proofs = length_delimited_fields(raw_route_info, ROUTE_PEER_INFO_CREDENTIAL_PROOF_TAG)?;
-    let Some(proof) = proofs.get(proof_idx) else {
-        return Ok(None);
-    };
-    let credentials = length_delimited_fields(proof, CREDENTIAL_PROOF_CREDENTIAL_TAG)?;
-    if credentials.is_empty() {
-        return Ok(None);
-    }
-
-    // 拼接重复出现的单值消息字段，得到与合并消息等价的线格式，同时保留嵌套的未知字段。
-    let total_len = credentials.iter().map(|value| value.len()).sum();
-    let mut merged = Vec::with_capacity(total_len);
-    for credential in credentials {
-        merged.extend_from_slice(credential);
-    }
-    Ok(Some(Bytes::from(merged)))
+    Ok(extract_all_raw_credential_bytes(raw_route_info)?
+        .into_iter()
+        .nth(proof_idx)
+        .flatten())
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
-use parking_lot::Mutex;
-use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
+use arc_swap::ArcSwap;
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use crate::foundation::time::Instant;
 use async_trait::async_trait;
@@ -139,7 +139,7 @@ impl MagicDnsRecordSnapshot {
 /// 保存可原子更新的 DNS 记录。
 #[derive(Debug, Default)]
 pub struct MagicDnsRecordStore {
-    clients: Mutex<BTreeMap<String, MagicDnsClientRecord>>,
+    current: ArcSwap<MagicDnsRecordSnapshot>,
 }
 
 impl MagicDnsRecordStore {
@@ -161,7 +161,7 @@ impl MagicDnsRecordStore {
         } else {
             uuid::Uuid::parse_str(&instance_id)?.to_string()
         };
-        let mut clients = self.clients.lock().clone();
+        let mut clients = self.current.load().clients.clone();
         let previous = clients.get(&instance_id);
         if let Some(owner) = previous.and_then(|client| client.source.as_ref()) {
             anyhow::ensure!(
@@ -192,19 +192,19 @@ impl MagicDnsRecordStore {
 
     /// 创建没有外部记录源的存储。
     pub fn without_source(&self, source: &str) -> MagicDnsRecordSnapshot {
-        let mut clients = self.clients.lock().clone();
+        let mut clients = self.current.load().clients.clone();
         clients.retain(|_, client| client.source.as_deref() != Some(source));
         MagicDnsRecordSnapshot::from_clients(clients)
     }
 
     /// 提交新的记录快照。
     pub fn commit(&self, snapshot: MagicDnsRecordSnapshot) {
-        *self.clients.lock() = snapshot.clients;
+        self.current.store(Arc::new(snapshot));
     }
 
     /// 读取当前记录快照。
     pub fn snapshot(&self) -> MagicDnsRecordSnapshot {
-        MagicDnsRecordSnapshot::from_clients(self.clients.lock().clone())
+        (**self.current.load()).clone()
     }
 }
 

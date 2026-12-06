@@ -46,10 +46,11 @@ const TCP_PORT_FORWARD_REBIND_DELAY: Duration = Duration::from_millis(100);
 // 每条远端流的 smoltcp 和响应缓冲区约占 320 KiB。将每实例上限控制在约 80 MiB，限制源端口持续变化时的 WASM 堆占用。
 const MAX_ACTIVE_UDP_CLIENTS: usize = 256;
 
-#[derive(Debug, Eq, PartialEq, Hash, Clone)]
+#[derive(Debug, Eq, PartialEq, Hash, Clone, Copy)]
 struct UdpClientKey {
     client_addr: SocketAddr,
-    forward: PortForwardConfig,
+    bind_addr: SocketAddr,
+    dst_addr: SocketAddr,
 }
 
 enum PortForwardUdpFlow<H>
@@ -389,12 +390,15 @@ where
     }
 
     fn remove_udp_clients(&self, cfg: &PortForwardConfig, tasks: &mut Vec<AbortOnDropHandle<()>>) {
-        self.udp_clients.retain(|key, _| key.forward != *cfg);
+        self.udp_clients
+            .retain(|key, _| key.bind_addr != cfg.bind_addr || key.dst_addr != cfg.dst_addr);
         let keys = self
             .udp_response_tasks
             .iter()
-            .filter(|entry| entry.key().forward == *cfg)
-            .map(|entry| entry.key().clone())
+            .filter(|entry| {
+                entry.key().bind_addr == cfg.bind_addr && entry.key().dst_addr == cfg.dst_addr
+            })
+            .map(|entry| *entry.key())
             .collect::<Vec<_>>();
         for key in keys {
             if let Some((_, task)) = self.udp_response_tasks.remove(&key) {
@@ -518,11 +522,14 @@ where
                         }
                     },
                 };
-                let forward = task_config.lock().clone();
-                let dst_addr = forward.dst_addr;
+                let (cur_bind_addr, dst_addr) = {
+                    let current = task_config.lock();
+                    (current.bind_addr, current.dst_addr)
+                };
                 let key = UdpClientKey {
                     client_addr,
-                    forward: forward.clone(),
+                    bind_addr: cur_bind_addr,
+                    dst_addr,
                 };
                 let flow = match udp_clients.get(&key) {
                     Some(client) => client.clone(),
@@ -556,7 +563,10 @@ where
                         let UdpClientReservation { slot, admission } = reservation;
                         // 提交阶段用同一把锁替换目的地址并移除关联流。异步打开返回后仍须保证旧流不会重新发布。
                         let current = task_config.lock();
-                        if *current != forward || cancel.is_cancelled() {
+                        if current.bind_addr != cur_bind_addr
+                            || current.dst_addr != dst_addr
+                            || cancel.is_cancelled()
+                        {
                             continue;
                         }
                         let slot = Arc::new(slot);
@@ -565,14 +575,14 @@ where
                             last_active: AtomicCell::new(Instant::now()),
                             _slot: slot.clone(),
                         });
-                        udp_clients.insert(key.clone(), client.clone());
+                        udp_clients.insert(key, client.clone());
 
                         let inbound = socket.clone();
                         let response_flow = flow.clone();
                         let response_client = client_addr;
                         let response_slot = slot;
                         response_tasks.insert(
-                            key.clone(),
+                            key,
                             AbortOnDropHandle::new(response_tracker.spawn(async move {
                                 let _slot = response_slot;
                                 let mut buf = vec![0u8; MAX_UDP_PAYLOAD_SIZE];
@@ -761,7 +771,7 @@ where
         let oldest = clients
             .iter()
             .min_by_key(|entry| entry.value().last_active.load())
-            .map(|entry| entry.key().clone())?;
+            .map(|entry| *entry.key())?;
         let Some(evicted) = clients.remove(&oldest) else {
             continue;
         };
@@ -813,7 +823,9 @@ async fn copy_tcp<S>(mut incoming: S, mut outgoing: DataPlaneTcpStream, dst_addr
 where
     S: VirtualTcpSocket,
 {
-    match tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut incoming, &mut outgoing, 64 * 1024, 64 * 1024)
+        .await
+    {
         Ok((from_client, from_server)) => tracing::info!(
             ?dst_addr,
             from_client,
@@ -932,11 +944,8 @@ mod tests {
     fn udp_client_key(port: u16) -> UdpClientKey {
         UdpClientKey {
             client_addr: SocketAddr::from(([127, 0, 0, 1], port)),
-            forward: PortForwardConfig {
-                bind_addr: "127.0.0.1:5202".parse().unwrap(),
-                dst_addr: "10.144.0.20:5201".parse().unwrap(),
-                proto: "udp".to_owned(),
-            },
+            bind_addr: "127.0.0.1:5202".parse().unwrap(),
+            dst_addr: "10.144.0.20:5201".parse().unwrap(),
         }
     }
 
@@ -979,16 +988,10 @@ mod tests {
         let now = Instant::now();
         let oldest_client = udp_client(&slots, now - Duration::from_secs(2));
         let newest_client = udp_client(&slots, now - Duration::from_secs(1));
-        response_tasks.insert(
-            oldest.clone(),
-            pending_response_task(oldest_client._slot.clone()),
-        );
-        response_tasks.insert(
-            newest.clone(),
-            pending_response_task(newest_client._slot.clone()),
-        );
-        clients.insert(oldest.clone(), oldest_client);
-        clients.insert(newest.clone(), newest_client);
+        response_tasks.insert(oldest, pending_response_task(oldest_client._slot.clone()));
+        response_tasks.insert(newest, pending_response_task(newest_client._slot.clone()));
+        clients.insert(oldest, oldest_client);
+        clients.insert(newest, newest_client);
         assert_eq!(slots.available_permits(), 0);
 
         let replacement = reserve_udp_client_slot(
@@ -1028,11 +1031,8 @@ mod tests {
             Arc::new(DashMap::new());
         let oldest = udp_client_key(40001);
         let oldest_client = udp_client(&slots, Instant::now());
-        response_tasks.insert(
-            oldest.clone(),
-            pending_response_task(oldest_client._slot.clone()),
-        );
-        clients.insert(oldest.clone(), oldest_client.clone());
+        response_tasks.insert(oldest, pending_response_task(oldest_client._slot.clone()));
+        clients.insert(oldest, oldest_client.clone());
 
         let reserve = || {
             let admission = admission.clone();
@@ -1086,7 +1086,7 @@ mod tests {
         let replacement = udp_client_key(40002);
         let replacement_slot = Arc::new(slot);
         let replacement_client = udp_client_with_slot(replacement_slot.clone(), Instant::now());
-        clients.insert(replacement.clone(), replacement_client.clone());
+        clients.insert(replacement, replacement_client.clone());
 
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut second)
@@ -1095,7 +1095,7 @@ mod tests {
         );
         assert!(clients.contains_key(&replacement));
 
-        response_tasks.insert(replacement.clone(), pending_response_task(replacement_slot));
+        response_tasks.insert(replacement, pending_response_task(replacement_slot));
         drop(admission_guard);
 
         // 释放测试持有的许可并等待逐出完成，客户端记录和响应任务是分别移除的。

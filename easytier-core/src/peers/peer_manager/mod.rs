@@ -766,6 +766,10 @@ impl PeerCenterPeerManagerTrait for PeerManagerCore {
     async fn list_routes(&self) -> Vec<CoreRoute> {
         self.get_route().list_routes().await
     }
+
+    async fn min_non_public_peer_id(&self) -> Option<PeerId> {
+        self.get_route().min_non_public_peer_id()
+    }
 }
 
 struct PeerManagerRouteInterface {

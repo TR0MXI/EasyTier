@@ -8,14 +8,11 @@ use std::{
 };
 
 use rand::{RngExt, rng};
-use tokio::{
-    sync::{broadcast, mpsc::error::TrySendError},
-    task::JoinSet,
-};
+use tokio::sync::broadcast;
 
 use crate::{
     config::PeerId,
-    foundation::time::{Instant, Interval, interval, timeout},
+    foundation::time::{Instant, timeout},
     packet::{PacketType, ZCPacket},
     peers::{conn::peer_conn_liveness::PeerConnLiveness, context::PeerTraffic, error::Error},
     tunnel::{
@@ -74,11 +71,13 @@ struct PingIntervalController {
     throughput: Arc<Throughput>,
     loss_counter: Arc<AtomicU32>,
 
-    interval: Interval,
+    #[cfg(test)]
+    interval: crate::foundation::time::Interval,
     max_interval: Duration,
 
     logic_time: u64,
     last_send_logic_time: u64,
+    last_send_instant: Option<Instant>,
 
     backoff_idx: i32,
     max_backoff_idx: i32,
@@ -112,10 +111,12 @@ impl PingIntervalController {
         Self {
             throughput,
             loss_counter,
-            interval: interval(Duration::from_secs(1)),
+            #[cfg(test)]
+            interval: crate::foundation::time::interval(Duration::from_secs(1)),
             max_interval,
             logic_time: 0,
             last_send_logic_time: 0,
+            last_send_instant: None,
 
             backoff_idx: 0,
             max_backoff_idx: 5,
@@ -124,9 +125,55 @@ impl PingIntervalController {
         }
     }
 
+    #[cfg(test)]
     async fn tick(&mut self) {
         self.interval.tick().await;
         self.logic_time += 1;
+    }
+
+    /// 按当前退避窗口自适应睡眠，减少空闲连接每秒唤醒的定时器开销；
+    /// 若上一次探测耗时已覆盖目标间隔，则立即发送下一轮探测以保持原有的故障收敛速度。
+    async fn wait_next_ping(&mut self, fast_ping: &AtomicBool, base_max_interval: Duration) {
+        let Some(last_send) = self.last_send_instant else {
+            self.logic_time = self.logic_time.saturating_add(1);
+            self.max_interval = if fast_ping.load(Ordering::Relaxed) {
+                Duration::from_secs(1)
+            } else {
+                base_max_interval
+            };
+            let _ = self.should_send_ping();
+            self.last_send_instant = Some(Instant::now());
+            return;
+        };
+
+        loop {
+            self.max_interval = if fast_ping.load(Ordering::Relaxed) {
+                Duration::from_secs(1)
+            } else {
+                base_max_interval
+            };
+            let target_interval = if fast_ping.load(Ordering::Relaxed)
+                || self.loss_counter.load(Ordering::Relaxed) > 0
+                || (self.tx_increase() && !self.rx_increase())
+            {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(1 << self.backoff_idx).min(self.max_interval)
+            };
+
+            let elapsed = last_send.elapsed();
+            if elapsed < target_interval {
+                let remaining = target_interval - elapsed;
+                crate::foundation::time::sleep(remaining.min(Duration::from_secs(4))).await;
+            }
+
+            let elapsed_secs = last_send.elapsed().as_secs();
+            self.logic_time = self.last_send_logic_time.saturating_add(elapsed_secs);
+            if self.should_send_ping() {
+                self.last_send_instant = Some(Instant::now());
+                return;
+            }
+        }
     }
 
     fn tx_increase(&self) -> bool {
@@ -264,36 +311,18 @@ impl PeerConnPinger {
         let loss_rate_stats_1 = WindowLatency::new(100);
         // 连续丢失五次探测响应时断开连接。
         let loss_counter = Arc::new(AtomicU32::new(0));
-
-        let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
-        let mut controller_tasks = JoinSet::new();
-        let throughput = self.throughput_stats.clone();
-        let controller_loss_counter = loss_counter.clone();
-        let max_interval = self.max_interval;
-        let fast_ping = self.fast_ping.clone();
-        controller_tasks.spawn(async move {
-            let mut controller =
-                PingIntervalController::new(throughput, controller_loss_counter, max_interval);
-            loop {
-                controller.tick().await;
-                controller.max_interval = if fast_ping.load(Ordering::Relaxed) {
-                    Duration::from_secs(1)
-                } else {
-                    max_interval
-                };
-                if !controller.should_send_ping() {
-                    continue;
-                }
-                match trigger_sender.try_send(()) {
-                    Ok(()) | Err(TrySendError::Full(())) => {}
-                    Err(TrySendError::Closed(())) => break,
-                }
-            }
-        });
+        let mut controller = PingIntervalController::new(
+            self.throughput_stats.clone(),
+            loss_counter.clone(),
+            self.max_interval,
+        );
 
         let mut req_seq = 0u32;
         let mut queue_delay_estimate = QueueDelayEstimate::default();
-        while trigger_receiver.recv().await.is_some() {
+        loop {
+            controller
+                .wait_next_ping(&self.fast_ping, self.max_interval)
+                .await;
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
                 req_seq,

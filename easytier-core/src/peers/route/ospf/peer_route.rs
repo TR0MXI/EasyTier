@@ -102,7 +102,7 @@ impl PeerRoute {
         if self.service_impl.stopped.load(Ordering::Acquire) {
             return true;
         }
-        if self.service_impl.interface.lock().await.is_none() {
+        if self.service_impl.interface.load().is_none() {
             return true;
         }
 
@@ -331,7 +331,7 @@ impl PeerRoute {
             session.task.stop().await;
         }
 
-        *self.service_impl.interface.lock().await = None;
+        self.service_impl.interface.store(None);
     }
 }
 
@@ -351,7 +351,7 @@ impl Drop for PeerRoute {
 #[async_trait::async_trait]
 impl Route for PeerRoute {
     async fn open(&self, interface: RouteInterfaceBox) -> Result<u8, ()> {
-        *self.service_impl.interface.lock().await = Some(interface);
+        self.service_impl.interface.store(Some(Arc::new(interface)));
         self.start().await;
         Ok(1)
     }
@@ -396,6 +396,12 @@ impl Route for PeerRoute {
 
     fn is_public_server(&self, peer_id: PeerId) -> Option<bool> {
         self.service_impl.route_table.is_public_server(peer_id)
+    }
+
+    fn min_non_public_peer_id(&self) -> Option<PeerId> {
+        self.service_impl
+            .route_table
+            .min_non_public_peer_id(self.my_peer_id)
     }
 
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr> {

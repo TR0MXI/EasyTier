@@ -4,9 +4,9 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use crossbeam_utils::atomic::AtomicCell;
 use futures::Future;
-use parking_lot::RwLock;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tracing::Instrument;
@@ -45,13 +45,29 @@ pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
     fn get_rpc_mgr(&self) -> Weak<PeerRpcManager>;
     /// 列出当前路由。
     async fn list_routes(&self) -> Vec<CoreRoute>;
+    /// 返回用于选举中心节点的最小非公共服务器 PeerId；默认回退到 `list_routes`。
+    async fn min_non_public_peer_id(&self) -> Option<PeerId> {
+        let peers = self.list_routes().await;
+        if peers.is_empty() {
+            return None;
+        }
+        let mut min_peer = self.my_peer_id();
+        for peer in peers
+            .iter()
+            .filter(|r| r.feature_flag.map(|r| !r.is_public_server).unwrap_or(true))
+        {
+            if peer.peer_id < min_peer {
+                min_peer = peer.peer_id;
+            }
+        }
+        Some(min_peer)
+    }
 }
 
 struct PeerCenterBase {
     peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
     my_peer_id: PeerId,
     tasks: Mutex<JoinSet<()>>,
-    lock: Arc<Mutex<()>>,
 }
 
 struct PeridicJobCtx<T> {
@@ -73,22 +89,7 @@ impl PeerCenterBase {
     }
 
     async fn select_center_peer(peer_mgr: &dyn PeerCenterPeerManagerTrait) -> Option<PeerId> {
-        let peers = peer_mgr.list_routes().await;
-        if peers.is_empty() {
-            return None;
-        }
-        // 选择标识排序最小的节点。
-        let mut min_peer = peer_mgr.my_peer_id();
-        for peer in peers
-            .iter()
-            .filter(|r| r.feature_flag.map(|r| !r.is_public_server).unwrap_or(true))
-        {
-            let peer_id = peer.peer_id;
-            if peer_id < min_peer {
-                min_peer = peer_id;
-            }
-        }
-        Some(min_peer)
+        peer_mgr.min_non_public_peer_id().await
     }
 
     async fn init_periodic_job<
@@ -107,7 +108,6 @@ impl PeerCenterBase {
     ) {
         let my_peer_id = self.my_peer_id;
         let peer_mgr = self.peer_mgr.clone();
-        let lock = self.lock.clone();
         self.tasks.lock().await.spawn(
             async move {
                 let ctx = Arc::new(PeridicJobCtx {
@@ -128,7 +128,6 @@ impl PeerCenterBase {
 
                     ctx.center_peer.store(center_peer);
                     tracing::trace!(?center_peer, "run periodic job");
-                    let _g = lock.lock().await;
                     let stub = rpc_mgr
                         .rpc_client()
                         .scoped_client::<PeerCenterRpcClientFactory<BaseController>>(
@@ -137,7 +136,6 @@ impl PeerCenterBase {
                             peer_mgr.network_name(),
                         );
                     let ret = job_fn(stub, ctx.clone()).await;
-                    drop(_g);
 
                     let Ok(sleep_time_ms) = ret else {
                         tracing::error!("periodic job to center server rpc failed: {:?}", ret);
@@ -161,7 +159,6 @@ impl PeerCenterBase {
             peer_mgr,
             my_peer_id,
             tasks: Mutex::new(JoinSet::new()),
-            lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -177,7 +174,7 @@ pub struct PeerCenterInstance {
     peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
 
     client: Arc<PeerCenterBase>,
-    global_peer_map: Arc<RwLock<GlobalPeerMap>>,
+    global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
     global_peer_map_digest: Arc<AtomicCell<Digest>>,
     global_peer_map_update_time: Arc<AtomicCell<Instant>>,
 }
@@ -188,7 +185,7 @@ impl PeerCenterInstance {
         PeerCenterInstance {
             peer_mgr: peer_mgr.clone(),
             client: Arc::new(PeerCenterBase::new(peer_mgr.clone())),
-            global_peer_map: Arc::new(RwLock::new(GlobalPeerMap::default())),
+            global_peer_map: Arc::new(ArcSwap::from_pointee(GlobalPeerMap::default())),
             global_peer_map_digest: Arc::new(AtomicCell::new(Digest::default())),
             global_peer_map_update_time: Arc::new(AtomicCell::new(Instant::now())),
         }
@@ -197,7 +194,7 @@ impl PeerCenterInstance {
     /// 获取全局节点连接图快照。
     pub fn global_peer_map_snapshot(&self) -> GetGlobalPeerMapResponse {
         GetGlobalPeerMapResponse {
-            global_peer_map: self.global_peer_map.read().map.clone(),
+            global_peer_map: self.global_peer_map.load().map.clone(),
             digest: Some(self.global_peer_map_digest.load()),
         }
     }
@@ -216,27 +213,23 @@ impl PeerCenterInstance {
 
     async fn init_get_global_info_job(&self) {
         struct Ctx {
-            global_peer_map: Arc<RwLock<GlobalPeerMap>>,
+            global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
             global_peer_map_digest: Arc<AtomicCell<Digest>>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+            last_center_peer: AtomicCell<PeerId>,
         }
 
         let ctx = Arc::new(Ctx {
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_digest: self.global_peer_map_digest.clone(),
             global_peer_map_update_time: self.global_peer_map_update_time.clone(),
+            last_center_peer: AtomicCell::new(PeerId::default()),
         });
 
         self.client
             .init_periodic_job(ctx, |client, ctx| async move {
-                if ctx
-                    .job_ctx
-                    .global_peer_map_update_time
-                    .load()
-                    .elapsed()
-                    .as_secs()
-                    > 120
-                {
+                let current_center = ctx.center_peer.load();
+                if ctx.job_ctx.last_center_peer.swap(current_center) != current_center {
                     ctx.job_ctx.global_peer_map_digest.store(Digest::default());
                 }
 
@@ -262,15 +255,20 @@ impl PeerCenterInstance {
                     return Ok(15000);
                 }
 
-                tracing::info!(
-                    "get global info from center server: {:?}, digest: {:?}",
-                    resp.global_peer_map,
-                    resp.digest
+                tracing::debug!(
+                    peer_count = resp.global_peer_map.len(),
+                    digest = ?resp.digest,
+                    "get global info from center server"
+                );
+                tracing::trace!(
+                    global_peer_map = ?resp.global_peer_map,
+                    digest = ?resp.digest,
+                    "global peer map snapshot updated"
                 );
 
-                *ctx.job_ctx.global_peer_map.write() = GlobalPeerMap {
+                ctx.job_ctx.global_peer_map.store(Arc::new(GlobalPeerMap {
                     map: resp.global_peer_map,
-                };
+                }));
                 ctx.job_ctx
                     .global_peer_map_digest
                     .store(resp.digest.unwrap_or_default());
@@ -339,9 +337,9 @@ impl PeerCenterInstance {
     /// 取得根据全局拓扑计算的链路代价。
     pub fn get_cost_calculator(&self) -> RouteCostCalculator {
         struct RouteCostCalculatorImpl {
-            global_peer_map: Arc<RwLock<GlobalPeerMap>>,
+            global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
 
-            global_peer_map_clone: GlobalPeerMap,
+            global_peer_map_snapshot: Arc<GlobalPeerMap>,
 
             last_update_time: AtomicCell<Instant>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
@@ -349,7 +347,7 @@ impl PeerCenterInstance {
 
         impl RouteCostCalculatorImpl {
             fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
-                self.global_peer_map_clone
+                self.global_peer_map_snapshot
                     .map
                     .get(&src)
                     .and_then(|src_peer_info| src_peer_info.direct_peers.get(&dst))
@@ -366,8 +364,7 @@ impl PeerCenterInstance {
             }
 
             fn begin_update(&mut self) {
-                let global_peer_map = self.global_peer_map.read();
-                self.global_peer_map_clone = global_peer_map.clone();
+                self.global_peer_map_snapshot = self.global_peer_map.load_full();
             }
 
             fn end_update(&mut self) {
@@ -382,7 +379,7 @@ impl PeerCenterInstance {
 
         Box::new(RouteCostCalculatorImpl {
             global_peer_map: self.global_peer_map.clone(),
-            global_peer_map_clone: GlobalPeerMap::default(),
+            global_peer_map_snapshot: Arc::new(GlobalPeerMap::default()),
             last_update_time: AtomicCell::new(
                 self.global_peer_map_update_time.load() - Duration::from_secs(1),
             ),

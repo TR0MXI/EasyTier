@@ -163,8 +163,9 @@ where
             let (data, eof) = stream
                 .read_deadline
                 .run(cancel, async {
+                    let mut reader = stream.read.lock().await;
                     let mut data = vec![0u8; max_len];
-                    let len = stream.read.lock().await.read(&mut data).await?;
+                    let len = reader.read(&mut data).await?;
                     data.truncate(len);
                     Ok::<_, std::io::Error>((data, len == 0))
                 })

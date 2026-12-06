@@ -1,6 +1,12 @@
-use std::net::Ipv4Addr;
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use parking_lot::RwLock;
+use arc_swap::ArcSwap;
 
 use crate::config::{ProxyNetworkConfig, checked_ipv4_cidr};
 
@@ -30,15 +36,27 @@ fn proxy_cidr_rule(config: &ProxyNetworkConfig) -> Option<ProxyCidrRule> {
     })
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ProxyCidrEntry {
-    real_cidr: cidr::Ipv4Cidr,
-    mapped_cidr: cidr::Ipv4Cidr,
+    mapped_network_bits: u32,
+    mapped_mask_bits: u32,
+    real_network_bits: u32,
+    is_identity: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ProxyCidrTable {
-    entries: RwLock<Vec<ProxyCidrEntry>>,
+    entries: ArcSwap<Vec<ProxyCidrEntry>>,
+    empty: AtomicBool,
+}
+
+impl Default for ProxyCidrTable {
+    fn default() -> Self {
+        Self {
+            entries: ArcSwap::default(),
+            empty: AtomicBool::new(true),
+        }
+    }
 }
 
 impl ProxyCidrTable {
@@ -53,43 +71,58 @@ impl ProxyCidrTable {
     }
 
     pub fn update_snapshot(&self, snapshot: ProxyCidrSnapshot) {
-        let entries = snapshot
+        let entries: Vec<ProxyCidrEntry> = snapshot
             .rules
             .into_iter()
-            .map(|rule| ProxyCidrEntry {
-                real_cidr: rule.cidr,
-                mapped_cidr: rule.mapped_cidr.unwrap_or(rule.cidr),
+            .map(|rule| {
+                let mapped_cidr = rule.mapped_cidr.unwrap_or(rule.cidr);
+                ProxyCidrEntry {
+                    mapped_network_bits: mapped_cidr.first_address().to_bits(),
+                    mapped_mask_bits: mapped_cidr.mask().to_bits(),
+                    real_network_bits: rule.cidr.first_address().to_bits(),
+                    is_identity: mapped_cidr == rule.cidr,
+                }
             })
             .collect();
-        *self.entries.write() = entries;
+        let is_empty = entries.is_empty();
+        self.entries.store(Arc::new(entries));
+        self.empty.store(is_empty, Ordering::Release);
     }
 
     #[cfg(feature = "proxy-packet")]
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.read().is_empty()
+        self.empty.load(Ordering::Relaxed)
     }
 
+    #[inline]
     pub fn lookup_v4(&self, ipv4: Ipv4Addr) -> Option<Ipv4Addr> {
-        self.entries
-            .read()
-            .iter()
-            .find_map(|entry| entry.lookup_v4(ipv4))
+        if self.empty.load(Ordering::Relaxed) {
+            return None;
+        }
+        let entries = self.entries.load();
+        let bits = ipv4.to_bits();
+        for entry in entries.iter() {
+            if let Some(mapped) = entry.lookup_v4_bits(bits, ipv4) {
+                return Some(mapped);
+            }
+        }
+        None
     }
 }
 
 impl ProxyCidrEntry {
-    fn lookup_v4(&self, ipv4: Ipv4Addr) -> Option<Ipv4Addr> {
-        if !self.mapped_cidr.contains(&ipv4) {
+    #[inline]
+    fn lookup_v4_bits(&self, bits: u32, ipv4: Ipv4Addr) -> Option<Ipv4Addr> {
+        if (bits & self.mapped_mask_bits) != self.mapped_network_bits {
             return None;
         }
 
-        if self.mapped_cidr == self.real_cidr {
+        if self.is_identity {
             return Some(ipv4);
         }
 
-        let origin_network_bits = self.real_cidr.first().address().to_bits();
-        let network_mask = self.mapped_cidr.mask().to_bits();
-        let converted_ip = (ipv4.to_bits() & !network_mask) | origin_network_bits;
+        let converted_ip = (bits & !self.mapped_mask_bits) | self.real_network_bits;
         Some(Ipv4Addr::from(converted_ip))
     }
 }

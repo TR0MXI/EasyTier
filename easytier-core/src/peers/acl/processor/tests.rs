@@ -4,17 +4,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 impl AclProcessor {
     fn get_cache_hit_rate(&self) -> f64 {
-        let cache_hits = self
-            .stats
-            .get(&AclStatKey::CacheHits)
-            .map(|v| *v.value())
-            .unwrap_or(0);
-        let total_requests = cache_hits
-            + self
-                .stats
-                .get(&AclStatKey::RuleMatches)
-                .map(|v| *v.value())
-                .unwrap_or(0);
+        let cache_hits = self.stats.get(AclStatKey::CacheHits);
+        let total_requests = cache_hits + self.stats.get(AclStatKey::RuleMatches);
 
         if total_requests == 0 {
             0.0
@@ -320,7 +311,7 @@ async fn test_acl_cache_hit() {
     assert_eq!(result1.matched_rule, result2.matched_rule);
 
     let stats = processor.get_stats();
-    assert_eq!(stats.get(&AclStatKey::CacheHits.as_str()).unwrap_or(&0), &1);
+    assert_eq!(stats.get(AclStatKey::CacheHits.as_str()).unwrap_or(&0), &1);
     assert!(processor.get_cache_hit_rate() > 0.0);
 }
 
@@ -516,11 +507,11 @@ async fn test_performance_and_security_balance() {
     println!("\nStatistics:");
     println!(
         "  Cache hits: {}",
-        stats.get(&AclStatKey::CacheHits.as_str()).unwrap_or(&0)
+        stats.get(AclStatKey::CacheHits.as_str()).unwrap_or(&0)
     );
     println!(
         "  Rule matches: {}",
-        stats.get(&AclStatKey::RuleMatches.as_str()).unwrap_or(&0)
+        stats.get(AclStatKey::RuleMatches.as_str()).unwrap_or(&0)
     );
     println!(
         "  Cache hit rate: {:.1}%",
@@ -592,6 +583,11 @@ async fn test_rate_limit_drop_behavior() {
         result2.log_context,
         Some(AclLogContext::RateLimitDrop)
     ));
+
+    // 清空外部限速表后，缓存命中仍直接持有令牌桶引用，不应触发 panic。
+    processor.rate_limiters.clear();
+    let result3 = processor.process_packet(&packet_info, ChainType::Inbound);
+    assert_eq!(result3.action, Action::Drop);
 }
 
 #[tokio::test]

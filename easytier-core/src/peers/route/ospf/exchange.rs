@@ -236,10 +236,12 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn build_conn_bitmap(&self) -> RouteConnBitmap {
+        self.ensure_cached_local_conn_map();
         self.cached_local_conn_map.lock().clone()
     }
 
     fn estimate_conn_bitmap_size(&self) -> usize {
+        self.ensure_cached_local_conn_map();
         let cached_conn_map = self.cached_local_conn_map.lock();
         cached_conn_map.bitmap.len()
             + (cached_conn_map.peer_ids.len() * std::mem::size_of::<PeerIdVersion>())

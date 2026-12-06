@@ -89,13 +89,24 @@ fn classify_peer_ipv4_payload(payload: &[u8]) -> ClassifiedPeerPacket {
 }
 
 pub(super) fn is_udp_fragment(packet: &ZCPacket) -> bool {
-    is_data_plane_packet(packet)
-        && Ipv4Packet::new_checked(packet.payload()).is_ok_and(|ip| {
-            ip.version() == 4
-                && usize::from(ip.header_len()) >= IPV4_HEADER_LEN
-                && ip.next_header() == IpProtocol::Udp
-                && (ip.frag_offset() != 0 || ip.more_frags())
-        })
+    if !is_data_plane_packet(packet) {
+        return false;
+    }
+    let payload = packet.payload();
+    // 快路径：仅检查 IPv4 版本、UDP 协议号与分片标志/偏移，避免空闲数据面对常规包执行完整 IPv4 解析。
+    if payload.len() < IPV4_HEADER_LEN
+        || (payload[0] >> 4) != 4
+        || payload[9] != 17
+        || (u16::from_be_bytes([payload[6], payload[7]]) & 0x3fff) == 0
+    {
+        return false;
+    }
+    Ipv4Packet::new_checked(payload).is_ok_and(|ip| {
+        ip.version() == 4
+            && usize::from(ip.header_len()) >= IPV4_HEADER_LEN
+            && ip.next_header() == IpProtocol::Udp
+            && (ip.frag_offset() != 0 || ip.more_frags())
+    })
 }
 
 fn is_data_plane_packet(packet: &ZCPacket) -> bool {
@@ -144,30 +155,54 @@ impl<V> FlowTable<V> {
         payload: &[u8],
         allow_tcp_listen_fallback: bool,
     ) -> PeerPacketRoute {
-        let (entry, tcp_flags) = match classify_peer_ipv4_payload(payload) {
+        match classify_peer_ipv4_payload(payload) {
             ClassifiedPeerPacket::Tcp {
                 entry,
                 listen_entry,
                 flags,
             } => {
-                let entry = if allow_tcp_listen_fallback && !self.contains_key(&entry) {
-                    listen_entry
+                if self.contains_key(&entry) {
+                    PeerPacketRoute::Deliver {
+                        entry,
+                        tcp_flags: Some(flags),
+                    }
+                } else if allow_tcp_listen_fallback {
+                    if self.contains_key(&listen_entry) {
+                        PeerPacketRoute::Deliver {
+                            entry: listen_entry,
+                            tcp_flags: Some(flags),
+                        }
+                    } else {
+                        PeerPacketRoute::Unmatched {
+                            entry: listen_entry,
+                            tcp_flags: Some(flags),
+                        }
+                    }
                 } else {
-                    entry
-                };
-                (entry, Some(flags))
+                    PeerPacketRoute::Unmatched {
+                        entry,
+                        tcp_flags: Some(flags),
+                    }
+                }
             }
-            ClassifiedPeerPacket::Udp { entry } => (FlowKey::udp_bind(entry.src), None),
+            ClassifiedPeerPacket::Udp { entry } => {
+                let entry = FlowKey::udp_bind(entry.src);
+                if self.contains_key(&entry) {
+                    PeerPacketRoute::Deliver {
+                        entry,
+                        tcp_flags: None,
+                    }
+                } else {
+                    PeerPacketRoute::Unmatched {
+                        entry,
+                        tcp_flags: None,
+                    }
+                }
+            }
             ClassifiedPeerPacket::FragmentedUdp { destination } => {
-                return PeerPacketRoute::FragmentedUdp { destination };
+                PeerPacketRoute::FragmentedUdp { destination }
             }
-            ClassifiedPeerPacket::Unsupported => return PeerPacketRoute::Pass,
-        };
-
-        if self.contains_key(&entry) {
-            PeerPacketRoute::Deliver { entry, tcp_flags }
-        } else {
-            PeerPacketRoute::Unmatched { entry, tcp_flags }
+            ClassifiedPeerPacket::Unsupported => PeerPacketRoute::Pass,
         }
     }
 }

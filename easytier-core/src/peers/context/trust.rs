@@ -61,4 +61,8 @@ impl PeerTrust {
     pub(crate) fn credential_manager(&self) -> Arc<CredentialManager> {
         self.credentials.clone()
     }
+
+    pub(crate) fn credentials_fingerprint(&self) -> (u64, i64) {
+        self.credentials.fingerprint()
+    }
 }

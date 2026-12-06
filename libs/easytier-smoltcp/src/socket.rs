@@ -157,9 +157,13 @@ impl AsyncRead for TcpStream {
         if !socket.may_recv() {
             return Poll::Ready(Ok(()));
         }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if socket.can_recv() {
+            let avail = socket.recv_queue().min(buf.remaining());
             let read = socket
-                .recv_slice(buf.initialize_unfilled())
+                .recv_slice(buf.initialize_unfilled_to(avail))
                 .map_err(map_err)?;
             self.reactor.notify();
             buf.advance(read);
@@ -284,7 +288,6 @@ impl UdpSocket {
             Err(udp::RecvError::Exhausted) => {}
             r => {
                 let (size, metadata) = r.map_err(map_err)?;
-                self.reactor.notify();
                 return Poll::Ready(Ok((size, ep2sa(&metadata.endpoint))));
             }
         }
@@ -312,7 +315,6 @@ impl UdpSocket {
                 let copy_len = payload.len().min(max_len);
                 let truncated = copy_len < payload.len();
                 let data = payload[..copy_len].to_vec();
-                self.reactor.notify();
                 return Poll::Ready(Ok((data, ep2sa(&metadata.endpoint), truncated)));
             }
         }
@@ -360,7 +362,7 @@ mod tests {
     type TestNet = (
         Net,
         tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
-        tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<bytes::BytesMut>,
     );
 
     fn test_net() -> TestNet {
@@ -382,7 +384,7 @@ mod tests {
 
     async fn begin_handshake(
         ingress: &tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
-        egress: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        egress: &mut tokio::sync::mpsc::Receiver<bytes::BytesMut>,
         client_addr: Ipv4Address,
         client_port: u16,
         client_sequence: i32,
@@ -426,7 +428,7 @@ mod tests {
     async fn connected_stream(
         net: &Net,
         ingress: &tokio::sync::mpsc::Sender<std::io::Result<bytes::BytesMut>>,
-        egress: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        egress: &mut tokio::sync::mpsc::Receiver<bytes::BytesMut>,
     ) -> TcpStream {
         let mut listener = net
             .tcp_bind("10.126.126.1:34569".parse().unwrap())

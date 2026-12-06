@@ -28,7 +28,10 @@ use super::traits::{
     TcpProxyStream,
 };
 #[cfg(feature = "proxy-smoltcp-stack")]
-use crate::gateway::smoltcp::{SmolTcpStack, output_dst_ip};
+use crate::{
+    gateway::smoltcp::{SmolTcpStack, output_dst_ip},
+    packet::{PAYLOAD_OFFSET_FOR_NIC_PACKET, TAIL_RESERVED_SIZE, ZCPacketType},
+};
 
 fn spawn_tcp_proxy_task(
     lifecycle: &AtomicU64,
@@ -298,22 +301,28 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             .local_inet
             .map(|inet| inet.address())
             .unwrap_or(std::net::Ipv4Addr::new(192, 88, 99, 254));
-        let stack = SmolTcpStack::new(local_ip, self.mode.smoltcp_listener_port()).await?;
+        let stack = SmolTcpStack::new_with_tx_padding(
+            local_ip,
+            self.mode.smoltcp_listener_port(),
+            PAYLOAD_OFFSET_FOR_NIC_PACKET,
+            TAIL_RESERVED_SIZE,
+        )
+        .await?;
         self.engine.set_local_port(stack.local_port());
 
         let mut output_rx = stack.take_output_rx().await?;
         let packets = self.packets.clone();
         let _ = spawn_tcp_proxy_task(&self.lifecycle, generation, &self.tasks, async move {
             while let Some(data) = output_rx.recv().await {
-                tracing::trace!(?data, "receive from smoltcp stack and send to peer manager");
-                let dst = match output_dst_ip(&data) {
+                let packet = ZCPacket::new_from_buf(data, ZCPacketType::NIC);
+                tracing::trace!(?packet, "receive from smoltcp stack and send to peer manager");
+                let dst = match output_dst_ip(packet.payload()) {
                     Ok(dst) => dst,
                     Err(err) => {
-                        tracing::error!(?err, ?data, "invalid smoltcp output packet");
+                        tracing::error!(?err, ?packet, "invalid smoltcp output packet");
                         continue;
                     }
                 };
-                let packet = ZCPacket::new_with_payload(&data);
                 if let Err(err) = packets.send_msg_by_ip(packet, dst, false).await {
                     tracing::error!(?err, "send to peer failed in smoltcp sender");
                 }
@@ -433,9 +442,8 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         drop(src_stream);
         drop(dst_stream);
 
-        entry.set_state(TcpNatEntryState::Closed);
-        crate::foundation::time::sleep(Duration::from_secs(10)).await;
-        service.engine.remove_entry(entry.id());
+        // 标记关闭时间戳，由周期清理任务在保留窗口后统一回收，避免每个已关闭连接占住一个 10s 睡眠任务。
+        service.engine.mark_entry_closed(entry.id());
     }
 
     async fn handle_peer_packet(self: Arc<Self>, mut packet: ZCPacket) -> Option<ZCPacket> {
@@ -507,7 +515,7 @@ async fn copy_bidirectional(
     dst: &mut dyn TcpProxyStream,
 ) -> Result<(), ProxyRuntimeError> {
     // 一侧读到 EOF 后结束另一侧写入，仍继续转发其响应，避免丢失半关闭连接的回复。
-    tokio::io::copy_bidirectional(src, dst).await?;
+    tokio::io::copy_bidirectional_with_sizes(src, dst, 64 * 1024, 64 * 1024).await?;
     Ok(())
 }
 

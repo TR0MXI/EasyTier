@@ -128,7 +128,7 @@ pub struct TcpPacketSummary {
 }
 
 /// 读取下一个 TCP 数据段并提取断言字段。
-pub async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacketSummary {
+pub async fn recv_tcp(receiver: &mut mpsc::Receiver<bytes::BytesMut>) -> TcpPacketSummary {
     let packet = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
         .await
         .unwrap()
@@ -151,7 +151,7 @@ pub async fn recv_tcp(receiver: &mut mpsc::Receiver<Vec<u8>>) -> TcpPacketSummar
 
 /// 等待指定目标端口的 TCP 数据段。
 pub async fn recv_tcp_for_port(
-    receiver: &mut mpsc::Receiver<Vec<u8>>,
+    receiver: &mut mpsc::Receiver<bytes::BytesMut>,
     dst_port: u16,
 ) -> TcpPacketSummary {
     loop {

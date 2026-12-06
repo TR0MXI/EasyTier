@@ -4,10 +4,14 @@ mod tests;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
+use atomic_shim::AtomicU64;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use parking_lot::Mutex;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -27,12 +31,45 @@ struct CredentialState {
     managed: HashMap<CredentialId, CredentialEntry>,
     pending_managed: Option<HashMap<CredentialId, CredentialEntry>>,
     ephemeral: HashMap<uuid::Uuid, CredentialEntry>,
+    // 32 字节原始公钥 -> 过期时间戳（临时凭证为 i64::MAX），加速热路径 O(1) 查验。
+    pubkey_index: HashMap<[u8; 32], i64>,
+}
+
+impl CredentialState {
+    fn decode_pubkey(encoded: &str) -> Option<[u8; 32]> {
+        let decoded = BASE64_STANDARD.decode(encoded).ok()?;
+        decoded.try_into().ok()
+    }
+
+    fn rebuild_pubkey_index(&mut self) -> i64 {
+        self.pubkey_index.clear();
+        let mut earliest_expiry = i64::MAX;
+        for entry in self.base.values().chain(self.managed.values()) {
+            earliest_expiry = earliest_expiry.min(entry.expiry_unix);
+            if let Some(key) = Self::decode_pubkey(&entry.pubkey) {
+                self.pubkey_index
+                    .entry(key)
+                    .and_modify(|exp| *exp = (*exp).max(entry.expiry_unix))
+                    .or_insert(entry.expiry_unix);
+            }
+        }
+        for entry in self.ephemeral.values() {
+            if let Some(key) = Self::decode_pubkey(&entry.pubkey) {
+                self.pubkey_index.insert(key, i64::MAX);
+            }
+        }
+        earliest_expiry
+    }
 }
 
 pub(crate) struct CredentialManager {
     state: Mutex<CredentialState>,
+    // 独立于内存状态锁的持久化串行锁，避免磁盘 I/O 阻塞只读查验。
+    storage_lock: Mutex<()>,
     storage: Option<Arc<dyn CredentialStorage>>,
     storage_load_error: Option<String>,
+    generation: AtomicU64,
+    earliest_expiry_unix: AtomicI64,
 }
 
 /// 已验证且等待安装的受管凭证集合。
@@ -85,8 +122,11 @@ impl CredentialManager {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(CredentialState::default()),
+            storage_lock: Mutex::new(()),
             storage: None,
             storage_load_error: None,
+            generation: AtomicU64::new(1),
+            earliest_expiry_unix: AtomicI64::new(i64::MAX),
         }
     }
 
@@ -105,14 +145,33 @@ impl CredentialManager {
                 (HashMap::new(), Some(error.to_string()))
             }
         };
+        let mut state = CredentialState {
+            base,
+            ..Default::default()
+        };
+        let earliest_expiry = state.rebuild_pubkey_index();
         Self {
-            state: Mutex::new(CredentialState {
-                base,
-                ..Default::default()
-            }),
+            state: Mutex::new(state),
+            storage_lock: Mutex::new(()),
             storage: Some(storage),
             storage_load_error,
+            generation: AtomicU64::new(1),
+            earliest_expiry_unix: AtomicI64::new(earliest_expiry),
         }
+    }
+
+    /// 返回凭证变更代次与最近过期时间，用于事件驱动地跳过无变化的路由通告重建。
+    pub fn fingerprint(&self) -> (u64, i64) {
+        (
+            self.generation.load(Ordering::Acquire),
+            self.earliest_expiry_unix.load(Ordering::Acquire),
+        )
+    }
+
+    fn finish_mutation(&self, state: &mut CredentialState) {
+        let earliest = state.rebuild_pubkey_index();
+        self.earliest_expiry_unix.store(earliest, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     fn normalize_loaded_entries(
@@ -140,55 +199,61 @@ impl CredentialManager {
         } = options;
         self.ensure_storage_available()
             .map_err(|error| error.to_string())?;
-        let mut state = self.state.lock();
-        let now = current_unix_timestamp();
-        let mut updated = state.base.clone();
-        updated.retain(|_, entry| entry.is_active_at(now));
-        let id = if let Some(id) = credential_id
-            .as_deref()
-            .and_then(|id| CredentialId::parse(id).ok())
-        {
-            if Self::managed_contains_id(&state, &id) {
-                return Err(format!("credential_id {id} is managed by configuration"));
-            }
-            if let Some(existing) = updated.get(&id)
-                && !existing.secret.is_empty()
+        let _storage_guard = self.storage_lock.lock();
+        let (id, secret, expiry_unix, updated) = {
+            let state = self.state.lock();
+            let now = current_unix_timestamp();
+            let mut updated = state.base.clone();
+            updated.retain(|_, entry| entry.is_active_at(now));
+            let id = if let Some(id) = credential_id
+                .as_deref()
+                .and_then(|id| CredentialId::parse(id).ok())
             {
-                return Ok(GeneratedCredential {
-                    credential_id: id.0,
-                    secret: existing.secret.clone(),
-                    expiry_unix: existing.expiry_unix,
-                    changed: false,
-                });
-            }
-            id
-        } else {
-            loop {
-                let id = CredentialId(uuid::Uuid::new_v4().to_string());
-                if !updated.contains_key(&id) && !Self::managed_contains_id(&state, &id) {
-                    break id;
+                if Self::managed_contains_id(&state, &id) {
+                    return Err(format!("credential_id {id} is managed by configuration"));
                 }
-            }
-        };
-        let grant = CredentialGrant::new(groups, allow_relay, allowed_proxy_cidrs, reusable)
-            .map_err(|error| error.to_string())?;
+                if let Some(existing) = updated.get(&id)
+                    && !existing.secret.is_empty()
+                {
+                    return Ok(GeneratedCredential {
+                        credential_id: id.0,
+                        secret: existing.secret.clone(),
+                        expiry_unix: existing.expiry_unix,
+                        changed: false,
+                    });
+                }
+                id
+            } else {
+                loop {
+                    let id = CredentialId(uuid::Uuid::new_v4().to_string());
+                    if !updated.contains_key(&id) && !Self::managed_contains_id(&state, &id) {
+                        break id;
+                    }
+                }
+            };
+            let grant = CredentialGrant::new(groups, allow_relay, allowed_proxy_cidrs, reusable)
+                .map_err(|error| error.to_string())?;
 
-        let (entry, secret) = loop {
-            let generated = Self::build_entry(grant.clone(), ttl);
-            let public_key_in_use = updated
-                .values()
-                .chain(Self::managed_values(&state))
-                .chain(state.ephemeral.values())
-                .any(|existing| existing.pubkey == generated.0.pubkey);
-            if !public_key_in_use {
-                break generated;
-            }
+            let (entry, secret) = loop {
+                let generated = Self::build_entry(grant.clone(), ttl);
+                let public_key_in_use = updated
+                    .values()
+                    .chain(Self::managed_values(&state))
+                    .chain(state.ephemeral.values())
+                    .any(|existing| existing.pubkey == generated.0.pubkey);
+                if !public_key_in_use {
+                    break generated;
+                }
+            };
+            let expiry_unix = entry.expiry_unix;
+            updated.insert(id.clone(), entry);
+            (id, secret, expiry_unix, updated)
         };
-        let expiry_unix = entry.expiry_unix;
-        updated.insert(id.clone(), entry);
         self.store_base(&updated)
             .map_err(|error| format!("failed to store credentials: {error}"))?;
+        let mut state = self.state.lock();
         state.base = updated;
+        self.finish_mutation(&mut state);
         Ok(GeneratedCredential {
             credential_id: id.0,
             secret,
@@ -219,15 +284,21 @@ impl CredentialManager {
     pub fn revoke_credential(&self, credential_id: &str) -> Result<bool, String> {
         self.ensure_storage_available()
             .map_err(|error| error.to_string())?;
-        let mut state = self.state.lock();
-        if !state.base.contains_key(credential_id) {
-            return Ok(false);
-        }
-        let mut updated = state.base.clone();
-        updated.remove(credential_id);
+        let _storage_guard = self.storage_lock.lock();
+        let updated = {
+            let state = self.state.lock();
+            if !state.base.contains_key(credential_id) {
+                return Ok(false);
+            }
+            let mut updated = state.base.clone();
+            updated.remove(credential_id);
+            updated
+        };
         self.store_base(&updated)
             .map_err(|error| format!("failed to store credentials: {error}"))?;
+        let mut state = self.state.lock();
         state.base = updated;
+        self.finish_mutation(&mut state);
         Ok(true)
     }
 
@@ -260,6 +331,7 @@ impl CredentialManager {
 
         let credential_id = uuid::Uuid::new_v4();
         state.ephemeral.insert(credential_id, entry);
+        self.finish_mutation(&mut state);
         Ok(credential_id)
     }
 
@@ -274,11 +346,17 @@ impl CredentialManager {
             return Some(false);
         }
         credential.grant.groups = groups;
+        self.generation.fetch_add(1, Ordering::Release);
         Some(true)
     }
 
     pub fn revoke_ephemeral_credential(&self, credential_id: uuid::Uuid) -> bool {
-        self.state.lock().ephemeral.remove(&credential_id).is_some()
+        let mut state = self.state.lock();
+        let removed = state.ephemeral.remove(&credential_id).is_some();
+        if removed {
+            self.finish_mutation(&mut state);
+        }
+        removed
     }
 
     pub fn upsert_credential(&self, options: CredentialUpsertOptions) -> Result<bool, String> {
@@ -314,44 +392,52 @@ impl CredentialManager {
 
         self.ensure_storage_available()
             .map_err(|error| error.to_string())?;
-        let mut state = self.state.lock();
-        if Self::managed_contains_id(&state, &credential_id) {
-            return Err(format!(
-                "credential_id {credential_id} is managed by configuration"
-            ));
-        }
-        if state
-            .base
-            .iter()
-            .chain(Self::managed_entries(&state))
-            .any(|(existing_id, existing)| {
-                existing_id != &credential_id && existing.pubkey == entry.pubkey
-            })
-        {
-            return Err("credential_secret is already used by another credential_id".to_string());
-        }
-        if state
-            .ephemeral
-            .values()
-            .any(|existing| existing.pubkey == entry.pubkey)
-        {
-            return Err("credential public key is already registered".to_owned());
-        }
-        let changed = state.base.get(&credential_id).is_none_or(|existing| {
-            existing.secret != entry.secret
-                || existing.pubkey != entry.pubkey
-                || existing.grant != entry.grant
-                || existing.expiry_unix != entry.expiry_unix
-        });
-        if !changed {
-            return Ok(false);
-        }
+        let _storage_guard = self.storage_lock.lock();
+        let updated = {
+            let state = self.state.lock();
+            if Self::managed_contains_id(&state, &credential_id) {
+                return Err(format!(
+                    "credential_id {credential_id} is managed by configuration"
+                ));
+            }
+            if state
+                .base
+                .iter()
+                .chain(Self::managed_entries(&state))
+                .any(|(existing_id, existing)| {
+                    existing_id != &credential_id && existing.pubkey == entry.pubkey
+                })
+            {
+                return Err(
+                    "credential_secret is already used by another credential_id".to_string()
+                );
+            }
+            if state
+                .ephemeral
+                .values()
+                .any(|existing| existing.pubkey == entry.pubkey)
+            {
+                return Err("credential public key is already registered".to_owned());
+            }
+            let changed = state.base.get(&credential_id).is_none_or(|existing| {
+                existing.secret != entry.secret
+                    || existing.pubkey != entry.pubkey
+                    || existing.grant != entry.grant
+                    || existing.expiry_unix != entry.expiry_unix
+            });
+            if !changed {
+                return Ok(false);
+            }
 
-        let mut updated = state.base.clone();
-        updated.insert(credential_id, entry);
+            let mut updated = state.base.clone();
+            updated.insert(credential_id, entry);
+            updated
+        };
         self.store_base(&updated)
             .map_err(|error| format!("failed to store credentials: {error}"))?;
+        let mut state = self.state.lock();
         state.base = updated;
+        self.finish_mutation(&mut state);
         Ok(true)
     }
 
@@ -360,17 +446,27 @@ impl CredentialManager {
     }
 
     fn remove_expired_credentials_at(&self, now: i64) -> bool {
-        let mut state = self.state.lock();
-        let mut updated = state.base.clone();
-        updated.retain(|_, entry| entry.is_active_at(now));
-        if updated == state.base {
+        // 快路径：无过期凭证时零分配返回，不克隆哈希表也不获取持久化锁。
+        if self.earliest_expiry_unix.load(Ordering::Acquire) > now {
             return false;
         }
+        let _storage_guard = self.storage_lock.lock();
+        let updated = {
+            let state = self.state.lock();
+            if state.base.values().all(|entry| entry.is_active_at(now)) {
+                return false;
+            }
+            let mut updated = state.base.clone();
+            updated.retain(|_, entry| entry.is_active_at(now));
+            updated
+        };
         if let Err(error) = self.store_base(&updated) {
             tracing::warn!(?error, "failed to remove expired credentials");
             return false;
         }
+        let mut state = self.state.lock();
         state.base = updated;
+        self.finish_mutation(&mut state);
         true
     }
 
@@ -394,18 +490,15 @@ impl CredentialManager {
     }
 
     pub fn is_pubkey_trusted(&self, pubkey: &[u8]) -> bool {
+        let Ok(key): Result<[u8; 32], _> = pubkey.try_into() else {
+            return false;
+        };
         let now = current_unix_timestamp();
-        let encoded = BASE64_STANDARD.encode(pubkey);
         let state = self.state.lock();
         state
-            .base
-            .values()
-            .chain(state.managed.values())
-            .any(|entry| entry.pubkey == encoded && entry.is_active_at(now))
-            || state
-                .ephemeral
-                .values()
-                .any(|entry| entry.pubkey == encoded)
+            .pubkey_index
+            .get(&key)
+            .is_some_and(|&expiry| expiry == i64::MAX || expiry > now)
     }
 
     pub fn list_credentials(&self) -> Vec<CredentialInfo> {
@@ -433,6 +526,7 @@ impl CredentialManager {
         let mut state = self.state.lock();
         Self::validate_managed_conflicts(&state, &replacement)?;
         state.managed = replacement;
+        self.finish_mutation(&mut state);
         Ok(())
     }
 
@@ -470,6 +564,7 @@ impl CredentialManager {
             .pending_managed
             .take()
             .expect("validated managed credential replacement must remain reserved");
+        replacement.manager.finish_mutation(&mut state);
         replacement.installed = true;
         true
     }
