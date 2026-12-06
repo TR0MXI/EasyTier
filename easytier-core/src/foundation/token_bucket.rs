@@ -529,4 +529,26 @@ mod tests {
         assert_eq!(state.available_tokens, 112);
         assert_eq!(state.refill_remainder, 340_000_000);
     }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_token_bucket_try_consume() {
+        let bucket = TokenBucket::new(100_000_000, 100_000_000);
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            let mut passed = 0u64;
+            for _ in 0..100_000 {
+                if bucket.try_consume(1200) {
+                    passed += 1;
+                }
+            }
+            std::hint::black_box(passed);
+            if sample > 0 {
+                println!(
+                    "token_bucket_try_consume_ns {}",
+                    start.elapsed().as_nanos() / 100_000
+                );
+            }
+        }
+    }
 }

@@ -411,3 +411,29 @@ fn overlapping_different_lengths_extend_rows_before_elimination() {
         BTreeMap::from([(0, peers[0].clone()), (2, peers[2].clone())])
     );
 }
+
+#[test]
+#[ignore = "release performance baseline"]
+fn bench_udp_fec_zero_loss_repair() {
+    let now = Instant::now();
+    let peers: Vec<Vec<u8>> = (0..WINDOW).map(|id| peer(id, 1200)).collect();
+    let repair_frame = repair(1, &peers);
+    let mut decoder = Decoder::new(MAX_SYMBOL_LEN);
+    for (id, payload) in peers.iter().enumerate() {
+        decoder.source(id as u64, payload, now);
+    }
+
+    for sample in 0..10 {
+        let start = std::time::Instant::now();
+        for i in 0..2_000u32 {
+            decoder.repair(0, WINDOW, i + 1, &repair_frame, now);
+            std::hint::black_box(decoder.take_recovered());
+        }
+        if sample > 0 {
+            println!(
+                "udp_fec_zero_loss_repair_ns {}",
+                start.elapsed().as_nanos() / 2_000
+            );
+        }
+    }
+}

@@ -1176,4 +1176,60 @@ mod tests {
         assert_eq!(engine.translated_src_map.len(), 1);
         assert_eq!(engine.conn_map.len(), 1);
     }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_tcp_proxy_nat_rewrite() {
+        let engine = tcp_engine();
+        let src = SocketAddrV4::new("10.144.144.206".parse().unwrap(), 50000);
+        let mapped_dst = SocketAddrV4::new("10.10.10.42".parse().unwrap(), 80);
+        let mut syn = build_tcp_packet(src, mapped_dst, true, false);
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut syn, peer_ctx()),
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
+
+        let payload = vec![0x7au8; 1200];
+        let mut raw = vec![0u8; 40 + payload.len()];
+        {
+            let mut tcp = TcpPacket::new_unchecked(&mut raw[20..]);
+            tcp.set_src_port(src.port());
+            tcp.set_dst_port(mapped_dst.port());
+            tcp.set_header_len(20);
+            tcp.set_ack(true);
+            tcp.payload_mut().copy_from_slice(&payload);
+            tcp.fill_checksum(
+                &smoltcp::wire::IpAddress::Ipv4(*src.ip()),
+                &smoltcp::wire::IpAddress::Ipv4(*mapped_dst.ip()),
+            );
+        }
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut raw);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len((40 + payload.len()) as u16);
+            ip.set_src_addr(*src.ip());
+            ip.set_dst_addr(*mapped_dst.ip());
+            ip.set_next_header(IpProtocol::Tcp);
+            ip.fill_checksum();
+        }
+        let mut template = ZCPacket::new_with_payload(&raw);
+        template.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        let ctx = peer_ctx();
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..50_000 {
+                let mut pkt = template.clone();
+                let act = engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut pkt, ctx);
+                std::hint::black_box(act);
+            }
+            if sample > 0 {
+                println!(
+                    "tcp_proxy_nat_rewrite_ns {}",
+                    start.elapsed().as_nanos() / 50_000
+                );
+            }
+        }
+    }
 }

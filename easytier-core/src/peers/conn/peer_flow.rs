@@ -136,4 +136,43 @@ mod tests {
         assert!(!binding.renew(deadline + FlowBindings::IDLE_TIMEOUT));
         assert!(!binding.renew(deadline));
     }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_flow_bindings_active_conn() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let bindings = FlowBindings::default();
+        let conn_id = PeerConnId::new_v4();
+        let now = Instant::now();
+        let keys: Vec<FlowKey> = (0..64u16)
+            .map(|port| FlowKey {
+                src: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 10000 + port),
+                dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 443),
+                protocol: 6,
+            })
+            .collect();
+        for &key in &keys {
+            let bucket = bindings.bucket(key);
+            bindings.bind(bucket, conn_id, now);
+        }
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            let mut hits = 0usize;
+            for i in 0..100_000usize {
+                let bucket = bindings.bucket(keys[i & 63]);
+                if bindings.active_conn(bucket).is_some() {
+                    hits += 1;
+                }
+            }
+            assert_eq!(std::hint::black_box(hits), 100_000);
+            if sample > 0 {
+                println!(
+                    "flow_bindings_active_conn_ns {}",
+                    start.elapsed().as_nanos() / 100_000
+                );
+            }
+        }
+    }
 }

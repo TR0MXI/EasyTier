@@ -15,6 +15,11 @@ METRICS = (
     "bench_proxy_routed_batch:proxy_ring",
     "udp_nat_64", "udp_nat_1200", "udp_nat_reply_1200",
     "ip_reassemble_8_frags", "rpc_merge_16_pieces", "framed_read_1400",
+    "token_bucket_try_consume", "stats_get_counter_hit",
+    "secure_datagram_tx_rx_1200", "udp_fec_zero_loss_repair",
+    "udp_fec_disabled_tx_rx", "flow_bindings_active_conn",
+    "xor_encrypt_1200", "ospf_rebuild_64_peers", "ospf_lookup_next_hop",
+    "acl_cache_hit", "acl_stateful_hit", "tcp_proxy_nat_rewrite",
     "smoltcp_echo", "inbound_0", "inbound_2", "inbound_6", "nic_outbound",
     "relay_encrypt_64", "relay_encrypt_1200",
 )

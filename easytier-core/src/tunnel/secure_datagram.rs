@@ -1055,4 +1055,44 @@ mod tests {
         assert!(s.check_replay_for_test(2, 0, SecureDatagramDirection::AToB, now + 2));
         assert!(!s.check_replay_for_test(1, 1, SecureDatagramDirection::AToB, now + 3));
     }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_secure_datagram_tx_rx_1200() {
+        let key = SecureDatagramSession::new_root_key();
+        let tx = SecureDatagramSession::new(
+            key,
+            1,
+            0,
+            "aes-gcm".to_string(),
+            "aes-gcm".to_string(),
+        );
+        let rx = SecureDatagramSession::new(
+            key,
+            1,
+            0,
+            "aes-gcm".to_string(),
+            "aes-gcm".to_string(),
+        );
+        let mut template = ZCPacket::new_with_payload(&vec![0x42u8; 1200]);
+        template.fill_peer_manager_hdr(1, 2, 1);
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..10_000 {
+                let mut pkt = template.clone();
+                tx.encrypt_payload(SecureDatagramDirection::AToB, &mut pkt)
+                    .unwrap();
+                rx.decrypt_payload(SecureDatagramDirection::AToB, &mut pkt)
+                    .unwrap();
+                std::hint::black_box(pkt.payload_len());
+            }
+            if sample > 0 {
+                println!(
+                    "secure_datagram_tx_rx_1200_ns {}",
+                    start.elapsed().as_nanos() / 10_000
+                );
+            }
+        }
+    }
 }

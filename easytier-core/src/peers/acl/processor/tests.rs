@@ -593,3 +593,74 @@ async fn test_rate_limit_drop_behavior() {
         Some(AclLogContext::RateLimitDrop)
     ));
 }
+
+#[tokio::test]
+#[ignore = "release performance baseline"]
+async fn bench_acl_cache_hit() {
+    let mut stateless_cfg = create_test_acl_config();
+    if let Some(acl_v1) = stateless_cfg.acl_v1.as_mut() {
+        acl_v1.chains[0].rules.push(Rule {
+            name: "allow_tcp_80".to_string(),
+            priority: 100,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Tcp as i32,
+            ports: vec!["80".to_string()],
+            ..Default::default()
+        });
+    }
+    let stateless = AclProcessor::new(stateless_cfg);
+    let packet_info = create_test_packet_info();
+    assert_eq!(
+        stateless
+            .process_packet(&packet_info, ChainType::Inbound)
+            .action,
+        Action::Allow
+    );
+
+    for sample in 0..10 {
+        let start = std::time::Instant::now();
+        for _ in 0..50_000 {
+            let res = stateless.process_packet(&packet_info, ChainType::Inbound);
+            std::hint::black_box(res.action);
+        }
+        if sample > 0 {
+            println!("acl_cache_hit_ns {}", start.elapsed().as_nanos() / 50_000);
+        }
+    }
+
+    let mut stateful_cfg = create_test_acl_config();
+    if let Some(acl_v1) = stateful_cfg.acl_v1.as_mut() {
+        acl_v1.chains[0].rules.push(Rule {
+            name: "allow_stateful".to_string(),
+            priority: 100,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Tcp as i32,
+            ports: vec!["80".to_string()],
+            stateful: true,
+            ..Default::default()
+        });
+    }
+    let stateful = AclProcessor::new(stateful_cfg);
+    assert_eq!(
+        stateful
+            .process_packet(&packet_info, ChainType::Inbound)
+            .action,
+        Action::Allow
+    );
+
+    for sample in 0..10 {
+        let start = std::time::Instant::now();
+        for _ in 0..50_000 {
+            let res = stateful.process_packet(&packet_info, ChainType::Inbound);
+            std::hint::black_box(res.action);
+        }
+        if sample > 0 {
+            println!(
+                "acl_stateful_hit_ns {}",
+                start.elapsed().as_nanos() / 50_000
+            );
+        }
+    }
+}

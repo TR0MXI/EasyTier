@@ -266,4 +266,53 @@ mod tests {
         assert!(output.next().await.is_none());
         assert!(fec.closed());
     }
+
+    struct PassThroughFilter;
+    impl TunnelFilter for PassThroughFilter {
+        type FilterOutput = ();
+        fn filter_output(&self) {}
+    }
+
+    #[tokio::test]
+    #[ignore = "release performance baseline"]
+    async fn bench_udp_fec_disabled_tx_rx() {
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        let (a, b) = create_ring_tunnel_pair();
+        let fec_a = Arc::new(PeerConnFec::new(&Flags::default(), None));
+        let fec_b = Arc::new(PeerConnFec::new(&Flags::default(), None));
+        fec_a.set_remote_features(&[]);
+        fec_b.set_remote_features(&[]);
+        let mut io_a = PeerConnFecIo::new(a, PassThroughFilter, fec_a);
+        let mut io_b = PeerConnFecIo::new(b, PassThroughFilter, fec_b);
+        let tx = io_a.get_sink();
+        let mut rx = io_b.get_stream();
+
+        let mut template = ZCPacket::new_with_payload(&[0x55u8; 64]);
+        template.fill_peer_manager_hdr(1, 2, 1);
+        let batch = 16usize;
+        let rounds = 640usize;
+        let total = (batch * rounds) as u128;
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                for _ in 0..batch {
+                    tx.send(template.clone()).await.unwrap();
+                }
+                for _ in 0..batch {
+                    let pkt = rx.next().await.unwrap().unwrap();
+                    std::hint::black_box(pkt.payload_len());
+                }
+            }
+            if sample > 0 {
+                println!(
+                    "udp_fec_disabled_tx_rx_ns {}",
+                    start.elapsed().as_nanos() / total
+                );
+            }
+        }
+        let _ = io_a.get_stream();
+        let _ = io_b.get_sink();
+    }
 }

@@ -320,3 +320,30 @@ async fn test_prometheus_export_format() {
     assert!(prometheus_text.contains("src_peer_id=\"123\""));
     assert!(prometheus_text.contains("service_name=\"test\""));
 }
+
+#[test]
+#[ignore = "release performance baseline"]
+fn bench_stats_get_counter_hit() {
+    let stats = StatsManager::new();
+    let base_labels =
+        LabelSet::new().with_label_type(LabelType::NetworkName("bench-network".to_string()));
+    stats
+        .get_counter(MetricName::TrafficBytesForeignForwardRx, base_labels.clone())
+        .add(1);
+    for sample in 0..10 {
+        let start = std::time::Instant::now();
+        for _ in 0..50_000 {
+            let labels = LabelSet::new()
+                .with_label_type(LabelType::NetworkName("bench-network".to_string()));
+            let handle = stats.get_counter(MetricName::TrafficBytesForeignForwardRx, labels);
+            handle.add(1200);
+            std::hint::black_box(handle.get());
+        }
+        if sample > 0 {
+            println!(
+                "stats_get_counter_hit_ns {}",
+                start.elapsed().as_nanos() / 50_000
+            );
+        }
+    }
+}

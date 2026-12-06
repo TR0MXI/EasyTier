@@ -706,4 +706,75 @@ mod tests {
             Some(3)
         );
     }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_ospf_rebuild_64_peers() {
+        let n = 64u32;
+        let mut peer_infos = Vec::with_capacity(n as usize);
+        let mut conn_map = Vec::with_capacity(n as usize);
+        for id in 1..=n {
+            let mut p = peer(id);
+            p.info.ipv4_addr = Some(crate::proto::common::Ipv4Addr {
+                addr: u32::from(std::net::Ipv4Addr::new(10, 144, 0, id as u8)),
+            });
+            if id % 8 == 0 {
+                p.info.proxy_cidrs.push(format!("172.16.{id}.0/24"));
+            }
+            peer_infos.push(p);
+            let mut neighbors = Vec::new();
+            for step in [1, 2, 7] {
+                let nb = ((id - 1 + step) % n) + 1;
+                if nb != id {
+                    neighbors.push(nb);
+                }
+            }
+            conn_map.push(connected(id, neighbors));
+        }
+        let table = OspfRouteTable::new();
+        let mut version = 1u32;
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..500 {
+                let snapshot = OspfRouteSnapshot {
+                    peer_infos: peer_infos.clone(),
+                    conn_map: conn_map.clone(),
+                    suppressed_peer_ids: BTreeSet::new(),
+                    version,
+                };
+                version = version.wrapping_add(1);
+                table.build_from_snapshot(
+                    1,
+                    &snapshot,
+                    NextHopPolicy::LeastHop,
+                    &DefaultRouteCostCalculator,
+                );
+            }
+            if sample > 0 {
+                println!(
+                    "ospf_rebuild_64_peers_ns {}",
+                    start.elapsed().as_nanos() / 500
+                );
+            }
+        }
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            let mut hits = 0usize;
+            for i in 0..200_000u32 {
+                let dst = (i % (n - 1)) + 2;
+                if table.get_next_hop(dst).is_some() {
+                    hits += 1;
+                }
+            }
+            assert_eq!(std::hint::black_box(hits), 200_000);
+            if sample > 0 {
+                println!(
+                    "ospf_lookup_next_hop_ns {}",
+                    start.elapsed().as_nanos() / 200_000
+                );
+            }
+        }
+    }
 }

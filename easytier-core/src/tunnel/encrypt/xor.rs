@@ -88,4 +88,27 @@ mod tests {
         assert_eq!(packet.payload(), text);
         assert!(!packet.peer_manager_header().unwrap().is_encrypted());
     }
+
+    #[test]
+    #[ignore = "release performance baseline"]
+    fn bench_xor_encrypt_1200() {
+        let cipher = XorCipher::new(&[0x3au8; 16]);
+        let mut packet = ZCPacket::new_with_payload(&vec![0x5cu8; 1200]);
+        packet.fill_peer_manager_hdr(1, 2, 1);
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..50_000 {
+                cipher.encrypt(&mut packet).unwrap();
+                cipher.decrypt(&mut packet).unwrap();
+                std::hint::black_box(packet.payload()[0]);
+            }
+            if sample > 0 {
+                println!(
+                    "xor_encrypt_1200_ns {}",
+                    start.elapsed().as_nanos() / 50_000
+                );
+            }
+        }
+    }
 }
