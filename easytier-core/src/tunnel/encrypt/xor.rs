@@ -24,7 +24,9 @@ impl XorCipher {
 
 impl Encryptor for XorCipher {
     fn decrypt(&self, zc_packet: &mut ZCPacket) -> Result<(), Error> {
-        let pm_header = zc_packet.peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(zc_packet.buf_len()))?;
         if !pm_header.is_encrypted() {
             return Ok(());
         }
@@ -32,14 +34,18 @@ impl Encryptor for XorCipher {
         // XOR 解密（XOR是对称的，加密和解密操作相同）
         self.xor_data(zc_packet.mut_payload());
 
-        let pm_header = zc_packet.mut_peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .mut_peer_manager_header()
+            .expect("peer manager header verified on entry");
         pm_header.set_encrypted(false);
 
         Ok(())
     }
 
     fn encrypt(&self, zc_packet: &mut ZCPacket) -> Result<(), Error> {
-        let pm_header = zc_packet.peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(zc_packet.buf_len()))?;
         if pm_header.is_encrypted() {
             tracing::warn!(?zc_packet, "packet is already encrypted");
             return Ok(());
@@ -48,7 +54,9 @@ impl Encryptor for XorCipher {
         // XOR 加密
         self.xor_data(zc_packet.mut_payload());
 
-        let pm_header = zc_packet.mut_peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .mut_peer_manager_header()
+            .expect("peer manager header verified on entry");
         pm_header.set_encrypted(true);
 
         Ok(())

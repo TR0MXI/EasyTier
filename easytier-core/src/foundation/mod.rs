@@ -1,14 +1,15 @@
 //! 各层共用的基础设施。此模块独立于组网领域，可供任意上层使用。
+//!
+//! ## 并发容器选型约定
+//! - **高并发写或本地/配置有界键**：使用 [`RapidDashMap`]；每个网络或节点下存在大量小表/空表时配合 [`small_map_shard_amount`] 限制分片数。
+//! - **读多写少、需要无锁遍历或快照**：优先使用 [`SharedArcMap`]（或 `easytier_utils::collections::SharedMap`）与 `arc_swap::ArcSwap`。
+//! - **同步短临界区**：统一使用 `parking_lot::{Mutex, RwLock}`；仅在跨 `.await` 持锁时使用 `tokio::sync::{Mutex, RwLock}`。
 
 /// 按时间淘汰条目的集合。
 pub mod expiring_set {
     pub use easytier_utils::collections::ExpiringSet;
 }
-#[cfg(any(
-    feature = "proxy-smoltcp-stack",
-    test,
-    all(feature = "management-rpc", target_os = "wasi")
-))]
+#[cfg(any(feature = "proxy-smoltcp-stack", feature = "encoded-rpc-session", test))]
 pub(crate) mod operation_broker;
 pub use easytier_utils::collections::SharedArcMap;
 /// 运行指标的计数、标签和快照。

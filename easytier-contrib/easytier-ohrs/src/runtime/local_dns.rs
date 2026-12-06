@@ -1,7 +1,6 @@
 use super::socket_protector::physical_dns_servers;
 use super::{ASYNC_RUNTIME, INSTANCE_MANAGER};
 use async_trait::async_trait;
-use easytier::common::config::ConfigLoader;
 use easytier_core::config::dns::{DnsZone, compile_dns, parse_origin};
 use easytier_core::gateway::magic_dns::{
     MagicDnsQuery, MagicDnsQueryResolver, MagicDnsQueryResult, MagicDnsResolverRegistration,

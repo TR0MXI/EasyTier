@@ -59,7 +59,7 @@ pub async fn decompress_packet(
 pub(crate) struct PacketMerger {
     first_piece: Option<RpcPacket>,
     pieces: Vec<RpcPacket>,
-    last_updated: std::time::Instant,
+    last_updated: crate::foundation::time::Instant,
 }
 
 impl Default for PacketMerger {
@@ -73,7 +73,7 @@ impl PacketMerger {
         Self {
             first_piece: None,
             pieces: Vec::new(),
-            last_updated: std::time::Instant::now(),
+            last_updated: crate::foundation::time::Instant::now(),
         }
     }
 
@@ -128,10 +128,12 @@ impl PacketMerger {
             ));
         }
 
-        if self.first_piece.is_none()
-            || self.first_piece.as_ref().unwrap().transaction_id != rpc_packet.transaction_id
-            || self.first_piece.as_ref().unwrap().from_peer != rpc_packet.from_peer
-        {
+        if !matches!(
+            &self.first_piece,
+            Some(first)
+                if first.transaction_id == rpc_packet.transaction_id
+                    && first.from_peer == rpc_packet.from_peer
+        ) {
             self.first_piece = Some(rpc_packet.clone());
             self.pieces.clear();
             tracing::trace!(?rpc_packet, "got first piece");
@@ -141,12 +143,12 @@ impl PacketMerger {
             .resize(total_pieces as usize, Default::default());
         self.pieces[piece_idx as usize] = rpc_packet;
 
-        self.last_updated = std::time::Instant::now();
+        self.last_updated = crate::foundation::time::Instant::now();
 
         Ok(self.try_merge_pieces())
     }
 
-    pub(crate) fn last_updated(&self) -> std::time::Instant {
+    pub(crate) fn last_updated(&self) -> crate::foundation::time::Instant {
         self.last_updated
     }
 }
@@ -280,7 +282,9 @@ pub fn build_rpc_packet(args: BuildRpcPacketArgs<'_>) -> Vec<ZCPacket> {
         };
 
         let mut buf = Vec::new();
-        cur_packet.encode(&mut buf).unwrap();
+        cur_packet
+            .encode(&mut buf)
+            .expect("Vec<u8> buffer grows to fit encoded RpcPacket");
         let mut zc_packet = ZCPacket::new_with_payload(&buf);
         zc_packet.fill_peer_manager_hdr(args.from_peer, args.to_peer, packet_type as u8);
         ret.push(zc_packet);

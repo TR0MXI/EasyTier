@@ -31,15 +31,24 @@ impl Clone for RingCipherKind {
     fn clone(&self) -> Self {
         match self {
             Self::Aes128Gcm(_, key) => Self::Aes128Gcm(
-                LessSafeKey::new(UnboundKey::new(&aead::AES_128_GCM, key).unwrap()),
+                LessSafeKey::new(
+                    UnboundKey::new(&aead::AES_128_GCM, key)
+                        .expect("AES-128-GCM accepts 16-byte key"),
+                ),
                 *key,
             ),
             Self::Aes256Gcm(_, key) => Self::Aes256Gcm(
-                LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, key).unwrap()),
+                LessSafeKey::new(
+                    UnboundKey::new(&aead::AES_256_GCM, key)
+                        .expect("AES-256-GCM accepts 32-byte key"),
+                ),
                 *key,
             ),
             Self::ChaCha20Poly1305(_, key) => Self::ChaCha20Poly1305(
-                LessSafeKey::new(UnboundKey::new(&aead::CHACHA20_POLY1305, key).unwrap()),
+                LessSafeKey::new(
+                    UnboundKey::new(&aead::CHACHA20_POLY1305, key)
+                        .expect("ChaCha20-Poly1305 accepts 32-byte key"),
+                ),
                 *key,
             ),
         }
@@ -50,7 +59,10 @@ impl RingCipher {
     pub fn new_aes128_gcm(key: [u8; 16]) -> Self {
         Self {
             cipher: RingCipherKind::Aes128Gcm(
-                LessSafeKey::new(UnboundKey::new(&aead::AES_128_GCM, &key).unwrap()),
+                LessSafeKey::new(
+                    UnboundKey::new(&aead::AES_128_GCM, &key)
+                        .expect("AES-128-GCM accepts 16-byte key"),
+                ),
                 key,
             ),
         }
@@ -59,7 +71,10 @@ impl RingCipher {
     pub fn new_aes256_gcm(key: [u8; 32]) -> Self {
         Self {
             cipher: RingCipherKind::Aes256Gcm(
-                LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, &key).unwrap()),
+                LessSafeKey::new(
+                    UnboundKey::new(&aead::AES_256_GCM, &key)
+                        .expect("AES-256-GCM accepts 32-byte key"),
+                ),
                 key,
             ),
         }
@@ -68,7 +83,10 @@ impl RingCipher {
     pub fn new_chacha20(key: [u8; 32]) -> Self {
         Self {
             cipher: RingCipherKind::ChaCha20Poly1305(
-                LessSafeKey::new(UnboundKey::new(&aead::CHACHA20_POLY1305, &key).unwrap()),
+                LessSafeKey::new(
+                    UnboundKey::new(&aead::CHACHA20_POLY1305, &key)
+                        .expect("ChaCha20-Poly1305 accepts 32-byte key"),
+                ),
                 key,
             ),
         }
@@ -77,7 +95,9 @@ impl RingCipher {
 
 impl Encryptor for RingCipher {
     fn decrypt(&self, packet: &mut ZCPacket) -> Result<(), Error> {
-        let header = packet.peer_manager_header().unwrap();
+        let header = packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(packet.buf_len()))?;
         if !header.is_encrypted() {
             return Ok(());
         }
@@ -89,7 +109,7 @@ impl Encryptor for RingCipher {
 
         let text_and_tag_len = payload_len - StandardAeadTail::SIZE + StandardAeadTail::TAG_SIZE;
         let tail = StandardAeadTail::ref_from_suffix(packet.payload())
-            .unwrap()
+            .expect("payload length verified >= StandardAeadTail::SIZE")
             .1;
         let nonce = aead::Nonce::assume_unique_for_key(tail.nonce);
 
@@ -104,7 +124,7 @@ impl Encryptor for RingCipher {
 
         packet
             .mut_peer_manager_header()
-            .unwrap()
+            .expect("peer manager header verified on entry")
             .set_encrypted(false);
         let old_len = packet.buf_len();
         packet
@@ -118,7 +138,9 @@ impl Encryptor for RingCipher {
     }
 
     fn encrypt_with_nonce(&self, packet: &mut ZCPacket, nonce: Option<&[u8]>) -> Result<(), Error> {
-        let header = packet.peer_manager_header().unwrap();
+        let header = packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(packet.buf_len()))?;
         if header.is_encrypted() {
             tracing::warn!(?packet, "packet is already encrypted");
             return Ok(());
@@ -142,7 +164,7 @@ impl Encryptor for RingCipher {
 
         packet
             .mut_peer_manager_header()
-            .unwrap()
+            .expect("peer manager header verified on entry")
             .set_encrypted(true);
         packet.mut_inner().extend_from_slice(tail.as_bytes());
         Ok(())

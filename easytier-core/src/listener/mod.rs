@@ -67,21 +67,20 @@ where
 
 #[derive(Debug, Default)]
 pub(crate) struct RunningListenerRegistry {
-    listeners: std::sync::Mutex<Vec<(Url, usize)>>,
+    listeners: parking_lot::Mutex<Vec<(Url, usize)>>,
 }
 
 impl RunningListenerRegistry {
     pub(crate) fn running_listeners(&self) -> Vec<Url> {
         self.listeners
             .lock()
-            .unwrap()
             .iter()
             .map(|(url, _)| url.clone())
             .collect()
     }
 
     fn register(self: &Arc<Self>, url: Url) -> RunningListenerRegistration {
-        let mut listeners = self.listeners.lock().unwrap();
+        let mut listeners = self.listeners.lock();
         if let Some((_, count)) = listeners.iter_mut().find(|(listener, _)| listener == &url) {
             *count += 1;
         } else {
@@ -94,7 +93,7 @@ impl RunningListenerRegistry {
     }
 
     fn unregister(&self, url: &Url) {
-        let mut listeners = self.listeners.lock().unwrap();
+        let mut listeners = self.listeners.lock();
         let Some(index) = listeners.iter().position(|(listener, _)| listener == url) else {
             return;
         };
@@ -174,7 +173,7 @@ pub struct ListenerManager<Accepted, H: ?Sized> {
     tasks: Mutex<JoinSet<()>>,
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
     accepted_tasks: AcceptedTaskSpawner,
-    accepted_task_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<AcceptedTask>>>,
+    accepted_task_rx: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<AcceptedTask>>>,
 }
 
 type AcceptedTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -242,7 +241,7 @@ where
             tasks: Mutex::new(JoinSet::new()),
             handler_tasks: Arc::new(Mutex::new(JoinSet::new())),
             accepted_tasks,
-            accepted_task_rx: std::sync::Mutex::new(Some(accepted_task_rx)),
+            accepted_task_rx: parking_lot::Mutex::new(Some(accepted_task_rx)),
         }
     }
 
@@ -268,7 +267,6 @@ where
         let accepted_task_rx = self
             .accepted_task_rx
             .lock()
-            .unwrap()
             .take()
             .ok_or_else(|| anyhow::anyhow!("listener manager is one-shot and already ran"))?;
         let mut initial_listeners = Vec::with_capacity(self.factories.len());
@@ -524,13 +522,11 @@ impl Drop for ListenerRegistration {
 
 #[cfg(test)]
 mod tests {
+    use parking_lot::Mutex;
     use std::{
         collections::VecDeque,
         fmt,
-        sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     use super::*;
@@ -556,15 +552,11 @@ mod tests {
 
         async fn listen(&mut self) -> anyhow::Result<()> {
             self.listen_count.fetch_add(1, Ordering::Relaxed);
-            self.listen_results
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(Ok(()))
+            self.listen_results.lock().pop_front().unwrap_or(Ok(()))
         }
 
         async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
-            let next_accept = self.accepts.lock().unwrap().pop_front();
+            let next_accept = self.accepts.lock().pop_front();
             match next_accept {
                 Some(ret) => ret,
                 None => std::future::pending().await,
@@ -608,7 +600,7 @@ mod tests {
     #[async_trait]
     impl AcceptedSocketHandler<usize> for MockHandler {
         async fn handle_accepted_socket(&self, accepted: usize) -> anyhow::Result<()> {
-            self.accepted.lock().unwrap().push(accepted);
+            self.accepted.lock().push(accepted);
             self.accepted_notify.notify_one();
             Ok(())
         }
@@ -627,7 +619,7 @@ mod tests {
 
     impl CoreEventSink for Events {
         fn emit(&self, event: CoreEvent) {
-            self.events.lock().unwrap().push(event);
+            self.events.lock().push(event);
         }
     }
 
@@ -683,12 +675,11 @@ mod tests {
             .expect("required listener did not handle the accepted socket");
 
         assert_eq!(listen_count.load(Ordering::Relaxed), 1);
-        assert_eq!(handler.accepted.lock().unwrap().as_slice(), &[7]);
+        assert_eq!(handler.accepted.lock().as_slice(), &[7]);
         assert!(
             events
                 .events
                 .lock()
-                .unwrap()
                 .iter()
                 .any(|event| matches!(event, CoreEvent::ListenerAdded { .. }))
         );
@@ -735,8 +726,8 @@ mod tests {
             .expect("optional listener did not handle the accepted socket after retry");
 
         assert!(listen_count.load(Ordering::Relaxed) >= 2);
-        assert_eq!(handler.accepted.lock().unwrap().as_slice(), &[3]);
-        assert!(events.events.lock().unwrap().iter().any(|event| matches!(
+        assert_eq!(handler.accepted.lock().as_slice(), &[3]);
+        assert!(events.events.lock().iter().any(|event| matches!(
             event,
             CoreEvent::ListenerAddFailed {
                 will_retry: true,
@@ -790,12 +781,11 @@ mod tests {
         let error = manager.run().await.unwrap_err();
         assert!(format!("{error:#}").contains("mock://second"));
         crate::foundation::time::sleep(Duration::from_millis(20)).await;
-        assert!(handler.accepted.lock().unwrap().is_empty());
+        assert!(handler.accepted.lock().is_empty());
         assert!(
             events
                 .events
                 .lock()
-                .unwrap()
                 .iter()
                 .all(|event| !matches!(event, CoreEvent::ListenerAdded { .. }))
         );
@@ -810,7 +800,7 @@ mod tests {
                 move |value| {
                     let accepted = accepted.clone();
                     async move {
-                        accepted.lock().unwrap().push(value);
+                        accepted.lock().push(value);
                         Ok(())
                     }
                 }
@@ -838,7 +828,7 @@ mod tests {
         manager.run().await.unwrap();
         crate::foundation::time::sleep(Duration::from_millis(20)).await;
 
-        assert_eq!(accepted.lock().unwrap().as_slice(), &[11]);
+        assert_eq!(accepted.lock().as_slice(), &[11]);
     }
 
     #[derive(Debug)]
@@ -864,15 +854,11 @@ mod tests {
         type Accepted = DropSignal;
 
         async fn listen(&mut self) -> anyhow::Result<()> {
-            self.listen_results
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(Ok(()))
+            self.listen_results.lock().pop_front().unwrap_or(Ok(()))
         }
 
         async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
-            let next_accept = self.accepts.lock().unwrap().pop_front();
+            let next_accept = self.accepts.lock().pop_front();
             match next_accept {
                 Some(ret) => ret,
                 None => std::future::pending().await,
@@ -1035,7 +1021,7 @@ mod tests {
         crate::foundation::time::timeout(Duration::from_secs(1), async {
             loop {
                 let recovered = {
-                    let events = events.events.lock().unwrap();
+                    let events = events.events.lock();
                     assert!(events.iter().all(|event| !matches!(
                         event,
                         CoreEvent::ListenerAddFailed {

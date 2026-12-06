@@ -24,6 +24,8 @@ fn with_web_client(operation: impl FnOnce(&WasiWebClientRuntime) -> i32) -> i32 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn easytier_web_client_create(config_pointer: u32, config_length: u32) -> i32 {
+    #[cfg(feature = "wasi-crypto-offload")]
+    crate::adapter::crypto::install();
     let encoded = match read_guest_buffer(config_pointer, config_length, MAX_CREATE_CONFIG_LEN) {
         Ok(encoded) => encoded,
         Err(error) => {

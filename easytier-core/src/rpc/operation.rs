@@ -1,6 +1,8 @@
 //! 使用共享操作管理器跟踪异步的本地 RPC。
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use prost::Message;
 
@@ -22,13 +24,11 @@ pub struct RpcOperationId(OperationId);
 
 impl RpcOperationId {
     /// 由非零 ABI 编号恢复操作标识。
-    #[cfg(target_os = "wasi")]
     pub fn from_raw(value: u64) -> Option<Self> {
         OperationId::from_raw(value).map(Self)
     }
 
     /// 取得 ABI 使用的操作编号。
-    #[cfg(target_os = "wasi")]
     pub fn get(self) -> u64 {
         self.0.get()
     }
@@ -103,7 +103,6 @@ impl RpcOperationSession {
         let admission = self
             .state
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
             .broker
             .admit((), ())
             .map_err(|error| match error {
@@ -117,7 +116,7 @@ impl RpcOperationSession {
         let max_response_len = self.max_response_len;
 
         executor.spawn(async move {
-            let started = std::time::Instant::now();
+            let started = crate::foundation::time::Instant::now();
             let response = tokio::select! {
                 _ = cancellation.cancelled() => None,
                 result = async {
@@ -147,7 +146,7 @@ impl RpcOperationSession {
                     ))
                 }
             };
-            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = state.lock();
             state
                 .broker
                 .complete_with(operation_id.0, |_, _| response.unwrap_or_default());
@@ -157,7 +156,7 @@ impl RpcOperationSession {
 
     /// 查询已完成操作的响应长度。
     pub fn response_len(&self, operation_id: RpcOperationId) -> Result<usize, RpcAccessError> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock();
         state.broker.drain(usize::MAX, |_| ());
         state
             .broker
@@ -171,7 +170,7 @@ impl RpcOperationSession {
         operation_id: RpcOperationId,
         take: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Result<Option<T>, RpcAccessError> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock();
         state.broker.drain(usize::MAX, |_| ());
         state
             .broker
@@ -182,22 +181,12 @@ impl RpcOperationSession {
 
     /// 取消操作并释放其响应缓冲区。
     pub fn free(&self, operation_id: RpcOperationId) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .broker
-            .free(operation_id.0)
-            .is_some()
+        self.state.lock().broker.free(operation_id.0).is_some()
     }
 
     /// 取消本会话的所有操作并清空响应。
-    #[cfg(target_os = "wasi")]
     pub fn discard_all(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .broker
-            .discard_all();
+        self.state.lock().broker.discard_all();
     }
 }
 

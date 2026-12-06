@@ -113,11 +113,12 @@ impl PeerRouteServiceImpl {
         let last_sync_succ_timestamp = session.last_sync_succ_timestamp.load();
         for (peer_id, peer_info) in peer_infos.iter().rev() {
             // 节点信息早于上次成功同步的时间时，结束遍历。
-            if let Some(last_update) = peer_info.last_update {
-                let last_update = SystemTime::try_from(last_update).unwrap();
-                if last_sync_succ_timestamp.is_some_and(|t| last_update < t) {
-                    break;
-                }
+            if let Some(last_update) = peer_info
+                .last_update
+                .and_then(|ts| SystemTime::try_from(ts).ok())
+                && last_sync_succ_timestamp.is_some_and(|t| last_update < t)
+            {
+                break;
             }
 
             if session.check_saved_peer_info_update_to_date(peer_info.peer_id, peer_info.version) {
@@ -191,8 +192,9 @@ impl PeerRouteServiceImpl {
 
         for (peer_id, conn_info) in conn_map.iter().rev() {
             // 连接信息早于上次成功同步的时间时，结束遍历。
-            let last_update = TryInto::<SystemTime>::try_into(conn_info.last_update).unwrap();
-            if last_sync_succ_timestamp.is_some_and(|t| last_update < t) {
+            if let Ok(last_update) = TryInto::<SystemTime>::try_into(conn_info.last_update)
+                && last_sync_succ_timestamp.is_some_and(|t| last_update < t)
+            {
                 break;
             }
 
@@ -234,11 +236,11 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn build_conn_bitmap(&self) -> RouteConnBitmap {
-        self.cached_local_conn_map.lock().unwrap().clone()
+        self.cached_local_conn_map.lock().clone()
     }
 
     fn estimate_conn_bitmap_size(&self) -> usize {
-        let cached_conn_map = self.cached_local_conn_map.lock().unwrap();
+        let cached_conn_map = self.cached_local_conn_map.lock();
         cached_conn_map.bitmap.len()
             + (cached_conn_map.peer_ids.len() * std::mem::size_of::<PeerIdVersion>())
     }
@@ -316,10 +318,13 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) async fn clear_expired_peer(&self) {
-        let now = SystemTime::now();
+        let now = crate::foundation::time::wall_now();
         let mut to_remove = Vec::new();
         for (peer_id, peer_info) in self.synced_route_info.peer_infos.read().iter() {
-            if let Ok(d) = now.duration_since(peer_info.last_update.unwrap().try_into().unwrap())
+            if let Some(last_update) = peer_info
+                .last_update
+                .and_then(|ts| SystemTime::try_from(ts).ok())
+                && let Ok(d) = now.duration_since(last_update)
                 && (d > REMOVE_DEAD_PEER_INFO_AFTER
                     || (d > REMOVE_UNREACHABLE_PEER_INFO_AFTER
                         && !self.route_table.topology_peer_reachable(*peer_id)))

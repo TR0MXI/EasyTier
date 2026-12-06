@@ -16,7 +16,7 @@ use easytier_core::{
 };
 
 use super::{
-    config::{ConfigLoader, Flags, NetworkIdentity},
+    config::{Flags, NetworkIdentity, TomlConfig},
     netns::NetNS,
 };
 #[cfg(feature = "management")]
@@ -82,7 +82,7 @@ pub type EventBusSubscriber = tokio::sync::broadcast::Receiver<GlobalCtxEvent>;
 pub struct GlobalCtx {
     pub inst_name: String,
     pub id: uuid::Uuid,
-    pub config: Box<dyn ConfigLoader>,
+    pub config: TomlConfig,
     pub net_ns: NetNS,
     pub network: NetworkIdentity,
 
@@ -144,12 +144,12 @@ impl PublicIpv6Host for GlobalCtx {
 }
 
 impl GlobalCtx {
-    pub fn new(config_fs: impl ConfigLoader + 'static) -> Self {
+    pub fn new(config_fs: TomlConfig) -> Self {
         Self::new_inner(config_fs, None, None)
     }
 
     pub(crate) fn new_with_runtime_config(
-        config_fs: impl ConfigLoader + 'static,
+        config_fs: TomlConfig,
         runtime: &CoreInstanceConfig,
         host: &CoreInstanceHostConfig,
     ) -> Self {
@@ -167,7 +167,7 @@ impl GlobalCtx {
     }
 
     fn new_inner(
-        config_fs: impl ConfigLoader + 'static,
+        config_fs: TomlConfig,
         runtime: Option<&CoreInstanceRuntimeConfig>,
         runtime_endpoint_protocols: Option<HashSet<String>>,
     ) -> Self {
@@ -197,7 +197,7 @@ impl GlobalCtx {
         GlobalCtx {
             inst_name: config_fs.get_inst_name(),
             id,
-            config: Box::new(config_fs),
+            config: config_fs,
             net_ns: net_ns.clone(),
             network,
 

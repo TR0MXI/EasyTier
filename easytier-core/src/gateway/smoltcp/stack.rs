@@ -14,19 +14,19 @@ pub struct SmolTcpStack {
     output_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     listener: Mutex<TcpListener>,
     _net: Net,
-    tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
+    tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
 }
 
 impl SmolTcpStack {
     pub async fn new(local_ip: Ipv4Addr, local_port: u16) -> anyhow::Result<Arc<Self>> {
-        let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
+        let tasks = Arc::new(parking_lot::Mutex::new(JoinSet::new()));
         let mut cap = smoltcp::phy::DeviceCapabilities::default();
         cap.max_transmission_unit = 1280;
         cap.medium = smoltcp::phy::Medium::Ip;
         let (dev, stack_sink, stack_stream) = channel_device::ChannelDevice::new(cap);
 
         let (ingress_tx, mut ingress_rx) = mpsc::channel::<ZCPacket>(1000);
-        tasks.lock().unwrap().spawn(async move {
+        tasks.lock().spawn(async move {
             while let Some(packet) = ingress_rx.recv().await {
                 tracing::trace!(
                     target: "easytier_core::gateway::stack",
@@ -116,7 +116,7 @@ impl SmolTcpStack {
 
 impl Drop for SmolTcpStack {
     fn drop(&mut self) {
-        self.tasks.lock().unwrap().abort_all();
+        self.tasks.lock().abort_all();
     }
 }
 

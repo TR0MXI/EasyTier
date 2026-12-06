@@ -9,10 +9,7 @@ use std::{
 };
 
 use easytier::{
-    common::{
-        MachineIdOptions,
-        config::{ConfigLoader as _, TomlConfigLoader},
-    },
+    common::{MachineIdOptions, config::TomlConfigLoader},
     web_client::{WebClient, WebClientHooks, parse_config_server_endpoint, run_web_client},
 };
 use uuid::Uuid;

@@ -20,7 +20,7 @@ impl PeerRouteServiceImpl {
 
 impl PeerRoute {
     pub(crate) fn task_count(&self) -> usize {
-        let route_tasks = self.tasks.lock().unwrap().len();
+        let route_tasks = self.tasks.lock().len();
         let session_tasks = self
             .service_impl
             .sessions

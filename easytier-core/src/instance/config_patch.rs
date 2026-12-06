@@ -9,11 +9,7 @@ use easytier_proto::common::FlagsPatch;
 use optionize::Optionized as _;
 
 use crate::{
-    config::{
-        peers::AclRuleConfig,
-        runtime::CoreInstanceRuntimeConfig,
-        toml::{ConfigLoader as _, TomlConfig},
-    },
+    config::{peers::AclRuleConfig, runtime::CoreInstanceRuntimeConfig, toml::TomlConfig},
     instance::{CoreInstance, CoreInstanceConfig, CoreInstanceHost, CoreInstanceState},
     peers::credential_manager::CredentialManager,
 };
@@ -49,7 +45,12 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
         let managed_credentials = patch.managed_credentials.take();
         let patch_for_host = patch_without_managed_credentials(&patch);
 
-        // 依序应用子补丁；后续失败时，之前成功提交的修改仍然有效。
+        // 按资源预留边界分批校验、持久化并提交：
+        // 1. 端口转发独立预留宿主监听资源；
+        // 2. 纯配置段合并为单次校验、持久化与提交，未触碰段跳过；
+        // 3. VPN 入口客户端与托管凭证各自保持既有的预留/回滚语义。
+        let mut latest_runtime: Option<CoreInstanceRuntimeConfig> = None;
+        let mut runtime_commit_pending = false;
         let patch_result: anyhow::Result<(bool, bool)> = async {
             if !patch.port_forwards.is_empty() {
                 patch_port_forwards(&candidate, patch.port_forwards)?;
@@ -58,71 +59,86 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                 let runtime = normalized.runtime_snapshot();
                 let prepared = self.prepare_port_forwards(&runtime).await?;
                 persist_candidate_if_changed(self, &config, &candidate, persistence).await?;
-                self.commit_runtime_config_under_operation(runtime, prepared, || {
+                self.commit_runtime_config_under_operation(runtime.clone(), prepared, || {
                     config.replace_from_snapshot(&candidate)
                 })
                 .await?;
+                latest_runtime = Some(runtime);
             }
 
-            let result = patch_acl(&candidate, patch.acl);
-            validate_persist_and_commit_candidate(self, &config, &candidate, persistence).await?;
-            result?;
-
-            let result = patch_proxy_networks(&candidate, patch.proxy_networks);
-            validate_persist_and_commit_candidate(self, &config, &candidate, persistence).await?;
-            result?;
-
-            let result = patch_routes(&candidate, patch.routes, patch.enable_manual_routes);
-            validate_persist_and_commit_candidate(self, &config, &candidate, persistence).await?;
-            result?;
-
-            let result = patch_exit_nodes_config(&candidate, patch.exit_nodes);
-            let normalized =
-                validate_persist_and_commit_candidate(self, &config, &candidate, persistence)
-                    .await?;
-            result?;
-            self.update_exit_nodes(normalized.peer.exit_nodes.clone())
-                .await;
-
-            let result = patch_mapped_listeners(&candidate, patch.mapped_listeners);
-            validate_persist_and_commit_candidate(self, &config, &candidate, persistence).await?;
-            result?;
-
-            patch_connectors(self, patch.connectors)?;
+            let mut pure_config_dirty = false;
+            let mut exit_nodes_changed = false;
+            if patch.acl.is_some() {
+                patch_acl(&candidate, patch.acl)?;
+                pure_config_dirty = true;
+            }
+            if !patch.proxy_networks.is_empty() {
+                patch_proxy_networks(&candidate, patch.proxy_networks)?;
+                pure_config_dirty = true;
+            }
+            if !patch.routes.is_empty() || patch.enable_manual_routes.is_some() {
+                patch_routes(&candidate, patch.routes, patch.enable_manual_routes)?;
+                pure_config_dirty = true;
+            }
+            if !patch.exit_nodes.is_empty() {
+                patch_exit_nodes_config(&candidate, patch.exit_nodes)?;
+                pure_config_dirty = true;
+                exit_nodes_changed = true;
+            }
+            if !patch.mapped_listeners.is_empty() {
+                patch_mapped_listeners(&candidate, patch.mapped_listeners)?;
+                pure_config_dirty = true;
+            }
 
             let mut provider_config_changed = false;
             if let Some(hostname) = patch.hostname {
                 candidate.set_hostname(Some(hostname));
+                pure_config_dirty = true;
             }
-            if let Some(dns) = &patch.dns {
-                patch_dns(&candidate, dns)?;
+            if let Some(dns) = &patch.dns
+                && patch_dns(&candidate, dns)?
+            {
+                pure_config_dirty = true;
             }
             if let Some(ipv4) = patch.ipv4
                 && !candidate.get_dhcp()
             {
                 candidate.set_ipv4(Some(ipv4.into()));
+                pure_config_dirty = true;
             }
             if let Some(ipv6) = patch.ipv6
                 && !candidate.get_dhcpv6()
             {
                 candidate.set_ipv6(Some(ipv6.into()));
+                pure_config_dirty = true;
             }
-            candidate.patch_flags(FlagsPatch {
-                disable_relay_data: patch.disable_relay_data,
-                prefer_peer_relay: patch.prefer_peer_relay,
-                ..Default::default()
-            });
+            if patch.disable_relay_data.is_some() || patch.prefer_peer_relay.is_some() {
+                candidate.patch_flags(FlagsPatch {
+                    disable_relay_data: patch.disable_relay_data,
+                    prefer_peer_relay: patch.prefer_peer_relay,
+                    ..Default::default()
+                });
+                pure_config_dirty = true;
+            }
             if let Some(enabled) = patch.ipv6_public_addr_provider {
                 candidate.set_ipv6_public_addr_provider(enabled);
                 provider_config_changed = true;
+                pure_config_dirty = true;
             }
             if let Some(enabled) = patch.ipv6_public_addr_auto {
                 candidate.set_ipv6_public_addr_auto(enabled);
+                pure_config_dirty = true;
             }
             if let Some(prefix) = parsed_prefix {
                 candidate.set_ipv6_public_addr_prefix(prefix);
                 provider_config_changed = true;
+                pure_config_dirty = true;
             }
+
+            if !patch.connectors.is_empty() {
+                patch_connectors(self, patch.connectors)?;
+            }
+
             let mut managed_credentials_changed = false;
 
             // 最后验证客户端，使其能看到同一补丁已设置的路由和节点 IPv4 地址。
@@ -132,6 +148,7 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                 candidate.apply_vpn_portal_client_patches(patch.vpn_portal_clients)?;
                 // 先完整校验并持久化，再应用到运行中的入口。写入失败时维持现状；宿主拒绝更新时先恢复旧的持久化快照，防止重启加载被拒绝的客户端集。
                 let normalized = validate_candidate(self, &candidate)?;
+                let runtime = normalized.runtime_snapshot();
                 persist_candidate_if_changed(self, &config, &candidate, persistence).await?;
                 #[cfg(feature = "vpn-portal")]
                 {
@@ -140,7 +157,7 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("VPN portal is not configured"))?;
                     if let Err(error) = self
-                        .update_vpn_portal_clients(portal.clients, &normalized.runtime_snapshot())
+                        .update_vpn_portal_clients(portal.clients, &runtime)
                         .await
                     {
                         if let Some(persistence) = persistence
@@ -155,11 +172,15 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                         return Err(error);
                     }
                 }
-                #[cfg(not(feature = "vpn-portal"))]
-                {
-                    let _ = normalized;
-                }
                 config.replace_from_snapshot(&candidate);
+                if exit_nodes_changed {
+                    self.update_exit_nodes(normalized.peer.exit_nodes.clone())
+                        .await;
+                    exit_nodes_changed = false;
+                }
+                latest_runtime = Some(runtime);
+                runtime_commit_pending = true;
+                pure_config_dirty = false;
             }
 
             if let Some(managed) = &managed_credentials {
@@ -176,7 +197,7 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                     .validate_managed_credentials(&entries)
                     .map_err(anyhow::Error::msg)?;
                 candidate.set_managed_credentials(entries);
-                validate_candidate(self, &candidate)?;
+                let normalized = validate_candidate(self, &candidate)?;
                 // 配有持久化存储时，先写盘再安装凭证，使成功替换的授权可经重启保留。
                 if let Some(persistence) = persistence {
                     persistence.persist(self.instance_id(), &candidate).await?;
@@ -184,22 +205,42 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                 config.replace_from_snapshot(&candidate);
                 managed_credentials_changed =
                     CredentialManager::install_managed_credentials(replacement);
-            } else {
-                validate_persist_and_commit_candidate(self, &config, &candidate, persistence)
-                    .await?;
+                if exit_nodes_changed {
+                    self.update_exit_nodes(normalized.peer.exit_nodes.clone())
+                        .await;
+                }
+                latest_runtime = Some(normalized.runtime_snapshot());
+                runtime_commit_pending = true;
+            } else if pure_config_dirty {
+                let normalized =
+                    validate_persist_and_commit_candidate(self, &config, &candidate, persistence)
+                        .await?;
+                if exit_nodes_changed {
+                    self.update_exit_nodes(normalized.peer.exit_nodes.clone())
+                        .await;
+                }
+                latest_runtime = Some(normalized.runtime_snapshot());
+                runtime_commit_pending = true;
             }
-            let normalized = validate_candidate(self, &candidate)?;
-            let runtime = normalized.runtime_snapshot();
+
             if patch_for_host != InstanceConfigPatch::default() {
+                let runtime_for_host = latest_runtime
+                    .clone()
+                    .unwrap_or_else(|| (*self.runtime_config.snapshot()).clone());
                 self.instance_runtime
-                    .synchronize_config(&patch_for_host, &runtime);
+                    .synchronize_config(&patch_for_host, &runtime_for_host);
             }
             Ok((provider_config_changed, managed_credentials_changed))
         }
         .await;
 
-        self.update_runtime_config_under_operation(runtime_config_from_toml(self, &config)?)
-            .await?;
+        if runtime_commit_pending {
+            let runtime = match latest_runtime {
+                Some(runtime) => runtime,
+                None => runtime_config_from_toml(self, &config)?,
+            };
+            self.update_runtime_config_under_operation(runtime).await?;
+        }
         let (provider_config_changed, managed_credentials_changed) = patch_result?;
         if patch_for_host != InstanceConfigPatch::default() {
             self.instance_runtime.publish_config_patch(patch_for_host);
@@ -220,9 +261,9 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
 fn patch_dns(
     candidate: &TomlConfig,
     patch: &easytier_proto::core_config::DnsConfigRaw,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if patch.zone.is_none() && patch.domain.is_none() {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut dns = candidate.get_dns().unwrap_or_default();
@@ -234,7 +275,7 @@ fn patch_dns(
     }
     crate::config::dns::compile_dns(&dns)?;
     candidate.set_dns(Some(dns));
-    Ok(())
+    Ok(true)
 }
 
 fn patch_without_managed_credentials(patch: &InstanceConfigPatch) -> InstanceConfigPatch {
@@ -516,7 +557,7 @@ where
                 if !instance.host_config().accepts_runtime_url(&url) {
                     continue;
                 }
-                instance.add_connector(url)?;
+                instance.connectors().add_connector(url)?;
             }
             Ok(ConfigPatchAction::Remove) => {
                 let Some(url) = patch.url.map(Into::<url::Url>::into) else {
@@ -526,11 +567,11 @@ where
                 if !instance.host_config().accepts_runtime_url(&url) {
                     continue;
                 }
-                if !instance.remove_connector(&url) {
+                if !instance.connectors().remove_connector(&url) {
                     anyhow::bail!("connector not found: {url}");
                 }
             }
-            Ok(ConfigPatchAction::Clear) => instance.clear_connectors(),
+            Ok(ConfigPatchAction::Clear) => instance.connectors().clear_connectors(),
             Err(_) => tracing::warn!(action = patch.action, "ignored invalid connector action"),
         }
     }

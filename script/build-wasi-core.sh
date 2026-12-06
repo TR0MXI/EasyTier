@@ -13,7 +13,7 @@ readonly artifact="${target_dir}/wasm32-wasip1/release/easytier_core_go_host.was
 # The WASI host performs AEAD for the guest, and the guest has no TLS stack of its own, so the
 # default feature set (endpoint-discovery -> rustls -> ring) must stay off: ring compiles C
 # shims into wasm32-wasip1 that become env.ring_core_* imports, which the Go host cannot provide.
-readonly core_features="management,proxy-smoltcp-stack,wasi-crypto-offload,aes-gcm,tcp-hole-punch"
+readonly core_features="management,proxy-smoltcp-stack,wasi-crypto-offload,tcp-hole-punch"
 
 sha256_file() {
     if command -v sha256sum >/dev/null; then

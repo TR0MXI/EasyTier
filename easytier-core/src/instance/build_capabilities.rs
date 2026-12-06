@@ -2,7 +2,7 @@
 
 use crate::config::{peers::PeerRuntimeSnapshot, runtime::CoreRuntimeConfig};
 
-use super::CoreInstanceConfig;
+use super::{CoreInstanceConfig, InstanceError};
 
 const DHCP_IPV4_AVAILABLE: bool = cfg!(feature = "dhcp-ipv4");
 const DHCP_IPV6_AVAILABLE: bool = cfg!(feature = "dhcp-ipv6");
@@ -13,9 +13,13 @@ const WRAPPED_TRANSPORT_AVAILABLE: bool = cfg!(feature = "wrapped-transport");
 const PUBLIC_IPV6_AVAILABLE: bool = cfg!(feature = "public-ipv6-provider");
 const VPN_PORTAL_AVAILABLE: bool = cfg!(feature = "vpn-portal");
 
-fn require(available: bool, requested: bool, capability: &str) -> anyhow::Result<()> {
+fn require(
+    available: bool,
+    requested: bool,
+    capability: &'static str,
+) -> Result<(), InstanceError> {
     if requested && !available {
-        anyhow::bail!("this build does not include {capability}");
+        return Err(InstanceError::CapabilityUnavailable { capability });
     }
     Ok(())
 }
@@ -23,7 +27,7 @@ fn require(available: bool, requested: bool, capability: &str) -> anyhow::Result
 fn validate_snapshot(
     runtime: &CoreRuntimeConfig,
     peer: &PeerRuntimeSnapshot,
-) -> anyhow::Result<()> {
+) -> Result<(), InstanceError> {
     let core = &peer.runtime.core;
     require(DHCP_IPV4_AVAILABLE, runtime.dhcp_ipv4, "DHCP IPv4")?;
     require(DHCP_IPV6_AVAILABLE, runtime.dhcp_ipv6, "DHCP IPv6")?;
@@ -62,7 +66,7 @@ fn validate_snapshot(
     Ok(())
 }
 
-pub(super) fn validate(config: &CoreInstanceConfig) -> anyhow::Result<()> {
+pub(super) fn validate(config: &CoreInstanceConfig) -> Result<(), InstanceError> {
     validate_snapshot(&config.connectivity.runtime, &config.peer.snapshot)?;
     require(
         VPN_PORTAL_AVAILABLE,
@@ -73,6 +77,6 @@ pub(super) fn validate(config: &CoreInstanceConfig) -> anyhow::Result<()> {
 
 pub(super) fn validate_runtime(
     config: &crate::config::runtime::CoreInstanceRuntimeConfig,
-) -> anyhow::Result<()> {
+) -> Result<(), InstanceError> {
     validate_snapshot(&config.services, &config.peer)
 }

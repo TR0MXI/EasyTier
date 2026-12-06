@@ -100,7 +100,7 @@ pub(crate) fn runtime_peer_credential_storage(
 pub(crate) fn test_core_instance_config(
     global_ctx: &ArcGlobalCtx,
 ) -> easytier_core::instance::CoreInstanceConfig {
-    use easytier_core::config::toml::{ConfigLoader as _, TomlConfig};
+    use easytier_core::config::toml::TomlConfig;
 
     let config = TomlConfig::new_from_str(&global_ctx.config.dump())
         .expect("test configuration should round-trip through TOML");

@@ -27,7 +27,7 @@ use crate::{
         magic_dns::{
             DnsRecord, DnsRecordA, DnsRecordList, GetDnsRecordResponse, HandshakeRequest,
             HandshakeResponse, MagicDnsServerRpc, MagicDnsServerRpcServer, UpdateDnsRecordRequest,
-            dns_record::{self},
+            dns_record,
         },
         rpc::standalone::{
             RpcServerHook, RuntimeRpcListener, StandAloneServer, runtime_rpc_listener,
@@ -37,7 +37,6 @@ use crate::{
 };
 use anyhow::Context;
 use cidr::Ipv4Inet;
-use easytier_core::config::toml::ConfigLoader as _;
 use easytier_core::gateway::magic_dns::{
     MagicDnsQuery, MagicDnsQueryResolver, MagicDnsQueryResult, MagicDnsRecordSnapshot,
     MagicDnsRecordStore, MagicDnsResolverRegistration, MagicDnsRoute,

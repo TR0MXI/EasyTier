@@ -523,7 +523,7 @@ impl SyncedRouteInfo {
                 RouteConnInfo {
                     connected_peers,
                     version: peer_id_version.version.into(),
-                    last_update: SystemTime::now(),
+                    last_update: crate::foundation::time::wall_now(),
                 },
             );
             return true;
@@ -674,7 +674,7 @@ impl SyncedRouteInfo {
                 RouteConnInfo {
                     connected_peers,
                     version: new_version.into(),
-                    last_update: SystemTime::now(),
+                    last_update: crate::foundation::time::wall_now(),
                 },
             );
             self.version.inc();
@@ -689,11 +689,8 @@ impl SyncedRouteInfo {
         my_peer_id: PeerId,
         foreign_networks: ForeignNetworkRouteInfoMap,
     ) -> bool {
-        let now = SystemTime::now();
-        let now_version = now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as Version;
+        let now = crate::foundation::time::wall_now();
+        let now_version = crate::foundation::time::unix_timestamp() as Version;
         let mut updated = false;
         for mut item in self
             .foreign_network
@@ -754,7 +751,7 @@ impl SyncedRouteInfo {
         let _conn_info_lock = self.conn_map.read();
         // TODO：将连接和外部网络信息也纳入锁保护。
 
-        SystemTime::now()
+        crate::foundation::time::wall_now()
     }
 
     fn verify_and_update_group_trusts(
@@ -894,10 +891,7 @@ impl SyncedRouteInfo {
     where
         F: FnMut(PeerId) -> bool,
     {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let now = crate::foundation::time::unix_timestamp() as i64;
 
         let peer_infos = self.peer_infos.read();
         let (all_trusted, global_trusted_keys) =

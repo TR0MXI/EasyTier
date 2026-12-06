@@ -41,6 +41,7 @@ fn new_test_foreign_entry(network_name: &str) -> Arc<ForeignNetworkEntry> {
             stun_info_source: None,
             events: Arc::new(()),
             credential_storage: None,
+            aead_factory: None,
         },
     ));
     let (packet_sender, _packet_receiver) = packet_recv_chan_with_capacity(128);
@@ -64,7 +65,7 @@ fn new_test_manager_data() -> ForeignNetworkManagerData {
         peer_network_map: DashMap::new(),
         network_peer_last_update: DashMap::new(),
         global_peer_map: Weak::<PeerMap>::new(),
-        lock: std::sync::Mutex::new(()),
+        lock: parking_lot::Mutex::new(()),
     }
 }
 
@@ -179,7 +180,7 @@ impl ForeignNetworkManager {
     pub(crate) async fn is_stopped_for_test(&self) -> bool {
         *self.lifecycle.read().await == super::ForeignNetworkManagerState::Stopped
             && self.task_reaper.lock().await.is_none()
-            && self.tasks.lock().unwrap().is_empty()
+            && self.tasks.lock().is_empty()
             && self.data.network_peer_maps.is_empty()
             && self.data.peer_network_map.is_empty()
     }
@@ -210,12 +211,12 @@ async fn cancelled_join_wait_keeps_persistent_task_ownership() {
         }
     }
 
-    let tasks = std::sync::Mutex::new(tokio::task::JoinSet::new());
+    let tasks = parking_lot::Mutex::new(tokio::task::JoinSet::new());
     let entered = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(AtomicBool::new(false));
     let task_entered = entered.clone();
     let task_dropped = dropped.clone();
-    tasks.lock().unwrap().spawn(async move {
+    tasks.lock().spawn(async move {
         let _drop = DropFlag(task_dropped);
         task_entered.notify_one();
         std::future::pending::<()>().await;
@@ -233,7 +234,7 @@ async fn cancelled_join_wait_keeps_persistent_task_ownership() {
 
     abort_and_join_persistent_tasks(&tasks).await;
     assert!(dropped.load(Ordering::Acquire));
-    assert!(tasks.lock().unwrap().is_empty());
+    assert!(tasks.lock().is_empty());
 }
 
 #[test]
@@ -321,6 +322,7 @@ fn foreign_context_resources_are_assembled_in_core() {
             stun_info_source: None,
             events: Arc::new(()),
             credential_storage: None,
+            aead_factory: None,
         },
     ));
     let network = NetworkIdentity {

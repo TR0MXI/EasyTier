@@ -9,7 +9,7 @@ use std::{
 
 use base64::Engine as _;
 use easytier::{
-    common::config::{ConfigLoader as _, NetworkConfig, TomlConfigLoader},
+    common::config::{NetworkConfig, TomlConfigLoader},
     proto::api::manage::CollectNetworkInfoResponse,
 };
 use easytier_management::remote_client::{RemoteClientError, RemoteClientManager as _};

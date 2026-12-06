@@ -1,9 +1,10 @@
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     fmt::Debug,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -155,7 +156,7 @@ impl RingTunnelRegistry {
         local_id: RingSocketId,
     ) -> Result<RingTunnelSocketListener, RingTunnelRegistryError> {
         let (conn_sender, conn_receiver) = unbounded_channel();
-        let mut connections = self.connections.lock().unwrap();
+        let mut connections = self.connections.lock();
         if connections.contains_key(&local_id) {
             return Err(RingTunnelRegistryError::AlreadyRegistered(local_id));
         }
@@ -176,7 +177,6 @@ impl RingTunnelRegistry {
         let conn_sender = self
             .connections
             .lock()
-            .unwrap()
             .get(&remote_id)
             .cloned()
             .ok_or(RingTunnelRegistryError::NotFound(remote_id))?;
@@ -304,7 +304,7 @@ impl SocketListener for RingTunnelSocketListener {
 
 impl Drop for RingTunnelSocketListener {
     fn drop(&mut self) {
-        let mut connections = self.registry.connections.lock().unwrap();
+        let mut connections = self.registry.connections.lock();
         if connections
             .get(&self.local_id)
             .is_some_and(|sender| sender.same_channel(&self.conn_sender))

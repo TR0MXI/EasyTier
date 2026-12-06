@@ -3,9 +3,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use crate::foundation::time::Instant;
 use anyhow::Error;
 use dashmap::DashMap;
-use quanta::Instant;
 use tokio::{
     sync::{Mutex, OwnedMutexGuard, TryLockError},
     task::JoinHandle,

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     common::{
-        config::{ConfigLoader, NetworkIdentity, TomlConfigLoader},
+        config::{NetworkIdentity, TomlConfigLoader},
         netns::{NetNS, ROOT_NETNS_NAME},
     },
     instance::{
@@ -137,7 +137,11 @@ async fn wait_proxy_route(instance: &Instance, peer_id: PeerId, proxy_cidr: &str
     wait_for_condition(
         || async {
             proxy_route_exists(
-                &instance.get_core_instance().route_snapshots().await,
+                &instance
+                    .get_core_instance()
+                    .diagnostics()
+                    .route_snapshots()
+                    .await,
                 peer_id,
                 proxy_cidr,
             )
@@ -151,7 +155,11 @@ async fn wait_proxy_route_absent(instance: &Instance, peer_id: PeerId, proxy_cid
     wait_for_condition(
         || async {
             !proxy_route_exists(
-                &instance.get_core_instance().route_snapshots().await,
+                &instance
+                    .get_core_instance()
+                    .diagnostics()
+                    .route_snapshots()
+                    .await,
                 peer_id,
                 proxy_cidr,
             )
@@ -434,7 +442,8 @@ async fn shared_tun_survives_creator_executor_shutdown() {
     let creator_task = creator_runtime.spawn(std::future::pending::<()>());
     let survivor = manager.instance(ids[1]).unwrap();
     let peer = manager.instance(ids[2]).unwrap();
-    peer.add_connector(format!("ring://{}", ids[1]).parse().unwrap())
+    peer.connectors()
+        .add_connector(format!("ring://{}", ids[1]).parse().unwrap())
         .unwrap();
     wait_for_condition(
         || async {
@@ -675,12 +684,14 @@ async fn same_namespace_members_share_tun_across_independent_networks(#[case] dh
         || async {
             first
                 .get_core_instance()
+                .diagnostics()
                 .route_snapshots()
                 .await
                 .iter()
                 .any(|route| route.peer_id == first_peer.peer_id())
                 && second
                     .get_core_instance()
+                    .diagnostics()
                     .route_snapshots()
                     .await
                     .iter()
@@ -774,6 +785,7 @@ async fn runtime_proxy_patch_adds_and_removes_os_route() {
         || async {
             source
                 .get_core_instance()
+                .diagnostics()
                 .route_snapshots()
                 .await
                 .iter()

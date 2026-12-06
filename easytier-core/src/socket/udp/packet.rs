@@ -242,11 +242,11 @@ pub(super) fn classify_session_udp_datagram(data: &[u8]) -> UdpSessionPacketKind
 }
 
 fn is_wireguard_packet(data: &[u8]) -> bool {
-    if data.len() < 4 {
+    let Some((prefix, _)) = data.split_first_chunk::<4>() else {
         return false;
-    }
+    };
 
-    let msg_type = u32::from_le_bytes(data[..4].try_into().unwrap());
+    let msg_type = u32::from_le_bytes(*prefix);
     match msg_type {
         1 => data.len() == 148,
         2 => data.len() == 92,
@@ -328,7 +328,9 @@ pub(super) fn inspect_easytier_udp_datagram(
         return Err(EasyTierUdpDatagramInspectError::TooSmall { datagram_size });
     }
 
-    let header = UDPTunnelHeader::ref_from_prefix(data).unwrap().0;
+    let header = UDPTunnelHeader::ref_from_prefix(data)
+        .expect("datagram_size verified >= UDP_TUNNEL_HEADER_SIZE")
+        .0;
     let header_len = header.len.get() as usize;
     let real_len = datagram_size - UDP_TUNNEL_HEADER_SIZE;
     if header_len != real_len {
@@ -408,7 +410,9 @@ pub fn parse_udp_session_datagram(
     }
 
     let zc_packet = ZCPacket::new_from_buf(buf, ZCPacketType::UDP);
-    let header = zc_packet.udp_tunnel_header().unwrap();
+    let header = zc_packet
+        .udp_tunnel_header()
+        .expect("datagram_size verified >= UDP_TUNNEL_HEADER_SIZE");
     let header_len = header.len.get() as usize;
     let real_len = datagram_size - UDP_TUNNEL_HEADER_SIZE;
     if header_len != real_len {

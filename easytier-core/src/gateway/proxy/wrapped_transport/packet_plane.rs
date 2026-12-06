@@ -1,6 +1,7 @@
+use parking_lot::Mutex as StdMutex;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{Arc, Weak},
 };
 
 use async_trait::async_trait;
@@ -171,7 +172,7 @@ where
 
     async fn start_service(self: &Arc<Self>) -> Result<PipelineRegistrationGuard, anyhow::Error> {
         let service = {
-            let mut active = self.service.lock().unwrap();
+            let mut active = self.service.lock();
             if active.is_some() {
                 anyhow::bail!("wrapped transport source is already started");
             }
@@ -195,7 +196,7 @@ where
     }
 
     async fn stop_service(&self) {
-        let service = self.service.lock().unwrap().take();
+        let service = self.service.lock().take();
         if let Some(service) = service {
             service.stop_and_wait().await;
         }
@@ -204,13 +205,12 @@ where
     fn source_entry_snapshots(&self) -> Vec<TcpNatEntrySnapshot> {
         self.service
             .lock()
-            .unwrap()
             .as_ref()
             .map_or_else(Vec::new, |service| service.engine().list_entries())
     }
 
     async fn try_process_nic_packet(&self, packet: &mut ZCPacket) -> bool {
-        let Some(service) = self.service.lock().unwrap().clone() else {
+        let Some(service) = self.service.lock().clone() else {
             return false;
         };
         let snapshot = self.runtime.proxy_runtime_snapshot();
@@ -285,7 +285,6 @@ where
     fn is_started(&self) -> bool {
         self.service
             .lock()
-            .unwrap()
             .as_ref()
             .is_some_and(|service| service.is_started())
     }

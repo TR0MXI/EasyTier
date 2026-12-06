@@ -1,13 +1,13 @@
 use crate::config::dns::compile_dns;
 pub use crate::config::dns::{DnsZone as Zone, parse_origin};
-use crate::config::toml::{ConfigLoader, DEFAULT_ET_DNS_ZONE, DnsConfig};
+use crate::config::toml::{DEFAULT_ET_DNS_ZONE, DnsConfig, TomlConfig};
 use anyhow::Context;
 use hickory_proto::rr::LowerName;
 use std::collections::BTreeMap;
 
 /// 先使用 `dns.domain`，缺省时依次回退到旧配置 `flags.tld_dns_zone` 和 [`DEFAULT_ET_DNS_ZONE`]。
 #[allow(deprecated)]
-pub fn dns_domain(config: &impl ConfigLoader) -> anyhow::Result<LowerName> {
+pub fn dns_domain(config: &TomlConfig) -> anyhow::Result<LowerName> {
     let dns = config.get_dns();
     if let Some(domain) = dns.as_ref().and_then(|dns| dns.domain.as_deref()) {
         return parse_origin(domain).context("invalid dns.domain");
@@ -32,7 +32,7 @@ pub fn configured_zones(dns: Option<&DnsConfig>) -> anyhow::Result<BTreeMap<Lowe
 }
 
 /// 解析记录来源的元数据，保留用户输入的结构化记录。
-pub fn normalized_dns(config: &impl ConfigLoader) -> anyhow::Result<DnsConfig> {
+pub fn normalized_dns(config: &TomlConfig) -> anyhow::Result<DnsConfig> {
     let dns = config.get_dns();
     if let Some(dns) = &dns {
         compile_dns(dns)?;

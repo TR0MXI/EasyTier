@@ -48,7 +48,7 @@ impl PublicIpv6RouteControl for OspfPublicIpv6RouteHandle {
             return false;
         };
 
-        let mut current = service_impl.self_public_ipv6_addr_lease.lock().unwrap();
+        let mut current = service_impl.self_public_ipv6_addr_lease.lock();
         if *current == lease {
             return false;
         }
@@ -84,7 +84,7 @@ pub struct PeerRoute {
     pub(super) public_ipv6_service: Arc<PublicIpv6Service>,
     pub(super) session_mgr: RouteSessionManager,
 
-    pub(super) tasks: std::sync::Mutex<JoinSet<()>>,
+    pub(super) tasks: parking_lot::Mutex<JoinSet<()>>,
 }
 
 impl Debug for PeerRoute {
@@ -184,7 +184,7 @@ impl PeerRoute {
             public_ipv6_service,
             session_mgr,
 
-            tasks: std::sync::Mutex::new(JoinSet::new()),
+            tasks: parking_lot::Mutex::new(JoinSet::new()),
         })
     }
 
@@ -268,36 +268,27 @@ impl PeerRoute {
             &self.service_impl.settings.network_name(),
         );
 
-        self.tasks
-            .lock()
-            .unwrap()
-            .spawn(Self::update_my_peer_info_routine(
-                self.service_impl.clone(),
-                self.session_mgr.clone(),
-                self.events.clone(),
-            ));
+        self.tasks.lock().spawn(Self::update_my_peer_info_routine(
+            self.service_impl.clone(),
+            self.session_mgr.clone(),
+            self.events.clone(),
+        ));
+
+        self.tasks.lock().spawn(Self::maintain_session_tasks(
+            self.session_mgr.clone(),
+            self.service_impl.clone(),
+        ));
 
         self.tasks
             .lock()
-            .unwrap()
-            .spawn(Self::maintain_session_tasks(
-                self.session_mgr.clone(),
-                self.service_impl.clone(),
-            ));
-
-        self.tasks
-            .lock()
-            .unwrap()
             .spawn(Self::clear_expired_peer(self.service_impl.clone()));
 
         self.tasks
             .lock()
-            .unwrap()
             .spawn(self.public_ipv6_service.clone().provider_gc_routine());
 
         self.tasks
             .lock()
-            .unwrap()
             .spawn(self.public_ipv6_service.clone().client_routine());
     }
 
@@ -321,7 +312,7 @@ impl PeerRoute {
         self.unregister_rpc_services();
 
         let mut tasks = {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock();
             std::mem::replace(&mut *tasks, JoinSet::new())
         };
         tasks.abort_all();
@@ -495,7 +486,7 @@ impl Route for PeerRoute {
     }
 
     async fn set_route_cost_fn(&self, _cost_fn: RouteCostCalculator) {
-        *self.service_impl.cost_calculator.write().unwrap() = Some(_cost_fn);
+        *self.service_impl.cost_calculator.write() = Some(_cost_fn);
         self.service_impl.synced_route_info.version.inc();
         self.service_impl.update_route_table();
     }

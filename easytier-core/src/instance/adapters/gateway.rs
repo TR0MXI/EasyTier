@@ -33,6 +33,7 @@ mod packet_proxy {
     }
 }
 
+use crate::foundation::time::Instant;
 use crate::gateway::{
     dhcp::{DhcpRouteSnapshot, DhcpRouteSource},
     magic_dns::{MagicDnsRouteSnapshot, MagicDnsRouteSource, magic_dns_route_snapshot},
@@ -40,7 +41,6 @@ use crate::gateway::{
 use crate::peers::peer_manager::PeerManagerCore;
 use async_trait::async_trait;
 use cidr::Ipv6Inet;
-use quanta::Instant;
 
 #[async_trait]
 impl DhcpRouteSource for PeerManagerCore {

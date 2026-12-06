@@ -403,7 +403,9 @@ impl ZCPacket {
     pub fn fill_peer_manager_hdr(&mut self, from_peer_id: u32, to_peer_id: u32, packet_type: u8) {
         self.for_each_packet_mut(|packet| {
             let payload_len = packet.payload_len();
-            let hdr = packet.mut_peer_manager_header().unwrap();
+            let hdr = packet
+                .mut_peer_manager_header()
+                .expect("ZCPacket buffer always reserves peer manager header");
             hdr.from_peer_id.set(from_peer_id);
             hdr.to_peer_id.set(to_peer_id);
             hdr.packet_type = packet_type;
@@ -519,8 +521,7 @@ impl ZCPacket {
 
     /// 读取外部网络封装首部。
     pub fn foreign_network_hdr(&self) -> Option<&ForeignNetworkPacketHeader> {
-        if self.peer_manager_header().unwrap().packet_type == PacketType::ForeignNetworkPacket as u8
-        {
+        if self.peer_manager_header()?.packet_type == PacketType::ForeignNetworkPacket as u8 {
             ForeignNetworkPacketHeader::ref_from_prefix(self.payload())
                 .ok()
                 .map(|(header, _)| header)
@@ -552,7 +553,9 @@ impl ZCPacket {
     /// 取出外部网络封装中的节点包。
     pub fn foreign_network_packet(mut self) -> Self {
         let batch = self.batch.take();
-        let hdr = self.foreign_network_hdr().unwrap();
+        let hdr = self
+            .foreign_network_hdr()
+            .expect("foreign_network_packet called on verified foreign network packet");
         let foreign_hdr_len = hdr.get_header_len();
 
         let mut packet = Self::new_from_buf(

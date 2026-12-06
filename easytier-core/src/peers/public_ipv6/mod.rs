@@ -154,8 +154,8 @@ pub struct CorePublicIpv6Runtime {
     config: CoreRuntimeConfigStore,
     host: Arc<dyn PublicIpv6Host>,
     events: Arc<dyn CoreEventSink>,
-    provider_prefix: std::sync::Mutex<Option<Ipv6Cidr>>,
-    lease: std::sync::Mutex<Option<Ipv6Inet>>,
+    provider_prefix: parking_lot::Mutex<Option<Ipv6Cidr>>,
+    lease: parking_lot::Mutex<Option<Ipv6Inet>>,
 }
 
 impl CorePublicIpv6Runtime {
@@ -169,14 +169,14 @@ impl CorePublicIpv6Runtime {
             config,
             host,
             events,
-            provider_prefix: std::sync::Mutex::new(None),
-            lease: std::sync::Mutex::new(None),
+            provider_prefix: parking_lot::Mutex::new(None),
+            lease: parking_lot::Mutex::new(None),
         })
     }
 
     /// 设置当前提供方可分配的前缀。
     pub fn set_provider_prefix(&self, prefix: Option<Ipv6Cidr>) -> bool {
-        let mut current = self.provider_prefix.lock().unwrap();
+        let mut current = self.provider_prefix.lock();
         if *current == prefix {
             return false;
         }
@@ -189,16 +189,15 @@ impl PeerPublicIpv6State for CorePublicIpv6Runtime {
     fn public_ipv6_lease_contains(&self, ip: &Ipv6Addr) -> bool {
         self.lease
             .lock()
-            .unwrap()
             .is_some_and(|lease| lease.address() == *ip)
     }
 
     fn public_ipv6_provider_enabled(&self) -> bool {
-        self.provider_prefix.lock().unwrap().is_some()
+        self.provider_prefix.lock().is_some()
     }
 
     fn advertised_ipv6_public_addr_prefix(&self) -> Option<Ipv6Cidr> {
-        *self.provider_prefix.lock().unwrap()
+        *self.provider_prefix.lock()
     }
 }
 
@@ -243,7 +242,7 @@ impl PublicIpv6Runtime for CorePublicIpv6Runtime {
     }
 
     fn public_ipv6_lease_changed(&self, old: Option<Ipv6Inet>, new: Option<Ipv6Inet>) {
-        *self.lease.lock().unwrap() = new;
+        *self.lease.lock() = new;
         self.events
             .emit(CoreEvent::PublicIpv6LeaseChanged { old, new });
     }
@@ -297,10 +296,11 @@ impl PublicIpv6Runtime for DisabledPublicIpv6Runtime {
 
 #[cfg(test)]
 mod tests {
+    use parking_lot::Mutex;
     use std::net::Ipv6Addr;
     use std::{
         collections::{HashMap, HashSet},
-        sync::{Arc, Mutex},
+        sync::Arc,
     };
 
     use cidr::{Ipv6Cidr, Ipv6Inet};
@@ -330,7 +330,7 @@ mod tests {
         }
 
         fn peer_route_snapshot(&self) -> Vec<PublicIpv6PeerRouteInfo> {
-            self.peers.lock().unwrap().clone()
+            self.peers.lock().clone()
         }
 
         fn publish_self_public_ipv6_lease(&self, _lease: Option<Ipv6Inet>) -> bool {
@@ -387,7 +387,6 @@ mod tests {
         async fn collect_reserved_public_ipv6_addrs(&self, prefix: Ipv6Cidr) -> HashSet<Ipv6Addr> {
             self.reserved
                 .lock()
-                .unwrap()
                 .iter()
                 .copied()
                 .filter(|addr| prefix.contains(addr))
@@ -395,7 +394,7 @@ mod tests {
         }
 
         fn public_ipv6_lease_changed(&self, _old: Option<Ipv6Inet>, new: Option<Ipv6Inet>) {
-            *self.lease.lock().unwrap() = new;
+            *self.lease.lock() = new;
         }
 
         fn public_ipv6_routes_changed(&self, _added: Vec<Ipv6Inet>, _removed: Vec<Ipv6Inet>) {}
@@ -417,7 +416,6 @@ mod tests {
         async fn collect_reserved_public_ipv6_addrs(&self, prefix: Ipv6Cidr) -> HashSet<Ipv6Addr> {
             self.reserved
                 .lock()
-                .unwrap()
                 .iter()
                 .copied()
                 .filter(|addr| prefix.contains(addr))
@@ -429,10 +427,10 @@ mod tests {
         fn emit(&self, event: CoreEvent) {
             match event {
                 CoreEvent::PublicIpv6LeaseChanged { old, new } => {
-                    self.leases.lock().unwrap().push((old, new));
+                    self.leases.lock().push((old, new));
                 }
                 CoreEvent::PublicIpv6RoutesChanged { added, removed } => {
-                    self.route_deltas.lock().unwrap().push((added, removed));
+                    self.route_deltas.lock().push((added, removed));
                 }
                 _ => {}
             }
@@ -460,7 +458,7 @@ mod tests {
         let host = Arc::new(RecordingPublicIpv6Host::default());
         let events = Arc::new(RecordingPublicIpv6Events::default());
         let reserved = "2001:db8::10".parse().unwrap();
-        host.reserved.lock().unwrap().insert(reserved);
+        host.reserved.lock().insert(reserved);
         let runtime = CorePublicIpv6Runtime::new(config.clone(), host.clone(), events.clone());
         let prefix = "2001:db8::/64".parse().unwrap();
         let lease = "2001:db8::20/64".parse().unwrap();
@@ -481,12 +479,9 @@ mod tests {
         runtime.public_ipv6_lease_changed(None, Some(lease));
         assert!(runtime.public_ipv6_lease_contains(&lease.address()));
         runtime.public_ipv6_routes_changed(vec![route], Vec::new());
+        assert_eq!(events.leases.lock().as_slice(), &[(None, Some(lease))]);
         assert_eq!(
-            events.leases.lock().unwrap().as_slice(),
-            &[(None, Some(lease))]
-        );
-        assert_eq!(
-            events.route_deltas.lock().unwrap().as_slice(),
+            events.route_deltas.lock().as_slice(),
             &[(vec![route], Vec::new())]
         );
 
@@ -591,7 +586,7 @@ mod tests {
     async fn reconcile_runtime_clears_public_ipv6_lease_when_auto_is_disabled() {
         let stale_addr = "2001:db8::123/64".parse().unwrap();
         let runtime = Arc::new(TestRuntime::new(false));
-        *runtime.lease.lock().unwrap() = Some(stale_addr);
+        *runtime.lease.lock() = Some(stale_addr);
 
         let service = Arc::new(PublicIpv6Service::new(
             runtime.clone(),
@@ -602,12 +597,12 @@ mod tests {
             }),
             Arc::new(TestSyncTrigger),
         ));
-        *service.my_addr_cache.lock().unwrap() = Some(stale_addr);
+        *service.my_addr_cache.lock() = Some(stale_addr);
 
         service.reconcile_runtime_from_snapshot(&[]);
 
-        assert_eq!(*service.my_addr_cache.lock().unwrap(), None);
-        assert_eq!(*runtime.lease.lock().unwrap(), None);
+        assert_eq!(*service.my_addr_cache.lock(), None);
+        assert_eq!(*runtime.lease.lock(), None);
     }
 
     #[tokio::test]
@@ -634,7 +629,7 @@ mod tests {
 
         service.reconcile_runtime();
 
-        assert_eq!(*runtime.lease.lock().unwrap(), Some(public_addr));
+        assert_eq!(*runtime.lease.lock(), Some(public_addr));
     }
 
     #[test]

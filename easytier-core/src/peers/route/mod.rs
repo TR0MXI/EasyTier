@@ -5,10 +5,10 @@ mod ospf;
 pub(crate) use ospf::PeerRoute;
 mod route_peer_wire;
 
+use crate::foundation::time::Instant;
 use cidr::Ipv4Cidr;
 use cidr::Ipv6Inet;
 use dashmap::DashMap;
-use quanta::Instant;
 use std::{
     collections::BTreeSet,
     net::{Ipv4Addr, Ipv6Addr},

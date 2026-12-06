@@ -356,6 +356,7 @@ fn network_runtime_with_secure_mode(
                 stun_info_source: Some(Arc::new(())),
                 events: Arc::new(()),
                 credential_storage: None,
+                aead_factory: None,
             },
             packet_sender,
             public_ipv6_runtime,

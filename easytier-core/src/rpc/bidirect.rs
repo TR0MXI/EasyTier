@@ -1,5 +1,6 @@
+use parking_lot::Mutex;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -141,7 +142,7 @@ impl BidirectRpcManager {
         );
 
         let (mut inner_rx, mut inner_tx) = inner.split();
-        self.tunnel.lock().unwrap().replace(inner);
+        self.tunnel.lock().replace(inner);
 
         let e_clone = self.error.clone();
         let r_clone = self.running.clone();
@@ -178,7 +179,7 @@ impl BidirectRpcManager {
                 }
                 if let Err(e) = result {
                     tracing::error!(error = ?e, "send to peer failed");
-                    e_clone.lock().unwrap().replace(Error::from(e));
+                    e_clone.lock().replace(Error::from(e));
                     r_clone.store(false, Ordering::Relaxed);
                     break;
                 }
@@ -194,7 +195,7 @@ impl BidirectRpcManager {
                     match timeout(recv_timeout, inner_rx.next()).await {
                         Ok(ret) => ret,
                         Err(e) => {
-                            e_clone.lock().unwrap().replace(e.into());
+                            e_clone.lock().replace(e.into());
                             r_clone.store(false, Ordering::Relaxed);
                             break;
                         }
@@ -207,13 +208,13 @@ impl BidirectRpcManager {
                     Some(Ok(o)) => o,
                     Some(Err(e)) => {
                         tracing::error!(error = ?e, "recv from peer failed");
-                        e_clone.lock().unwrap().replace(Error::from(e));
+                        e_clone.lock().replace(Error::from(e));
                         r_clone.store(false, Ordering::Relaxed);
                         break;
                     }
                     None => {
                         tracing::warn!("peer rpc transport read aborted, exiting");
-                        e_clone.lock().unwrap().replace(Error::Shutdown);
+                        e_clone.lock().replace(Error::Shutdown);
                         r_clone.store(false, Ordering::Relaxed);
                         break;
                     }
@@ -226,7 +227,7 @@ impl BidirectRpcManager {
                 if peer_manager_header.packet_type == PacketType::RpcReq as u8 {
                     if let Err(e) = server_tx.send(o).await {
                         tracing::error!(error = ?e, "send rpc request to server failed");
-                        e_clone.lock().unwrap().replace(Error::from(e));
+                        e_clone.lock().replace(Error::from(e));
                         r_clone.store(false, Ordering::Relaxed);
                         break;
                     }
@@ -234,7 +235,7 @@ impl BidirectRpcManager {
                 } else if peer_manager_header.packet_type == PacketType::RpcResp as u8 {
                     if let Err(e) = client_tx.send(o).await {
                         tracing::error!(error = ?e, "send rpc response to client failed");
-                        e_clone.lock().unwrap().replace(Error::from(e));
+                        e_clone.lock().replace(Error::from(e));
                         r_clone.store(false, Ordering::Relaxed);
                         break;
                     }
@@ -243,7 +244,7 @@ impl BidirectRpcManager {
             }
         });
 
-        self.tasks.lock().unwrap().replace(tasks);
+        self.tasks.lock().replace(tasks);
     }
 
     /// 取得本端 RPC 客户端。
@@ -259,10 +260,10 @@ impl BidirectRpcManager {
     /// 停止双向收发任务。
     pub async fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
-        self.tunnel.lock().unwrap().take();
+        self.tunnel.lock().take();
         self.rpc_client.stop().await;
         self.rpc_server.stop().await;
-        let Some(mut tasks) = self.tasks.lock().unwrap().take() else {
+        let Some(mut tasks) = self.tasks.lock().take() else {
             return;
         };
         tasks.abort_all();
@@ -271,19 +272,19 @@ impl BidirectRpcManager {
 
     /// 取出最近的运行错误。
     pub fn take_error(&self) -> Option<Error> {
-        self.error.lock().unwrap().take()
+        self.error.lock().take()
     }
 
     /// 等待双向 RPC 任务结束。
     pub async fn wait(&self) {
-        let Some(mut tasks) = self.tasks.lock().unwrap().take() else {
+        let Some(mut tasks) = self.tasks.lock().take() else {
             return;
         };
         while tasks.join_next().await.is_some() {
             tasks.abort_all();
         }
         self.running.store(false, Ordering::Relaxed);
-        self.tunnel.lock().unwrap().take();
+        self.tunnel.lock().take();
         self.rpc_client.stop().await;
         self.rpc_server.stop().await;
     }

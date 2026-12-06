@@ -20,7 +20,7 @@ use easytier_proto::{
 use easytier_core::{
     config::{
         api_input::NetworkConfig,
-        toml::{ConfigLoader as _, ConfigSource, TomlConfig},
+        toml::{ConfigSource, TomlConfig},
     },
     instance::{CoreInstance, CoreInstanceHost, manager::InstanceFactory},
 };
@@ -757,7 +757,7 @@ where
             let Some(instance) = self.management.instances.instance(instance_id) else {
                 continue;
             };
-            let Some(config) = instance.toml_config() else {
+            let Some(config) = instance.diagnostics().toml_config() else {
                 continue;
             };
             let Some(control) = self.management.instances.config_control(instance_id) else {

@@ -33,6 +33,7 @@ impl TestPeerConfig {
                 stun_info_source: None,
                 events: Arc::new(()),
                 credential_storage: None,
+                aead_factory: None,
             },
         )
     }

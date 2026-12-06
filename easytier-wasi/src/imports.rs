@@ -155,4 +155,32 @@ unsafe extern "C" {
 
     /// 关闭宿主套接字或监听器句柄，允许重复关闭。
     pub(crate) fn close(handle: u64) -> i32;
+
+    /// 就地加密指定字节并在其后写入 AEAD 标签。来宾须预留标签空间；除 [`crate::abi::HOST_CRYPTO_AUTH_FAILED`] 外，失败时须保留原缓冲区以便回退。
+    #[cfg(feature = "wasi-crypto-offload")]
+    pub(crate) fn crypto_aead_seal(
+        algorithm: u32,
+        key: u32,
+        key_len: u32,
+        nonce: u32,
+        nonce_len: u32,
+        aad: u32,
+        aad_len: u32,
+        buffer: u32,
+        text_len: u32,
+    ) -> i32;
+
+    /// 使用紧随密文的标签验证并就地解密。认证失败时缓冲区可能已修改，必须返回 [`crate::abi::HOST_CRYPTO_AUTH_FAILED`]；其他错误须保留原缓冲区。
+    #[cfg(feature = "wasi-crypto-offload")]
+    pub(crate) fn crypto_aead_open(
+        algorithm: u32,
+        key: u32,
+        key_len: u32,
+        nonce: u32,
+        nonce_len: u32,
+        aad: u32,
+        aad_len: u32,
+        buffer: u32,
+        text_len: u32,
+    ) -> i32;
 }

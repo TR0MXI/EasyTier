@@ -2,19 +2,20 @@
 use crate::host::connector::TcpHolePunchHost;
 
 use crate::connectivity::peer::ConnectorRpcRegistry;
+use parking_lot::Mutex;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
+use crate::foundation::time::Instant;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use dashmap::DashMap;
-use quanta::Instant;
 use rand::RngExt as _;
 use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
@@ -469,12 +470,12 @@ where
     }
 
     fn start(&self) {
-        let mut reaper = self.reaper.lock().unwrap();
+        let mut reaper = self.reaper.lock();
         if reaper.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         {
-            let _tasks = self.tasks.lock().unwrap();
+            let _tasks = self.tasks.lock();
             self.stopping.store(false, Ordering::Release);
         }
         reaper.replace(AbortOnDropHandle::new(tokio::spawn(
@@ -487,13 +488,13 @@ where
     }
 
     async fn stop(&self) {
-        let reaper = self.reaper.lock().unwrap().take();
+        let reaper = self.reaper.lock().take();
         if let Some(reaper) = reaper {
             reaper.abort();
             let _ = reaper.await;
         }
         let mut tasks = {
-            let mut task_slot = self.tasks.lock().unwrap();
+            let mut task_slot = self.tasks.lock();
             std::mem::replace(&mut *task_slot, JoinSet::new())
         };
         tasks.abort_all();
@@ -557,7 +558,7 @@ where
         let host = self.host.clone();
         let socket_context = self.socket_context.clone();
         let transport_sink = self.transport_sink.clone();
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock();
         if self.stopping.load(Ordering::Acquire) {
             return Err(rpc_types::error::Error::Shutdown);
         }

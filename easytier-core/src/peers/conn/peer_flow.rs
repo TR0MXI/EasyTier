@@ -4,7 +4,7 @@ use std::{
     collections::hash_map::RandomState,
     hash::BuildHasher,
     sync::{OnceLock, atomic::Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use atomic_shim::AtomicU64;
@@ -13,7 +13,7 @@ use rapidhash::fast::RandomState as RapidRandomState;
 
 use crate::packet::FlowKey;
 
-use crate::config::PeerConnId;
+use crate::{config::PeerConnId, foundation::time::Instant};
 
 struct FlowBinding {
     conn_id: PeerConnId,

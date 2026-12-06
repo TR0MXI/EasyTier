@@ -1,8 +1,5 @@
-use std::{
-    fmt::Debug,
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{fmt::Debug, net::SocketAddr, sync::Arc};
 
 use dashmap::DashMap;
 use tokio::task::JoinSet;
@@ -80,7 +77,7 @@ where
         let local_addr = socket.local_addr()?;
         let tid_to_socket = self.tid_to_socket.clone();
         socket_map.insert(local_addr, socket.clone());
-        self.tasks.lock().unwrap().spawn(
+        self.tasks.lock().spawn(
             async move {
                 let socket_map_guard = RemoveSocketOnDrop {
                     sockets: socket_map,

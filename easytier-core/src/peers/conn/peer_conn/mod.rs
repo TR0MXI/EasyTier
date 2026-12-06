@@ -66,9 +66,8 @@ use crate::{
     },
     tunnel::{
         Tunnel, TunnelError, ZCPacketStream,
-        filter::{StatsRecorderTunnelFilter, TunnelFilter, TunnelWithFilter},
+        filter::{StatsRecorderTunnelFilter, TunnelFilter, TunnelFilterChain, TunnelWithFilter},
         mpsc::{MpscTunnel, MpscTunnelSender, is_heartbeat},
-        rx_stage::RxStage,
         stats::{Throughput, WindowLatency},
     },
 };
@@ -238,9 +237,8 @@ impl PeerConn {
         let peer_conn_tunnel_filter = StatsRecorderTunnelFilter::new();
         let throughput = peer_conn_tunnel_filter.filter_output();
         let liveness = PeerConnLiveness::new();
-        let filter_chain = Arc::new(liveness.clone())
-            .then(Arc::new(peer_conn_tunnel_filter))
-            .then(Arc::new(session_filter.clone()));
+        let filter_chain = TunnelFilterChain::new(session_filter.clone(), peer_conn_tunnel_filter)
+            .chain(liveness.clone());
         let fec = tunnel_info
             .as_ref()
             .is_some_and(|info| info.tunnel_type == "udp")

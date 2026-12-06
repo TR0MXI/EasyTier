@@ -8,7 +8,7 @@ use easytier_core::instance::manager::InstanceManager;
 #[cfg(feature = "management-rpc")]
 use easytier_core::instance::manager::ProcessRuntimeProvider;
 use easytier_core::{
-    config::toml::{ConfigLoader as _, TomlConfig},
+    config::toml::TomlConfig,
     instance::{CoreInstance, manager::InstanceFactory},
     process_runtime::CoreProcessRuntime,
 };
@@ -276,6 +276,7 @@ mod tests {
         let single = manager.instance(ids[0]).unwrap();
         let multi = manager.instance(ids[1]).unwrap();
         multi
+            .connectors()
             .add_connector(format!("ring://{}", ids[0]).parse().unwrap())
             .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -327,15 +328,19 @@ mod tests {
             let manager = native_cli_instance_manager(true, workers).unwrap();
             let first = manager.create(isolated_config(false, 8), ()).unwrap();
             let second = manager.create(isolated_config(true, 2), ()).unwrap();
-            let runtime = first.runtime_handle().unwrap();
+            let runtime = first.diagnostics().runtime_handle().unwrap();
             assert_ne!(runtime.id(), tokio::runtime::Handle::current().id());
-            assert_eq!(runtime.id(), second.runtime_handle().unwrap().id());
+            assert_eq!(
+                runtime.id(),
+                second.diagnostics().runtime_handle().unwrap().id()
+            );
             assert_eq!(runtime.runtime_flavor(), RuntimeFlavor::MultiThread);
             assert_eq!(runtime.metrics().num_workers(), workers as usize);
 
             first.start().await.unwrap();
             second.start().await.unwrap();
             second
+                .connectors()
                 .add_connector(format!("ring://{}", first.instance_id()).parse().unwrap())
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -366,9 +371,13 @@ mod tests {
             .unwrap();
 
             let added = manager.create(isolated_config(false, 16), ()).unwrap();
-            assert_eq!(runtime.id(), added.runtime_handle().unwrap().id());
+            assert_eq!(
+                runtime.id(),
+                added.diagnostics().runtime_handle().unwrap().id()
+            );
             added.start().await.unwrap();
             added
+                .connectors()
                 .add_connector(format!("ring://{}", second.instance_id()).parse().unwrap())
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -414,7 +423,7 @@ mod tests {
             let instance = create_native_instance(isolated_config(multi_thread, 3)).unwrap();
             caller.block_on(instance.start()).unwrap();
             drop(caller);
-            let executor = instance.runtime_handle().unwrap();
+            let executor = instance.diagnostics().runtime_handle().unwrap();
             let caller = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -566,7 +575,7 @@ mod tests {
         let caller = tokio::runtime::Handle::current();
         let manager = native_compact_instance_manager_with_runtime(caller.clone());
         let instance = manager.create(isolated_config(true, 8), ()).unwrap();
-        assert!(instance.runtime_handle().is_none());
+        assert!(instance.diagnostics().runtime_handle().is_none());
         assert_eq!(
             manager
                 .data_plane_runtime_handle(&instance.instance_id())

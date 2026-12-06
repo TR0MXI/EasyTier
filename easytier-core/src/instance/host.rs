@@ -26,6 +26,7 @@ use crate::{
         tcp::{VirtualTcpListenerFactory, VirtualTcpSocketFactory},
         udp::VirtualUdpSocketFactory,
     },
+    tunnel::HostAeadFactory,
 };
 use std::sync::Arc;
 
@@ -158,6 +159,8 @@ where
     pub events: Arc<dyn CoreEventSink>,
     /// 保存和加载凭证的宿主接口。
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
+    /// 可选的宿主 AEAD 加密器工厂（如 WASI 宿主加解密卸载）。
+    pub aead_factory: Option<Arc<dyn HostAeadFactory>>,
     /// 网关、转发和代理的宿主能力。
     pub gateway: GatewayAdapters,
     /// 连接发现、拨号和监听的宿主能力。
@@ -205,6 +208,7 @@ where
             instance_runtime: Arc::new(()),
             events: Arc::new(()),
             credential_storage: None,
+            aead_factory: None,
             connectivity: ConnectivityAdapters::default(),
             gateway: GatewayAdapters::default(),
             public_ipv6_host: Default::default(),

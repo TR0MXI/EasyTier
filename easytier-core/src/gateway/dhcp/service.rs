@@ -227,7 +227,7 @@ impl DhcpState {
 /// 协调地址选择和宿主接口配置的服务。
 pub struct DhcpService {
     operation: tokio::sync::Mutex<()>,
-    state: std::sync::Mutex<DhcpState>,
+    state: parking_lot::Mutex<DhcpState>,
     route_source: Arc<dyn DhcpRouteSource>,
     runtime_config: CoreRuntimeConfigStore,
     host: Arc<dyn DhcpHost>,
@@ -265,7 +265,7 @@ impl DhcpService {
         });
         Arc::new(Self {
             operation: tokio::sync::Mutex::new(()),
-            state: std::sync::Mutex::new(DhcpState {
+            state: parking_lot::Mutex::new(DhcpState {
                 ipv4,
                 ipv6,
                 needs_apply: true,
@@ -278,7 +278,7 @@ impl DhcpService {
 
     /// 返回当前已提交的地址。
     pub fn current(&self) -> DhcpAddresses {
-        self.state.lock().unwrap().current()
+        self.state.lock().current()
     }
 
     /// 执行一轮地址选择和配置。
@@ -287,7 +287,7 @@ impl DhcpService {
         let interface_closed = self.host.take_interface_closed();
         let snapshot = self.route_source.dhcp_route_snapshot().await;
         let (previous, next, manage_ipv4, manage_ipv6) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             let previous = state.current();
             let mut next = previous;
             if let Some(allocator) = &mut state.ipv4
@@ -326,7 +326,7 @@ impl DhcpService {
         match result {
             Ok(()) => {
                 {
-                    let mut state = self.state.lock().unwrap();
+                    let mut state = self.state.lock();
                     if let Some(allocator) = &mut state.ipv4 {
                         allocator.commit(actual.ipv4);
                     }
@@ -362,10 +362,8 @@ impl DhcpService {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
@@ -378,7 +376,7 @@ mod tests {
     #[async_trait]
     impl DhcpRouteSource for StaticRouteSource {
         async fn dhcp_route_snapshot(&self) -> DhcpRouteSnapshot {
-            self.snapshot.lock().unwrap().clone()
+            self.snapshot.lock().clone()
         }
     }
 
@@ -411,11 +409,10 @@ mod tests {
         }
 
         async fn apply_dhcp(&self, next: DhcpAddresses) -> DhcpApplyOutcome {
-            self.changes.lock().unwrap().push(next);
-            if let Some(address) = self.static_ipv6_patch.lock().unwrap().take() {
+            self.changes.lock().push(next);
+            if let Some(address) = self.static_ipv6_patch.lock().take() {
                 self.runtime_config
                     .lock()
-                    .unwrap()
                     .as_ref()
                     .unwrap()
                     .update_peer_with(|peer| {
@@ -439,13 +436,12 @@ mod tests {
         fn publish_dhcp(&self, previous: DhcpAddresses, actual: DhcpAddresses) {
             self.published_with_permit
                 .store(self.permit_held.load(Ordering::Acquire), Ordering::Release);
-            if let Some(runtime_config) = self.runtime_config.lock().unwrap().as_ref() {
+            if let Some(runtime_config) = self.runtime_config.lock().as_ref() {
                 self.published_runtime_ipv4
                     .lock()
-                    .unwrap()
                     .push(runtime_config.snapshot().peer.runtime.core.routes.ipv4);
             }
-            self.published.lock().unwrap().push((previous, actual));
+            self.published.lock().push((previous, actual));
         }
     }
 
@@ -462,7 +458,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        *routes.snapshot.lock().unwrap() = snapshot;
+        *routes.snapshot.lock() = snapshot;
         (service, runtime_config)
     }
 
@@ -475,7 +471,7 @@ mod tests {
         Arc<StaticRouteSource>,
     ) {
         let runtime = CoreRuntimeConfigStore::new(config, Arc::new(Default::default()));
-        *host.runtime_config.lock().unwrap() = Some(runtime.clone());
+        *host.runtime_config.lock() = Some(runtime.clone());
         let routes = Arc::new(StaticRouteSource {
             snapshot: Mutex::new(Default::default()),
         });
@@ -731,9 +727,9 @@ mod tests {
         }
 
         assert_eq!(service.current().ipv4, None);
-        assert_eq!(*host.changes.lock().unwrap(), [DhcpAddresses::default()]);
+        assert_eq!(*host.changes.lock(), [DhcpAddresses::default()]);
         assert_eq!(
-            *host.published.lock().unwrap(),
+            *host.published.lock(),
             [(DhcpAddresses::default(), DhcpAddresses::default())]
         );
         assert!(
@@ -759,7 +755,7 @@ mod tests {
         assert_ne!(address.address(), address.first_address());
         assert_ne!(address.address(), address.last_address());
         assert_eq!(
-            *host.changes.lock().unwrap(),
+            *host.changes.lock(),
             [
                 DhcpAddresses::default(),
                 DhcpAddresses {
@@ -774,7 +770,7 @@ mod tests {
         );
         assert_eq!(service.reconcile_once().await, has_routes);
         assert_eq!(service.current().ipv4, Some(address));
-        assert_eq!(host.changes.lock().unwrap().len(), 2);
+        assert_eq!(host.changes.lock().len(), 2);
     }
 
     #[tokio::test]
@@ -797,13 +793,13 @@ mod tests {
             ipv6: None,
         };
         assert_eq!(service.current(), addresses);
-        assert_eq!(*host.changes.lock().unwrap(), [addresses]);
+        assert_eq!(*host.changes.lock(), [addresses]);
         assert_eq!(
             runtime_config.snapshot().peer.runtime.core.routes.ipv4,
             Some("198.18.0.1/24".parse().unwrap())
         );
         assert_eq!(
-            *host.published.lock().unwrap(),
+            *host.published.lock(),
             [(DhcpAddresses::default(), addresses)]
         );
     }
@@ -826,10 +822,7 @@ mod tests {
 
         let expected = Some("198.18.0.1/24".parse().unwrap());
         assert!(host.published_with_permit.load(Ordering::Acquire));
-        assert_eq!(
-            host.published_runtime_ipv4.lock().unwrap().as_slice(),
-            &[expected]
-        );
+        assert_eq!(host.published_runtime_ipv4.lock().as_slice(), &[expected]);
         assert!(!host.permit_held.load(Ordering::Acquire));
     }
 
@@ -851,12 +844,12 @@ mod tests {
         service.reconcile_once().await;
 
         assert_eq!(service.current().ipv4, None);
-        assert_eq!(host.changes.lock().unwrap().len(), 2);
+        assert_eq!(host.changes.lock().len(), 2);
         assert_eq!(
             runtime_config.snapshot().peer.runtime.core.routes.ipv4,
             None
         );
-        assert!(host.published.lock().unwrap().is_empty());
+        assert!(host.published.lock().is_empty());
     }
 
     #[tokio::test]
@@ -880,9 +873,9 @@ mod tests {
             ipv4: Some("198.18.0.1/24".parse().unwrap()),
             ipv6: None,
         };
-        assert_eq!(*host.changes.lock().unwrap(), [addresses, addresses]);
+        assert_eq!(*host.changes.lock(), [addresses, addresses]);
         assert_eq!(
-            *host.published.lock().unwrap(),
+            *host.published.lock(),
             [
                 (DhcpAddresses::default(), addresses),
                 (addresses, addresses)
@@ -911,7 +904,7 @@ mod tests {
             addresses.ipv6.unwrap().network(),
             "fd6b:8c2d:91e4::/64".parse().unwrap()
         );
-        let changes = host.changes.lock().unwrap();
+        let changes = host.changes.lock();
         assert_eq!(changes.len(), 2); // 先安装服务，再取得两份租约。
         assert_eq!(changes[1], addresses);
         let config = runtime.snapshot();
@@ -959,7 +952,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        *routes.snapshot.lock().unwrap() = DhcpRouteSnapshot {
+        *routes.snapshot.lock() = DhcpRouteSnapshot {
             has_routes: true,
             used_ipv4: HashSet::from(["10.20.0.1/24".parse().unwrap()]),
             used_ipv6: HashSet::from([
@@ -974,7 +967,6 @@ mod tests {
         routes
             .snapshot
             .lock()
-            .unwrap()
             .used_ipv6
             .remove(&"fd12::2/126".parse().unwrap());
         service.reconcile_once().await;
@@ -1010,7 +1002,7 @@ mod tests {
         assert_eq!(service.current(), addresses);
         assert!(runtime.snapshot().peer.runtime.core.routes.ipv4.is_some());
         assert!(runtime.snapshot().peer.runtime.core.routes.ipv6.is_some());
-        let changes = host.changes.lock().unwrap();
+        let changes = host.changes.lock();
         assert_eq!(&changes[2..], &[addresses, addresses]);
     }
 
@@ -1025,9 +1017,9 @@ mod tests {
             },
         );
         let address = "fd12::7/64".parse().unwrap();
-        *host.static_ipv6_patch.lock().unwrap() = Some(address);
+        *host.static_ipv6_patch.lock() = Some(address);
         service.reconcile_once().await; // 分配器等待期间也适用。
-        assert_eq!(host.changes.lock().unwrap().len(), 1);
+        assert_eq!(host.changes.lock().len(), 1);
         assert_eq!(
             runtime.snapshot().peer.runtime.core.routes.ipv6,
             Some(address)

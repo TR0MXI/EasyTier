@@ -26,7 +26,7 @@ use super::*;
 
 use crate::{
     common::{
-        config::{ConfigLoader, NetworkIdentity, PortForwardConfig, TomlConfigLoader},
+        config::{NetworkIdentity, PortForwardConfig, TomlConfigLoader},
         netns::{NetNS, ROOT_NETNS_NAME},
     },
     instance::config::test_runtime_instance_config,
@@ -244,10 +244,17 @@ async fn init_three_node_ex_with_inst3<F: Fn(TomlConfigLoader) -> TomlConfigLoad
     wait_for_condition(
         || async {
             if !use_public_server {
-                inst2.get_core_instance().route_snapshots().await.len() == 2
+                inst2
+                    .get_core_instance()
+                    .diagnostics()
+                    .route_snapshots()
+                    .await
+                    .len()
+                    == 2
             } else {
                 inst2
                     .get_core_instance()
+                    .diagnostics()
                     .foreign_network_snapshots(false)
                     .await
                     .len()
@@ -260,7 +267,11 @@ async fn init_three_node_ex_with_inst3<F: Fn(TomlConfigLoader) -> TomlConfigLoad
 
     wait_for_condition(
         || async {
-            let routes = inst1.get_core_instance().route_snapshots().await;
+            let routes = inst1
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             println!("routes: {:?}", routes);
             routes.len() == 2
         },
@@ -270,7 +281,11 @@ async fn init_three_node_ex_with_inst3<F: Fn(TomlConfigLoader) -> TomlConfigLoad
 
     wait_for_condition(
         || async {
-            let routes = inst3.get_core_instance().route_snapshots().await;
+            let routes = inst3
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             println!("routes: {:?}", routes);
             routes.len() == 2
         },
@@ -736,8 +751,20 @@ async fn init_public_ipv6_two_node_with_topology(
 
     wait_for_condition(
         || async {
-            provider.get_core_instance().route_snapshots().await.len() == 1
-                && client.get_core_instance().route_snapshots().await.len() == 1
+            provider
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await
+                .len()
+                == 1
+                && client
+                    .get_core_instance()
+                    .diagnostics()
+                    .route_snapshots()
+                    .await
+                    .len()
+                    == 1
         },
         Duration::from_secs(8),
     )
@@ -806,6 +833,7 @@ pub async fn public_ipv6_auto_addr_end_to_end() {
         || async {
             provider
                 .get_core_instance()
+                .diagnostics()
                 .node_snapshot()
                 .await
                 .ipv6_public_addr_prefix
@@ -828,6 +856,7 @@ pub async fn public_ipv6_auto_addr_end_to_end() {
     assert_eq!(
         provider
             .get_core_instance()
+            .diagnostics()
             .node_snapshot()
             .await
             .ipv6_public_addr_prefix,
@@ -839,6 +868,7 @@ pub async fn public_ipv6_auto_addr_end_to_end() {
     assert_eq!(
         provider
             .get_core_instance()
+            .diagnostics()
             .node_snapshot()
             .await
             .ipv6_public_addr_prefix,
@@ -850,8 +880,17 @@ pub async fn public_ipv6_auto_addr_end_to_end() {
             .unwrap()
         )
     );
-    let provider_info = provider.get_core_instance().local_public_ipv6_info().await;
-    let client_peer_id = client.get_core_instance().node_snapshot().await.peer_id;
+    let provider_info = provider
+        .get_core_instance()
+        .diagnostics()
+        .local_public_ipv6_info()
+        .await;
+    let client_peer_id = client
+        .get_core_instance()
+        .diagnostics()
+        .node_snapshot()
+        .await
+        .peer_id;
     assert_eq!(
         provider_info.provider_prefix,
         Some(
@@ -937,6 +976,7 @@ pub async fn public_ipv6_auto_addr_on_link_ndp_proxy_end_to_end() {
         || async {
             provider
                 .get_core_instance()
+                .diagnostics()
                 .node_snapshot()
                 .await
                 .ipv6_public_addr_prefix
@@ -1015,8 +1055,20 @@ pub async fn public_ipv6_auto_addr_reconnect_reuses_same_address() {
 
     wait_for_condition(
         || async {
-            provider.get_core_instance().route_snapshots().await.len() == 1
-                && client.get_core_instance().route_snapshots().await.len() == 1
+            provider
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await
+                .len()
+                == 1
+                && client
+                    .get_core_instance()
+                    .diagnostics()
+                    .route_snapshots()
+                    .await
+                    .len()
+                    == 1
         },
         Duration::from_secs(8),
     )
@@ -1111,8 +1163,20 @@ pub async fn shared_tun_public_ipv6_auto_addr_end_to_end() {
 
     wait_for_condition(
         || async {
-            provider.get_core_instance().route_snapshots().await.len() == 1
-                && client.get_core_instance().route_snapshots().await.len() == 1
+            provider
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await
+                .len()
+                == 1
+                && client
+                    .get_core_instance()
+                    .diagnostics()
+                    .route_snapshots()
+                    .await
+                    .len()
+                    == 1
         },
         Duration::from_secs(8),
     )
@@ -1122,6 +1186,7 @@ pub async fn shared_tun_public_ipv6_auto_addr_end_to_end() {
         || async {
             provider
                 .get_core_instance()
+                .diagnostics()
                 .node_snapshot()
                 .await
                 .ipv6_public_addr_prefix
@@ -1244,13 +1309,21 @@ pub async fn basic_three_node_test(
     check_route(
         "10.144.144.2/24",
         insts[1].peer_id(),
-        insts[0].get_core_instance().route_snapshots().await,
+        insts[0]
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await,
     );
 
     check_route(
         "10.144.144.3/24",
         insts[2].peer_id(),
-        insts[0].get_core_instance().route_snapshots().await,
+        insts[0]
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await,
     );
 
     // Test IPv4 connectivity
@@ -1350,10 +1423,16 @@ pub async fn subnet_proxy_loop_prevention_test() {
 
     println!(
         "inst0 metrics: {:?}",
-        insts[0].get_core_instance().prometheus_metrics()
+        insts[0]
+            .get_core_instance()
+            .diagnostics()
+            .prometheus_metrics()
     );
 
-    let all_metrics = insts[0].get_core_instance().metric_snapshots();
+    let all_metrics = insts[0]
+        .get_core_instance()
+        .diagnostics()
+        .metric_snapshots();
     for metric in all_metrics {
         if metric.name == MetricName::TrafficPacketsSelfTx {
             assert!(metric.value < 40);
@@ -1502,6 +1581,7 @@ pub async fn quic_proxy() {
 
     let metrics = insts[0]
         .get_core_instance()
+        .diagnostics()
         .metric_snapshots()
         .into_iter()
         .filter(|metric| metric.name == MetricName::TcpProxyConnect)
@@ -1602,6 +1682,7 @@ pub async fn subnet_proxy_three_node_test(
     if enable_quic_proxy && !disable_quic_input {
         let metrics = insts[0]
             .get_core_instance()
+            .diagnostics()
             .metric_snapshots()
             .into_iter()
             .filter(|metric| metric.name == MetricName::TcpProxyConnect)
@@ -1618,6 +1699,7 @@ pub async fn subnet_proxy_three_node_test(
     } else if enable_kcp_proxy && !disable_kcp_input {
         let metrics = insts[0]
             .get_core_instance()
+            .diagnostics()
             .metric_snapshots()
             .into_iter()
             .filter(|metric| metric.name == MetricName::TcpProxyConnect)
@@ -1635,6 +1717,7 @@ pub async fn subnet_proxy_three_node_test(
         // tcp subnet proxy
         let metrics = insts[2]
             .get_core_instance()
+            .diagnostics()
             .metric_snapshots()
             .into_iter()
             .filter(|metric| metric.name == MetricName::TcpProxyConnect)
@@ -1840,6 +1923,7 @@ pub async fn proxy_three_node_disconnect_test(#[values("tcp", "wg")] proto: &str
                 || async {
                     insts[0]
                         .get_core_instance()
+                        .diagnostics()
                         .route_snapshots()
                         .await
                         .iter()
@@ -1879,6 +1963,7 @@ pub async fn proxy_three_node_disconnect_test(#[values("tcp", "wg")] proto: &str
                 || async {
                     !insts[0]
                         .get_core_instance()
+                        .diagnostics()
                         .route_snapshots()
                         .await
                         .iter()
@@ -1999,8 +2084,20 @@ pub async fn foreign_network_forward_nic_data() {
 
     wait_for_condition(
         || async {
-            inst1.get_core_instance().route_snapshots().await.len() == 2
-                && inst2.get_core_instance().route_snapshots().await.len() == 2
+            inst1
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await
+                .len()
+                == 2
+                && inst2
+                    .get_core_instance()
+                    .diagnostics()
+                    .route_snapshots()
+                    .await
+                    .len()
+                    == 2
         },
         Duration::from_secs(5),
     )
@@ -2145,7 +2242,11 @@ pub async fn wireguard_vpn_portal(#[values(true, false)] test_v6: bool) {
         .config
         .get_vpn_portal_config()
         .unwrap();
-    let portal_info = insts[2].get_core_instance().vpn_portal_info().await;
+    let portal_info = insts[2]
+        .get_core_instance()
+        .diagnostics()
+        .vpn_portal_info()
+        .await;
     assert_eq!(portal_info.clients.len(), 1);
     let client_info = portal_info
         .clients
@@ -2332,7 +2433,11 @@ pub async fn wireguard_vpn_portal_multi_client() {
 
     // portal 状态：两个客户端均在线，隧道地址等于各自的 attached peer
     // 虚拟 IP，peer_id 互不相同。
-    let portal_info = insts[2].get_core_instance().vpn_portal_info().await;
+    let portal_info = insts[2]
+        .get_core_instance()
+        .diagnostics()
+        .vpn_portal_info()
+        .await;
     assert_eq!(portal_info.clients.len(), 2);
     let client_a = portal_info
         .clients
@@ -2415,7 +2520,11 @@ pub async fn wireguard_vpn_portal_client_roaming() {
     )
     .await;
     let peer_id = {
-        let info = insts[2].get_core_instance().vpn_portal_info().await;
+        let info = insts[2]
+            .get_core_instance()
+            .diagnostics()
+            .vpn_portal_info()
+            .await;
         let client = info
             .clients
             .iter()
@@ -2478,7 +2587,11 @@ pub async fn wireguard_vpn_portal_client_roaming() {
     wait_for_condition(
         || async {
             ping_test(network.namespace("net_d"), "10.144.144.1", None).await;
-            let info = insts[2].get_core_instance().vpn_portal_info().await;
+            let info = insts[2]
+                .get_core_instance()
+                .diagnostics()
+                .vpn_portal_info()
+                .await;
             info.clients.iter().any(|client| {
                 client.name == "roaming-client"
                     && client.state == PortalClientState::Online
@@ -2690,7 +2803,7 @@ pub async fn wireguard_vpn_portal_dynamic_clients() {
     )
     .await;
 
-    let info = core.vpn_portal_info().await;
+    let info = core.diagnostics().vpn_portal_info().await;
     assert_eq!(info.clients.len(), 1);
     assert_eq!(info.clients[0].name, "client-b");
     assert_eq!(info.clients[0].state, PortalClientState::Online);
@@ -2857,7 +2970,11 @@ pub async fn foreign_network_functional_cluster() {
 
     println!(
         "inst1 peer map: {:?}",
-        inst1.get_core_instance().route_snapshots().await
+        inst1
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await
     );
 
     wait_for_condition(
@@ -2953,6 +3070,7 @@ async fn foreign_network_advertises_listeners_for_direct_connect(
         wait_for_condition_named(
             || async {
                 remote_server
+                    .diagnostics()
                     .foreign_network_snapshots(false)
                     .await
                     .contains_key("client-net")
@@ -2961,11 +3079,15 @@ async fn foreign_network_advertises_listeners_for_direct_connect(
             "client-net foreign network snapshot on remote server",
         )
         .await;
-        let remote_peer_id = remote_server.foreign_network_snapshots(false).await["client-net"]
+        let remote_peer_id = remote_server
+            .diagnostics()
+            .foreign_network_snapshots(false)
+            .await["client-net"]
             .my_peer_id_for_this_network;
         wait_for_condition_named(
             || async {
                 client
+                    .diagnostics()
                     .route_snapshots()
                     .await
                     .iter()
@@ -2993,19 +3115,24 @@ async fn foreign_network_advertises_listeners_for_direct_connect(
             .remote_listeners_for_test(remote_peer_id, "client-net")
             .await
             .unwrap();
-        assert_eq!(listeners, remote_server.running_listeners());
+        assert_eq!(listeners, remote_server.connectors().running_listeners());
         wait_for_condition_named(
             || async {
-                client.peer_snapshots().await.iter().any(|peer| {
-                    peer.peer_id == remote_peer_id
-                        && peer.conns.iter().any(|conn| {
-                            conn.is_client
-                                && conn
-                                    .tunnel
-                                    .as_ref()
-                                    .is_some_and(|tunnel| tunnel.tunnel_type == protocol)
-                        })
-                })
+                client
+                    .diagnostics()
+                    .peer_snapshots()
+                    .await
+                    .iter()
+                    .any(|peer| {
+                        peer.peer_id == remote_peer_id
+                            && peer.conns.iter().any(|conn| {
+                                conn.is_client
+                                    && conn
+                                        .tunnel
+                                        .as_ref()
+                                        .is_some_and(|tunnel| tunnel.tunnel_type == protocol)
+                            })
+                    })
             },
             Duration::from_secs(10),
             "direct connection over {protocol}",
@@ -3073,6 +3200,7 @@ pub async fn manual_reconnector(#[values(true, false)] is_foreign: bool) {
         let network_name = inst1.get_global_ctx().get_network_identity().network_name;
         center_inst
             .get_core_instance()
+            .diagnostics()
             .foreign_network_snapshots(false)
             .await
             .get(&network_name)
@@ -3082,6 +3210,7 @@ pub async fn manual_reconnector(#[values(true, false)] is_foreign: bool) {
 
     let conns_len = inst1
         .get_core_instance()
+        .diagnostics()
         .peer_snapshots()
         .await
         .into_iter()
@@ -3361,7 +3490,7 @@ pub async fn port_forward_with_inbound_default_drop_acl_test(
         )
         .await;
 
-        let stats = insts[0].get_core_instance().acl_stats();
+        let stats = insts[0].get_core_instance().diagnostics().acl_stats();
         println!(
             "port forward source bind_port={} dhcp={} enable_quic_proxy={} ACL stats: {}",
             bind_port, dhcp, enable_quic_proxy, stats
@@ -3788,7 +3917,7 @@ pub async fn acl_rule_test_inbound(
 
         assert!(result.is_err(), "TCP 连接 8082 应被 ACL 拦截，不能成功");
 
-        let stats = insts[2].get_core_instance().acl_stats();
+        let stats = insts[2].get_core_instance().diagnostics().acl_stats();
         println!("stats: {:?}", stats);
     }
 
@@ -3833,7 +3962,7 @@ pub async fn acl_rule_test_inbound(
 
         assert!(result.is_err(), "UDP 连接 8080 应被 ACL 拦截，不能成功");
 
-        let stats = insts[2].get_core_instance().acl_stats();
+        let stats = insts[2].get_core_instance().diagnostics().acl_stats();
         println!("stats: {}", stats);
     }
 
@@ -4047,7 +4176,7 @@ pub async fn acl_rule_test_subnet_proxy(
             "TCP 连接子网代理 8081 应被 ACL 拦截，不能成功"
         );
 
-        let stats = insts[2].get_core_instance().acl_stats();
+        let stats = insts[2].get_core_instance().diagnostics().acl_stats();
         println!("ACL stats after TCP tests: {:?}", stats);
     }
 
@@ -4085,7 +4214,7 @@ pub async fn acl_rule_test_subnet_proxy(
         )
         .await;
 
-        let stats = insts[2].get_core_instance().acl_stats();
+        let stats = insts[2].get_core_instance().diagnostics().acl_stats();
         println!("ACL stats after UDP tests: {}", stats);
 
         assert!(
@@ -4146,7 +4275,8 @@ async fn wait_route_cost(inst: &Instance, peer_id: u32, cost: i32, timeout: Dura
         move || {
             let core = core.clone();
             async move {
-                core.route_snapshots()
+                core.diagnostics()
+                    .route_snapshots()
                     .await
                     .iter()
                     .any(|route| route.peer_id == peer_id && route.cost == cost)
@@ -4474,7 +4604,7 @@ pub async fn acl_group_base_test(
         protocol
     );
 
-    let stats = insts[2].get_core_instance().acl_stats();
+    let stats = insts[2].get_core_instance().diagnostics().acl_stats();
     println!("ACL stats after group {} tests: {:?}", protocol, stats);
 
     println!("✓ All group-based ACL tests completed successfully");
@@ -4839,7 +4969,7 @@ pub async fn acl_group_self_test(
         protocol
     );
 
-    let stats = insts[2].get_core_instance().acl_stats();
+    let stats = insts[2].get_core_instance().diagnostics().acl_stats();
     println!("ACL stats after group {} tests: {:?}", protocol, stats);
 
     println!("✓ All group-based ACL tests completed successfully");
@@ -4978,13 +5108,21 @@ pub async fn config_patch_test() {
     check_route(
         "10.144.144.2/24",
         insts[1].peer_id(),
-        insts[0].get_core_instance().route_snapshots().await,
+        insts[0]
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await,
     );
 
     check_route(
         "10.144.144.3/24",
         insts[2].peer_id(),
-        insts[0].get_core_instance().route_snapshots().await,
+        insts[0]
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await,
     );
 
     // 测试1： 修改hostname、ip、子网代理
@@ -5010,7 +5148,11 @@ pub async fn config_patch_test() {
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
     check_route_ex(
-        insts[0].get_core_instance().route_snapshots().await,
+        insts[0]
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await,
         insts[1].peer_id(),
         |r| {
             assert_eq!(r.hostname, "new_inst1");
@@ -5069,6 +5211,7 @@ pub async fn config_patch_test() {
     assert!(
         insts[1]
             .get_core_instance()
+            .diagnostics()
             .node_snapshot()
             .await
             .feature_flags
@@ -5077,6 +5220,7 @@ pub async fn config_patch_test() {
     assert_eq!(
         insts[1]
             .get_core_instance()
+            .diagnostics()
             .node_snapshot()
             .await
             .ipv6_public_addr_prefix,
@@ -5143,6 +5287,7 @@ pub async fn config_patch_disable_relay_data_test() {
     assert!(
         !insts[1]
             .get_core_instance()
+            .diagnostics()
             .node_snapshot()
             .await
             .feature_flags
@@ -5150,7 +5295,11 @@ pub async fn config_patch_disable_relay_data_test() {
     );
 
     check_route_ex(
-        insts[0].get_core_instance().route_snapshots().await,
+        insts[0]
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await,
         dst_peer_id,
         |route| {
             assert_eq!(route.next_hop_peer_id, relay_peer_id);
@@ -5184,6 +5333,7 @@ pub async fn config_patch_disable_relay_data_test() {
     assert!(
         insts[1]
             .get_core_instance()
+            .diagnostics()
             .node_snapshot()
             .await
             .feature_flags
@@ -5194,14 +5344,18 @@ pub async fn config_patch_disable_relay_data_test() {
         || {
             let core = insts[0].get_core_instance();
             async move {
-                core.route_snapshots().await.iter().any(|route| {
-                    route.peer_id == relay_peer_id
-                        && route
-                            .feature_flag
-                            .as_ref()
-                            .map(|flag| flag.avoid_relay_data)
-                            .unwrap_or(false)
-                })
+                core.diagnostics()
+                    .route_snapshots()
+                    .await
+                    .iter()
+                    .any(|route| {
+                        route.peer_id == relay_peer_id
+                            && route
+                                .feature_flag
+                                .as_ref()
+                                .map(|flag| flag.avoid_relay_data)
+                                .unwrap_or(false)
+                    })
             }
         },
         Duration::from_secs(5),
@@ -5209,7 +5363,11 @@ pub async fn config_patch_disable_relay_data_test() {
     .await;
 
     check_route_ex(
-        insts[0].get_core_instance().route_snapshots().await,
+        insts[0]
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await,
         dst_peer_id,
         |route| {
             assert_eq!(route.next_hop_peer_id, relay_peer_id);
@@ -5241,6 +5399,7 @@ pub async fn config_patch_disable_relay_data_test() {
     assert!(
         !insts[1]
             .get_core_instance()
+            .diagnostics()
             .node_snapshot()
             .await
             .feature_flags
@@ -5251,14 +5410,18 @@ pub async fn config_patch_disable_relay_data_test() {
         || {
             let core = insts[0].get_core_instance();
             async move {
-                core.route_snapshots().await.iter().any(|route| {
-                    route.peer_id == relay_peer_id
-                        && route
-                            .feature_flag
-                            .as_ref()
-                            .map(|flag| !flag.avoid_relay_data)
-                            .unwrap_or(false)
-                })
+                core.diagnostics()
+                    .route_snapshots()
+                    .await
+                    .iter()
+                    .any(|route| {
+                        route.peer_id == relay_peer_id
+                            && route
+                                .feature_flag
+                                .as_ref()
+                                .map(|flag| !flag.avoid_relay_data)
+                                .unwrap_or(false)
+                    })
             }
         },
         Duration::from_secs(5),
@@ -5336,7 +5499,11 @@ pub async fn relay_peer_e2e_encryption(#[values("tcp", "udp")] proto: &str) {
     // Wait for routes to be established
     wait_for_condition(
         || async {
-            let routes = insts[0].get_core_instance().route_snapshots().await;
+            let routes = insts[0]
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             routes.len() == 2
         },
         Duration::from_secs(10),
@@ -5346,6 +5513,7 @@ pub async fn relay_peer_e2e_encryption(#[values("tcp", "udp")] proto: &str) {
     // Verify inst1 sees inst3 via inst2 (non-direct path)
     let next_hop_to_inst3 = insts[0]
         .get_core_instance()
+        .diagnostics()
         .route_snapshots()
         .await
         .into_iter()
@@ -5448,7 +5616,11 @@ pub async fn relay_peer_e2e_encryption_udp() {
 
     wait_for_condition(
         || async {
-            let routes = insts[0].get_core_instance().route_snapshots().await;
+            let routes = insts[0]
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             routes.len() == 2
         },
         Duration::from_secs(10),
@@ -5470,7 +5642,10 @@ pub async fn relay_peer_e2e_encryption_udp() {
 
     wait_for_condition(
         || async {
-            let metrics = insts[0].get_core_instance().metric_snapshots();
+            let metrics = insts[0]
+                .get_core_instance()
+                .diagnostics()
+                .metric_snapshots();
             metric_value(&metrics, MetricName::TrafficBytesTx, &tx_labels).is_none()
                 && metric_value(&metrics, MetricName::TrafficPacketsTx, &tx_labels).is_none()
                 && metric_value(&metrics, MetricName::TrafficBytesTx, &total_labels)
@@ -5488,7 +5663,10 @@ pub async fn relay_peer_e2e_encryption_udp() {
 
     wait_for_condition(
         || async {
-            let metrics = insts[2].get_core_instance().metric_snapshots();
+            let metrics = insts[2]
+                .get_core_instance()
+                .diagnostics()
+                .metric_snapshots();
             metric_value(&metrics, MetricName::TrafficBytesRx, &rx_labels).is_none()
                 && metric_value(&metrics, MetricName::TrafficPacketsRx, &rx_labels).is_none()
                 && metric_value(&metrics, MetricName::TrafficBytesRx, &total_labels)
@@ -5544,6 +5722,7 @@ pub async fn relay_peer_session_cleanup() {
 
     let next_hop = insts[0]
         .get_core_instance()
+        .diagnostics()
         .route_snapshots()
         .await
         .into_iter()
@@ -5557,7 +5736,11 @@ pub async fn relay_peer_session_cleanup() {
 
     wait_for_condition(
         || async {
-            let routes = insts[0].get_core_instance().route_snapshots().await;
+            let routes = insts[0]
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             !routes.iter().any(|r| r.peer_id == inst3_peer_id)
         },
         Duration::from_secs(6),
@@ -5657,7 +5840,11 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
                 return false;
             }
             for inst in &insts {
-                let routes = inst.get_core_instance().route_snapshots().await;
+                let routes = inst
+                    .get_core_instance()
+                    .diagnostics()
+                    .route_snapshots()
+                    .await;
                 if routes.len() != insts.len() - 1 {
                     return false;
                 }

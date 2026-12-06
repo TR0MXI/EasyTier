@@ -1,9 +1,10 @@
 //! 宿主协议适配器认证客户端并交付会话。核心维护客户端身份、附属节点的生命周期和会话代次，在宿主收发接口转发原始 IPv4 包。
 
+use parking_lot::RwLock as StdRwLock;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
-    sync::{Arc, RwLock as StdRwLock},
+    sync::Arc,
 };
 
 use std::future::Future;
@@ -192,7 +193,7 @@ impl<N: PortalNetwork> PortalModule<N> {
         let Some(config) = self.config.as_ref() else {
             return Ok(());
         };
-        let config = config.read().unwrap();
+        let config = config.read();
         super::validate_runtime_compatibility(&config, runtime_config)
     }
 
@@ -224,7 +225,7 @@ impl<N: PortalNetwork> PortalModule<N> {
             .map(|client| client.name.clone())
             .collect();
         let removed: Vec<String> = {
-            let mut current = config.write().unwrap();
+            let mut current = config.write();
             let removed: Vec<String> = current
                 .clients
                 .iter()
@@ -245,7 +246,7 @@ impl<N: PortalNetwork> PortalModule<N> {
                 .network_identity
                 .network_name
                 .clone();
-            let mut traffic_metrics = self.traffic_metrics.write().unwrap();
+            let mut traffic_metrics = self.traffic_metrics.write();
             traffic_metrics.retain(|name, _| applied.contains(name));
             for name in &applied {
                 traffic_metrics.entry(name.clone()).or_insert_with(|| {
@@ -393,7 +394,6 @@ impl<N: PortalNetwork> PortalModule<N> {
         } = shared.as_ref();
         let Some(client) = config
             .read()
-            .unwrap()
             .clients
             .iter()
             .find(|client| client.name == session.client_name)
@@ -410,7 +410,7 @@ impl<N: PortalNetwork> PortalModule<N> {
             _ = cancel.cancelled() => return,
             guard = session_lock.lock() => guard,
         };
-        let Some(traffic) = traffic_metrics.read().unwrap().get(&client.name).cloned() else {
+        let Some(traffic) = traffic_metrics.read().get(&client.name).cloned() else {
             // 等待会话锁期间，并发配置更新已移除该客户端。
             tracing::warn!(client = %client.name, "VPN portal client removed before session started");
             return;
@@ -627,11 +627,7 @@ impl<N: PortalNetwork> PortalModule<N> {
 
     /// 读取当前入口状态。
     pub async fn info_snapshot(&self) -> PortalInfoSnapshot {
-        let Some(config) = self
-            .config
-            .as_ref()
-            .map(|config| config.read().unwrap().clone())
-        else {
+        let Some(config) = self.config.as_ref().map(|config| config.read().clone()) else {
             return PortalInfoSnapshot {
                 vpn_type: "null".to_owned(),
                 clients: Vec::new(),

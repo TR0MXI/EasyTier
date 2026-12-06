@@ -187,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use easytier::common::config::{ConfigLoader as _, TomlConfigLoader};
+    use easytier::common::config::TomlConfigLoader;
 
     #[test]
     fn parses_minimal_config_argument() {
@@ -259,6 +259,6 @@ data_compress_algo = "Zstd"
 
         let instance = manager.create(config, ()).unwrap();
 
-        assert_eq!(instance.toml_config().unwrap().dump(), before);
+        assert_eq!(instance.diagnostics().toml_config().unwrap().dump(), before);
     }
 }

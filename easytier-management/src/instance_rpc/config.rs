@@ -5,7 +5,7 @@ use easytier_proto::{
     rpc_types::{self, controller::BaseController},
 };
 
-use easytier_core::config::{api_input::NetworkConfig, toml::ConfigLoader as _};
+use easytier_core::config::api_input::NetworkConfig;
 
 use super::{ReadOnlyInstanceResolver, ResolvedInstanceManagementRpc};
 
@@ -37,6 +37,7 @@ where
     ) -> rpc_types::error::Result<GetConfigResponse> {
         let config = self
             .instance(request.instance.as_ref())?
+            .diagnostics()
             .toml_config()
             .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))?;
         Ok(GetConfigResponse {

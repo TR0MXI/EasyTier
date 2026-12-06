@@ -78,7 +78,7 @@ pub(super) fn compose_native_core_instance(
         host_config,
     );
     adapters.instance_runtime = runtime_host;
-    NativeCoreInstance::from_toml(toml_config, adapters)
+    Ok(NativeCoreInstance::from_toml(toml_config, adapters)?)
 }
 
 impl CoreEventSink for GlobalCtx {
@@ -269,19 +269,16 @@ fn configure_runtime_core_host_adapters(
         adapters.public_ipv6_provider = Some(runtime_public_ipv6_provider_platform(&global_ctx));
     }
     #[cfg(feature = "wireguard")]
-    if host_config.vpn_portal_enabled {
-        use crate::common::config::ConfigLoader as _;
-
-        if let Some(config) = global_ctx
+    if host_config.vpn_portal_enabled
+        && let Some(config) = global_ctx
             .config
             .get_vpn_portal_config()
             .filter(|config| config.enabled != Some(false))
-        {
-            adapters.gateway.vpn_portal = Some(
-                crate::vpn_portal::wireguard::WireGuardPortalHost::new(global_ctx.clone(), config)
-                    as Arc<dyn PortalHost>,
-            );
-        }
+    {
+        adapters.gateway.vpn_portal = Some(crate::vpn_portal::wireguard::WireGuardPortalHost::new(
+            global_ctx.clone(),
+            config,
+        ) as Arc<dyn PortalHost>);
     }
     adapters
 }
@@ -426,8 +423,8 @@ mod tests {
             start_a.unwrap();
             start_b.unwrap();
 
-            let listener = instance_a.running_listeners().pop().unwrap();
-            instance_b.add_connector(listener).unwrap();
+            let listener = instance_a.connectors().running_listeners().pop().unwrap();
+            instance_b.connectors().add_connector(listener).unwrap();
             let peer_a_id = instance_a.peer_id();
             let peer_b_id = instance_b.peer_id();
             loop {
@@ -530,8 +527,8 @@ mod tests {
         let (start_a, start_b) = tokio::join!(instance_a.start(), instance_b.start());
         start_a.unwrap();
         start_b.unwrap();
-        let listener = instance_a.running_listeners().pop().unwrap();
-        instance_b.add_connector(listener).unwrap();
+        let listener = instance_a.connectors().running_listeners().pop().unwrap();
+        instance_b.connectors().add_connector(listener).unwrap();
 
         let peer_a_id = instance_a.peer_id();
         let peer_b_id = instance_b.peer_id();

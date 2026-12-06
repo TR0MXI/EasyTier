@@ -1,7 +1,8 @@
+use parking_lot::Mutex as StdMutex;
 use std::{
     fmt, io,
     net::SocketAddr,
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{Arc, Weak},
 };
 
 use async_trait::async_trait;
@@ -126,7 +127,7 @@ where
     async fn listen(&mut self) -> anyhow::Result<()> {
         self.layer = None;
         self.socket = None;
-        *self.layer_ref.lock().unwrap() = None;
+        *self.layer_ref.lock() = None;
 
         let socket = self.factory.bind_udp(self.request.bind.clone()).await?;
         let local_addr = socket.local_addr()?;
@@ -143,7 +144,7 @@ where
             .map_err(|_| anyhow::anyhow!("failed to update udp listener port for {}", self.url))?;
         self.request.bind.local_addr = Some(local_addr);
 
-        *self.layer_ref.lock().unwrap() = Some(Arc::downgrade(&layer));
+        *self.layer_ref.lock() = Some(Arc::downgrade(&layer));
         self.socket = Some(socket);
         self.layer = Some(layer);
         Ok(())
@@ -187,7 +188,7 @@ where
     F: VirtualUdpSocketFactory,
 {
     fn get(&self) -> Option<u32> {
-        let layer = self.layer.lock().unwrap();
+        let layer = self.layer.lock();
         let Some(layer) = layer.as_ref().and_then(Weak::upgrade) else {
             return Some(0);
         };

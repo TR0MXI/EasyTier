@@ -1,5 +1,9 @@
 use crate::{config::EncryptionAlgorithm, packet::ZCPacket};
-use std::{collections::hash_map::DefaultHasher, hash::Hasher, sync::Arc};
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::Hasher,
+    sync::{Arc, OnceLock},
+};
 
 #[cfg(feature = "aes-gcm")]
 #[cfg_attr(
@@ -17,29 +21,38 @@ pub mod chacha20;
 mod openssl;
 #[cfg(feature = "ring-crypto")]
 mod ring;
-pub(crate) mod wasi_host;
 
 pub mod xor;
 
+/// 隧道载荷加解密与算法校验错误。
 // 禁用的后端与 AEAD 后端共用错误接口。
 #[allow(dead_code)]
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    /// 数据包载荷长度不足以包含所需首部或认证尾。
     #[error("packet is too short. len: {0}")]
     PacketTooShort(usize),
+    /// 解密或认证标签校验失败。
     #[error("decryption failed")]
     DecryptionFailed,
+    /// 加密过程失败。
     #[error("encryption failed")]
     EncryptionFailed,
+    /// 未知的加密算法名称。
     #[error("invalid encryption algorithm: {0}")]
     InvalidAlgorithm(String),
+    /// 算法名称有效，但当前构建或宿主未提供该实现。
     #[error("encryption algorithm is unavailable in this build: {0}")]
     AlgorithmUnavailable(String),
 }
 
+/// 逐包载荷加解密器接口。
 pub trait Encryptor: Send + Sync + 'static {
+    /// 就地解密并验证数据包载荷。
     fn decrypt(&self, zc_packet: &mut ZCPacket) -> Result<(), Error>;
+    /// 使用随机随机数就地加密数据包载荷。
     fn encrypt(&self, zc_packet: &mut ZCPacket) -> Result<(), Error>;
+    /// 使用可选指定随机数就地加密数据包载荷。
     fn encrypt_with_nonce(
         &self,
         zc_packet: &mut ZCPacket,
@@ -47,6 +60,31 @@ pub trait Encryptor: Send + Sync + 'static {
     ) -> Result<(), Error> {
         self.encrypt(zc_packet)
     }
+}
+
+/// 宿主提供的 AEAD 加密器工厂，用于在 WASI 等宿主环境中卸载逐包加解密并保留软件回退。
+pub trait HostAeadFactory: Send + Sync + 'static {
+    /// 判断宿主工厂是否支持指定加密算法。
+    fn supports(&self, algorithm: EncryptionAlgorithm) -> bool;
+
+    /// 按算法与密钥构造宿主加密器；返回 `None` 时回退到内置软件后端。
+    fn create_aead(
+        &self,
+        algorithm: EncryptionAlgorithm,
+        key: &[u8],
+        fallback: Arc<dyn Encryptor>,
+    ) -> Option<Arc<dyn Encryptor>>;
+}
+
+static DEFAULT_HOST_AEAD_FACTORY: OnceLock<Arc<dyn HostAeadFactory>> = OnceLock::new();
+
+/// 注册进程级默认宿主 AEAD 工厂（仅首次调用生效，返回是否注册成功）。
+pub fn install_host_aead_factory(factory: Arc<dyn HostAeadFactory>) -> bool {
+    DEFAULT_HOST_AEAD_FACTORY.set(factory).is_ok()
+}
+
+pub(crate) fn default_host_aead_factory() -> Option<&'static dyn HostAeadFactory> {
+    DEFAULT_HOST_AEAD_FACTORY.get().map(Arc::as_ref)
 }
 
 pub struct NullCipher;
@@ -84,7 +122,9 @@ pub fn derive_key_256(secret: &str) -> [u8; 32] {
 
 impl Encryptor for NullCipher {
     fn decrypt(&self, zc_packet: &mut ZCPacket) -> Result<(), Error> {
-        let pm_header = zc_packet.peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(zc_packet.buf_len()))?;
         if pm_header.is_encrypted() {
             Err(Error::DecryptionFailed)
         } else {
@@ -132,7 +172,7 @@ fn unavailable_encryptor(algorithm: &str) -> Arc<dyn Encryptor> {
     })
 }
 
-pub(crate) fn algorithm_is_available(algorithm: EncryptionAlgorithm) -> bool {
+fn software_algorithm_is_available(algorithm: EncryptionAlgorithm) -> bool {
     match algorithm {
         EncryptionAlgorithm::Xor => true,
         EncryptionAlgorithm::AesGcm | EncryptionAlgorithm::Aes256Gcm => cfg!(any(
@@ -146,6 +186,20 @@ pub(crate) fn algorithm_is_available(algorithm: EncryptionAlgorithm) -> bool {
             feature = "ring-crypto"
         )),
     }
+}
+
+pub(crate) fn algorithm_is_available_with_factory(
+    algorithm: EncryptionAlgorithm,
+    factory: Option<&dyn HostAeadFactory>,
+) -> bool {
+    let factory =
+        factory.or_else(|| default_host_aead_factory().map(|f| f as &dyn HostAeadFactory));
+    software_algorithm_is_available(algorithm)
+        || (is_aead_algorithm(algorithm) && factory.is_some_and(|f| f.supports(algorithm)))
+}
+
+pub(crate) fn algorithm_is_available(algorithm: EncryptionAlgorithm) -> bool {
+    algorithm_is_available_with_factory(algorithm, None)
 }
 
 fn is_aead_algorithm(algorithm: EncryptionAlgorithm) -> bool {
@@ -187,7 +241,7 @@ fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend>
     any(feature = "aes-gcm", feature = "chacha20")
 ))]
 fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
-    (is_aead_algorithm(algorithm) && algorithm_is_available(algorithm))
+    (is_aead_algorithm(algorithm) && software_algorithm_is_available(algorithm))
         .then_some(AeadBackend::RustCrypto)
 }
 
@@ -202,7 +256,7 @@ fn preferred_aead_backend(_algorithm: EncryptionAlgorithm) -> Option<AeadBackend
 }
 
 #[allow(unreachable_patterns)]
-fn create_aes_128(key: [u8; 16]) -> Arc<dyn Encryptor> {
+fn create_aes_128(key: [u8; 16], factory: Option<&dyn HostAeadFactory>) -> Arc<dyn Encryptor> {
     let fallback = match preferred_aead_backend(EncryptionAlgorithm::AesGcm) {
         #[cfg(feature = "ring-crypto")]
         Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_aes128_gcm(key)),
@@ -216,11 +270,11 @@ fn create_aes_128(key: [u8; 16]) -> Arc<dyn Encryptor> {
         Some(AeadBackend::RustCrypto) => Arc::new(aes_gcm::AesGcmCipher::new_128(key)),
         _ => unavailable_encryptor("aes-gcm"),
     };
-    maybe_offload_aead(EncryptionAlgorithm::AesGcm, &key, fallback)
+    maybe_offload_aead(EncryptionAlgorithm::AesGcm, &key, fallback, factory)
 }
 
 #[allow(unreachable_patterns)]
-fn create_aes_256(key: [u8; 32]) -> Arc<dyn Encryptor> {
+fn create_aes_256(key: [u8; 32], factory: Option<&dyn HostAeadFactory>) -> Arc<dyn Encryptor> {
     let fallback = match preferred_aead_backend(EncryptionAlgorithm::Aes256Gcm) {
         #[cfg(feature = "ring-crypto")]
         Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_aes256_gcm(key)),
@@ -234,11 +288,11 @@ fn create_aes_256(key: [u8; 32]) -> Arc<dyn Encryptor> {
         Some(AeadBackend::RustCrypto) => Arc::new(aes_gcm::AesGcmCipher::new_256(key)),
         _ => unavailable_encryptor("aes-256-gcm"),
     };
-    maybe_offload_aead(EncryptionAlgorithm::Aes256Gcm, &key, fallback)
+    maybe_offload_aead(EncryptionAlgorithm::Aes256Gcm, &key, fallback, factory)
 }
 
 #[allow(unreachable_patterns)]
-fn create_chacha20(key: [u8; 32]) -> Arc<dyn Encryptor> {
+fn create_chacha20(key: [u8; 32], factory: Option<&dyn HostAeadFactory>) -> Arc<dyn Encryptor> {
     let fallback = match preferred_aead_backend(EncryptionAlgorithm::ChaCha20) {
         #[cfg(feature = "ring-crypto")]
         Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_chacha20(key)),
@@ -252,40 +306,65 @@ fn create_chacha20(key: [u8; 32]) -> Arc<dyn Encryptor> {
         Some(AeadBackend::RustCrypto) => Arc::new(chacha20::ChaCha20Cipher::new(key)),
         _ => unavailable_encryptor("chacha20"),
     };
-    maybe_offload_aead(EncryptionAlgorithm::ChaCha20, &key, fallback)
+    maybe_offload_aead(EncryptionAlgorithm::ChaCha20, &key, fallback, factory)
 }
 
-#[cfg(all(target_os = "wasi", feature = "wasi-crypto-offload"))]
 fn maybe_offload_aead(
     algorithm: EncryptionAlgorithm,
     key: &[u8],
     fallback: Arc<dyn Encryptor>,
+    factory: Option<&dyn HostAeadFactory>,
 ) -> Arc<dyn Encryptor> {
-    Arc::new(wasi_host::WasiHostAead::new(algorithm, key, fallback))
-}
-
-#[cfg(not(all(target_os = "wasi", feature = "wasi-crypto-offload")))]
-fn maybe_offload_aead(
-    _algorithm: EncryptionAlgorithm,
-    _key: &[u8],
-    fallback: Arc<dyn Encryptor>,
-) -> Arc<dyn Encryptor> {
+    let factory =
+        factory.or_else(|| default_host_aead_factory().map(|f| f as &dyn HostAeadFactory));
+    if let Some(factory) = factory
+        && let Some(encryptor) = factory.create_aead(algorithm, key, fallback.clone())
+    {
+        return encryptor;
+    }
     fallback
 }
 
-pub(crate) fn validate_algorithm(algorithm: &str) -> Result<(), Error> {
+pub(crate) fn validate_algorithm_with_factory(
+    algorithm: &str,
+    factory: Option<&dyn HostAeadFactory>,
+) -> Result<(), Error> {
     let parsed = algorithm
         .parse::<EncryptionAlgorithm>()
         .map_err(|_| Error::InvalidAlgorithm(algorithm.to_owned()))?;
-    if algorithm_is_available(parsed) {
+    if algorithm_is_available_with_factory(parsed, factory) {
         Ok(())
     } else {
         Err(Error::AlgorithmUnavailable(parsed.to_string()))
     }
 }
 
+#[cfg(test)]
+pub(crate) fn validate_algorithm(algorithm: &str) -> Result<(), Error> {
+    validate_algorithm_with_factory(algorithm, None)
+}
+
 pub(super) fn effective_algorithm_uses_xor(algorithm: &str) -> bool {
     algorithm.parse() == Ok(EncryptionAlgorithm::Xor)
+}
+
+/// 按算法名称与可选宿主 AEAD 工厂创建加密器。宿主工厂未提供实现时回退到内置软件后端。
+pub(crate) fn create_encryptor_with_factory(
+    algorithm: &str,
+    key_128: [u8; 16],
+    key_256: [u8; 32],
+    factory: Option<&dyn HostAeadFactory>,
+) -> Arc<dyn Encryptor> {
+    let Ok(algorithm) = algorithm.parse::<EncryptionAlgorithm>() else {
+        return invalid_encryptor(algorithm);
+    };
+
+    match algorithm {
+        EncryptionAlgorithm::Xor => Arc::new(xor::XorCipher::new(&key_128)),
+        EncryptionAlgorithm::AesGcm => create_aes_128(key_128, factory),
+        EncryptionAlgorithm::Aes256Gcm => create_aes_256(key_256, factory),
+        EncryptionAlgorithm::ChaCha20 => create_chacha20(key_256, factory),
+    }
 }
 
 /// 按算法名称创建加密器。接受用户配置的调用方在构建时校验名称。协议路径遇到无效或未启用的算法时，返回的加密器会在使用时报告具体错误。
@@ -294,24 +373,25 @@ pub fn create_encryptor(
     key_128: [u8; 16],
     key_256: [u8; 32],
 ) -> Arc<dyn Encryptor> {
-    let Ok(algorithm) = algorithm.parse::<EncryptionAlgorithm>() else {
-        return invalid_encryptor(algorithm);
-    };
-
-    match algorithm {
-        EncryptionAlgorithm::Xor => Arc::new(xor::XorCipher::new(&key_128)),
-        EncryptionAlgorithm::AesGcm => create_aes_128(key_128),
-        EncryptionAlgorithm::Aes256Gcm => create_aes_256(key_256),
-        EncryptionAlgorithm::ChaCha20 => create_chacha20(key_256),
-    }
+    create_encryptor_with_factory(algorithm, key_128, key_256, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{StandardAeadTail, ZCPacket};
 
+    #[cfg(any(
+        all(
+            feature = "ring-crypto",
+            any(feature = "aes-gcm", feature = "chacha20")
+        ),
+        all(
+            feature = "openssl-crypto",
+            any(feature = "aes-gcm", feature = "chacha20", feature = "ring-crypto")
+        )
+    ))]
     fn assert_interoperable(left: &dyn Encryptor, right: &dyn Encryptor) {
+        use crate::packet::{StandardAeadTail, ZCPacket};
         let plaintext = b"cross-backend compatibility";
         let nonce = [9; StandardAeadTail::NONCE_SIZE];
         let mut left_packet = ZCPacket::new_with_payload(plaintext);
@@ -407,6 +487,56 @@ mod tests {
     }
 
     #[test]
+    fn host_aead_factory_enables_all_three_aead_algorithms_and_overrides_creation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingCipher(Arc<AtomicUsize>);
+        impl Encryptor for CountingCipher {
+            fn decrypt(&self, _zc_packet: &mut ZCPacket) -> Result<(), Error> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn encrypt(&self, _zc_packet: &mut ZCPacket) -> Result<(), Error> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        struct FakeHostFactory(Arc<AtomicUsize>);
+        impl HostAeadFactory for FakeHostFactory {
+            fn supports(&self, algorithm: EncryptionAlgorithm) -> bool {
+                matches!(
+                    algorithm,
+                    EncryptionAlgorithm::AesGcm
+                        | EncryptionAlgorithm::Aes256Gcm
+                        | EncryptionAlgorithm::ChaCha20
+                )
+            }
+
+            fn create_aead(
+                &self,
+                _algorithm: EncryptionAlgorithm,
+                _key: &[u8],
+                _fallback: Arc<dyn Encryptor>,
+            ) -> Option<Arc<dyn Encryptor>> {
+                Some(Arc::new(CountingCipher(self.0.clone())))
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let factory = FakeHostFactory(hits.clone());
+        for name in ["aes-gcm", "aes-256-gcm", "chacha20"] {
+            validate_algorithm_with_factory(name, Some(&factory)).unwrap();
+            let cipher = create_encryptor_with_factory(name, [1; 16], [2; 32], Some(&factory));
+            let mut pkt = ZCPacket::new_with_payload(b"hello");
+            pkt.fill_peer_manager_hdr(1, 2, 1);
+            cipher.encrypt(&mut pkt).unwrap();
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
     fn preferred_backend_matches_compiled_features() {
         for algorithm in [
             EncryptionAlgorithm::AesGcm,
@@ -422,7 +552,8 @@ mod tests {
                 not(feature = "openssl-crypto"),
                 any(feature = "aes-gcm", feature = "chacha20")
             ))]
-            let expected = algorithm_is_available(algorithm).then_some(AeadBackend::RustCrypto);
+            let expected =
+                software_algorithm_is_available(algorithm).then_some(AeadBackend::RustCrypto);
             #[cfg(not(any(
                 feature = "ring-crypto",
                 feature = "openssl-crypto",

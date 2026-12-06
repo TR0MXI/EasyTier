@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use arc_swap::ArcSwapOption;
@@ -18,6 +18,7 @@ use tracing::Instrument;
 
 use super::{peer_conn::PeerConn, peer_flow::FlowBindings};
 use crate::config::PeerConnId;
+use crate::foundation::time::Instant;
 use crate::peers::{PacketRecvChan, recv_queue::PeerReceiveQueue, util::shrink_dashmap};
 use crate::{
     config::PeerId,
@@ -431,6 +432,7 @@ impl Drop for Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::foundation::time::Instant;
     use crate::{
         config::PeerConnectionOrigin,
         packet::PacketType,

@@ -1,7 +1,5 @@
-use std::{
-    net::Ipv4Addr,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{net::Ipv4Addr, sync::Arc};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -71,13 +69,13 @@ impl MagicDnsResolverState {
     }
 
     fn stop(&self) -> JoinSet<()> {
-        let mut tasks = self.tasks.lock().unwrap().take().unwrap_or_default();
+        let mut tasks = self.tasks.lock().take().unwrap_or_default();
         tasks.abort_all();
         tasks
     }
 
     fn reply(&self, mut packet: ZCPacket, info: MagicDnsPacketInfo, response: Option<&[u8]>) {
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = self.tasks.lock();
         if tasks.is_none() {
             return;
         }
@@ -94,7 +92,7 @@ impl MagicDnsResolverState {
         query: MagicDnsQuery,
         resolver: Arc<dyn MagicDnsQueryResolver>,
     ) {
-        let mut guard = self.tasks.lock().unwrap();
+        let mut guard = self.tasks.lock();
         let Some(tasks) = guard.as_mut() else {
             return;
         };
@@ -500,7 +498,7 @@ mod tests {
             resolver.release.notify_waiters();
             loop {
                 let finished = {
-                    let mut guard = state.tasks.lock().unwrap();
+                    let mut guard = state.tasks.lock();
                     let tasks = guard.as_mut().unwrap();
                     while tasks.try_join_next().is_some() {}
                     tasks.is_empty()

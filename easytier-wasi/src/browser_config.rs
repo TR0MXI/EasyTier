@@ -2,7 +2,7 @@ use wasm_bindgen::prelude::*;
 
 use easytier_core::config::{
     api_input::{NetworkConfig, merge_network_config_toml},
-    toml::{ConfigLoader, TomlConfig},
+    toml::TomlConfig,
 };
 
 fn js_error(error: impl std::fmt::Debug) -> JsValue {

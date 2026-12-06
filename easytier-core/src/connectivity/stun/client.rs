@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
+use crate::foundation::time::Instant;
 use anyhow::Context as _;
 use bytecodec::{DecodeExt as _, EncodeExt as _};
-use quanta::Instant;
 use rand::seq::IteratorRandom as _;
 use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder};
 use tokio::{

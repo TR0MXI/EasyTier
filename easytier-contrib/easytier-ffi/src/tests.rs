@@ -6,7 +6,7 @@ use crate::{
     *,
 };
 use easytier::{
-    common::config::{ConfigFileControl, ConfigLoader as _, TomlConfigLoader},
+    common::config::{ConfigFileControl, TomlConfigLoader},
     web_client::WebClientHooks,
 };
 use serde_json::Value;

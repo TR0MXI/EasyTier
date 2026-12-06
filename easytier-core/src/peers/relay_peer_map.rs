@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use crate::foundation::time::Instant;
 use dashmap::DashMap;
 use prost::Message;
-use quanta::Instant;
 use snow::params::NoiseParams;
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 

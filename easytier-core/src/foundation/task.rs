@@ -1,6 +1,7 @@
+use parking_lot::Mutex;
 use std::{
     result::Result,
-    sync::{Arc, Mutex, Weak, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -24,7 +25,7 @@ where
         let Some(tasks) = tasks.upgrade() else {
             break;
         };
-        while tasks.lock().unwrap().try_join_next().is_some() {}
+        while tasks.lock().try_join_next().is_some() {}
     }
     tracing::debug!(origin, "joinset task reaper exited");
 }
@@ -113,7 +114,7 @@ where
     }
 
     pub fn start(&self) {
-        let mut task_slot = self.main_loop_task.lock().unwrap();
+        let mut task_slot = self.main_loop_task.lock();
         if task_slot.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
@@ -127,7 +128,7 @@ where
     }
 
     pub async fn stop(&self) {
-        let task = self.main_loop_task.lock().unwrap().take();
+        let task = self.main_loop_task.lock().take();
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -287,7 +288,6 @@ mod tests {
         let weak_tasks = Arc::downgrade(&tasks);
         tasks
             .lock()
-            .unwrap()
             .spawn(reap_joinset_background(weak_tasks.clone(), "test"));
 
         drop(tasks);

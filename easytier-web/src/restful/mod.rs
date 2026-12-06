@@ -16,7 +16,7 @@ use axum::routing::{delete, post};
 use axum::{Extension, Json, Router, extract::State, routing::get};
 use axum_login::tower_sessions::{ExpiredDeletion, SessionManagerLayer};
 use axum_login::{AuthManagerLayerBuilder, AuthUser, login_required};
-use easytier::common::config::{ConfigLoader, NetworkConfig, TomlConfig};
+use easytier::common::config::{NetworkConfig, TomlConfig};
 use easytier::proto::rpc_types;
 use network::NetworkApi;
 use sea_orm::DbErr;

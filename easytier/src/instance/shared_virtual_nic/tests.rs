@@ -12,8 +12,7 @@ const REGISTRATION: SharedVirtualNicMemberRegistrationId = uuid::Uuid::from_u128
 #[ignore = "requires Administrator privileges and wintun.dll"]
 async fn idle_shared_nic_releases_name_while_registry_remains_alive() {
     use crate::{
-        arch::windows::list_interface_firewall_rules,
-        common::config::{ConfigLoader, TomlConfigLoader},
+        arch::windows::list_interface_firewall_rules, common::config::TomlConfigLoader,
         instance::test_instance::TestInstance,
     };
     use easytier_core::process_runtime::CoreProcessRuntime;

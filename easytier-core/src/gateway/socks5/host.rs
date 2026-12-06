@@ -1,7 +1,8 @@
+use parking_lot::Mutex;
 use std::{
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use crate::{
@@ -156,7 +157,7 @@ where
     loop {
         let (size, client) = association.inbound.recv_from(&mut buffer).await?;
         {
-            let mut pinned = association.client.lock().unwrap();
+            let mut pinned = association.client.lock();
             match *pinned {
                 None => *pinned = Some(client),
                 Some(current) if current == client => {}
@@ -193,7 +194,7 @@ where
     let mut buffer = vec![0u8; 0x10000];
     loop {
         let (size, remote) = outbound.recv_from(&mut buffer).await?;
-        let client = *association.client.lock().unwrap();
+        let client = *association.client.lock();
         let Some(client) = client else {
             continue;
         };
@@ -248,12 +249,12 @@ mod tests {
         }
 
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
-            self.sends.lock().unwrap().push((data.to_vec(), addr));
+            self.sends.lock().push((data.to_vec(), addr));
             Ok(data.len())
         }
 
         async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            let (data, addr) = self.receives.lock().unwrap().pop_front().unwrap();
+            let (data, addr) = self.receives.lock().pop_front().unwrap();
             buf[..data.len()].copy_from_slice(&data);
             Ok((data.len(), addr))
         }
@@ -271,7 +272,7 @@ mod tests {
 
         async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
             self.binds.fetch_add(1, Ordering::Relaxed);
-            self.options.lock().unwrap().push(options);
+            self.options.lock().push(options);
             Ok(Arc::new(MockSocket::default()))
         }
     }
@@ -300,7 +301,7 @@ mod tests {
         let association = runtime.bind_udp_association().await.unwrap();
         assert_eq!(association.local_addr().unwrap().port(), 42000);
         assert_eq!(host.binds.load(Ordering::Relaxed), 1);
-        let options = host.options.lock().unwrap();
+        let options = host.options.lock();
         assert_eq!(
             options[0].purpose,
             crate::socket::udp::UdpSocketPurpose::Socks5
@@ -327,7 +328,7 @@ mod tests {
         ignored.extend_from_slice(b"ignored");
         let mut fragmented = new_udp_header(target).unwrap();
         fragmented[2] = 1;
-        inbound.receives.lock().unwrap().extend([
+        inbound.receives.lock().extend([
             (request, client),
             (ignored, other_client),
             (fragmented, client),
@@ -341,8 +342,8 @@ mod tests {
         };
         transfer_requests(&association, &outbound).await.unwrap();
 
-        assert_eq!(*association.client.lock().unwrap(), Some(client));
-        let sends = outbound.sends.lock().unwrap();
+        assert_eq!(*association.client.lock(), Some(client));
+        let sends = outbound.sends.lock();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].0, b"first");
         assert_eq!(sends[0].1, "[::ffff:198.51.100.3]:53".parse().unwrap());
@@ -355,11 +356,7 @@ mod tests {
         let outbound = MockSocket::default();
         let mut request = new_udp_header(("peer.example", 53)).unwrap();
         request.extend_from_slice(b"query");
-        inbound
-            .receives
-            .lock()
-            .unwrap()
-            .push_back((request, client));
+        inbound.receives.lock().push_back((request, client));
 
         let association = HostSocks5UdpAssociation {
             inbound,
@@ -372,7 +369,7 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("must be explicitly resolved"));
-        assert!(outbound.sends.lock().unwrap().is_empty());
+        assert!(outbound.sends.lock().is_empty());
     }
 
     #[test]

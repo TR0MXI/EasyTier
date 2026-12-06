@@ -141,6 +141,11 @@ pub(super) fn new_wasi_core_runtime(
     let mut adapters = CoreHostAdapters::new(host, dns, packet_sink, process_runtime);
     adapters.instance_runtime = Arc::new(WasiInstanceRuntimeHost);
     adapters.events = Arc::new(WasiHostEventSink::new(event_sink));
+    #[cfg(feature = "wasi-crypto-offload")]
+    {
+        crate::adapter::crypto::install();
+        adapters.aead_factory = Some(crate::adapter::crypto::host_aead_factory());
+    }
     #[cfg(feature = "wasm-host-tunnel-outbound")]
     {
         adapters.config.connectivity = easytier_core::instance::CoreConnectivityMode::OutboundOnly;
@@ -199,7 +204,7 @@ mod abi {
 
     use crate::runtime_driver::{RuntimeDriveOutcome, RuntimeDriver};
     use easytier_core::{
-        config::toml::{ConfigLoader as _, TomlConfig},
+        config::toml::TomlConfig,
         foundation::time::{clear_domain, enter_domain, next_deadline_millis},
         host::packet::{HostPacket, HostPacketSinkHandle},
         instance::{
@@ -480,7 +485,7 @@ mod abi {
             execution.start_task = Some(
                 execution
                     .runtime
-                    .spawn(async move { instance.start().await }),
+                    .spawn(async move { Ok(instance.start().await?) }),
             );
             Ok(())
         }
@@ -690,6 +695,8 @@ mod abi {
     /// WASI 命令入口，用于初始化宿主运行时。
     pub extern "C" fn _start() {
         crate::logger::init();
+        #[cfg(feature = "wasi-crypto-offload")]
+        crate::adapter::crypto::install();
     }
 
     #[unsafe(no_mangle)]

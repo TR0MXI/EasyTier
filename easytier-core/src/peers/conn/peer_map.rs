@@ -544,8 +544,8 @@ mod tests {
             None
         }
 
-        async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
-            quanta::Instant::now()
+        async fn get_peer_info_last_update_time(&self) -> crate::foundation::time::Instant {
+            crate::foundation::time::Instant::now()
         }
 
         fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {

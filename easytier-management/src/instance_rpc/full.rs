@@ -32,7 +32,6 @@ use easytier_proto::{
 };
 
 use easytier_core::{
-    config::toml::ConfigLoader as _,
     instance::{
         CoreInstance, CoreInstanceHost,
         manager::{InstanceFactory, InstanceManager},
@@ -133,6 +132,7 @@ where
     ) -> rpc_types::error::Result<ListMappedListenerResponse> {
         let config = self
             .instance(request.instance.as_ref())?
+            .diagnostics()
             .toml_config()
             .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))?;
         Ok(ListMappedListenerResponse {
@@ -205,6 +205,7 @@ where
     ) -> rpc_types::error::Result<GetVpnPortalInfoResponse> {
         let info = self
             .instance(request.instance.as_ref())?
+            .diagnostics()
             .vpn_portal_info()
             .await;
         Ok(GetVpnPortalInfoResponse {
@@ -227,7 +228,11 @@ where
         request: GetAclStatsRequest,
     ) -> rpc_types::error::Result<GetAclStatsResponse> {
         Ok(GetAclStatsResponse {
-            acl_stats: Some(self.instance(request.instance.as_ref())?.acl_stats()),
+            acl_stats: Some(
+                self.instance(request.instance.as_ref())?
+                    .diagnostics()
+                    .acl_stats(),
+            ),
         })
     }
 
@@ -238,6 +243,7 @@ where
     ) -> rpc_types::error::Result<GetWhitelistResponse> {
         let whitelist = self
             .instance(request.instance.as_ref())?
+            .diagnostics()
             .acl_whitelist_snapshot();
         Ok(GetWhitelistResponse {
             tcp_ports: whitelist.tcp_ports,
@@ -261,6 +267,7 @@ where
     ) -> rpc_types::error::Result<ListPortForwardResponse> {
         let config = self
             .instance(request.instance.as_ref())?
+            .diagnostics()
             .toml_config()
             .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))?;
         Ok(ListPortForwardResponse {
@@ -289,6 +296,7 @@ where
         Ok(GetStatsResponse {
             metrics: self
                 .instance(request.instance.as_ref())?
+                .diagnostics()
                 .metric_snapshots()
                 .into_iter()
                 .map(|snapshot| MetricSnapshot {
@@ -313,6 +321,7 @@ where
         Ok(GetPrometheusStatsResponse {
             prometheus_text: self
                 .instance(request.instance.as_ref())?
+                .diagnostics()
                 .prometheus_metrics(),
         })
     }
@@ -336,6 +345,7 @@ where
         }
         let generated = self
             .instance(request.instance.as_ref())?
+            .credentials()
             .generate_credential(CredentialCreateOptions {
                 groups: request.groups,
                 allow_relay: request.allow_relay,
@@ -358,6 +368,7 @@ where
     ) -> rpc_types::error::Result<UpsertCredentialResponse> {
         let changed = self
             .instance(request.instance.as_ref())?
+            .credentials()
             .upsert_credential(CredentialUpsertOptions {
                 credential_id: request.credential_id,
                 credential_secret: request.credential_secret,
@@ -378,6 +389,7 @@ where
         Ok(RevokeCredentialResponse {
             success: self
                 .instance(request.instance.as_ref())?
+                .credentials()
                 .revoke_credential(&request.credential_id)?,
         })
     }
@@ -390,6 +402,7 @@ where
         Ok(ListCredentialsResponse {
             credentials: self
                 .instance(request.instance.as_ref())?
+                .credentials()
                 .credential_snapshots()
                 .into_iter()
                 .map(credential_info_to_api)
@@ -422,7 +435,7 @@ where
                 error
             }
         })?;
-        Ok(instance.global_peer_map_snapshot())
+        Ok(instance.diagnostics().global_peer_map_snapshot())
     }
 
     async fn report_peers(

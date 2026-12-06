@@ -6,8 +6,8 @@ use std::{
     },
 };
 
+use crate::foundation::time::Instant;
 use guarden::defer;
-use quanta::Instant;
 use rand::RngExt;
 use tokio::sync::RwLock;
 use tokio_util::task::AbortOnDropHandle;

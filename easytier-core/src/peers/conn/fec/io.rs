@@ -12,9 +12,8 @@ use crate::{
     packet::ZCPacket,
     tunnel::{
         StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
-        filter::TunnelFilter,
+        filter::{BudgetedFilterStream, TunnelFilter},
         mpsc::{MpscTunnelReceiver, MpscTunnelSender},
-        rx_stage::{RxResult, RxStage, filter_results},
     },
 };
 
@@ -48,7 +47,7 @@ impl PeerConnFecIo {
         let task = tokio::spawn(writer(receiver, sink, filter.clone(), fec.clone()));
         Self {
             sender: Some(sender),
-            stream: Some(Box::pin(receive_stage(fec.clone(), filter).bind(stream))),
+            stream: Some(Box::pin(receive_stream(stream, fec.clone(), filter))),
             task,
             fec,
             _tunnel: tunnel,
@@ -177,32 +176,20 @@ async fn writer<F: TunnelFilter + 'static>(
     let _ = timeout(Duration::from_secs(5), sink.close()).await;
 }
 
-fn receive_stage(
+// 每次轮询返回一次解码尝试。修复帧、重复帧与下游过滤器丢弃的包共用 64 次轮询预算。
+fn receive_stream(
+    input: impl Stream<Item = StreamItem> + Send,
     fec: Arc<PeerConnFec>,
     filter: impl TunnelFilter,
-) -> impl RxStage<Input = ZCPacket, Output = ZCPacket> {
-    FecReceive(fec).then(filter_results(
-        64,
-        move |item: RxResult<Option<ZCPacket>>| filter.after_received(item.transpose()?),
-    ))
-}
-
-// 每次轮询返回一次解码尝试。修复帧、重复帧与下游过滤器丢弃的包共用轮询额度。
-struct FecReceive(Arc<PeerConnFec>);
-
-impl RxStage for FecReceive {
-    type Input = ZCPacket;
-    type Output = Option<ZCPacket>;
-
-    fn bind(
-        self,
-        input: impl Stream<Item = StreamItem> + Send,
-    ) -> impl Stream<Item = RxResult<Self::Output>> + Send {
-        ReceiveFrames {
-            input,
-            guard: CloseOnDrop(self.0),
-        }
-    }
+) -> impl Stream<Item = StreamItem> + Send {
+    let frames = ReceiveFrames {
+        input,
+        guard: CloseOnDrop(fec),
+    };
+    BudgetedFilterStream::new(
+        frames,
+        move |item: Result<Option<ZCPacket>, TunnelError>| filter.after_received(item.transpose()?),
+    )
 }
 
 pin_project_lite::pin_project! {
@@ -214,7 +201,7 @@ pin_project_lite::pin_project! {
 }
 
 impl<S: Stream<Item = StreamItem>> Stream for ReceiveFrames<S> {
-    type Item = RxResult<Option<ZCPacket>>;
+    type Item = Result<Option<ZCPacket>, TunnelError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.project();
@@ -271,7 +258,7 @@ mod tests {
             reads.fetch_add(1, Ordering::Relaxed);
         });
 
-        let mut output = std::pin::pin!(receive_stage(fec.clone(), DropEmptyPayload).bind(input));
+        let mut output = std::pin::pin!(receive_stream(input, fec.clone(), DropEmptyPayload));
         assert!(futures::poll!(output.next()).is_pending());
         assert_eq!(reads.load(Ordering::Relaxed), 64);
         assert_eq!(fec.stats().invalid_packets, 32);

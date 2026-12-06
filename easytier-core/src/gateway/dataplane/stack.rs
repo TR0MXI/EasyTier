@@ -24,7 +24,7 @@ pub(super) struct SmoltcpPlane {
     pub(super) ipv4_addr: cidr::Ipv4Inet,
     pub(super) net: Arc<Net>,
     generation: DataPlaneIoGuard,
-    _forward_tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
+    _forward_tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
 }
 
 impl SmoltcpPlane {
@@ -105,8 +105,8 @@ impl SmoltcpPlane {
             crate::foundation::time::sleep,
         );
 
-        let forward_tasks = Arc::new(std::sync::Mutex::new(forward_tasks));
-        forward_tasks.lock().unwrap().spawn(reap_joinset_background(
+        let forward_tasks = Arc::new(parking_lot::Mutex::new(forward_tasks));
+        forward_tasks.lock().spawn(reap_joinset_background(
             Arc::downgrade(&forward_tasks),
             "SmoltcpPlane",
         ));

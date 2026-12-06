@@ -1,8 +1,5 @@
-use std::{
-    any::Any,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{any::Any, pin::Pin, sync::Arc};
 
 use crate::proto::common::TunnelInfo;
 
@@ -44,8 +41,8 @@ where
     W: ZCPacketSink + Send + 'static,
 {
     fn split(&self) -> (Pin<Box<dyn ZCPacketStream>>, Pin<Box<dyn ZCPacketSink>>) {
-        let reader = self.reader.lock().unwrap().take().unwrap();
-        let writer = self.writer.lock().unwrap().take().unwrap();
+        let reader = self.reader.lock().take().unwrap();
+        let writer = self.writer.lock().take().unwrap();
         (Box::pin(reader), Box::pin(writer))
     }
 

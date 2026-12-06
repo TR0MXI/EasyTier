@@ -21,7 +21,7 @@ use crate::{
 };
 use crate::{
     common::{
-        config::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader},
+        config::{NetworkIdentity, PeerConfig, TomlConfigLoader},
         global_ctx::GlobalCtxEvent,
     },
     instance::test_instance::TestInstance as Instance,
@@ -74,6 +74,7 @@ async fn generate_credential_with_options(
 ) -> (String, String) {
     let generated = admin
         .get_core_instance()
+        .credentials()
         .generate_credential(CredentialCreateOptions {
             groups,
             allow_relay,
@@ -109,6 +110,7 @@ async fn set_prefer_peer_relay(inst: &Instance, prefer_peer_relay: bool) {
 fn forwarded_data_packets_for_network(inst: &Instance, network_name: &str) -> u64 {
     let labels = LabelSet::new().with_label_type(LabelType::NetworkName(network_name.to_owned()));
     inst.get_core_instance()
+        .diagnostics()
         .metric_snapshots()
         .into_iter()
         .find(|metric| {
@@ -163,7 +165,11 @@ async fn wait_route_next_hop(
 ) {
     wait_for_condition(
         || async {
-            let routes = inst.get_core_instance().route_snapshots().await;
+            let routes = inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             let next_hop = routes
                 .iter()
                 .find(|route| route.peer_id == peer_id)
@@ -179,9 +185,10 @@ async fn wait_route_next_hop(
 }
 
 async fn disconnect_connector(inst: &Instance, url: &url::Url, peer_id: u32) {
-    assert!(inst.get_core_instance().remove_connector(url));
+    assert!(inst.get_core_instance().connectors().remove_connector(url));
     let conn_ids = inst
         .get_core_instance()
+        .diagnostics()
         .peer_snapshots()
         .await
         .into_iter()
@@ -195,6 +202,7 @@ async fn disconnect_connector(inst: &Instance, url: &url::Url, peer_id: u32) {
     for conn_id in conn_ids {
         let _ = inst
             .get_core_instance()
+            .connectors()
             .close_peer_conn(peer_id, &conn_id)
             .await;
     }
@@ -488,7 +496,7 @@ async fn wait_direct_peer(inst: &Instance, peer_id: u32, timeout: Duration, labe
 async fn wait_running_listener(inst: &Instance, scheme: &str, timeout: Duration, label: &str) {
     wait_for_condition(
         || async {
-            let listeners = inst.get_core_instance().running_listeners();
+            let listeners = inst.get_core_instance().connectors().running_listeners();
             let matched = listeners.iter().any(|listener| {
                 listener.scheme() == scheme && listener.port().is_some_and(|p| p != 0)
             });
@@ -503,7 +511,11 @@ async fn wait_running_listener(inst: &Instance, scheme: &str, timeout: Duration,
 async fn wait_route_cost(inst: &Instance, peer_id: u32, cost: i32, timeout: Duration, label: &str) {
     wait_for_condition(
         || async {
-            let routes = inst.get_core_instance().route_snapshots().await;
+            let routes = inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             let matched = routes
                 .iter()
                 .any(|route| route.peer_id == peer_id && route.cost == cost);
@@ -528,6 +540,7 @@ async fn wait_foreign_network_count(inst: &Instance, expected: usize, timeout: D
         || async {
             let foreign_networks = inst
                 .get_core_instance()
+                .diagnostics()
                 .foreign_network_snapshots(false)
                 .await;
             println!("foreign networks: {:?}", foreign_networks);
@@ -815,6 +828,7 @@ async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
             ping_test(network.namespace("ns_c4"), "10.154.0.1", None).await;
             admin_inst
                 .get_core_instance()
+                .diagnostics()
                 .vpn_portal_info()
                 .await
                 .clients
@@ -827,6 +841,7 @@ async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
 
     let old_conn_ids = credential_inst
         .get_core_instance()
+        .diagnostics()
         .peer_snapshots()
         .await
         .into_iter()
@@ -840,6 +855,7 @@ async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
     for conn_id in &old_conn_ids {
         credential_inst
             .get_core_instance()
+            .connectors()
             .close_peer_conn(admin_peer_id, conn_id)
             .await
             .unwrap();
@@ -849,6 +865,7 @@ async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
         || async {
             let has_new_connection = credential_inst
                 .get_core_instance()
+                .diagnostics()
                 .peer_snapshots()
                 .await
                 .into_iter()
@@ -860,6 +877,7 @@ async fn credential_peer_reconnects_to_admin_with_portal_client_online() {
                 });
             let has_direct_route = credential_inst
                 .get_core_instance()
+                .diagnostics()
                 .route_snapshots()
                 .await
                 .iter()
@@ -938,8 +956,16 @@ async fn wait_route_presence_on_admins(
 ) {
     wait_for_condition(
         || async {
-            let admin_a_routes = admin_a_inst.get_core_instance().route_snapshots().await;
-            let admin_c_routes = admin_c_inst.get_core_instance().route_snapshots().await;
+            let admin_a_routes = admin_a_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
+            let admin_c_routes = admin_c_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             let admin_a_has = admin_a_routes.iter().any(|r| r.peer_id == peer_id);
             let admin_c_has = admin_c_routes.iter().any(|r| r.peer_id == peer_id);
             if should_exist {
@@ -963,8 +989,16 @@ async fn assert_shared_visibility_stable(
     label: &str,
 ) {
     for _ in 0..5 {
-        let admin_a_routes = admin_a_inst.get_core_instance().route_snapshots().await;
-        let admin_c_routes = admin_c_inst.get_core_instance().route_snapshots().await;
+        let admin_a_routes = admin_a_inst
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await;
+        let admin_c_routes = admin_c_inst
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await;
         let admin_a_has = admin_a_routes.iter().any(|r| r.peer_id == peer_id);
         let admin_c_has = admin_c_routes.iter().any(|r| r.peer_id == peer_id);
         if should_exist {
@@ -1009,8 +1043,16 @@ async fn wait_credential_routes_on_admins(
 ) {
     wait_for_condition(
         || async {
-            let admin_a_routes = admin_a_inst.get_core_instance().route_snapshots().await;
-            let admin_c_routes = admin_c_inst.get_core_instance().route_snapshots().await;
+            let admin_a_routes = admin_a_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
+            let admin_c_routes = admin_c_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             [&admin_a_routes, &admin_c_routes].iter().all(|routes| {
                 routes.iter().any(|r| r.peer_id == present_peer_id)
                     && !routes.iter().any(|r| r.peer_id == absent_peer_id)
@@ -1089,8 +1131,16 @@ async fn credential_basic_connectivity(#[case] pin_admin: bool) {
     // Wait for credential to appear in admin's route table
     wait_for_condition(
         || async {
-            let routes = admin_inst.get_core_instance().route_snapshots().await;
-            let cred_routes = cred_inst.get_core_instance().route_snapshots().await;
+            let routes = admin_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
+            let cred_routes = cred_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             let admin_peers = admin_inst.get_core_instance().connected_peers().await;
             let cred_peers = cred_inst.get_core_instance().connected_peers().await;
             println!(
@@ -1174,8 +1224,16 @@ async fn credential_rejects_incorrect_admin_pin() {
     for _ in 0..5 {
         let admin_peers = admin_inst.get_core_instance().connected_peers().await;
         let cred_peers = cred_inst.get_core_instance().connected_peers().await;
-        let admin_routes = admin_inst.get_core_instance().route_snapshots().await;
-        let cred_routes = cred_inst.get_core_instance().route_snapshots().await;
+        let admin_routes = admin_inst
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await;
+        let cred_routes = cred_inst
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await;
 
         assert!(!admin_peers.contains(&cred_peer_id));
         assert!(!cred_peers.contains(&admin_peer_id));
@@ -1361,7 +1419,11 @@ async fn prefer_peer_relay_single_admin(#[case] allow_relay: bool) {
     // Wait for all nodes to appear in admin's route table
     wait_for_condition(
         || async {
-            let routes = admin_inst.get_core_instance().route_snapshots().await;
+            let routes = admin_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             let has_a = routes.iter().any(|r| r.peer_id == cred_a_peer_id);
             let has_b = routes.iter().any(|r| r.peer_id == cred_b_peer_id);
             let has_c = routes.iter().any(|r| r.peer_id == cred_c_peer_id);
@@ -1931,7 +1993,11 @@ async fn credential_two_credentials_communicate_tcp() {
     // Wait for both credentials to appear in admin's route table
     wait_for_condition(
         || async {
-            let routes = admin_inst.get_core_instance().route_snapshots().await;
+            let routes = admin_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             routes.iter().any(|r| r.peer_id == cred1_peer_id)
                 && routes.iter().any(|r| r.peer_id == cred2_peer_id)
         },
@@ -2024,6 +2090,7 @@ async fn credential_revocation_propagates() {
         || async {
             admin_inst
                 .get_core_instance()
+                .diagnostics()
                 .route_snapshots()
                 .await
                 .iter()
@@ -2044,6 +2111,7 @@ async fn credential_revocation_propagates() {
     assert!(
         admin_inst
             .get_core_instance()
+            .credentials()
             .revoke_credential(&cred_id)
             .unwrap(),
         "Credential should be revoked successfully"
@@ -2059,6 +2127,7 @@ async fn credential_revocation_propagates() {
         || async {
             !admin_inst
                 .get_core_instance()
+                .diagnostics()
                 .route_snapshots()
                 .await
                 .iter()
@@ -2147,6 +2216,7 @@ async fn credential_non_reusable_allows_only_one_peer() {
         || async {
             admin_inst
                 .get_core_instance()
+                .diagnostics()
                 .route_snapshots()
                 .await
                 .iter()
@@ -2178,7 +2248,11 @@ async fn credential_non_reusable_allows_only_one_peer() {
 
     // The non-reusable credential owner is elected by lowest peer_id, so either cred1 or cred2
     // may win. Determine the winner and loser dynamically.
-    let admin_routes = admin_inst.get_core_instance().route_snapshots().await;
+    let admin_routes = admin_inst
+        .get_core_instance()
+        .diagnostics()
+        .route_snapshots()
+        .await;
     let (winner_peer_id, winner_ip, winner_inst, loser_peer_id, loser_ip, loser_inst) =
         if admin_routes.iter().any(|r| r.peer_id == cred1_peer_id) {
             (
@@ -2206,7 +2280,11 @@ async fn credential_non_reusable_allows_only_one_peer() {
         };
 
     for _ in 0..5 {
-        let admin_routes = admin_inst.get_core_instance().route_snapshots().await;
+        let admin_routes = admin_inst
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await;
         assert!(
             admin_routes.iter().any(|r| r.peer_id == winner_peer_id),
             "winning credential peer should remain present: {:?}",
@@ -2220,7 +2298,11 @@ async fn credential_non_reusable_allows_only_one_peer() {
     }
 
     for _ in 0..5 {
-        let admin_routes = admin_inst.get_core_instance().route_snapshots().await;
+        let admin_routes = admin_inst
+            .get_core_instance()
+            .diagnostics()
+            .route_snapshots()
+            .await;
         assert!(
             !admin_routes.iter().any(|r| r.peer_id == loser_peer_id),
             "losing credential peer should not appear in routes: {:?}",
@@ -2237,7 +2319,11 @@ async fn credential_non_reusable_allows_only_one_peer() {
 
     wait_for_condition(
         || async {
-            let routes = admin_inst.get_core_instance().route_snapshots().await;
+            let routes = admin_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             !routes.iter().any(|r| r.peer_id == winner_peer_id)
                 && routes.iter().any(|r| r.peer_id == loser_peer_id)
         },
@@ -2306,7 +2392,11 @@ async fn credential_unknown_rejected() {
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     // Verify credential does NOT appear in admin's route table
-    let routes = admin_inst.get_core_instance().route_snapshots().await;
+    let routes = admin_inst
+        .get_core_instance()
+        .diagnostics()
+        .route_snapshots()
+        .await;
     assert!(
         !routes.iter().any(|r| r.peer_id == cred_peer_id),
         "Unknown credential node should NOT appear in admin's route table"
@@ -2368,8 +2458,16 @@ async fn credential_unknown_via_shared_rejected(#[values(true, false)] test_revo
     let admin_c_peer_id = admin_c_inst.peer_id();
     wait_for_condition(
         || async {
-            let a_routes = admin_a_inst.get_core_instance().route_snapshots().await;
-            let c_routes = admin_c_inst.get_core_instance().route_snapshots().await;
+            let a_routes = admin_a_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
+            let c_routes = admin_c_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             a_routes.iter().any(|r| r.peer_id == admin_c_peer_id)
                 || c_routes.iter().any(|r| r.peer_id == admin_a_inst.peer_id())
         },
@@ -2440,6 +2538,7 @@ async fn credential_unknown_via_shared_rejected(#[values(true, false)] test_revo
         assert!(
             admin_a_inst
                 .get_core_instance()
+                .credentials()
                 .revoke_credential(credential_id.as_ref().unwrap())
                 .unwrap(),
             "credential should be revoked successfully"
@@ -2565,8 +2664,16 @@ async fn credential_admin_shared_admin_credential_connectivity(
     let admin_c_peer_id = admin_c_inst.peer_id();
     wait_for_condition(
         || async {
-            let a_routes = admin_a_inst.get_core_instance().route_snapshots().await;
-            let c_routes = admin_c_inst.get_core_instance().route_snapshots().await;
+            let a_routes = admin_a_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
+            let c_routes = admin_c_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             println!(
                 "bootstrap routes: a={:?} c={:?}",
                 a_routes.iter().map(|r| r.peer_id).collect::<Vec<_>>(),
@@ -2611,6 +2718,7 @@ async fn credential_admin_shared_admin_credential_connectivity(
         || async {
             admin_c_inst
                 .get_core_instance()
+                .diagnostics()
                 .route_snapshots()
                 .await
                 .iter()
@@ -2683,8 +2791,16 @@ async fn credential_non_reusable_across_two_admins_allows_only_one_peer() {
     let admin_c_peer_id = admin_c_inst.peer_id();
     wait_for_condition(
         || async {
-            let a_routes = admin_a_inst.get_core_instance().route_snapshots().await;
-            let c_routes = admin_c_inst.get_core_instance().route_snapshots().await;
+            let a_routes = admin_a_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
+            let c_routes = admin_c_inst
+                .get_core_instance()
+                .diagnostics()
+                .route_snapshots()
+                .await;
             a_routes.iter().any(|r| r.peer_id == admin_c_peer_id)
                 && c_routes.iter().any(|r| r.peer_id == admin_a_inst.peer_id())
         },

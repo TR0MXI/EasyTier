@@ -1,13 +1,14 @@
 //! 每个实例的 STUN 状态及后台探测任务。
 
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -217,17 +218,17 @@ where
 
     /// 更新 IPv4 UDP 服务器列表。
     pub fn set_stun_servers(&self, stun_servers: Vec<String>) {
-        *self.stun_servers.write().unwrap() = stun_servers;
+        *self.stun_servers.write() = stun_servers;
     }
 
     /// 更新 IPv6 UDP 服务器列表。
     pub fn set_stun_servers_v6(&self, stun_servers_v6: Vec<String>) {
-        *self.stun_servers_v6.write().unwrap() = stun_servers_v6;
+        *self.stun_servers_v6.write() = stun_servers_v6;
     }
 
     /// 更新 TCP STUN 服务器列表。
     pub fn set_tcp_stun_servers(&self, stun_servers: Vec<String>) {
-        *self.tcp_stun_servers.write().unwrap() = stun_servers;
+        *self.tcp_stun_servers.write() = stun_servers;
     }
 
     /// 返回默认 IPv4 UDP 服务器列表。
@@ -316,9 +317,9 @@ where
         let udp_nat_test_result = self.udp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
-                let servers = sampled_servers(&stun_servers.read().unwrap());
+                let servers = sampled_servers(&stun_servers.read());
                 let detector = UdpNatTypeDetector::new(
                     runtime.clone(),
                     dns.clone(),
@@ -348,9 +349,9 @@ where
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
-                    *nat_test_time.write().unwrap() = unix_timestamp();
+                    *nat_test_time.write() = unix_timestamp();
                     let completed_extra_test = result.extra_bind_test.is_some();
-                    *udp_nat_test_result.write().unwrap() = Some(result);
+                    *udp_nat_test_result.write() = Some(result);
                     if nat_type != NatType::Unknown
                         && (nat_type != NatType::Symmetric || completed_extra_test)
                     {
@@ -372,9 +373,9 @@ where
         let tcp_nat_test_result = self.tcp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
-                let servers = sampled_servers(&tcp_stun_servers.read().unwrap());
+                let servers = sampled_servers(&tcp_stun_servers.read());
                 let detector = TcpNatTypeDetector::new(
                     runtime.clone(),
                     dns.clone(),
@@ -387,9 +388,9 @@ where
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
-                    *nat_test_time.write().unwrap() = unix_timestamp();
+                    *nat_test_time.write() = unix_timestamp();
                     let nat_type = result.nat_type();
-                    *tcp_nat_test_result.write().unwrap() = Some(result);
+                    *tcp_nat_test_result.write() = Some(result);
                     if nat_type != NatType::Unknown {
                         sleep_sec = 600;
                     }
@@ -410,9 +411,9 @@ where
         let tcp_stun_servers_v6 = self.tcp_stun_servers_v6.clone();
         let public_ipv6 = self.public_ipv6.clone();
         let redetect_notify = self.redetect_notify.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
-                let servers = stun_servers_v6.read().unwrap().clone();
+                let servers = stun_servers_v6.read().clone();
                 let mut ip = Self::get_public_ipv6(
                     runtime.clone(),
                     dns.clone(),
@@ -430,10 +431,10 @@ where
                     .await;
                 }
                 if let Some(ip) = ip {
-                    *public_ipv6.write().unwrap() = Some(ip);
+                    *public_ipv6.write() = Some(ip);
                 }
 
-                let sleep_sec = if public_ipv6.read().unwrap().is_none() {
+                let sleep_sec = if public_ipv6.read().is_none() {
                     60
                 } else {
                     360
@@ -455,9 +456,9 @@ where
 {
     fn get_stun_info(&self) -> StunInfo {
         self.start_stun_routine();
-        let udp_result = self.udp_nat_test_result.read().unwrap().clone();
-        let tcp_result = self.tcp_nat_test_result.read().unwrap().clone();
-        let public_ipv6 = *self.public_ipv6.read().unwrap();
+        let udp_result = self.udp_nat_test_result.read().clone();
+        let tcp_result = self.tcp_nat_test_result.read().clone();
+        let public_ipv6 = *self.public_ipv6.read();
         if udp_result.is_none() && tcp_result.is_none() && public_ipv6.is_none() {
             return StunInfo::default();
         }
@@ -482,7 +483,7 @@ where
                 .as_ref()
                 .map(|result| result.nat_type() as i32)
                 .unwrap_or(NatType::Unknown as i32),
-            last_update_time: *self.nat_test_result_time.read().unwrap(),
+            last_update_time: *self.nat_test_result_time.read(),
             public_ip: public_ip.into_iter().collect(),
             min_port: udp_result
                 .as_ref()
@@ -514,7 +515,6 @@ where
         let mut servers = self
             .tcp_nat_test_result
             .read()
-            .unwrap()
             .clone()
             .map(|result| result.collect_available_stun_server())
             .unwrap_or_default();
@@ -524,7 +524,7 @@ where
                 self.tcp_socket_context
                     .clone()
                     .with_ip_version(IpVersion::V4),
-                self.tcp_stun_servers.read().unwrap().clone(),
+                self.tcp_stun_servers.read().clone(),
                 2,
                 false,
             );
@@ -575,7 +575,6 @@ where
         let mut servers = self
             .udp_nat_test_result
             .read()
-            .unwrap()
             .clone()
             .map(|result| result.collect_available_stun_server())
             .unwrap_or_default();
@@ -585,7 +584,7 @@ where
                 self.udp_socket_context
                     .clone()
                     .with_ip_version(IpVersion::V4),
-                self.stun_servers.read().unwrap().clone(),
+                self.stun_servers.read().clone(),
                 2,
                 false,
             );
@@ -621,10 +620,7 @@ fn sampled_servers(servers: &[String]) -> Vec<String> {
 }
 
 fn unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    crate::foundation::time::unix_timestamp() as i64
 }
 
 #[cfg(test)]
@@ -685,14 +681,14 @@ mod tests {
             let bytes = MessageEncoder::new()
                 .encode_into_bytes(response)
                 .map_err(io::Error::other)?;
-            self.responses.lock().unwrap().push_back((bytes, addr));
+            self.responses.lock().push_back((bytes, addr));
             self.response_ready.notify_one();
             Ok(data.len())
         }
 
         async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
             loop {
-                if let Some((bytes, addr)) = self.responses.lock().unwrap().pop_front() {
+                if let Some((bytes, addr)) = self.responses.lock().pop_front() {
                     buf[..bytes.len()].copy_from_slice(&bytes);
                     return Ok((bytes.len(), addr));
                 }
@@ -751,7 +747,7 @@ mod tests {
         type Socket = MockUdpSocket;
 
         async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
-            self.udp_binds.lock().unwrap().push(options);
+            self.udp_binds.lock().push(options);
             Ok(Arc::new(MockUdpSocket {
                 local_addr: "0.0.0.0:40000".parse().unwrap(),
                 mapped_addr: "198.51.100.10:40123".parse().unwrap(),
@@ -850,7 +846,7 @@ mod tests {
         let mapped = collector.get_udp_port_mapping(0).await.unwrap();
 
         assert_eq!(mapped, "198.51.100.10:40123".parse().unwrap());
-        let binds = runtime.udp_binds.lock().unwrap();
+        let binds = runtime.udp_binds.lock();
         assert!(!binds.is_empty());
         assert_eq!(binds[0].purpose, UdpSocketPurpose::StunProbe);
         assert_eq!(binds[0].local_addr, Some("0.0.0.0:0".parse().unwrap()));

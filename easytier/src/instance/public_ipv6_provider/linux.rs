@@ -718,11 +718,7 @@ mod tests {
     };
 
     use super::PublicIpv6ProviderConfig;
-    use crate::common::{
-        config::{ConfigLoader, TomlConfigLoader},
-        error::Error,
-        global_ctx::GlobalCtx,
-    };
+    use crate::common::{config::TomlConfigLoader, error::Error, global_ctx::GlobalCtx};
     use crate::instance::config::test_core_instance_config;
 
     fn run_ip(args: &[&str]) {

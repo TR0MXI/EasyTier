@@ -7,7 +7,7 @@ use super::{
     PeerPacketIngress,
     local_delivery::{LocalPacket, LocalPacketDelivery},
 };
-use crate::{config::PeerConnectionOrigin, tunnel::rx_stage::RxSink};
+use crate::config::PeerConnectionOrigin;
 use crate::{
     config::PeerId,
     packet::{PacketType, PeerManagerHeader, ZCPacket},
@@ -79,9 +79,9 @@ impl PeerDataWorkers {
                         drop(ready);
                         let mut worker = delivery.worker();
                         while let Some(packet) = receiver.recv().await {
-                            let Ok(()) = worker.consume(LocalPacket::new(packet)).await;
+                            worker.deliver(LocalPacket::new(packet)).await;
                             if receiver.is_empty() {
-                                worker.idle();
+                                worker.on_idle();
                             }
                         }
                     })

@@ -8,7 +8,7 @@ pub mod bidirect;
 /// 节点 RPC 客户端。
 pub mod client;
 pub(crate) mod dispatch;
-#[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
+#[cfg(any(feature = "encoded-rpc-session", all(feature = "management-rpc", test)))]
 pub mod operation;
 /// RPC 分片、压缩和封装。
 pub mod packet;

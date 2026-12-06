@@ -1,9 +1,10 @@
 //! EasyTier 配置文件的 TOML 模型与读写接口。
 
+use parking_lot::Mutex;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use super::{DhcpConfig, normalize_secure_mode_config};
@@ -26,225 +27,6 @@ pub use crate::proto::core_config::{DnsConfigRaw as DnsConfig, DnsZoneConfigRaw 
 
 pub(crate) fn default_instance_name() -> String {
     "default".to_owned()
-}
-
-/// 读写实例配置并导出 TOML 的接口。
-#[auto_impl::auto_impl(Box, &)]
-pub trait ConfigLoader: Send + Sync {
-    /// 读取实例 UUID。
-    fn get_id(&self) -> uuid::Uuid;
-    /// 设置实例 UUID。
-    fn set_id(&self, id: uuid::Uuid);
-
-    /// 读取主机名。
-    fn get_hostname(&self) -> String;
-    /// 设置主机名。
-    fn set_hostname(&self, name: Option<String>);
-
-    /// 读取 DNS 配置。
-    fn get_dns(&self) -> Option<DnsConfig>;
-    /// 设置 DNS 配置。
-    fn set_dns(&self, dns: Option<DnsConfig>);
-
-    /// 读取实例名。
-    fn get_inst_name(&self) -> String;
-    /// 设置实例名。
-    fn set_inst_name(&self, name: String);
-
-    /// 读取网络命名空间。
-    fn get_netns(&self) -> Option<String>;
-    /// 设置网络命名空间。
-    fn set_netns(&self, ns: Option<String>);
-
-    /// 读取虚拟 IPv4 地址和前缀。
-    fn get_ipv4(&self) -> Option<cidr::Ipv4Inet>;
-    /// 设置虚拟 IPv4 地址和前缀。
-    fn set_ipv4(&self, addr: Option<cidr::Ipv4Inet>);
-
-    /// 读取虚拟 IPv6 地址和前缀。
-    fn get_ipv6(&self) -> Option<cidr::Ipv6Inet>;
-    /// 设置虚拟 IPv6 地址和前缀。
-    fn set_ipv6(&self, addr: Option<cidr::Ipv6Inet>);
-
-    /// 读取公网 IPv6 前缀提供服务的启用状态。
-    fn get_ipv6_public_addr_provider(&self) -> bool;
-    /// 设置公网 IPv6 前缀提供服务的启用状态。
-    fn set_ipv6_public_addr_provider(&self, enabled: bool);
-
-    /// 读取自动获取公网 IPv6 地址的开关。
-    fn get_ipv6_public_addr_auto(&self) -> bool;
-    /// 设置自动获取公网 IPv6 地址的开关。
-    fn set_ipv6_public_addr_auto(&self, enabled: bool);
-
-    /// 读取可供分配的公网 IPv6 前缀。
-    fn get_ipv6_public_addr_prefix(&self) -> Option<cidr::Ipv6Cidr>;
-    /// 设置可供分配的公网 IPv6 前缀。
-    fn set_ipv6_public_addr_prefix(&self, prefix: Option<cidr::Ipv6Cidr>);
-
-    /// 读取 IPv4 自动分配策略。
-    fn get_dhcp_config(&self) -> DhcpConfig;
-    /// 设置 IPv4 自动分配策略。
-    fn set_dhcp_config(&self, dhcp: DhcpConfig);
-
-    /// 读取 IPv4 自动分配开关。
-    fn get_dhcp(&self) -> bool {
-        self.get_dhcp_config().enabled()
-    }
-
-    /// 设置 IPv4 自动分配开关。
-    fn set_dhcp(&self, dhcp: bool) {
-        self.set_dhcp_config(DhcpConfig::Enabled(dhcp));
-    }
-
-    /// 读取 IPv6 自动分配策略。
-    fn get_dhcpv6_config(&self) -> DhcpConfig<cidr::Ipv6Cidr>;
-    /// 设置 IPv6 自动分配策略。
-    fn set_dhcpv6_config(&self, dhcp: DhcpConfig<cidr::Ipv6Cidr>);
-
-    /// 读取 IPv6 自动分配开关。
-    fn get_dhcpv6(&self) -> bool {
-        self.get_dhcpv6_config().enabled()
-    }
-
-    /// 设置 IPv6 自动分配开关。
-    fn set_dhcpv6(&self, dhcp: bool) {
-        self.set_dhcpv6_config(DhcpConfig::Enabled(dhcp));
-    }
-
-    /// 添加代理网段及其可选映射。
-    fn add_proxy_cidr(
-        &self,
-        cidr: cidr::Ipv4Cidr,
-        mapped_cidr: Option<cidr::Ipv4Cidr>,
-    ) -> Result<(), anyhow::Error>;
-    /// 移除指定 IPv4 代理网段。
-    fn remove_proxy_cidr(&self, cidr: cidr::Ipv4Cidr);
-    /// 清空代理网段列表。
-    fn clear_proxy_cidrs(&self);
-    /// 读取代理网段列表。
-    fn get_proxy_cidrs(&self) -> Vec<ProxyNetworkConfig>;
-
-    /// 读取组网认证身份。
-    fn get_network_identity(&self) -> NetworkIdentity;
-    /// 设置组网认证身份。
-    fn set_network_identity(&self, identity: NetworkIdentity);
-
-    /// 读取生效的监听地址。
-    fn get_listener_uris(&self) -> Vec<url::Url>;
-
-    /// 读取手动连接的节点列表。
-    fn get_peers(&self) -> Vec<PeerConfig>;
-    /// 设置手动连接的节点列表。
-    fn set_peers(&self, peers: Vec<PeerConfig>);
-
-    /// 读取显式配置的监听地址。
-    fn get_listeners(&self) -> Option<Vec<url::Url>>;
-    /// 设置显式配置的监听地址。
-    fn set_listeners(&self, listeners: Vec<url::Url>);
-
-    /// 读取对外公布的映射监听地址。
-    fn get_mapped_listeners(&self) -> Vec<url::Url>;
-    /// 设置对外公布的映射监听地址。
-    fn set_mapped_listeners(&self, listeners: Option<Vec<url::Url>>);
-
-    /// 读取 VPN 入口配置。
-    fn get_vpn_portal_config(&self) -> Option<VpnPortalConfig>;
-    /// 设置 VPN 入口配置。
-    fn set_vpn_portal_config(&self, config: VpnPortalConfig);
-
-    /// 读取生效的协议和服务标志。
-    fn get_flags(&self) -> Flags;
-    /// 使用显式提供的值替换全部标志。
-    fn set_flags(&self, flags: Flags);
-    /// 返回应用默认值之前用户显式提供的字段。
-    fn get_flags_patch(&self) -> FlagsPatch;
-    /// 仅更新此次提交的字段，区分省略字段与显式设置的默认值。
-    fn patch_flags(&self, flags: FlagsPatch);
-
-    /// 读取出口节点地址。
-    fn get_exit_nodes(&self) -> Vec<IpAddr>;
-    /// 设置出口节点地址。
-    fn set_exit_nodes(&self, nodes: Vec<IpAddr>);
-
-    /// 读取手动 IPv4 路由。
-    fn get_routes(&self) -> Option<Vec<cidr::Ipv4Cidr>>;
-    /// 设置手动 IPv4 路由。
-    fn set_routes(&self, routes: Option<Vec<cidr::Ipv4Cidr>>);
-
-    /// 读取 SOCKS5 入口地址。
-    fn get_socks5_portal(&self) -> Option<url::Url>;
-    /// 设置 SOCKS5 入口地址。
-    fn set_socks5_portal(&self, addr: Option<url::Url>);
-
-    /// 读取端口转发规则。
-    fn get_port_forwards(&self) -> Vec<PortForwardConfig>;
-    /// 设置端口转发规则。
-    fn set_port_forwards(&self, forwards: Vec<PortForwardConfig>);
-
-    /// 读取访问控制规则。
-    fn get_acl(&self) -> Option<Acl>;
-    /// 设置访问控制规则。
-    fn set_acl(&self, acl: Option<Acl>);
-
-    /// 读取 TCP 端口白名单。
-    fn get_tcp_whitelist(&self) -> Vec<String>;
-    /// 设置 TCP 端口白名单。
-    fn set_tcp_whitelist(&self, whitelist: Vec<String>);
-
-    /// 读取 UDP 端口白名单。
-    fn get_udp_whitelist(&self) -> Vec<String>;
-    /// 设置 UDP 端口白名单。
-    fn set_udp_whitelist(&self, whitelist: Vec<String>);
-
-    /// 读取 IPv4 的 UDP 探测服务器。
-    fn get_stun_servers(&self) -> Option<Vec<String>>;
-    /// 设置 IPv4 的 UDP 探测服务器。
-    fn set_stun_servers(&self, servers: Option<Vec<String>>);
-
-    /// 读取 TCP 探测服务器。
-    fn get_tcp_stun_servers(&self) -> Option<Vec<String>> {
-        None
-    }
-    /// 设置 TCP 探测服务器。
-    fn set_tcp_stun_servers(&self, _servers: Option<Vec<String>>) {}
-
-    /// 读取 IPv6 的 UDP 探测服务器。
-    fn get_stun_servers_v6(&self) -> Option<Vec<String>>;
-    /// 设置 IPv6 的 UDP 探测服务器。
-    fn set_stun_servers_v6(&self, servers: Option<Vec<String>>);
-
-    /// 读取安全模式参数。
-    fn get_secure_mode(&self) -> Option<SecureModeConfig>;
-    /// 设置安全模式参数。
-    fn set_secure_mode(&self, secure_mode: Option<SecureModeConfig>);
-
-    /// 读取凭证文件路径。
-    fn get_credential_file(&self) -> Option<std::path::PathBuf> {
-        None
-    }
-    /// 设置凭证文件路径。
-    fn set_credential_file(&self, _path: Option<std::path::PathBuf>) {}
-
-    /// 读取受管凭证列表。
-    fn get_managed_credentials(&self) -> Vec<ManagedCredentialConfig> {
-        Vec::new()
-    }
-    /// 设置受管凭证列表。
-    fn set_managed_credentials(&self, _credentials: Vec<ManagedCredentialConfig>) {}
-
-    /// 读取网络配置来源。
-    fn get_network_config_source(&self) -> ConfigSource {
-        ConfigSource::User
-    }
-    /// 设置网络配置来源。
-    fn set_network_config_source(&self, _source: Option<ConfigSource>) {}
-
-    /// 将配置导出为 TOML。
-    fn dump(&self) -> String;
-    /// 导出用于展示的脱敏配置。
-    fn dump_redacted(&self) -> String {
-        self.dump()
-    }
 }
 
 /// 为日志初始化提供配置的接口。
@@ -628,7 +410,7 @@ pub struct TomlConfig {
 
 impl Default for TomlConfig {
     fn default() -> Self {
-        TomlConfig::new_from_str("").unwrap()
+        TomlConfig::new_from_str("").expect("empty TOML config is always valid")
     }
 }
 
@@ -644,7 +426,7 @@ impl TomlConfig {
 
     #[cfg(feature = "config-write")]
     fn config_for_dump(&self) -> Config {
-        let mut config = self.config.lock().unwrap().clone();
+        let mut config = self.config.lock().clone();
         Self::normalize_config_source(&mut config);
         config
     }
@@ -765,22 +547,45 @@ impl TomlConfig {
 #[cfg(feature = "web-client")]
 mod snapshot;
 
-impl ConfigLoader for TomlConfig {
-    fn get_inst_name(&self) -> String {
+/// `TomlConfig` 作为持久化与管理读回的权威 TOML 文档模型；运行时消费方统一读取 [`crate::config::runtime::CoreRuntimeConfigStore`] 快照。
+impl TomlConfig {
+    /// 读取 IPv4 自动分配开关。
+    pub fn get_dhcp(&self) -> bool {
+        self.get_dhcp_config().enabled()
+    }
+
+    /// 设置 IPv4 自动分配开关。
+    pub fn set_dhcp(&self, dhcp: bool) {
+        self.set_dhcp_config(DhcpConfig::Enabled(dhcp));
+    }
+
+    /// 读取 IPv6 自动分配开关。
+    pub fn get_dhcpv6(&self) -> bool {
+        self.get_dhcpv6_config().enabled()
+    }
+
+    /// 设置 IPv6 自动分配开关。
+    pub fn set_dhcpv6(&self, dhcp: bool) {
+        self.set_dhcpv6_config(DhcpConfig::Enabled(dhcp));
+    }
+
+    /// 读取实例名。
+    pub fn get_inst_name(&self) -> String {
         self.config
             .lock()
-            .unwrap()
             .instance_name
             .clone()
             .unwrap_or_else(default_instance_name)
     }
 
-    fn set_inst_name(&self, name: String) {
-        self.config.lock().unwrap().instance_name = Some(name);
+    /// 设置实例名。
+    pub fn set_inst_name(&self, name: String) {
+        self.config.lock().instance_name = Some(name);
     }
 
-    fn get_hostname(&self) -> String {
-        let hostname = self.config.lock().unwrap().hostname.clone();
+    /// 读取主机名。
+    pub fn get_hostname(&self) -> String {
+        let hostname = self.config.lock().hostname.clone();
 
         match hostname {
             Some(hostname) => {
@@ -802,113 +607,128 @@ impl ConfigLoader for TomlConfig {
         }
     }
 
-    fn set_hostname(&self, name: Option<String>) {
-        self.config.lock().unwrap().hostname = name;
+    /// 设置主机名。
+    pub fn set_hostname(&self, name: Option<String>) {
+        self.config.lock().hostname = name;
     }
 
-    fn get_dns(&self) -> Option<DnsConfig> {
-        self.config.lock().unwrap().dns.clone()
+    /// 读取 DNS 配置。
+    pub fn get_dns(&self) -> Option<DnsConfig> {
+        self.config.lock().dns.clone()
     }
 
-    fn set_dns(&self, dns: Option<DnsConfig>) {
-        self.config.lock().unwrap().dns = dns;
+    /// 设置 DNS 配置。
+    pub fn set_dns(&self, dns: Option<DnsConfig>) {
+        self.config.lock().dns = dns;
     }
 
-    fn get_netns(&self) -> Option<String> {
-        self.config.lock().unwrap().netns.clone()
+    /// 读取网络命名空间。
+    pub fn get_netns(&self) -> Option<String> {
+        self.config.lock().netns.clone()
     }
 
-    fn set_netns(&self, ns: Option<String>) {
-        self.config.lock().unwrap().netns = ns;
+    /// 设置网络命名空间。
+    pub fn set_netns(&self, ns: Option<String>) {
+        self.config.lock().netns = ns;
     }
 
-    fn get_ipv4(&self) -> Option<cidr::Ipv4Inet> {
-        let locked_config = self.config.lock().unwrap();
+    /// 读取虚拟 IPv4 地址和前缀。
+    pub fn get_ipv4(&self) -> Option<cidr::Ipv4Inet> {
+        let locked_config = self.config.lock();
         locked_config
             .ipv4
             .as_ref()
             .and_then(|s| s.parse().ok())
             .map(|c: cidr::Ipv4Inet| {
                 if c.network_length() == 32 {
-                    cidr::Ipv4Inet::new(c.address(), 24).unwrap()
+                    cidr::Ipv4Inet::new(c.address(), 24)
+                        .expect("IPv4 /24 prefix length is always valid")
                 } else {
                     c
                 }
             })
     }
 
-    fn set_ipv4(&self, addr: Option<cidr::Ipv4Inet>) {
-        self.config.lock().unwrap().ipv4 = addr.map(|addr| addr.to_string());
+    /// 设置虚拟 IPv4 地址和前缀。
+    pub fn set_ipv4(&self, addr: Option<cidr::Ipv4Inet>) {
+        self.config.lock().ipv4 = addr.map(|addr| addr.to_string());
     }
 
-    fn get_ipv6(&self) -> Option<cidr::Ipv6Inet> {
-        let locked_config = self.config.lock().unwrap();
+    /// 读取虚拟 IPv6 地址和前缀。
+    pub fn get_ipv6(&self) -> Option<cidr::Ipv6Inet> {
+        let locked_config = self.config.lock();
         locked_config.ipv6.as_ref().and_then(|s| s.parse().ok())
     }
 
-    fn set_ipv6(&self, addr: Option<cidr::Ipv6Inet>) {
-        self.config.lock().unwrap().ipv6 = addr.map(|addr| addr.to_string());
+    /// 设置虚拟 IPv6 地址和前缀。
+    pub fn set_ipv6(&self, addr: Option<cidr::Ipv6Inet>) {
+        self.config.lock().ipv6 = addr.map(|addr| addr.to_string());
     }
 
-    fn get_ipv6_public_addr_provider(&self) -> bool {
+    /// 读取公网 IPv6 前缀提供服务的启用状态。
+    pub fn get_ipv6_public_addr_provider(&self) -> bool {
         self.config
             .lock()
-            .unwrap()
             .ipv6_public_addr_provider
             .unwrap_or_default()
     }
 
-    fn set_ipv6_public_addr_provider(&self, enabled: bool) {
-        self.config.lock().unwrap().ipv6_public_addr_provider = Some(enabled);
+    /// 设置公网 IPv6 前缀提供服务的启用状态。
+    pub fn set_ipv6_public_addr_provider(&self, enabled: bool) {
+        self.config.lock().ipv6_public_addr_provider = Some(enabled);
     }
 
-    fn get_ipv6_public_addr_auto(&self) -> bool {
-        self.config
-            .lock()
-            .unwrap()
-            .ipv6_public_addr_auto
-            .unwrap_or_default()
+    /// 读取自动获取公网 IPv6 地址的开关。
+    pub fn get_ipv6_public_addr_auto(&self) -> bool {
+        self.config.lock().ipv6_public_addr_auto.unwrap_or_default()
     }
 
-    fn set_ipv6_public_addr_auto(&self, enabled: bool) {
-        self.config.lock().unwrap().ipv6_public_addr_auto = Some(enabled);
+    /// 设置自动获取公网 IPv6 地址的开关。
+    pub fn set_ipv6_public_addr_auto(&self, enabled: bool) {
+        self.config.lock().ipv6_public_addr_auto = Some(enabled);
     }
 
-    fn get_ipv6_public_addr_prefix(&self) -> Option<cidr::Ipv6Cidr> {
-        let locked_config = self.config.lock().unwrap();
+    /// 读取可供分配的公网 IPv6 前缀。
+    pub fn get_ipv6_public_addr_prefix(&self) -> Option<cidr::Ipv6Cidr> {
+        let locked_config = self.config.lock();
         locked_config
             .ipv6_public_addr_prefix
             .as_ref()
             .and_then(|s| s.parse().ok())
     }
 
-    fn set_ipv6_public_addr_prefix(&self, prefix: Option<cidr::Ipv6Cidr>) {
-        self.config.lock().unwrap().ipv6_public_addr_prefix =
-            prefix.map(|prefix| prefix.to_string());
+    /// 设置可供分配的公网 IPv6 前缀。
+    pub fn set_ipv6_public_addr_prefix(&self, prefix: Option<cidr::Ipv6Cidr>) {
+        self.config.lock().ipv6_public_addr_prefix = prefix.map(|prefix| prefix.to_string());
     }
 
-    fn get_dhcp_config(&self) -> DhcpConfig {
-        self.config.lock().unwrap().dhcp.unwrap_or_default()
+    /// 读取 IPv4 自动分配策略。
+    pub fn get_dhcp_config(&self) -> DhcpConfig {
+        self.config.lock().dhcp.unwrap_or_default()
     }
 
-    fn set_dhcp_config(&self, dhcp: DhcpConfig) {
-        self.config.lock().unwrap().dhcp = Some(dhcp);
+    /// 设置 IPv4 自动分配策略。
+    pub fn set_dhcp_config(&self, dhcp: DhcpConfig) {
+        self.config.lock().dhcp = Some(dhcp);
     }
 
-    fn get_dhcpv6_config(&self) -> DhcpConfig<cidr::Ipv6Cidr> {
-        self.config.lock().unwrap().dhcpv6.unwrap_or_default()
+    /// 读取 IPv6 自动分配策略。
+    pub fn get_dhcpv6_config(&self) -> DhcpConfig<cidr::Ipv6Cidr> {
+        self.config.lock().dhcpv6.unwrap_or_default()
     }
 
-    fn set_dhcpv6_config(&self, dhcp: DhcpConfig<cidr::Ipv6Cidr>) {
-        self.config.lock().unwrap().dhcpv6 = Some(dhcp);
+    /// 设置 IPv6 自动分配策略。
+    pub fn set_dhcpv6_config(&self, dhcp: DhcpConfig<cidr::Ipv6Cidr>) {
+        self.config.lock().dhcpv6 = Some(dhcp);
     }
 
-    fn add_proxy_cidr(
+    /// 添加代理网段及其可选映射。
+    pub fn add_proxy_cidr(
         &self,
         cidr: cidr::Ipv4Cidr,
         mapped_cidr: Option<cidr::Ipv4Cidr>,
     ) -> Result<(), anyhow::Error> {
-        let mut locked_config = self.config.lock().unwrap();
+        let mut locked_config = self.config.lock();
         if locked_config.proxy_network.is_none() {
             locked_config.proxy_network = Some(vec![]);
         }
@@ -921,50 +741,47 @@ impl ConfigLoader for TomlConfig {
                 mapped_cidr.network_length()
             ));
         }
-        if !locked_config
-            .proxy_network
-            .as_ref()
-            .unwrap()
+        let networks = locked_config.proxy_network.get_or_insert_with(Vec::new);
+        if !networks
             .iter()
             .any(|c| c.cidr == cidr && c.mapped_cidr == mapped_cidr)
         {
-            locked_config
-                .proxy_network
-                .as_mut()
-                .unwrap()
-                .push(ProxyNetworkConfig {
-                    cidr,
-                    mapped_cidr,
-                    allow: None,
-                });
+            networks.push(ProxyNetworkConfig {
+                cidr,
+                mapped_cidr,
+                allow: None,
+            });
         }
         Ok(())
     }
 
-    fn remove_proxy_cidr(&self, cidr: cidr::Ipv4Cidr) {
-        let mut locked_config = self.config.lock().unwrap();
+    /// 移除指定 IPv4 代理网段。
+    pub fn remove_proxy_cidr(&self, cidr: cidr::Ipv4Cidr) {
+        let mut locked_config = self.config.lock();
         if let Some(proxy_cidrs) = &mut locked_config.proxy_network {
             proxy_cidrs.retain(|c| c.cidr != cidr);
         }
     }
 
-    fn clear_proxy_cidrs(&self) {
-        let mut locked_config = self.config.lock().unwrap();
+    /// 清空代理网段列表。
+    pub fn clear_proxy_cidrs(&self) {
+        let mut locked_config = self.config.lock();
         locked_config.proxy_network = None;
     }
 
-    fn get_proxy_cidrs(&self) -> Vec<ProxyNetworkConfig> {
+    /// 读取代理网段列表。
+    pub fn get_proxy_cidrs(&self) -> Vec<ProxyNetworkConfig> {
         self.config
             .lock()
-            .unwrap()
             .proxy_network
             .as_ref()
             .cloned()
             .unwrap_or_default()
     }
 
-    fn get_id(&self) -> uuid::Uuid {
-        let mut locked_config = self.config.lock().unwrap();
+    /// 读取实例 UUID。
+    pub fn get_id(&self) -> uuid::Uuid {
+        let mut locked_config = self.config.lock();
         match locked_config.instance_id {
             Some(id) => id,
             None => {
@@ -975,234 +792,252 @@ impl ConfigLoader for TomlConfig {
         }
     }
 
-    fn set_id(&self, id: uuid::Uuid) {
-        self.config.lock().unwrap().instance_id = Some(id);
+    /// 设置实例 UUID。
+    pub fn set_id(&self, id: uuid::Uuid) {
+        self.config.lock().instance_id = Some(id);
     }
 
-    fn get_network_identity(&self) -> NetworkIdentity {
+    /// 读取组网认证身份。
+    pub fn get_network_identity(&self) -> NetworkIdentity {
         self.config
             .lock()
-            .unwrap()
             .network_identity
             .clone()
             .unwrap_or_default()
     }
 
-    fn set_network_identity(&self, identity: NetworkIdentity) {
-        self.config.lock().unwrap().network_identity = Some(identity);
+    /// 设置组网认证身份。
+    pub fn set_network_identity(&self, identity: NetworkIdentity) {
+        self.config.lock().network_identity = Some(identity);
     }
 
-    fn get_listener_uris(&self) -> Vec<url::Url> {
+    /// 读取生效的监听地址。
+    pub fn get_listener_uris(&self) -> Vec<url::Url> {
+        self.config.lock().listeners.clone().unwrap_or_default()
+    }
+
+    /// 读取手动连接的节点列表。
+    pub fn get_peers(&self) -> Vec<PeerConfig> {
+        self.config.lock().peer.clone().unwrap_or_default()
+    }
+
+    /// 设置手动连接的节点列表。
+    pub fn set_peers(&self, peers: Vec<PeerConfig>) {
+        self.config.lock().peer = Some(peers);
+    }
+
+    /// 读取显式配置的监听地址。
+    pub fn get_listeners(&self) -> Option<Vec<url::Url>> {
+        self.config.lock().listeners.clone()
+    }
+
+    /// 设置显式配置的监听地址。
+    pub fn set_listeners(&self, listeners: Vec<url::Url>) {
+        self.config.lock().listeners = Some(listeners);
+    }
+
+    /// 读取对外公布的映射监听地址。
+    pub fn get_mapped_listeners(&self) -> Vec<url::Url> {
         self.config
             .lock()
-            .unwrap()
-            .listeners
-            .clone()
-            .unwrap_or_default()
-    }
-
-    fn get_peers(&self) -> Vec<PeerConfig> {
-        self.config.lock().unwrap().peer.clone().unwrap_or_default()
-    }
-
-    fn set_peers(&self, peers: Vec<PeerConfig>) {
-        self.config.lock().unwrap().peer = Some(peers);
-    }
-
-    fn get_listeners(&self) -> Option<Vec<url::Url>> {
-        self.config.lock().unwrap().listeners.clone()
-    }
-
-    fn set_listeners(&self, listeners: Vec<url::Url>) {
-        self.config.lock().unwrap().listeners = Some(listeners);
-    }
-
-    fn get_mapped_listeners(&self) -> Vec<url::Url> {
-        self.config
-            .lock()
-            .unwrap()
             .mapped_listeners
             .clone()
             .unwrap_or_default()
     }
 
-    fn set_mapped_listeners(&self, listeners: Option<Vec<url::Url>>) {
-        self.config.lock().unwrap().mapped_listeners = listeners;
+    /// 设置对外公布的映射监听地址。
+    pub fn set_mapped_listeners(&self, listeners: Option<Vec<url::Url>>) {
+        self.config.lock().mapped_listeners = listeners;
     }
 
-    fn get_vpn_portal_config(&self) -> Option<VpnPortalConfig> {
-        self.config.lock().unwrap().vpn_portal_config.clone()
+    /// 读取 VPN 入口配置。
+    pub fn get_vpn_portal_config(&self) -> Option<VpnPortalConfig> {
+        self.config.lock().vpn_portal_config.clone()
     }
-    fn set_vpn_portal_config(&self, config: VpnPortalConfig) {
-        self.config.lock().unwrap().vpn_portal_config = Some(config);
+    /// 设置 VPN 入口配置。
+    pub fn set_vpn_portal_config(&self, config: VpnPortalConfig) {
+        self.config.lock().vpn_portal_config = Some(config);
     }
 
-    fn get_flags(&self) -> Flags {
+    /// 读取生效的协议和服务标志。
+    pub fn get_flags(&self) -> Flags {
         Flags::resolve(self.get_flags_patch())
     }
 
-    fn set_flags(&self, flags: Flags) {
-        self.config.lock().unwrap().flags = flags.downgrade();
+    /// 使用显式提供的值替换全部标志。
+    pub fn set_flags(&self, flags: Flags) {
+        self.config.lock().flags = flags.downgrade();
     }
 
-    fn get_flags_patch(&self) -> FlagsPatch {
-        self.config.lock().unwrap().flags.clone()
+    /// 返回应用默认值之前用户显式提供的字段。
+    pub fn get_flags_patch(&self) -> FlagsPatch {
+        self.config.lock().flags.clone()
     }
 
-    fn patch_flags(&self, flags: FlagsPatch) {
+    /// 仅更新此次提交的字段，区分省略字段与显式设置的默认值。
+    pub fn patch_flags(&self, flags: FlagsPatch) {
         // protobuf 通过字段是否存在表达更新，显式填写默认值也应覆盖原值。
         // Optionize 合并时必须无条件赋值展平的可空字段，不能表达这里的语义。
-        let mut config = self.config.lock().unwrap();
+        let mut config = self.config.lock();
         let update = prost::Message::encode_to_vec(&flags);
         prost::Message::merge(&mut config.flags, update.as_slice())
             .expect("decoding the bytes just encoded cannot fail");
     }
 
-    fn get_exit_nodes(&self) -> Vec<IpAddr> {
+    /// 读取出口节点地址。
+    pub fn get_exit_nodes(&self) -> Vec<IpAddr> {
+        self.config.lock().exit_nodes.clone().unwrap_or_default()
+    }
+
+    /// 设置出口节点地址。
+    pub fn set_exit_nodes(&self, nodes: Vec<IpAddr>) {
+        self.config.lock().exit_nodes = Some(nodes);
+    }
+
+    /// 读取手动 IPv4 路由。
+    pub fn get_routes(&self) -> Option<Vec<cidr::Ipv4Cidr>> {
+        self.config.lock().routes.clone()
+    }
+
+    /// 设置手动 IPv4 路由。
+    pub fn set_routes(&self, routes: Option<Vec<cidr::Ipv4Cidr>>) {
+        self.config.lock().routes = routes;
+    }
+
+    /// 读取 SOCKS5 入口地址。
+    pub fn get_socks5_portal(&self) -> Option<url::Url> {
+        self.config.lock().socks5_proxy.clone()
+    }
+
+    /// 设置 SOCKS5 入口地址。
+    pub fn set_socks5_portal(&self, addr: Option<url::Url>) {
+        self.config.lock().socks5_proxy = addr;
+    }
+
+    /// 读取端口转发规则。
+    pub fn get_port_forwards(&self) -> Vec<PortForwardConfig> {
+        self.config.lock().port_forward.clone().unwrap_or_default()
+    }
+
+    /// 设置端口转发规则。
+    pub fn set_port_forwards(&self, forwards: Vec<PortForwardConfig>) {
+        self.config.lock().port_forward = Some(forwards);
+    }
+
+    /// 读取访问控制规则。
+    pub fn get_acl(&self) -> Option<Acl> {
+        self.config.lock().acl.clone()
+    }
+
+    /// 设置访问控制规则。
+    pub fn set_acl(&self, acl: Option<Acl>) {
+        self.config.lock().acl = acl;
+    }
+
+    /// 读取 TCP 端口白名单。
+    pub fn get_tcp_whitelist(&self) -> Vec<String> {
+        self.config.lock().tcp_whitelist.clone().unwrap_or_default()
+    }
+
+    /// 设置 TCP 端口白名单。
+    pub fn set_tcp_whitelist(&self, whitelist: Vec<String>) {
+        self.config.lock().tcp_whitelist = Some(whitelist);
+    }
+
+    /// 读取 UDP 端口白名单。
+    pub fn get_udp_whitelist(&self) -> Vec<String> {
+        self.config.lock().udp_whitelist.clone().unwrap_or_default()
+    }
+
+    /// 设置 UDP 端口白名单。
+    pub fn set_udp_whitelist(&self, whitelist: Vec<String>) {
+        self.config.lock().udp_whitelist = Some(whitelist);
+    }
+
+    /// 读取 IPv4 的 UDP 探测服务器。
+    pub fn get_stun_servers(&self) -> Option<Vec<String>> {
+        self.config.lock().stun_servers.clone()
+    }
+
+    /// 设置 IPv4 的 UDP 探测服务器。
+    pub fn set_stun_servers(&self, servers: Option<Vec<String>>) {
+        self.config.lock().stun_servers = servers;
+    }
+
+    /// 读取 TCP 探测服务器。
+    pub fn get_tcp_stun_servers(&self) -> Option<Vec<String>> {
+        self.config.lock().tcp_stun_servers.clone()
+    }
+
+    /// 设置 TCP 探测服务器。
+    pub fn set_tcp_stun_servers(&self, servers: Option<Vec<String>>) {
+        self.config.lock().tcp_stun_servers = servers;
+    }
+
+    /// 读取 IPv6 的 UDP 探测服务器。
+    pub fn get_stun_servers_v6(&self) -> Option<Vec<String>> {
+        self.config.lock().stun_servers_v6.clone()
+    }
+
+    /// 设置 IPv6 的 UDP 探测服务器。
+    pub fn set_stun_servers_v6(&self, servers: Option<Vec<String>>) {
+        self.config.lock().stun_servers_v6 = servers;
+    }
+
+    /// 读取安全模式参数。
+    pub fn get_secure_mode(&self) -> Option<SecureModeConfig> {
+        self.config.lock().secure_mode.clone()
+    }
+
+    /// 设置安全模式参数。
+    pub fn set_secure_mode(&self, secure_mode: Option<SecureModeConfig>) {
+        self.config.lock().secure_mode = secure_mode;
+    }
+
+    /// 读取凭证文件路径。
+    pub fn get_credential_file(&self) -> Option<PathBuf> {
+        self.config.lock().credential_file.clone()
+    }
+
+    /// 设置凭证文件路径。
+    pub fn set_credential_file(&self, path: Option<PathBuf>) {
+        self.config.lock().credential_file = path;
+    }
+
+    /// 读取受管凭证列表。
+    pub fn get_managed_credentials(&self) -> Vec<ManagedCredentialConfig> {
+        self.config.lock().managed_credentials.clone()
+    }
+
+    /// 设置受管凭证列表。
+    pub fn set_managed_credentials(&self, credentials: Vec<ManagedCredentialConfig>) {
+        self.config.lock().managed_credentials = credentials;
+    }
+
+    /// 读取网络配置来源。
+    pub fn get_network_config_source(&self) -> ConfigSource {
         self.config
             .lock()
-            .unwrap()
-            .exit_nodes
-            .clone()
-            .unwrap_or_default()
-    }
-
-    fn set_exit_nodes(&self, nodes: Vec<IpAddr>) {
-        self.config.lock().unwrap().exit_nodes = Some(nodes);
-    }
-
-    fn get_routes(&self) -> Option<Vec<cidr::Ipv4Cidr>> {
-        self.config.lock().unwrap().routes.clone()
-    }
-
-    fn set_routes(&self, routes: Option<Vec<cidr::Ipv4Cidr>>) {
-        self.config.lock().unwrap().routes = routes;
-    }
-
-    fn get_socks5_portal(&self) -> Option<url::Url> {
-        self.config.lock().unwrap().socks5_proxy.clone()
-    }
-
-    fn set_socks5_portal(&self, addr: Option<url::Url>) {
-        self.config.lock().unwrap().socks5_proxy = addr;
-    }
-
-    fn get_port_forwards(&self) -> Vec<PortForwardConfig> {
-        self.config
-            .lock()
-            .unwrap()
-            .port_forward
-            .clone()
-            .unwrap_or_default()
-    }
-
-    fn set_port_forwards(&self, forwards: Vec<PortForwardConfig>) {
-        self.config.lock().unwrap().port_forward = Some(forwards);
-    }
-
-    fn get_acl(&self) -> Option<Acl> {
-        self.config.lock().unwrap().acl.clone()
-    }
-
-    fn set_acl(&self, acl: Option<Acl>) {
-        self.config.lock().unwrap().acl = acl;
-    }
-
-    fn get_tcp_whitelist(&self) -> Vec<String> {
-        self.config
-            .lock()
-            .unwrap()
-            .tcp_whitelist
-            .clone()
-            .unwrap_or_default()
-    }
-
-    fn set_tcp_whitelist(&self, whitelist: Vec<String>) {
-        self.config.lock().unwrap().tcp_whitelist = Some(whitelist);
-    }
-
-    fn get_udp_whitelist(&self) -> Vec<String> {
-        self.config
-            .lock()
-            .unwrap()
-            .udp_whitelist
-            .clone()
-            .unwrap_or_default()
-    }
-
-    fn set_udp_whitelist(&self, whitelist: Vec<String>) {
-        self.config.lock().unwrap().udp_whitelist = Some(whitelist);
-    }
-
-    fn get_stun_servers(&self) -> Option<Vec<String>> {
-        self.config.lock().unwrap().stun_servers.clone()
-    }
-
-    fn set_stun_servers(&self, servers: Option<Vec<String>>) {
-        self.config.lock().unwrap().stun_servers = servers;
-    }
-
-    fn get_tcp_stun_servers(&self) -> Option<Vec<String>> {
-        self.config.lock().unwrap().tcp_stun_servers.clone()
-    }
-
-    fn set_tcp_stun_servers(&self, servers: Option<Vec<String>>) {
-        self.config.lock().unwrap().tcp_stun_servers = servers;
-    }
-
-    fn get_stun_servers_v6(&self) -> Option<Vec<String>> {
-        self.config.lock().unwrap().stun_servers_v6.clone()
-    }
-
-    fn set_stun_servers_v6(&self, servers: Option<Vec<String>>) {
-        self.config.lock().unwrap().stun_servers_v6 = servers;
-    }
-
-    fn get_secure_mode(&self) -> Option<SecureModeConfig> {
-        self.config.lock().unwrap().secure_mode.clone()
-    }
-
-    fn set_secure_mode(&self, secure_mode: Option<SecureModeConfig>) {
-        self.config.lock().unwrap().secure_mode = secure_mode;
-    }
-
-    fn get_credential_file(&self) -> Option<PathBuf> {
-        self.config.lock().unwrap().credential_file.clone()
-    }
-
-    fn set_credential_file(&self, path: Option<PathBuf>) {
-        self.config.lock().unwrap().credential_file = path;
-    }
-
-    fn get_managed_credentials(&self) -> Vec<ManagedCredentialConfig> {
-        self.config.lock().unwrap().managed_credentials.clone()
-    }
-
-    fn set_managed_credentials(&self, credentials: Vec<ManagedCredentialConfig>) {
-        self.config.lock().unwrap().managed_credentials = credentials;
-    }
-
-    fn get_network_config_source(&self) -> ConfigSource {
-        self.config
-            .lock()
-            .unwrap()
             .source
             .as_ref()
             .map(|source| source.source)
             .unwrap_or(ConfigSource::User)
     }
 
-    fn set_network_config_source(&self, source: Option<ConfigSource>) {
-        self.config.lock().unwrap().source = source.and_then(|source| match source {
+    /// 设置网络配置来源。
+    pub fn set_network_config_source(&self, source: Option<ConfigSource>) {
+        self.config.lock().source = source.and_then(|source| match source {
             ConfigSource::User => None,
             other => Some(ConfigSourceConfig { source: other }),
         });
     }
 
-    fn dump(&self) -> String {
+    /// 将配置导出为 TOML。
+    pub fn dump(&self) -> String {
         #[cfg(feature = "config-write")]
         {
-            toml::to_string_pretty(&self.config_for_dump()).unwrap()
+            toml::to_string_pretty(&self.config_for_dump())
+                .expect("Config serializes cleanly to TOML")
         }
         #[cfg(not(feature = "config-write"))]
         {
@@ -1210,12 +1045,13 @@ impl ConfigLoader for TomlConfig {
         }
     }
 
-    fn dump_redacted(&self) -> String {
+    /// 导出用于展示的脱敏配置。
+    pub fn dump_redacted(&self) -> String {
         #[cfg(feature = "config-write")]
         {
             let mut config = self.config_for_dump();
             Self::redact_secrets(&mut config);
-            toml::to_string_pretty(&config).unwrap()
+            toml::to_string_pretty(&config).expect("redacted Config serializes cleanly to TOML")
         }
         #[cfg(not(feature = "config-write"))]
         {

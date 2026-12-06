@@ -1,7 +1,8 @@
+use parking_lot::Mutex;
 use std::{
     fmt::Debug,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -108,7 +109,6 @@ impl<T> RingSocket<T> {
         let parts = self
             .parts
             .lock()
-            .unwrap()
             .take()
             .ok_or(RingSocketError::AlreadySplit)?;
 

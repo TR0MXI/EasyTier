@@ -1,8 +1,10 @@
 //! 数据面控制操作和长期 I/O 资源的截止时间。
 
-use std::{future::Future, sync::Mutex, time::Duration};
+use std::{future::Future, time::Duration};
 
-use quanta::Instant;
+use parking_lot::Mutex;
+
+use crate::foundation::time::Instant;
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -69,7 +71,7 @@ impl Default for DataPlaneIoDeadline {
 
 impl DataPlaneIoDeadline {
     pub(super) fn set_timeout(&self, timeout: Option<Duration>) {
-        let mut timer = self.timer.lock().unwrap_or_else(|error| error.into_inner());
+        let mut timer = self.timer.lock();
         if let Some(timer) = timer.take() {
             timer.abort();
         }
@@ -131,12 +133,7 @@ impl DataPlaneIoDeadline {
 
 impl Drop for DataPlaneIoDeadline {
     fn drop(&mut self) {
-        if let Some(timer) = self
-            .timer
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
+        if let Some(timer) = self.timer.get_mut().take() {
             timer.abort();
         }
     }

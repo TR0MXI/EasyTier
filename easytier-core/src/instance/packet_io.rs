@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 use tokio::task::JoinHandle;
 
@@ -47,12 +48,12 @@ impl PacketEgressHost for PacketSinkEgress {
                 }
             }
         });
-        *self.task.lock().unwrap() = Some(task);
+        *self.task.lock() = Some(task);
         Ok(())
     }
 
     async fn stop(&self) {
-        let task = self.task.lock().unwrap().take();
+        let task = self.task.lock().take();
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -60,7 +61,7 @@ impl PacketEgressHost for PacketSinkEgress {
     }
 
     fn request_stop(&self) {
-        if let Some(task) = self.task.lock().unwrap().take() {
+        if let Some(task) = self.task.lock().take() {
             task.abort();
         }
     }
@@ -68,7 +69,7 @@ impl PacketEgressHost for PacketSinkEgress {
 
 impl Drop for PacketSinkEgress {
     fn drop(&mut self) {
-        if let Some(task) = self.task.lock().unwrap().take() {
+        if let Some(task) = self.task.lock().take() {
             task.abort();
         }
     }

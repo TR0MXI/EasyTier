@@ -1,10 +1,7 @@
 //! 维护数据面资源的生命周期及关闭守卫。
 
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use crossbeam_utils::atomic::AtomicCell;
 use tokio::sync::Notify;
@@ -62,7 +59,7 @@ impl DataPlaneConsumers {
     }
 
     pub(super) fn has_consumers(&self) -> bool {
-        *self.refs.lock().unwrap() != 0
+        *self.refs.lock() != 0
     }
 
     pub(super) async fn changed(&self) {
@@ -70,7 +67,7 @@ impl DataPlaneConsumers {
     }
 
     fn acquire(&self) {
-        let mut refs = self.refs.lock().unwrap();
+        let mut refs = self.refs.lock();
         *refs = refs
             .checked_add(1)
             .expect("data-plane consumer reference count overflow");
@@ -79,14 +76,14 @@ impl DataPlaneConsumers {
     }
 
     fn clone_ref(&self) {
-        let mut refs = self.refs.lock().unwrap();
+        let mut refs = self.refs.lock();
         *refs = refs
             .checked_add(1)
             .expect("data-plane consumer reference count overflow");
     }
 
     fn release(&self) {
-        let mut refs = self.refs.lock().unwrap();
+        let mut refs = self.refs.lock();
         debug_assert_ne!(*refs, 0);
         *refs -= 1;
         let final_ref = *refs == 0;

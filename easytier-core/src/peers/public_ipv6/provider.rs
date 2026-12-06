@@ -132,7 +132,7 @@ pub struct PublicIpv6ProviderService {
     runtime: Arc<CorePublicIpv6Runtime>,
     reconcile_interval: Duration,
     reconcile: Mutex<()>,
-    last_state: std::sync::Mutex<Option<PublicIpv6ProviderState>>,
+    last_state: parking_lot::Mutex<Option<PublicIpv6ProviderState>>,
     task: Mutex<Option<PublicIpv6ProviderTask>>,
     closing: AtomicBool,
 }
@@ -265,7 +265,7 @@ impl PublicIpv6ProviderService {
             runtime,
             reconcile_interval,
             reconcile: Mutex::new(()),
-            last_state: std::sync::Mutex::new(None),
+            last_state: parking_lot::Mutex::new(None),
             task: Mutex::new(None),
             closing: AtomicBool::new(false),
         })
@@ -318,7 +318,7 @@ impl PublicIpv6ProviderService {
                 }
             }
             self.log_state_change(&next_state, changed);
-            *self.last_state.lock().unwrap() = Some(next_state);
+            *self.last_state.lock() = Some(next_state);
             return true;
         }
 
@@ -372,7 +372,7 @@ impl PublicIpv6ProviderService {
     }
 
     fn log_state_change(&self, next_state: &PublicIpv6ProviderState, changed: bool) {
-        let last_state = self.last_state.lock().unwrap();
+        let last_state = self.last_state.lock();
         if last_state.as_ref() != Some(next_state) {
             match next_state {
                 PublicIpv6ProviderState::Disabled if last_state.is_some() => {
@@ -431,10 +431,8 @@ impl PublicIpv6ProviderService {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Mutex as StdMutex,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use parking_lot::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::sync::Notify;
 
@@ -470,7 +468,7 @@ mod tests {
             _config: PublicIpv6ProviderConfig,
         ) -> Result<PublicIpv6PlatformObservation, PublicIpv6PlatformError> {
             self.inspect_calls.fetch_add(1, Ordering::AcqRel);
-            self.observation.lock().unwrap().clone()
+            self.observation.lock().clone()
         }
 
         async fn wait_for_change(&self) -> bool {
@@ -482,7 +480,7 @@ mod tests {
             &self,
             desired: Option<PublicIpv6NdpDesired>,
         ) -> Result<(), PublicIpv6PlatformError> {
-            self.ndp_desired.lock().unwrap().push(desired);
+            self.ndp_desired.lock().push(desired);
             Ok(())
         }
     }
@@ -545,7 +543,7 @@ mod tests {
         wait_for_calls(&host.inspect_calls, 2).await;
 
         service.stop().await;
-        assert_eq!(host.ndp_desired.lock().unwrap().last(), Some(&None));
+        assert_eq!(host.ndp_desired.lock().last(), Some(&None));
     }
 
     #[tokio::test]
@@ -567,7 +565,7 @@ mod tests {
         service.start().await;
 
         assert_eq!(host.inspect_calls.load(Ordering::Acquire), 0);
-        assert_eq!(host.ndp_desired.lock().unwrap().as_slice(), &[None]);
+        assert_eq!(host.ndp_desired.lock().as_slice(), &[None]);
     }
 
     #[tokio::test]
@@ -577,7 +575,7 @@ mod tests {
         let target = PublicIpv6NdpTarget {
             wan_interface: "wan0".to_owned(),
         };
-        *host.observation.lock().unwrap() = Ok(PublicIpv6PlatformObservation {
+        *host.observation.lock() = Ok(PublicIpv6PlatformObservation {
             detected_prefix: Some(prefix),
             ndp_target: Some(target.clone()),
         });
@@ -589,7 +587,7 @@ mod tests {
         assert_eq!(runtime.advertised_ipv6_public_addr_prefix(), Some(prefix));
         assert!(runtime.public_ipv6_provider_enabled());
         assert_eq!(
-            host.ndp_desired.lock().unwrap().as_slice(),
+            host.ndp_desired.lock().as_slice(),
             &[Some(PublicIpv6NdpDesired { prefix, target })]
         );
     }
@@ -597,7 +595,7 @@ mod tests {
     #[tokio::test]
     async fn turns_platform_failure_into_pending_provider_state() {
         let host = Arc::new(RecordingHost::default());
-        *host.observation.lock().unwrap() = Err(PublicIpv6PlatformError::Failed(
+        *host.observation.lock() = Err(PublicIpv6PlatformError::Failed(
             "route query failed".to_owned(),
         ));
         let (runtime_config, runtime) = runtime(provider_config(true, None));
@@ -607,7 +605,7 @@ mod tests {
 
         assert_eq!(runtime.advertised_ipv6_public_addr_prefix(), None);
         assert!(!runtime.public_ipv6_provider_enabled());
-        assert_eq!(host.ndp_desired.lock().unwrap().as_slice(), &[None]);
+        assert_eq!(host.ndp_desired.lock().as_slice(), &[None]);
     }
 
     struct ReconfiguringHost {

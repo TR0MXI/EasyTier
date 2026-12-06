@@ -1,4 +1,4 @@
-use easytier::common::config::{ConfigLoader, TomlConfig};
+use easytier::common::config::TomlConfig;
 use easytier::proto::api::manage::NetworkConfig;
 use easytier::proto::common::CompressionAlgoPb;
 use once_cell::sync::Lazy;

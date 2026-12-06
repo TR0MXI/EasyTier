@@ -125,7 +125,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use easytier_core::config::toml::{ConfigLoader as _, TomlConfig};
+    use easytier_core::config::toml::TomlConfig;
     #[derive(Debug)]
     struct TestInstance {
         id: Uuid,

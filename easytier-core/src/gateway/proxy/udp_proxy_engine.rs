@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU16, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use bytes::{Buf, Bytes};
@@ -14,6 +14,7 @@ use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 use crate::{
     config::PeerId,
     foundation::RapidDashMap,
+    foundation::time::Instant,
     packet::{PacketType, ZCPacket},
 };
 

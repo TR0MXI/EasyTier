@@ -11,9 +11,7 @@ pub use crate::socket::IpVersion;
 /// 隧道收发使用的分段缓冲区。
 pub mod buf;
 pub(crate) mod encrypt;
-pub use encrypt::wasi_host::{
-    AEAD_AES_128_GCM, AEAD_AES_256_GCM, AEAD_CHACHA20_POLY1305, HOST_CRYPTO_AUTH_FAILED,
-};
+pub use encrypt::{Encryptor, Error as EncryptError, HostAeadFactory, install_host_aead_factory};
 /// 隧道过滤链和流量记录。
 pub mod filter;
 /// 从字节流读取和写入隧道帧。
@@ -22,7 +20,6 @@ pub mod framed;
 pub mod mpsc;
 /// 进程内环形队列隧道。
 pub mod ring;
-pub(crate) mod rx_stage;
 pub(crate) mod secure_datagram;
 /// 隧道吞吐与延迟统计。
 pub mod stats;

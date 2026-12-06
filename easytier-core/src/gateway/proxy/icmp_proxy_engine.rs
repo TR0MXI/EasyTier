@@ -1,7 +1,7 @@
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
+use crate::foundation::time::Instant;
 use dashmap::DashMap;
-use quanta::Instant;
 use smoltcp::wire::{IPV4_HEADER_LEN, Icmpv4Message, Icmpv4Packet, Ipv4Packet};
 
 use crate::packet::{PacketType, ZCPacket};

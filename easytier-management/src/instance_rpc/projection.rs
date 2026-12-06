@@ -30,9 +30,8 @@ pub(super) fn node_config<H>(instance: &CoreInstance<H>) -> anyhow::Result<Strin
 where
     H: CoreInstanceHost,
 {
-    use easytier_core::config::toml::ConfigLoader as _;
-
     instance
+        .diagnostics()
         .toml_config()
         .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))
         .map(|config| config.dump())

@@ -1,7 +1,7 @@
 //! 维护按需直连的流量标记和调度唤醒信号。
+use crate::foundation::time::Instant;
 use crate::{config::PeerId, foundation::task::ExternalTaskSignal, peers::util::shrink_dashmap};
 use dashmap::DashMap;
-use quanta::Instant;
 use std::{sync::Arc, time::Duration};
 // 保留直连需求，覆盖 5 秒的任务扫描间隔和一次完整的按需连接尝试，避免在收包路径上保存额外的任务状态。
 pub(crate) const RECENT_HAVE_TRAFFIC_TTL: Duration = Duration::from_secs(30);

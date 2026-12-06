@@ -22,7 +22,9 @@ impl ChaCha20Cipher {
 
 impl Encryptor for ChaCha20Cipher {
     fn decrypt(&self, zc_packet: &mut ZCPacket) -> Result<(), Error> {
-        let pm_header = zc_packet.peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(zc_packet.buf_len()))?;
         if !pm_header.is_encrypted() {
             return Ok(());
         }
@@ -35,7 +37,7 @@ impl Encryptor for ChaCha20Cipher {
         let text_len = payload_len - StandardAeadTail::SIZE;
 
         let tail = StandardAeadTail::ref_from_suffix(zc_packet.payload())
-            .unwrap()
+            .expect("payload length verified >= StandardAeadTail::SIZE")
             .1
             .clone();
 
@@ -51,7 +53,9 @@ impl Encryptor for ChaCha20Cipher {
             )
             .map_err(|_| Error::DecryptionFailed)?;
 
-        let pm_header = zc_packet.mut_peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .mut_peer_manager_header()
+            .expect("peer manager header verified on entry");
         pm_header.set_encrypted(false);
         let old_len = zc_packet.buf_len();
         zc_packet
@@ -69,7 +73,9 @@ impl Encryptor for ChaCha20Cipher {
         zc_packet: &mut ZCPacket,
         nonce: Option<&[u8]>,
     ) -> Result<(), Error> {
-        let pm_header = zc_packet.peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(zc_packet.buf_len()))?;
         if pm_header.is_encrypted() {
             tracing::warn!(?zc_packet, "packet is already encrypted");
             return Ok(());
@@ -100,7 +106,9 @@ impl Encryptor for ChaCha20Cipher {
             nonce: nonce.into(),
         };
 
-        let pm_header = zc_packet.mut_peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .mut_peer_manager_header()
+            .expect("peer manager header verified on entry");
         pm_header.set_encrypted(true);
         zc_packet.mut_inner().extend_from_slice(tail.as_bytes());
         Ok(())

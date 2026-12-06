@@ -4,12 +4,13 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use url::Url;
 
+use crate::foundation::time::Instant;
 use crate::{
     host::connector::{
         ConnectedByteStream, DirectConnectorHost, ManualConnectorHost, ManualInterfaceAddrs,

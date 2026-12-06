@@ -119,7 +119,7 @@ where
     socket_context: SocketContext,
     command_runtime: Arc<HostSocks5ServerRuntime<H>>,
     consumer_lease: Mutex<Option<DataPlaneConsumerLease>>,
-    tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
+    tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
 }
 
 impl<H> Socks5GatewayAdapter<H>
@@ -142,7 +142,7 @@ where
             socket_context: socket_context.clone(),
             command_runtime: Arc::new(HostSocks5ServerRuntime::new(host, dns, socket_context)),
             consumer_lease: Mutex::new(None),
-            tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
+            tasks: Arc::new(parking_lot::Mutex::new(JoinSet::new())),
         })
     }
 
@@ -158,19 +158,19 @@ where
         let listener = self.host.bind_tcp(options.with_bind(bind)).await?;
         let consumer_lease = self.data_plane.acquire_consumer_lease()?;
 
-        self.tasks.lock().unwrap().spawn(reap_joinset_background(
+        self.tasks.lock().spawn(reap_joinset_background(
             Arc::downgrade(&self.tasks),
             "SOCKS5 gateway adapter",
         ));
         let data_plane = self.data_plane.clone();
         let command_runtime = self.command_runtime.clone();
         let session_tasks = self.tasks.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((socket, source_addr)) => {
                         tracing::info!(?source_addr, "accepted a SOCKS5 connection");
-                        session_tasks.lock().unwrap().spawn(handle_socks5_stream(
+                        session_tasks.lock().spawn(handle_socks5_stream(
                             socket,
                             data_plane.clone(),
                             source_addr,
@@ -207,7 +207,7 @@ where
         self.started.store(false, Ordering::Release);
         self.consumer_lease.lock().await.take();
         let mut tasks = {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock();
             std::mem::replace(&mut *tasks, JoinSet::new())
         };
         tasks.shutdown().await;
@@ -242,8 +242,8 @@ mod tests {
 
     /// Returns the queued accept errors, then accepts one socket.
     struct FailingListener {
-        errors: std::sync::Mutex<VecDeque<io::Error>>,
-        socket: std::sync::Mutex<Option<TestTcpSocket>>,
+        errors: parking_lot::Mutex<VecDeque<io::Error>>,
+        socket: parking_lot::Mutex<Option<TestTcpSocket>>,
     }
 
     #[async_trait::async_trait]
@@ -255,10 +255,10 @@ mod tests {
         }
 
         async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)> {
-            if let Some(error) = self.errors.lock().unwrap().pop_front() {
+            if let Some(error) = self.errors.lock().pop_front() {
                 return Err(error);
             }
-            let socket = self.socket.lock().unwrap().take();
+            let socket = self.socket.lock().take();
             match socket {
                 Some(socket) => Ok((socket, "127.0.0.1:20001".parse().unwrap())),
                 None => std::future::pending().await,
@@ -315,8 +315,8 @@ mod tests {
         let host = Arc::new(FailingHost {
             inner: TestHost::default(),
             listener: Arc::new(FailingListener {
-                errors: std::sync::Mutex::new(errors),
-                socket: std::sync::Mutex::new(Some(TestTcpSocket(server))),
+                errors: parking_lot::Mutex::new(errors),
+                socket: parking_lot::Mutex::new(Some(TestTcpSocket(server))),
             }),
         });
 

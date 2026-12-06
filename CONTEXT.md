@@ -36,12 +36,18 @@ connections and TCP hole punching. `tunnel::protocol` maps URL schemes to
 transport types and default ports.
 
 Hosts create `CoreHostAdapters`, supply transport policy and discovery through
-`adapters.connectivity`, and configure optional gateway engines through
-`adapters.gateway`. A full-connectivity instance uses the same injected STUN
-mapper for peer announcements and socket mapping. The default mapper uses the
-host's DNS and socket implementation. Use `accept_peer_tunnel` for an already
-accepted tunnel, `packet_plane` for IP traffic, and the instance snapshot
-methods for diagnostics.
+`adapters.connectivity`, optionally inject a `HostAeadFactory` through
+`adapters.aead_factory` (for example WASI host-offloaded AEAD, keeping Core free
+of `unsafe` and WASI FFI outside `foundation/time/`), and configure optional
+gateway engines through `adapters.gateway`. A full-connectivity instance uses
+the same injected STUN mapper for peer announcements and socket mapping. The
+default mapper uses the host's DNS and socket implementation. `CoreInstance`
+exposes construction (`new`/`from_toml`), lifecycle (`start`/`stop`/`wait`/
+`state`/`is_ready`/`latest_error`), core runtime entrypoints (`packet_plane`/
+`accept_peer_tunnel`/`update_runtime_config`/`apply_config_patch`), and
+zero-allocation domain subviews (`connectors()`, `credentials()`,
+`diagnostics()`, `data_plane()`). Construction, startup and runtime config
+updates return structured `InstanceError` values.
 
 The concrete peer manager stays inside the crate. `config::peers::PeerNetworkConfig`
 describes its inputs. Read-only node and connection snapshots live in `peers`.
@@ -56,8 +62,16 @@ Peer admission, inbound delivery, outbound routing, maintenance, policy updates
 and snapshot queries have separate peer manager implementations. The OSPF
 directory separates synchronized records, protocol exchange, the per-neighbor
 session, session management and the route interface. Peer and NIC filters own
-registrations in `peers::pipeline`; local ingress workers share packet delivery
-through `peers::local_delivery`.
+registrations in `peers::pipeline`; inbound streams use `TunnelFilterChain` and
+`BudgetedFilterStream` (with a bounded 64-poll budget), and local ingress
+workers share packet delivery through `peers::local_delivery::LocalDeliveryWorker`.
+Production clocks go through `foundation::time` and short synchronous critical
+sections use `parking_lot`. `TomlConfig` provides direct inherent methods (the
+single-implementation `ConfigLoader` trait has been removed) while
+`CoreRuntimeConfigStore` remains the single runtime snapshot authority.
+`apply_config_patch` batches contiguous pure-config sections into one
+validation and persistence pass while preserving resource-reservation rollback
+for port forwards, VPN portal clients, and managed credentials.
 
 Each peer network owns a `CorePeerContext` that assembles its configuration,
 trust, traffic counters, rate limiters and events. `PeerSettings` reads the

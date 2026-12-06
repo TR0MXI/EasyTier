@@ -1,6 +1,5 @@
 #[cfg(test)]
 use super::{BoxPeerPacketFilter, PipelineEntry, pipeline};
-use crate::tunnel::rx_stage::RxSink;
 use std::sync::Arc;
 
 use super::{
@@ -29,7 +28,11 @@ use crate::{
 
 impl PeerManagerCore {
     pub(super) fn start_peer_recv(&self) {
-        let packet_recv = self.packet_recv.lock().take().unwrap();
+        let packet_recv = self
+            .packet_recv
+            .lock()
+            .take()
+            .expect("start_peer_recv is only called once");
         let is_credential_node = self
             .context
             .settings
@@ -117,12 +120,12 @@ impl PeerPacketRouter {
             if let Some(batch) = self.route_packet(envelope).await {
                 for packet in batch.into_batch() {
                     if let Some(local) = self.handle_relay(LocalPacket::new(packet)).await {
-                        let Ok(()) = worker.consume(local).await;
+                        worker.deliver(local).await;
                     }
                 }
             }
             if packet_recv.0.is_empty() {
-                worker.idle();
+                worker.on_idle();
             }
         }
     }
@@ -166,7 +169,10 @@ impl PeerPacketRouter {
 
     async fn forward_packet(&self, mut ret: ZCPacket) {
         let buf_len = ret.batch_buf_len();
-        let hdr = ret.mut_peer_manager_header().unwrap();
+        let Some(hdr) = ret.mut_peer_manager_header() else {
+            tracing::warn!(?ret, "invalid packet in forward_packet, skip");
+            return;
+        };
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
@@ -195,9 +201,10 @@ impl PeerPacketRouter {
         let forward_counter = hdr.forward_counter;
         let latency_first = hdr.is_latency_first();
         ret.for_each_packet_mut(|packet| {
-            let header = packet.mut_peer_manager_header().unwrap();
-            header.forward_counter = forward_counter;
-            header.set_latency_first(latency_first);
+            if let Some(header) = packet.mut_peer_manager_header() {
+                header.forward_counter = forward_counter;
+                header.set_latency_first(latency_first);
+            }
         });
 
         if from_peer_id == self.my_peer_id {
@@ -253,7 +260,7 @@ impl PeerPacketRouter {
     }
 
     async fn handle_relay(&self, mut local: LocalPacket) -> Option<LocalPacket> {
-        let header = local.packet.peer_manager_header().unwrap();
+        let header = local.packet.peer_manager_header()?;
         let packet_type = header.packet_type;
         let is_encrypted = header.is_encrypted();
         if packet_type == PacketType::RelayHandshake as u8
@@ -326,11 +333,15 @@ async fn try_handle_foreign_network_packet(
     foreign_network_manager: &ForeignNetworkManager,
     stats_manager: &StatsManager,
 ) -> Result<(), ZCPacket> {
-    let pm_header = packet.peer_manager_header().unwrap();
+    let Some(pm_header) = packet.peer_manager_header() else {
+        return Err(packet);
+    };
     let from_peer_id = pm_header.from_peer_id.get();
     let to_peer_id = pm_header.to_peer_id.get();
 
-    let foreign_hdr = packet.foreign_network_hdr().unwrap();
+    let Some(foreign_hdr) = packet.foreign_network_hdr() else {
+        return Err(packet);
+    };
     let foreign_network_name = foreign_hdr.get_network_name(packet.payload());
     let foreign_peer_id = foreign_hdr.get_dst_peer_id();
 
@@ -394,11 +405,9 @@ async fn try_handle_foreign_network_packet(
 
         // 将外部网络中的本节点标识替换为原网络标识。
         packet.for_each_packet_mut(|packet| {
-            packet
-                .mut_peer_manager_header()
-                .unwrap()
-                .to_peer_id
-                .set(to_peer_id);
+            if let Some(header) = packet.mut_peer_manager_header() {
+                header.to_peer_id.set(to_peer_id);
+            }
         });
 
         // 将外部网络管理器生成的包转发给其他节点。

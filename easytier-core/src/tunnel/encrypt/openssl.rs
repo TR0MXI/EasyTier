@@ -48,7 +48,9 @@ impl OpenSslCipher {
 
 impl Encryptor for OpenSslCipher {
     fn decrypt(&self, packet: &mut ZCPacket) -> Result<(), Error> {
-        let header = packet.peer_manager_header().unwrap();
+        let header = packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(packet.buf_len()))?;
         if !header.is_encrypted() {
             return Ok(());
         }
@@ -60,7 +62,7 @@ impl Encryptor for OpenSslCipher {
 
         let (cipher, key) = self.cipher_and_key();
         let tail = StandardAeadTail::ref_from_suffix(packet.payload())
-            .unwrap()
+            .expect("payload length verified >= StandardAeadTail::SIZE")
             .1;
         let mut decrypter = Crypter::new(cipher, Mode::Decrypt, key, Some(&tail.nonce))
             .map_err(|_| Error::DecryptionFailed)?;
@@ -80,7 +82,7 @@ impl Encryptor for OpenSslCipher {
         packet.mut_payload()[..written].copy_from_slice(&output[..written]);
         packet
             .mut_peer_manager_header()
-            .unwrap()
+            .expect("peer manager header verified on entry")
             .set_encrypted(false);
         let old_len = packet.buf_len();
         packet
@@ -94,7 +96,9 @@ impl Encryptor for OpenSslCipher {
     }
 
     fn encrypt_with_nonce(&self, packet: &mut ZCPacket, nonce: Option<&[u8]>) -> Result<(), Error> {
-        let header = packet.peer_manager_header().unwrap();
+        let header = packet
+            .peer_manager_header()
+            .ok_or(Error::PacketTooShort(packet.buf_len()))?;
         if header.is_encrypted() {
             tracing::warn!(?packet, "packet is already encrypted");
             return Ok(());
@@ -126,7 +130,7 @@ impl Encryptor for OpenSslCipher {
 
         packet
             .mut_peer_manager_header()
-            .unwrap()
+            .expect("peer manager header verified on entry")
             .set_encrypted(true);
         packet.mut_inner().extend_from_slice(tail.as_bytes());
         Ok(())

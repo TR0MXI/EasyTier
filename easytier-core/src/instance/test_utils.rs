@@ -10,7 +10,7 @@ use super::{
 impl CoreInstanceConfig {
     #[doc(hidden)]
     pub fn validate_build_capabilities_for_test(&self) -> anyhow::Result<()> {
-        build_capabilities::validate(self)
+        Ok(build_capabilities::validate(self)?)
     }
 }
 

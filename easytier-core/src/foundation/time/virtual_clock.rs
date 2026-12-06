@@ -243,7 +243,12 @@ mod tracked {
 }
 
 #[cfg(all(feature = "proxy-smoltcp-stack", any(test, target_os = "wasi")))]
-pub(crate) use tracked::Sleep;
+impl easytier_smoltcp::StackTimer for tracked::Sleep {
+    fn reset_after(self: std::pin::Pin<&mut Self>, delay: std::time::Duration) {
+        self.reset(tracked::Instant::now() + delay);
+    }
+}
+
 pub use tracked::{Duration, Instant, Interval, error, interval, sleep, sleep_until, timeout};
 
 pub use tracked::{clear_domain, enter_domain, next_deadline_millis};

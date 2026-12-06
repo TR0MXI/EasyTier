@@ -3,7 +3,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
-        Arc, Mutex, Mutex as StdMutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -1620,7 +1620,7 @@ async fn cancelled_connect_preserves_replacement_after_sack() {
         conn_id,
         PendingUdpSessionConnect {
             entry: udp_session_registry_entry(&pending),
-            session_key: Arc::new(StdMutex::new(None)),
+            session_key: Arc::new(parking_lot::Mutex::new(None)),
             ..attempt
         },
     );
@@ -2146,7 +2146,7 @@ async fn sack_from_actual_remote_rekeys_pending_session_before_data_dispatch() {
     let pending_connects = DashMap::new();
     let expected_key = UdpSessionKey::new(expected_addr, conn_id);
     let actual_key = UdpSessionKey::new(actual_addr, conn_id);
-    let session_key = Arc::new(StdMutex::new(None));
+    let session_key = Arc::new(parking_lot::Mutex::new(None));
     let rings = create_udp_session_rings();
     let entry = udp_session_registry_entry(&rings);
     let mut incoming_rx = rings.session_recv_rx;
@@ -2200,7 +2200,7 @@ async fn sack_from_actual_remote_rekeys_pending_session_before_data_dispatch() {
     assert!(sessions.contains_key(&actual_key));
     assert!(!sessions.contains_key(&expected_key));
     assert!(pending_connects.is_empty());
-    assert_eq!(*session_key.lock().unwrap(), Some(actual_key));
+    assert_eq!(*session_key.lock(), Some(actual_key));
     sack_rx.changed().await.unwrap();
     assert_eq!(*sack_rx.borrow_and_update(), Some(actual_addr));
 
@@ -2223,7 +2223,7 @@ async fn replayed_sack_cannot_rekey_pending_session_after_first_success() {
     let expected_key = UdpSessionKey::new(expected_addr, conn_id);
     let first_key = UdpSessionKey::new(first_addr, conn_id);
     let replay_key = UdpSessionKey::new(replay_addr, conn_id);
-    let session_key = Arc::new(StdMutex::new(None));
+    let session_key = Arc::new(parking_lot::Mutex::new(None));
     let rings = create_udp_session_rings();
     let entry = udp_session_registry_entry(&rings);
     let (control_tx, _control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
@@ -2258,7 +2258,7 @@ async fn replayed_sack_cannot_rekey_pending_session_after_first_success() {
     assert!(sessions.contains_key(&first_key));
     assert!(!sessions.contains_key(&expected_key));
     assert!(!sessions.contains_key(&replay_key));
-    assert_eq!(*session_key.lock().unwrap(), Some(first_key));
+    assert_eq!(*session_key.lock(), Some(first_key));
     sack_rx.changed().await.unwrap();
     assert_eq!(*sack_rx.borrow_and_update(), Some(first_addr));
 }
@@ -2280,7 +2280,7 @@ async fn stale_sack_after_pending_removal_does_not_register_session() {
         PendingUdpSessionConnect {
             expected_addr,
             magic,
-            session_key: Arc::new(StdMutex::new(None)),
+            session_key: Arc::new(parking_lot::Mutex::new(None)),
             entry,
             control: control_tx,
             sack: sack_tx,
@@ -2318,7 +2318,7 @@ async fn sack_after_connect_receiver_drop_removes_registered_session() {
         PendingUdpSessionConnect {
             expected_addr,
             magic,
-            session_key: Arc::new(StdMutex::new(None)),
+            session_key: Arc::new(parking_lot::Mutex::new(None)),
             entry,
             control: control_tx,
             sack: sack_tx,

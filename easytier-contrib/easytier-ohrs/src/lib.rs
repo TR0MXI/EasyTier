@@ -38,7 +38,7 @@ use config::share_link::{
     parse_config_share_link as parse_config_share_link_inner,
 };
 use easytier::common::MachineIdOptions;
-use easytier::common::config::{ConfigLoader, TomlConfig};
+use easytier::common::config::TomlConfig;
 use easytier::common::constants::EASYTIER_VERSION;
 use easytier::proto::api::manage::{NetworkConfig, NetworkingMethod};
 use easytier::web_client::{WebClient, WebClientHooks, run_web_client};

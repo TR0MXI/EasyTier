@@ -15,14 +15,14 @@ crate-type = ["cdylib"]
 [features]
 default = ["management"]
 management = ["management-server", "easytier-management/management"]
-management-rpc = ["dep:easytier-management", "easytier-management/bound-instance", "easytier-core/management-rpc", "easytier-proto/api"]
+management-rpc = ["dep:easytier-management", "easytier-management/bound-instance", "easytier-core/encoded-rpc-session", "easytier-proto/api"]
 management-server = ["management-rpc", "easytier-management/management-server"]
 wasm-host-tunnel = []
 wasm-host-tunnel-outbound = ["wasm-host-tunnel"]
 browser-config = ["easytier-core/browser-config", "dep:wasm-bindgen"]
 aes-gcm = ["easytier-core/aes-gcm"]
 tcp-hole-punch = ["easytier-core/tcp-hole-punch"]
-wasi-crypto-offload = ["easytier-core/wasi-crypto-offload"]
+wasi-crypto-offload = []
 ring-crypto = ["easytier-core/ring-crypto"]
 proxy-smoltcp-stack = ["easytier-core/proxy-smoltcp-stack", "easytier-management?/proxy-packet"]
 
@@ -34,10 +34,12 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 prost.workspace = true
+rand.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zerocopy.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util"] }
 

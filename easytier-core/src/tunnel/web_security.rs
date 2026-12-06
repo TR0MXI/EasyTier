@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
 use snow::{Builder, params::NoiseParams};
@@ -45,7 +46,6 @@ impl Tunnel for RawSplitTunnel {
     fn split(&self) -> SplitTunnel {
         self.split
             .lock()
-            .unwrap()
             .take()
             .expect("split can only be called once")
     }

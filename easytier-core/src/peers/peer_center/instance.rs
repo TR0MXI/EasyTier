@@ -1,16 +1,17 @@
 use std::{
     collections::BTreeSet,
     sync::{Arc, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crossbeam_utils::atomic::AtomicCell;
 use futures::Future;
-use std::sync::RwLock;
+use parking_lot::RwLock;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
+use crate::foundation::time::Instant;
 use crate::{
     config::PeerId,
     peers::{
@@ -196,7 +197,7 @@ impl PeerCenterInstance {
     /// 获取全局节点连接图快照。
     pub fn global_peer_map_snapshot(&self) -> GetGlobalPeerMapResponse {
         GetGlobalPeerMapResponse {
-            global_peer_map: self.global_peer_map.read().unwrap().map.clone(),
+            global_peer_map: self.global_peer_map.read().map.clone(),
             digest: Some(self.global_peer_map_digest.load()),
         }
     }
@@ -267,7 +268,7 @@ impl PeerCenterInstance {
                     resp.digest
                 );
 
-                *ctx.job_ctx.global_peer_map.write().unwrap() = GlobalPeerMap {
+                *ctx.job_ctx.global_peer_map.write() = GlobalPeerMap {
                     map: resp.global_peer_map,
                 };
                 ctx.job_ctx
@@ -365,7 +366,7 @@ impl PeerCenterInstance {
             }
 
             fn begin_update(&mut self) {
-                let global_peer_map = self.global_peer_map.read().unwrap();
+                let global_peer_map = self.global_peer_map.read();
                 self.global_peer_map_clone = global_peer_map.clone();
             }
 

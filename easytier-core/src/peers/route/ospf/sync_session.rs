@@ -15,25 +15,25 @@ pub(super) struct SyncRequestSnapshot {
 
 pub(super) struct SessionTask {
     pub(super) my_peer_id: PeerId,
-    pub(super) task: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
+    pub(super) task: Arc<parking_lot::Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl SessionTask {
     pub(super) fn new(my_peer_id: PeerId) -> Self {
         SessionTask {
             my_peer_id,
-            task: Arc::new(std::sync::Mutex::new(None)),
+            task: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
     pub(super) fn set_task(&self, task: JoinHandle<()>) {
-        if let Some(old) = self.task.lock().unwrap().replace(task) {
+        if let Some(old) = self.task.lock().replace(task) {
             old.abort();
         }
     }
 
     pub(super) fn is_running(&self) -> bool {
-        if let Some(task) = self.task.lock().unwrap().as_ref() {
+        if let Some(task) = self.task.lock().as_ref() {
             !task.is_finished()
         } else {
             false
@@ -41,7 +41,7 @@ impl SessionTask {
     }
 
     pub(super) async fn stop(&self) {
-        let task = self.task.lock().unwrap().take();
+        let task = self.task.lock().take();
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -51,7 +51,7 @@ impl SessionTask {
 
 impl Drop for SessionTask {
     fn drop(&mut self) {
-        if let Some(task) = self.task.lock().unwrap().take() {
+        if let Some(task) = self.task.lock().take() {
             task.abort();
         }
         tracing::debug!(my_peer_id = self.my_peer_id, "drop SessionTask");

@@ -30,10 +30,10 @@ pub struct IcmpProxyService<P: DatagramPeer, R: IcmpProxyRuntime + 'static> {
     runtime: Arc<R>,
     engine: Arc<IcmpProxyEngine>,
     response_tx: UnboundedSender<ZCPacket>,
-    response_rx: std::sync::Mutex<Option<UnboundedReceiver<ZCPacket>>>,
-    pipeline_guard: std::sync::Mutex<Option<P::Registration>>,
-    tasks: std::sync::Mutex<JoinSet<()>>,
-    socket: std::sync::Mutex<Option<Arc<R::Socket>>>,
+    response_rx: parking_lot::Mutex<Option<UnboundedReceiver<ZCPacket>>>,
+    pipeline_guard: parking_lot::Mutex<Option<P::Registration>>,
+    tasks: parking_lot::Mutex<JoinSet<()>>,
+    socket: parking_lot::Mutex<Option<Arc<R::Socket>>>,
     socket_init: tokio::sync::Mutex<()>,
     stopped: CancellationToken,
     runtime_started: AtomicBool,
@@ -53,10 +53,10 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
             runtime,
             engine: Arc::new(IcmpProxyEngine::new(cidr_table, fragment_timeout)),
             response_tx,
-            response_rx: std::sync::Mutex::new(Some(response_rx)),
-            pipeline_guard: std::sync::Mutex::new(None),
-            tasks: std::sync::Mutex::new(JoinSet::new()),
-            socket: std::sync::Mutex::new(None),
+            response_rx: parking_lot::Mutex::new(Some(response_rx)),
+            pipeline_guard: parking_lot::Mutex::new(None),
+            tasks: parking_lot::Mutex::new(JoinSet::new()),
+            socket: parking_lot::Mutex::new(None),
             socket_init: tokio::sync::Mutex::new(()),
             stopped: CancellationToken::new(),
             runtime_started: AtomicBool::new(false),
@@ -71,10 +71,10 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
 
         let snapshot = self.runtime.proxy_runtime_snapshot();
 
-        if let Some(mut response_rx) = self.response_rx.lock().unwrap().take() {
+        if let Some(mut response_rx) = self.response_rx.lock().take() {
             let packets = self.packets.clone();
             let latency_first = snapshot.latency_first;
-            self.tasks.lock().unwrap().spawn(async move {
+            self.tasks.lock().spawn(async move {
                 while let Some(mut packet) = response_rx.recv().await {
                     let Some(header) = packet.mut_peer_manager_header() else {
                         continue;
@@ -89,7 +89,7 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
         }
 
         let service = Arc::downgrade(self);
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(1)).await;
                 let Some(service) = service.upgrade() else {
@@ -104,10 +104,10 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
             .register_peer_filter(Arc::new(IcmpProxyServiceFilter {
                 service: Arc::downgrade(self),
             }));
-        self.pipeline_guard.lock().unwrap().replace(guard);
+        self.pipeline_guard.lock().replace(guard);
 
         let service = Arc::downgrade(self);
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(1)).await;
                 let Some(service) = service.upgrade() else {
@@ -124,13 +124,13 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
 
     pub fn stop(&self) {
         // 新套接字及接收任务的发布须与关闭操作互斥；异步打开套接字时不持有此同步锁。
-        let mut socket = self.socket.lock().unwrap();
+        let mut socket = self.socket.lock();
         if !self.started.swap(false, Ordering::AcqRel) {
             return;
         }
         self.stopped.cancel();
-        drop(self.pipeline_guard.lock().unwrap().take());
-        self.tasks.lock().unwrap().abort_all();
+        drop(self.pipeline_guard.lock().take());
+        self.tasks.lock().abort_all();
         if self.runtime_started.swap(false, Ordering::AcqRel) {
             self.runtime.stop_icmp();
         }
@@ -142,7 +142,7 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
         if !self.started.load(Ordering::Acquire) || self.stopped.is_cancelled() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         }
-        if let Some(socket) = self.socket.lock().unwrap().clone() {
+        if let Some(socket) = self.socket.lock().clone() {
             return Ok(socket);
         }
 
@@ -155,14 +155,14 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
             }
             socket = self.runtime.start_icmp() => socket?,
         };
-        let mut current = self.socket.lock().unwrap();
+        let mut current = self.socket.lock();
         if !self.started.load(Ordering::Acquire) {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         }
 
         let service = Arc::downgrade(self);
         let receiver = socket.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 let recv_result = receiver.recv().await;
                 let (peer_ip, mut packet) = match recv_result {
@@ -281,7 +281,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestSocket {
-        sent: std::sync::Mutex<Vec<Ipv4Addr>>,
+        sent: parking_lot::Mutex<Vec<Ipv4Addr>>,
         receives: AtomicUsize,
     }
 
@@ -292,7 +292,7 @@ mod tests {
             destination: Ipv4Addr,
             _packet: &[u8],
         ) -> Result<(), ProxyRuntimeError> {
-            self.sent.lock().unwrap().push(destination);
+            self.sent.lock().push(destination);
             Ok(())
         }
 
@@ -403,7 +403,7 @@ mod tests {
     async fn no_tun_local_echo_does_not_open_socket() {
         let runtime = runtime(true, false);
         let service = service(runtime.clone(), Arc::new(ProxyCidrTable::new()));
-        let mut responses = service.response_rx.lock().unwrap().take().unwrap();
+        let mut responses = service.response_rx.lock().take().unwrap();
         service.start().await.unwrap();
         assert!(
             service
@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(runtime.starts.load(Ordering::Acquire), 1);
         assert_eq!(runtime.socket.receives.load(Ordering::Acquire), 1);
         assert_eq!(
-            *runtime.socket.sent.lock().unwrap(),
+            *runtime.socket.sent.lock(),
             vec!["127.0.0.42".parse::<Ipv4Addr>().unwrap(); 16]
         );
 
@@ -466,7 +466,7 @@ mod tests {
                 .await
                 .is_some()
         );
-        assert_eq!(runtime.socket.sent.lock().unwrap().len(), 16);
+        assert_eq!(runtime.socket.sent.lock().len(), 16);
         // 保留套接字以接收在途响应，并服务后续新增网络。
         assert_eq!(runtime.stops.load(Ordering::Acquire), 0);
         table.update_snapshot(ProxyCidrSnapshot {
@@ -484,7 +484,7 @@ mod tests {
         );
         assert_eq!(runtime.starts.load(Ordering::Acquire), 1);
         assert_eq!(
-            runtime.socket.sent.lock().unwrap().last(),
+            runtime.socket.sent.lock().last(),
             Some(&"192.0.2.42".parse().unwrap())
         );
         service.stop();
@@ -508,7 +508,7 @@ mod tests {
         assert!(service.clone().handle_peer_packet(packet).await.is_none());
         assert_eq!(runtime.starts.load(Ordering::Acquire), 1);
         assert_eq!(
-            *runtime.socket.sent.lock().unwrap(),
+            *runtime.socket.sent.lock(),
             ["192.0.2.42".parse::<Ipv4Addr>().unwrap()]
         );
     }
@@ -518,7 +518,7 @@ mod tests {
         let runtime = runtime(true, false);
         runtime.fail.store(true, Ordering::Release);
         let service = service(runtime.clone(), Arc::new(ProxyCidrTable::new()));
-        let mut responses = service.response_rx.lock().unwrap().take().unwrap();
+        let mut responses = service.response_rx.lock().take().unwrap();
         service.start().await.unwrap();
         assert!(service.socket().await.is_err());
         assert_eq!(runtime.stops.load(Ordering::Acquire), 1);

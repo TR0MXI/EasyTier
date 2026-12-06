@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU16, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use cidr::Ipv4Inet;
@@ -14,6 +14,7 @@ use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
 
 use crate::{
     foundation::RapidDashMap,
+    foundation::time::{Instant, unix_timestamp},
     packet::{PacketType, ZCPacket},
 };
 
@@ -95,10 +96,7 @@ impl TcpNatEntry {
             translated_src,
             real_dst,
             start_time: Instant::now(),
-            start_time_unix_secs: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or_default(),
+            start_time_unix_secs: unix_timestamp(),
             state: AtomicCell::new(TcpNatEntryState::SynReceived),
         }
     }

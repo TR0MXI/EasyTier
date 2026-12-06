@@ -1,7 +1,8 @@
+use parking_lot::Mutex;
 use std::{
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -116,12 +117,12 @@ impl Server {
 
     /// 取得接收传输包的入口。
     pub fn get_transport_sink(&self) -> MpscTunnelSender {
-        self.transport.lock().unwrap().get_sink()
+        self.transport.lock().get_sink()
     }
 
     /// 取得服务端待发送的响应包流。
     pub fn get_transport_stream(&self) -> Pin<Box<dyn ZCPacketStream>> {
-        self.transport.lock().unwrap().get_stream()
+        self.transport.lock().get_stream()
     }
 
     /// 启动服务端的请求处理循环。
@@ -132,12 +133,12 @@ impl Server {
     pub(crate) fn run_with_tunnel_info(&self, tunnel_info: Option<TunnelInfo>) {
         self.stopped.store(false, Ordering::Relaxed);
         let handler_tasks = self.handler_tasks.clone();
-        self.tasks.lock().unwrap().spawn(reap_joinset_background(
+        self.tasks.lock().spawn(reap_joinset_background(
             Arc::downgrade(&handler_tasks),
             "rpc server handlers",
         ));
 
-        let mpsc = self.mpsc.lock().unwrap().take().unwrap();
+        let mpsc = self.mpsc.lock().take().unwrap();
 
         let packet_merges = self.packet_mergers.clone();
         let reg = self.registry.clone();
@@ -145,7 +146,7 @@ impl Server {
         let metrics = self.metrics.clone();
         let handler_tasks_weak = Arc::downgrade(&handler_tasks);
         let stopped = self.stopped.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             let mut mpsc = mpsc;
             let mut rx = mpsc
                 .get_stream()
@@ -193,7 +194,7 @@ impl Server {
                             tracing::error!("rpc server handler task set is dropped");
                             return;
                         };
-                        let mut handler_tasks = handler_tasks.lock().unwrap();
+                        let mut handler_tasks = handler_tasks.lock();
                         if stopped.load(Ordering::Relaxed) {
                             return;
                         }
@@ -214,7 +215,7 @@ impl Server {
         });
 
         let packet_mergers = self.packet_mergers.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 crate::foundation::time::sleep(crate::foundation::time::Duration::from_secs(5))
                     .await;
@@ -272,7 +273,7 @@ impl Server {
         }
 
         let mut resp_msg = RpcResponse::default();
-        let now = std::time::Instant::now();
+        let now = crate::foundation::time::Instant::now();
 
         let compression_info = packet.compression_info;
         let resp_bytes = Self::handle_rpc_request(packet, desc.clone(), reg, tunnel_info).await;
@@ -324,7 +325,7 @@ impl Server {
 
     /// 关闭服务端传输。
     pub fn close(&self) {
-        self.transport.lock().unwrap().close();
+        self.transport.lock().close();
     }
 
     /// 停止服务端后台任务。
@@ -332,8 +333,8 @@ impl Server {
         self.stopped.store(true, Ordering::Relaxed);
         self.close();
         let (mut tasks, mut handler_tasks) = {
-            let mut task_slot = self.tasks.lock().unwrap();
-            let mut handler_task_slot = self.handler_tasks.lock().unwrap();
+            let mut task_slot = self.tasks.lock();
+            let mut handler_task_slot = self.handler_tasks.lock();
             (
                 std::mem::replace(&mut *task_slot, JoinSet::new()),
                 std::mem::replace(&mut *handler_task_slot, JoinSet::new()),

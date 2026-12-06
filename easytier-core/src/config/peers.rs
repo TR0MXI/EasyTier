@@ -9,7 +9,9 @@ use crate::proto::acl::{
     Acl, AclPortRange, AclV1, Action, Chain, ChainType, GroupInfo, Protocol, Rule,
 };
 
-use super::{CoreConfig, NetworkIdentity, NodeConfig, RouteConfig};
+use super::{
+    CoreConfig, NetworkIdentity, NodeConfig, PeerPolicyConfig, RouteConfig, TrafficConfig,
+};
 
 /// 用于生成节点运行版本的产品配置和宿主输入。宿主归一化平台相关的节点、路由、身份和能力，核心根据标志和 ACL 推导节点策略。
 #[derive(Debug, Clone)]
@@ -356,6 +358,130 @@ impl PeerRuntimeSnapshot {
             hmac_secret_digest: false,
         }
     }
+
+    /// 从宿主输入构建节点上下文配置。
+    pub fn from_host_input(input: PeerRuntimeSnapshotInput) -> Self {
+        let PeerRuntimeSnapshotInput {
+            node,
+            routes,
+            network_identity,
+            stun_info,
+            flags,
+            secure_mode,
+            host_routing,
+            acl,
+            easytier_version,
+            pinned_peers,
+            ospf_update_my_foreign_network_interval_sec,
+            max_direct_conns_per_peer_in_foreign_network,
+            hmac_secret_digest,
+        } = input;
+        let feature_flags = PeerFeatureFlag {
+            kcp_input: !flags.disable_kcp_input,
+            no_relay_kcp: flags.disable_relay_kcp,
+            support_conn_list_sync: true,
+            quic_input: !flags.disable_quic_input,
+            no_relay_quic: flags.disable_relay_quic,
+            need_p2p: flags.need_p2p,
+            disable_p2p: flags.disable_p2p,
+            avoid_relay_data: flags.disable_relay_data,
+            ..Default::default()
+        };
+        let peer_policy = PeerPolicyConfig {
+            p2p_enabled: !flags.disable_p2p,
+            relay_peer_rpc: flags.relay_all_peer_rpc,
+            relay_data: !flags.disable_relay_data,
+            latency_first: flags.latency_first,
+            encryption_required: flags.enable_encryption,
+        };
+        let traffic = TrafficConfig {
+            mtu: u16::try_from(flags.mtu)
+                .ok()
+                .filter(|configured| *configured != 0),
+            instance_recv_bps_limit: (flags.instance_recv_bps_limit != u64::MAX)
+                .then_some(flags.instance_recv_bps_limit),
+            foreign_relay_bps_limit: (flags.foreign_relay_bps_limit != u64::MAX)
+                .then_some(flags.foreign_relay_bps_limit),
+        };
+        let avoid_relay_data_preference = check_network_in_relay_whitelist(
+            &flags.relay_network_whitelist,
+            &network_identity.network_name,
+        )
+        .is_err();
+        let (acl_group_declarations, peer_group_memberships) = peer_acl_groups(acl.as_ref());
+
+        Self {
+            runtime: PeerRuntimeConfig {
+                core: CoreConfig {
+                    node,
+                    routes,
+                    peer_policy,
+                    traffic,
+                },
+                network_identity,
+                stun_info,
+                feature_flags,
+                secure_mode,
+                host_routing,
+            },
+            easytier_version,
+            avoid_relay_data_preference,
+            flags,
+            pinned_peers,
+            peer_group_memberships,
+            acl_group_declarations,
+            ospf_update_my_foreign_network_interval_sec,
+            max_direct_conns_per_peer_in_foreign_network,
+            hmac_secret_digest,
+        }
+    }
+}
+
+/// 检查目标网络名是否命中中继白名单模式。
+pub(crate) fn check_network_in_relay_whitelist(
+    relay_network_whitelist: &str,
+    network_name: &str,
+) -> Result<(), anyhow::Error> {
+    if relay_network_whitelist
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(wildmatch::WildMatch::new)
+        .any(|whitelist| whitelist.matches(network_name))
+    {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("network {} not in whitelist", network_name))
+    }
+}
+
+pub(crate) fn peer_acl_groups(
+    acl: Option<&Acl>,
+) -> (Vec<PeerGroupIdentity>, Vec<PeerGroupIdentity>) {
+    let group = acl
+        .and_then(|acl| acl.acl_v1.as_ref())
+        .and_then(|acl| acl.group.as_ref());
+    let declarations = group.map_or_else(Vec::new, |group| {
+        group
+            .declares
+            .iter()
+            .map(|identity| PeerGroupIdentity {
+                group_name: identity.group_name.clone(),
+                group_secret: identity.group_secret.clone(),
+            })
+            .collect()
+    });
+    let memberships = group.map_or_else(Vec::new, |group| {
+        group
+            .declares
+            .iter()
+            .filter(|identity| group.members.contains(&identity.group_name))
+            .map(|identity| PeerGroupIdentity {
+                group_name: identity.group_name.clone(),
+                group_secret: identity.group_secret.clone(),
+            })
+            .collect()
+    });
+    (declarations, memberships)
 }
 
 impl Default for PeerRuntimeSnapshot {

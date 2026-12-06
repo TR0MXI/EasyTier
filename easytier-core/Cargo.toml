@@ -35,6 +35,8 @@ config-write = []
 dhcp-ipv4 = []
 # 从组网路由选择与维护 IPv6 地址。
 dhcp-ipv6 = []
+# 启用独立编码的本地异步 RPC 会话接口。
+encoded-rpc-session = ["management-rpc"]
 # 使用发现库解析 HTTP、HTTPS、TXT 和 SRV 端点。
 endpoint-discovery = ["dep:easytier-discovery"]
 # 组合启用 DHCP、网段监视、公网 IPv6、VPN 入口和封装传输。
@@ -76,8 +78,6 @@ public-ipv6-provider = []
 rich-config-errors = ["dep:ariadne"]
 # ring AEAD 后端。
 ring-crypto = ["dep:ring"]
-# 选择采用 smoltcp 包解析的代理组合。
-smoltcp = ["proxy-packet"]
 # Opt in to platform trust for HTTPS discovery; excluded from default features.
 system-certificates = ["endpoint-discovery", "easytier-discovery/system-certificates"]
 # 启用 TCP 打洞连接器。
@@ -88,10 +88,6 @@ test-utils = []
 tracing-log = ["tracing/log"]
 # 将宿主 VPN 客户端接入组网。
 vpn-portal = []
-# The WASI host performs AEAD for the guest (easytier_host.crypto_aead_seal/open),
-# so the guest must not link a software backend: ring would emit env.ring_core_* imports
-# that the host module cannot provide.
-wasi-crypto-offload = []
 # 管理客户端所需的配置写入和管理 RPC。
 web-client = ["config-write", "management-rpc"]
 # 通过组网承载宿主提供的封装传输引擎。
@@ -108,7 +104,6 @@ anyhow.workspace = true
 arc-swap.workspace = true
 ariadne = { version = "0.6.0", optional = true }
 async-ringbuf = "0.4.0"
-async-stream = "0.3.6"
 async-trait.workspace = true
 atomic-shim.workspace = true
 auto_impl.workspace = true
@@ -142,7 +137,6 @@ pin-project-lite.workspace = true
 prefix-trie = { version = "0.10.2", features = ["cidr"] }
 prost.workspace = true
 prost-types.workspace = true
-quanta.workspace = true
 rand.workspace = true
 rapidhash = "4.5.1"
 reed-solomon-erasure = "6.0.0"

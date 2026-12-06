@@ -1,7 +1,8 @@
+use parking_lot::Mutex;
 use std::{
     marker::PhantomData,
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex, atomic::Ordering},
+    sync::{Arc, LazyLock, atomic::Ordering},
 };
 
 use atomic_shim::AtomicI64;
@@ -53,7 +54,7 @@ struct InflightRequestKey {
 struct InflightRequest {
     sender: RpcPacketSender,
     merger: PacketMerger,
-    start_time: std::time::Instant,
+    start_time: crate::foundation::time::Instant,
 }
 
 impl std::fmt::Debug for InflightRequest {
@@ -87,7 +88,7 @@ pub struct PeerInfo {
     /// 协商出的压缩能力。
     pub compression_info: RpcCompressionInfo,
     /// 最近一次与该节点通信的时间。
-    pub last_active: Option<std::time::Instant>,
+    pub last_active: Option<crate::foundation::time::Instant>,
 }
 
 type InflightRequestTable = Arc<DashMap<InflightRequestKey, InflightRequest>>;
@@ -143,23 +144,23 @@ impl Client {
 
     /// 取得向客户端交付传输包的入口。
     pub fn get_transport_sink(&self) -> MpscTunnelSender {
-        self.transport.lock().unwrap().get_sink()
+        self.transport.lock().get_sink()
     }
 
     /// 取得客户端待发送的传输包流。
     pub fn get_transport_stream(&self) -> Pin<Box<dyn ZCPacketStream>> {
-        self.transport.lock().unwrap().get_stream()
+        self.transport.lock().get_stream()
     }
 
     /// 启动请求收发及超时处理。
     pub fn run(&self) {
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock();
 
         let peer_infos = self.peer_info.clone();
         tasks.spawn(async move {
             loop {
                 crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
-                let now = std::time::Instant::now();
+                let now = crate::foundation::time::Instant::now();
                 peer_infos.retain(|_, v| {
                     if let Some(last_active) = v.last_active {
                         return now.duration_since(last_active)
@@ -174,7 +175,6 @@ impl Client {
         let mut rx = self
             .mpsc
             .lock()
-            .unwrap()
             .get_stream()
             .map_ok(|packet| {
                 futures::stream::iter(packet.into_batch().map(Ok::<_, crate::tunnel::TunnelError>))
@@ -286,7 +286,7 @@ impl Client {
                 method: <Self::Descriptor as ServiceDescriptor>::Method,
                 input: Bytes,
             ) -> Result<Bytes> {
-                let start_time = std::time::Instant::now();
+                let start_time = crate::foundation::time::Instant::now();
                 let transaction_id = CUR_TID.fetch_add(1, Ordering::Relaxed);
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let key = InflightRequestKey {
@@ -395,7 +395,7 @@ impl Client {
                         PeerInfo {
                             peer_id: self.to_peer_id,
                             compression_info,
-                            last_active: Some(std::time::Instant::now()),
+                            last_active: Some(crate::foundation::time::Instant::now()),
                         },
                     );
 
@@ -433,7 +433,7 @@ impl Client {
             domain_name,
             from_peer_id,
             to_peer_id,
-            zc_packet_sender: self.mpsc.lock().unwrap().get_sink(),
+            zc_packet_sender: self.mpsc.lock().get_sink(),
             inflight_requests: self.inflight_requests.clone(),
             peer_info: self.peer_info.clone(),
             metrics: self.metrics.clone(),
@@ -443,9 +443,9 @@ impl Client {
 
     /// 停止客户端后台任务。
     pub async fn stop(&self) {
-        self.transport.lock().unwrap().close();
+        self.transport.lock().close();
         let mut tasks = {
-            let mut task_slot = self.tasks.lock().unwrap();
+            let mut task_slot = self.tasks.lock();
             std::mem::replace(&mut *task_slot, JoinSet::new())
         };
         tasks.abort_all();

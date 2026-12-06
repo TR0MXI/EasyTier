@@ -1,7 +1,5 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub(crate) struct ProtectedTcpPortRegistry {
@@ -10,7 +8,7 @@ pub(crate) struct ProtectedTcpPortRegistry {
 
 impl ProtectedTcpPortRegistry {
     pub(crate) fn protect(self: &Arc<Self>, port: u16) -> ProtectedTcpPortLease {
-        let mut ports = self.ports.lock().unwrap();
+        let mut ports = self.ports.lock();
         *ports.entry(port).or_default() += 1;
         ProtectedTcpPortLease {
             registry: self.clone(),
@@ -19,7 +17,7 @@ impl ProtectedTcpPortRegistry {
     }
 
     pub(crate) fn contains(&self, port: u16) -> bool {
-        self.ports.lock().unwrap().contains_key(&port)
+        self.ports.lock().contains_key(&port)
     }
 }
 
@@ -31,7 +29,7 @@ pub struct ProtectedTcpPortLease {
 
 impl Drop for ProtectedTcpPortLease {
     fn drop(&mut self) {
-        let mut ports = self.registry.ports.lock().unwrap();
+        let mut ports = self.registry.ports.lock();
         let ref_count = ports
             .get_mut(&self.port)
             .expect("protected TCP port lease must have a registry entry");

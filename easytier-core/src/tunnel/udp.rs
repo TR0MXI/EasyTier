@@ -1,6 +1,7 @@
+use parking_lot::Mutex as StdMutex;
 use std::{
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -59,7 +60,7 @@ struct UdpTunnelSessionGuard {
 
 impl UdpTunnelSessionGuard {
     fn close_session(&self) {
-        drop(self.cleanup.lock().unwrap().take());
+        drop(self.cleanup.lock().take());
     }
 }
 
@@ -203,7 +204,6 @@ impl Tunnel for UdpTunnel {
         let parts = self
             .parts
             .lock()
-            .unwrap()
             .take()
             .expect("UdpTunnel can only be split once");
         let session_guard = Arc::new(UdpTunnelSessionGuard {
@@ -271,12 +271,8 @@ impl UdpTunnelUpgrader {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        net::SocketAddr,
-        sync::{Arc, Mutex as StdMutex},
-        time::Duration,
-    };
+    use parking_lot::Mutex as StdMutex;
+    use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
     use async_trait::async_trait;
     use futures::{SinkExt, StreamExt};
@@ -305,7 +301,7 @@ mod tests {
         }
 
         fn sent(&self) -> Vec<(Vec<u8>, SocketAddr)> {
-            self.sent.lock().unwrap().clone()
+            self.sent.lock().clone()
         }
     }
 
@@ -320,7 +316,7 @@ mod tests {
         }
 
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
-            self.sent.lock().unwrap().push((data.to_vec(), addr));
+            self.sent.lock().push((data.to_vec(), addr));
             Ok(data.len())
         }
 

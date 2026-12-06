@@ -1,8 +1,6 @@
-use std::{
-    net::Ipv4Addr,
-    time::{Duration, Instant},
-};
+use std::{net::Ipv4Addr, time::Duration};
 
+use crate::foundation::time::Instant;
 use dashmap::DashMap;
 pub use smoltcp::wire::IpProtocol;
 use smoltcp::wire::Ipv4Packet;

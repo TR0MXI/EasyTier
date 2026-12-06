@@ -34,6 +34,7 @@ trait InstanceTestExt {
 impl InstanceTestExt for Instance {
     fn add_connector_url(&self, url: url::Url) {
         self.get_core_instance()
+            .connectors()
             .add_connector(url)
             .expect("test connector URL should be supported");
     }
@@ -44,6 +45,7 @@ impl InstanceTestExt for Instance {
 
     fn ring_listener_url(&self) -> url::Url {
         self.get_core_instance()
+            .connectors()
             .running_listeners()
             .into_iter()
             .find(|url| url.scheme() == "ring")
@@ -216,7 +218,7 @@ async fn wait_proxy_route_appear(
 ) {
     let now = std::time::Instant::now();
     loop {
-        for r in core.route_snapshots().await.iter() {
+        for r in core.diagnostics().route_snapshots().await.iter() {
             if r.proxy_cidrs.contains(&proxy_cidr.to_owned()) {
                 assert_eq!(r.peer_id, dst_peer_id);
                 assert_eq!(r.ipv4_addr, Some(ipv4.parse().unwrap()));

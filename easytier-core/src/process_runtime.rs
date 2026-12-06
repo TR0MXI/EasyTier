@@ -1,7 +1,4 @@
-#![cfg_attr(
-    not(any(feature = "management-server", test, target_os = "wasi")),
-    allow(dead_code)
-)]
+#![cfg_attr(not(any(feature = "management-server", test)), allow(dead_code))]
 
 //! 同一宿主内多个核心实例共享的运行资源。
 

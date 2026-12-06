@@ -3,7 +3,6 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use easytier_core::{
-    config::toml::ConfigLoader as _,
     connectivity::manual::ManualTunnelConnector,
     socket::IpVersion,
     tunnel::{Tunnel, TunnelDialer},

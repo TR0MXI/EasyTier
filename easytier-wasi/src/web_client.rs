@@ -15,7 +15,7 @@ use crate::{
     schema::WasiWebClientCreateConfig,
 };
 use easytier_core::{
-    config::toml::{ConfigLoader, TomlConfig},
+    config::toml::TomlConfig,
     connectivity::{
         connector_host::{ConnectorHost, new_connector_host},
         manual::{

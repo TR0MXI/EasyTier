@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Weak};
 
-use super::{CoreInstance, CoreInstanceHost, CoreInstanceState};
+use super::{CoreInstance, CoreInstanceHost, CoreInstanceState, InstanceError};
 
 struct RecoveryGuard<F>
 where
@@ -52,38 +52,59 @@ where
         })
     }
 
-    async fn start_components(&self) -> anyhow::Result<()> {
-        self.public_ipv6_provider.validate_before_start().await?;
+    async fn start_components(&self) -> Result<(), InstanceError> {
+        self.public_ipv6_provider
+            .validate_before_start()
+            .await
+            .map_err(InstanceError::ConfigInvalid)?;
         self.peer_manager
             .get_route()
             .set_route_cost_fn(self.peer_center.get_cost_calculator())
             .await;
 
-        self.connectivity.start_listener().await?;
-        let packet_receiver = self
-            .packet_receiver
-            .lock()
+        self.connectivity
+            .start_listener()
             .await
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("packet egress is one-shot and already started"))?;
-        self.packet_egress.start(packet_receiver).await?;
-        self.peer_manager.run().await.map_err(anyhow::Error::from)?;
+            .map_err(InstanceError::ListenerBindFailed)?;
+        let packet_receiver = self.packet_receiver.lock().await.take().ok_or_else(|| {
+            InstanceError::HostPrepareFailed(anyhow::anyhow!(
+                "packet egress is one-shot and already started"
+            ))
+        })?;
+        self.packet_egress
+            .start(packet_receiver)
+            .await
+            .map_err(InstanceError::HostPrepareFailed)?;
+        self.peer_manager
+            .run()
+            .await
+            .map_err(|error| InstanceError::PeerStartFailed(anyhow::Error::from(error)))?;
         self.connectivity.start_dialers();
         self.public_ipv6_provider.start().await;
 
-        let dhcp_host = self.instance_runtime.prepare(self.packet_plane()).await?;
+        let dhcp_host = self
+            .instance_runtime
+            .prepare(self.packet_plane())
+            .await
+            .map_err(InstanceError::HostPrepareFailed)?;
         self.gateway
             .dhcp
             .start(dhcp_host, &self.runtime_config, &self.peer_manager)
-            .await?;
+            .await
+            .map_err(InstanceError::HostPrepareFailed)?;
         self.gateway
             .start_proxies(&self.runtime_config, self.instance_runtime.as_ref())
-            .await?;
-        self.connectivity.start_udp_hole_punch().await?;
+            .await
+            .map_err(InstanceError::HostPrepareFailed)?;
+        self.connectivity
+            .start_udp_hole_punch()
+            .await
+            .map_err(InstanceError::PeerStartFailed)?;
         self.peer_center.init().await;
         self.gateway
             .start_gateways(&self.peer_manager, &self.runtime_config)
-            .await?;
+            .await
+            .map_err(InstanceError::HostPrepareFailed)?;
         Ok(())
     }
 
@@ -110,28 +131,34 @@ where
     }
 
     /// 返回宿主为实例提供的可选执行器。
-    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+    pub(crate) fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         self.instance_runtime.runtime_handle()
     }
 
     /// 按服务依赖顺序启动完整实例。
-    pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
+    pub async fn start(self: &Arc<Self>) -> Result<(), InstanceError> {
         if let Some(runtime) = self.runtime_handle() {
             let instance = self.clone();
             return tokio_util::task::AbortOnDropHandle::new(
                 runtime.spawn(async move { instance.start_on_runtime().await }),
             )
             .await
-            .map_err(|error| anyhow::anyhow!("instance start task failed: {error}"))?;
+            .map_err(|source| InstanceError::RuntimeTaskFailed {
+                operation: "start",
+                source,
+            })?;
         }
         self.start_on_runtime().await
     }
 
-    async fn start_on_runtime(self: &Arc<Self>) -> anyhow::Result<()> {
+    async fn start_on_runtime(self: &Arc<Self>) -> Result<(), InstanceError> {
         let _operation = self.operation.lock().await;
         let state = self.state();
         if state != CoreInstanceState::Created {
-            anyhow::bail!("core instance cannot start from state {state:?}");
+            return Err(InstanceError::InvalidState {
+                operation: "start",
+                state,
+            });
         }
 
         self.latest_error.write().take();
@@ -139,7 +166,7 @@ where
         let mut recovery = self.recovery_guard();
         let result = tokio::select! {
             _ = self.cancel.cancelled() => {
-                Err(anyhow::anyhow!("core instance start cancelled"))
+                Err(InstanceError::Cancelled { operation: "start" })
             }
             result = self.start_components() => result,
         };
@@ -147,7 +174,7 @@ where
             Ok(()) => {
                 self.set_state(CoreInstanceState::Running);
                 if self.cancel.is_cancelled() {
-                    Err(anyhow::anyhow!("core instance start cancelled"))
+                    Err(InstanceError::Cancelled { operation: "start" })
                 } else {
                     Ok(())
                 }

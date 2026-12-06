@@ -247,11 +247,9 @@ impl Decoder {
             return;
         };
         if !self.advance(last)
-            || first
-                < self
-                    .highest
-                    .unwrap()
-                    .saturating_sub((RECEIVE_WINDOW - 1) as u64)
+            || self
+                .highest
+                .is_some_and(|highest| first < highest.saturating_sub((RECEIVE_WINDOW - 1) as u64))
         {
             return;
         }
@@ -269,7 +267,11 @@ impl Decoder {
         for (index, id) in (first..=last).enumerate() {
             let slot = id as usize % RECEIVE_WINDOW;
             let factor = coefficient(repair, index);
-            row.first = row.first.min(self.slots[slot].first.unwrap());
+            row.first = row.first.min(
+                self.slots[slot]
+                    .first
+                    .expect("active slot records first timestamp"),
+            );
             if let Some(symbol) = &self.slots[slot].symbol {
                 row.add_data(factor, &symbol.data);
             } else {
@@ -283,7 +285,9 @@ impl Decoder {
 
     fn insert(&mut self, mut row: Row) -> Result<(), ()> {
         for existing in &self.rows {
-            let pivot = existing.pivot().unwrap();
+            let pivot = existing
+                .pivot()
+                .expect("stored FEC equation rows always have a pivot");
             let factor = row.coefficients[pivot];
             if factor != 0 {
                 row.add_row(factor, existing);
@@ -311,13 +315,16 @@ impl Decoder {
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, row)| row.first)
-                .unwrap()
+                .expect("rows is non-empty when at EQUATION_LIMIT")
                 .0;
             self.rows.remove(oldest);
         }
         let index = self
             .rows
-            .binary_search_by_key(&pivot, |row| row.pivot().unwrap())
+            .binary_search_by_key(&pivot, |row| {
+                row.pivot()
+                    .expect("stored FEC equation rows always have a pivot")
+            })
             .unwrap_err();
         self.rows.insert(index, row);
         Ok(())
@@ -334,8 +341,19 @@ impl Decoder {
             let mut row = row;
             let factor = row.coefficients[slot];
             if factor != 0 {
-                row.add_data(factor, &self.slots[slot].symbol.as_ref().unwrap().data);
-                row.first = row.first.min(self.slots[slot].first.unwrap());
+                row.add_data(
+                    factor,
+                    &self.slots[slot]
+                        .symbol
+                        .as_ref()
+                        .expect("substitute called only after installing slot symbol")
+                        .data,
+                );
+                row.first = row.first.min(
+                    self.slots[slot]
+                        .first
+                        .expect("active slot records first timestamp"),
+                );
                 row.coefficients[slot] = 0;
             }
             self.insert(row)?;
@@ -347,7 +365,9 @@ impl Decoder {
         // 各行已按所有主元约简，单元素行对应的列在其他行中均为零，无需递归求解。
         let mut index = 0;
         while index < self.rows.len() {
-            let pivot = self.rows[index].pivot().unwrap();
+            let pivot = self.rows[index]
+                .pivot()
+                .expect("stored FEC equation rows always have a pivot");
             if self.rows[index]
                 .coefficients
                 .iter()
@@ -361,7 +381,13 @@ impl Decoder {
             let mut row = self.rows.remove(index);
             let len = peer_length(&row.data).ok_or(())?;
             row.data.truncate(len + 2);
-            self.slots[pivot].first = Some(row.first.min(self.slots[pivot].first.unwrap()));
+            self.slots[pivot].first = Some(
+                row.first.min(
+                    self.slots[pivot]
+                        .first
+                        .expect("active slot records first timestamp"),
+                ),
+            );
             self.slots[pivot].symbol = Some(Symbol {
                 data: row.data,
                 original: false,
@@ -383,7 +409,12 @@ impl Decoder {
             };
             if symbol.pending {
                 symbol.pending = false;
-                return Some((slot.id.unwrap(), &symbol.data[2..], slot.first.unwrap()));
+                return Some((
+                    slot.id.expect("slot with symbol always has an id"),
+                    &symbol.data[2..],
+                    slot.first
+                        .expect("slot with symbol always records first timestamp"),
+                ));
             }
         }
         // 删除、过期或重复输入后，提示值可能暂时保守地保持为真。
@@ -430,7 +461,8 @@ fn peer_length(symbol: &[u8]) -> Option<usize> {
     if symbol.len() < PEER_MANAGER_HEADER_SIZE + 2 {
         return None;
     }
-    let len = u16::from_le_bytes(symbol[..2].try_into().unwrap()) as usize;
+    let (len_bytes, _) = symbol.split_first_chunk::<2>()?;
+    let len = u16::from_le_bytes(*len_bytes) as usize;
     if len < PEER_MANAGER_HEADER_SIZE
         || len + 2 > symbol.len()
         || !wire::eligible_peer(&symbol[2..2 + len])

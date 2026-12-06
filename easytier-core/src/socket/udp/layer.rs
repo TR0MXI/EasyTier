@@ -1,7 +1,8 @@
+use parking_lot::Mutex as StdMutex;
 use std::{
     io,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, Mutex as StdMutex, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
 };
 
 use async_trait::async_trait;
@@ -435,7 +436,7 @@ struct PendingUdpSessionGuard<'a> {
 
 impl PendingUdpSessionGuard<'_> {
     fn session_key(&self) -> Option<UdpSessionKey> {
-        *self.session_key.lock().unwrap()
+        *self.session_key.lock()
     }
 
     fn disarm_keep_session(mut self) {
@@ -463,7 +464,7 @@ fn move_pending_udp_session_sender(
     pending: &PendingUdpSessionConnect,
     new_key: UdpSessionKey,
 ) -> bool {
-    let mut current_key = pending.session_key.lock().unwrap();
+    let mut current_key = pending.session_key.lock();
     if let Some(current_key) = *current_key {
         return current_key == new_key;
     }
@@ -912,7 +913,7 @@ pub(super) fn dispatch_sack_packet(
 
     let magic = u64::from_le_bytes(payload[..8].try_into().unwrap());
     let Some((_, pending)) = pending_connects.remove_if(&conn_id, |_, pending| {
-        pending.magic == magic && (*pending.session_key.lock().unwrap()).is_none()
+        pending.magic == magic && (*pending.session_key.lock()).is_none()
     }) else {
         if let Some(pending) = pending_connects
             .get(&conn_id)

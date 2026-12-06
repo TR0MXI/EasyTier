@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use quanta::Instant;
+use crate::foundation::time::Instant;
 
 pub const MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS: usize = 4;
 

@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use easytier_core::{
-    config::toml::ConfigLoader as _,
     gateway::dhcp::DhcpHost,
     host::{
         packet::PacketSink,
@@ -66,7 +65,7 @@ async fn process_management_rpc_resolves_and_calls_core_instance_directly() {
             adapters.config.force_exit_node = true;
             adapters.config.public_ipv6_provider_supported = true;
             adapters.config.easytier_version = "host-version".to_owned();
-            CoreInstance::from_toml(config, adapters)
+            Ok(CoreInstance::from_toml(config, adapters)?)
         }
     }
 
@@ -247,7 +246,7 @@ async fn cancelled_delete_finishes_stop_and_keeps_wait_blocked() {
             let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
             let mut adapters = adapters(Arc::new(packet_sink), self.process_runtime.clone());
             adapters.instance_runtime = self.runtime_host.clone();
-            CoreInstance::from_toml(config, adapters)
+            Ok(CoreInstance::from_toml(config, adapters)?)
         }
     }
 
@@ -397,7 +396,10 @@ async fn process_management_rpc_owns_instance_create_list_and_delete() {
             (): Self::CreateContext,
         ) -> Result<Arc<Self::Instance>, Self::Error> {
             let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            CoreInstance::from_toml(config, adapters(Arc::new(packet_sink), self.0.clone()))
+            Ok(CoreInstance::from_toml(
+                config,
+                adapters(Arc::new(packet_sink), self.0.clone()),
+            )?)
         }
     }
 
@@ -551,7 +553,7 @@ async fn process_management_rpc_collects_only_requested_instances() {
             let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
             let mut adapters = adapters(Arc::new(packet_sink), self.process_runtime.clone());
             adapters.instance_runtime = runtime_host;
-            CoreInstance::from_toml(config, adapters)
+            Ok(CoreInstance::from_toml(config, adapters)?)
         }
     }
 
@@ -650,7 +652,10 @@ async fn owned_selection_and_cleanup_share_the_canonical_transaction() {
             (): Self::CreateContext,
         ) -> Result<Arc<Self::Instance>, Self::Error> {
             let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            CoreInstance::from_toml(config, adapters(Arc::new(packet_sink), self.0.clone()))
+            Ok(CoreInstance::from_toml(
+                config,
+                adapters(Arc::new(packet_sink), self.0.clone()),
+            )?)
         }
     }
 
@@ -832,7 +837,10 @@ async fn process_management_rpc_rolls_back_instance_and_file_on_hook_failure() {
             (): Self::CreateContext,
         ) -> Result<Arc<Self::Instance>, Self::Error> {
             let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            CoreInstance::from_toml(config, adapters(Arc::new(packet_sink), self.0.clone()))
+            Ok(CoreInstance::from_toml(
+                config,
+                adapters(Arc::new(packet_sink), self.0.clone()),
+            )?)
         }
     }
 

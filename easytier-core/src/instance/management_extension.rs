@@ -5,7 +5,7 @@ where
     H: CoreInstanceHost,
 {
     /// 取得实例当前的 TOML 配置。
-    pub fn toml_config(&self) -> Option<crate::config::toml::TomlConfig> {
+    pub(crate) fn toml_config(&self) -> Option<crate::config::toml::TomlConfig> {
         self.management.toml_config()
     }
 

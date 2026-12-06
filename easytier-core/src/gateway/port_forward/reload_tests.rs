@@ -250,7 +250,6 @@ async fn udp_removal_waits_for_response_tasks_already_removed_from_map() {
         .adapter
         .listeners
         .lock()
-        .unwrap()
         .get(&(forward.proto.clone(), forward.bind_addr))
         .unwrap()
         .udp_tasks

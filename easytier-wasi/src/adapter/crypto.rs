@@ -1,28 +1,28 @@
-use super::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AEAD_CHACHA20_POLY1305, HOST_CRYPTO_AUTH_FAILED};
+//! 通过 `easytier_host` 宿主导入卸载 AEAD 逐包加解密，并保留软件后端回退。
+
 use std::sync::Arc;
 
+use easytier_core::{
+    config::EncryptionAlgorithm,
+    packet::{StandardAeadTail, ZCPacket},
+    tunnel::{EncryptError, Encryptor, HostAeadFactory, install_host_aead_factory},
+};
 use rand::Rng as _;
 use zerocopy::FromBytes as _;
 
 use crate::{
-    config::EncryptionAlgorithm,
-    packet::{StandardAeadTail, ZCPacket},
+    abi::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AEAD_CHACHA20_POLY1305, HOST_CRYPTO_AUTH_FAILED},
+    imports::{crypto_aead_open, crypto_aead_seal},
 };
 
-use super::super::{Encryptor, Error};
-
-pub(in crate::tunnel::encrypt) struct WasiHostAead {
+struct WasiHostAead {
     algorithm: u32,
     key: Box<[u8]>,
     fallback: Arc<dyn Encryptor>,
 }
 
 impl WasiHostAead {
-    pub(in crate::tunnel::encrypt) fn new(
-        algorithm: EncryptionAlgorithm,
-        key: &[u8],
-        fallback: Arc<dyn Encryptor>,
-    ) -> Self {
+    fn new(algorithm: EncryptionAlgorithm, key: &[u8], fallback: Arc<dyn Encryptor>) -> Self {
         let algorithm = match algorithm {
             EncryptionAlgorithm::AesGcm => AEAD_AES_128_GCM,
             EncryptionAlgorithm::Aes256Gcm => AEAD_AES_256_GCM,
@@ -68,20 +68,22 @@ impl WasiHostAead {
 }
 
 impl Encryptor for WasiHostAead {
-    fn decrypt(&self, packet: &mut ZCPacket) -> Result<(), Error> {
-        let header = packet.peer_manager_header().unwrap();
+    fn decrypt(&self, packet: &mut ZCPacket) -> Result<(), EncryptError> {
+        let header = packet
+            .peer_manager_header()
+            .ok_or(EncryptError::PacketTooShort(packet.buf_len()))?;
         if !header.is_encrypted() {
             return Ok(());
         }
 
         let payload_len = packet.payload().len();
         if payload_len < StandardAeadTail::SIZE {
-            return Err(Error::PacketTooShort(payload_len));
+            return Err(EncryptError::PacketTooShort(payload_len));
         }
 
         let text_len = payload_len - StandardAeadTail::SIZE;
         let tail = StandardAeadTail::ref_from_suffix(packet.payload())
-            .unwrap()
+            .expect("payload length checked above")
             .1
             .clone();
         let status = self.call(
@@ -91,7 +93,7 @@ impl Encryptor for WasiHostAead {
             text_len,
         );
         if status == HOST_CRYPTO_AUTH_FAILED {
-            return Err(Error::DecryptionFailed);
+            return Err(EncryptError::DecryptionFailed);
         }
         if status != 0 {
             return self.fallback.decrypt(packet);
@@ -99,7 +101,7 @@ impl Encryptor for WasiHostAead {
 
         packet
             .mut_peer_manager_header()
-            .unwrap()
+            .expect("header verified above")
             .set_encrypted(false);
         let old_len = packet.buf_len();
         packet
@@ -108,12 +110,18 @@ impl Encryptor for WasiHostAead {
         Ok(())
     }
 
-    fn encrypt(&self, packet: &mut ZCPacket) -> Result<(), Error> {
+    fn encrypt(&self, packet: &mut ZCPacket) -> Result<(), EncryptError> {
         self.encrypt_with_nonce(packet, None)
     }
 
-    fn encrypt_with_nonce(&self, packet: &mut ZCPacket, nonce: Option<&[u8]>) -> Result<(), Error> {
-        let header = packet.peer_manager_header().unwrap();
+    fn encrypt_with_nonce(
+        &self,
+        packet: &mut ZCPacket,
+        nonce: Option<&[u8]>,
+    ) -> Result<(), EncryptError> {
+        let header = packet
+            .peer_manager_header()
+            .ok_or(EncryptError::PacketTooShort(packet.buf_len()))?;
         if header.is_encrypted() {
             tracing::warn!(?packet, "packet is already encrypted");
             return Ok(());
@@ -122,7 +130,9 @@ impl Encryptor for WasiHostAead {
         let mut nonce_bytes = [0; StandardAeadTail::NONCE_SIZE];
         match nonce {
             Some(nonce) => {
-                nonce_bytes = nonce.try_into().map_err(|_| Error::EncryptionFailed)?;
+                nonce_bytes = nonce
+                    .try_into()
+                    .map_err(|_| EncryptError::EncryptionFailed)?;
             }
             None => rand::rng().fill_bytes(&mut nonce_bytes),
         }
@@ -141,38 +151,42 @@ impl Encryptor for WasiHostAead {
         packet.mut_inner().extend_from_slice(&nonce_bytes);
         packet
             .mut_peer_manager_header()
-            .unwrap()
+            .expect("header verified above")
             .set_encrypted(true);
         Ok(())
     }
 }
 
-#[link(wasm_import_module = "easytier_host")]
-unsafe extern "C" {
-    /// 就地加密指定字节并在其后写入 AEAD 标签。来宾须预留标签空间；除 [`HOST_CRYPTO_AUTH_FAILED`] 外，失败时须保留原缓冲区以便回退。
-    fn crypto_aead_seal(
-        algorithm: u32,
-        key: u32,
-        key_len: u32,
-        nonce: u32,
-        nonce_len: u32,
-        aad: u32,
-        aad_len: u32,
-        buffer: u32,
-        text_len: u32,
-    ) -> i32;
+/// 将 AES-128-GCM、AES-256-GCM 与 ChaCha20-Poly1305 委托给 WASI 宿主的加密器工厂。
+pub struct WasiHostAeadFactory;
 
-    /// 使用紧随密文的标签验证并就地解密。认证失败时缓冲区可能已修改，必须返回 [`HOST_CRYPTO_AUTH_FAILED`]；其他错误须保留原缓冲区。
-    fn crypto_aead_open(
-        algorithm: u32,
-        key: u32,
-        key_len: u32,
-        nonce: u32,
-        nonce_len: u32,
-        aad: u32,
-        aad_len: u32,
-        buffer: u32,
-        text_len: u32,
-    ) -> i32;
+impl HostAeadFactory for WasiHostAeadFactory {
+    fn supports(&self, algorithm: EncryptionAlgorithm) -> bool {
+        matches!(
+            algorithm,
+            EncryptionAlgorithm::AesGcm
+                | EncryptionAlgorithm::Aes256Gcm
+                | EncryptionAlgorithm::ChaCha20
+        )
+    }
 
+    fn create_aead(
+        &self,
+        algorithm: EncryptionAlgorithm,
+        key: &[u8],
+        fallback: Arc<dyn Encryptor>,
+    ) -> Option<Arc<dyn Encryptor>> {
+        self.supports(algorithm)
+            .then(|| Arc::new(WasiHostAead::new(algorithm, key, fallback)) as Arc<dyn Encryptor>)
+    }
+}
+
+/// 创建 WASI 宿主 AEAD 加密器工厂句柄。
+pub fn host_aead_factory() -> Arc<dyn HostAeadFactory> {
+    Arc::new(WasiHostAeadFactory)
+}
+
+/// 将 WASI 宿主 AEAD 工厂注册为 `easytier-core` 的进程默认后端（幂等）。
+pub fn install() {
+    let _ = install_host_aead_factory(host_aead_factory());
 }

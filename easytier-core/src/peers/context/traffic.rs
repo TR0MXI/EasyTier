@@ -22,7 +22,7 @@ pub(crate) trait PeerRateLimits: Send + Sync {
 
 impl PeerTrafficLimiters {
     fn get_or_create_limiter(&self, key: &str, bps: u64) -> Option<ArcByteLimiter> {
-        let mut state = self.limiter_state.lock().unwrap();
+        let mut state = self.limiter_state.lock();
         if state.stopped {
             return None;
         }
@@ -35,7 +35,7 @@ impl PeerTrafficLimiters {
 impl PeerRateLimits for PeerTrafficLimiters {
     async fn stop(&self) {
         let manager = {
-            let mut state = self.limiter_state.lock().unwrap();
+            let mut state = self.limiter_state.lock();
             state.stopped = true;
             state.manager.take()
         };
@@ -45,7 +45,7 @@ impl PeerRateLimits for PeerTrafficLimiters {
     }
 
     fn recv_limiter(&self, network_name: &str, is_foreign_network: bool) -> Option<ArcByteLimiter> {
-        let limits = self.config.snapshot().peer.traffic_limits();
+        let limits = super::PeerTrafficLimits::from_snapshot(&self.config.snapshot().peer);
         let (key, bps) = if is_foreign_network && let Some(limit) = limits.foreign_relay_bps {
             (format!("peer:foreign:{network_name}:recv"), limit)
         } else {
@@ -55,11 +55,7 @@ impl PeerRateLimits for PeerTrafficLimiters {
     }
 
     fn foreign_forward_limiter(&self, network_name: &str) -> Option<ArcByteLimiter> {
-        let bps = self
-            .config
-            .snapshot()
-            .peer
-            .traffic_limits()
+        let bps = super::PeerTrafficLimits::from_snapshot(&self.config.snapshot().peer)
             .foreign_relay_bps?;
         self.get_or_create_limiter(&format!("peer:foreign:{network_name}:forward"), bps)
     }

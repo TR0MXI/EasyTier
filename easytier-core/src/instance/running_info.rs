@@ -3,10 +3,7 @@ use easytier_proto::api::{
     manage::{MyNodeInfo, NetworkInstanceRunningInfo},
 };
 
-use crate::{
-    config::toml::ConfigLoader as _,
-    instance::{CoreInstance, CoreInstanceHost, CoreInstanceState},
-};
+use crate::instance::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 
 /// 根据核心实例的实时信息构建进程管理快照。
 #[allow(deprecated)]
@@ -28,7 +25,8 @@ where
         });
     }
 
-    let peers = instance
+    let diagnostics = instance.diagnostics();
+    let peers = diagnostics
         .peer_snapshots()
         .await
         .into_iter()
@@ -43,8 +41,8 @@ where
             conns: snapshot.conns.into_iter().map(Into::into).collect(),
         })
         .collect::<Vec<_>>();
-    let node = instance.node_snapshot().await;
-    let routes = instance
+    let node = diagnostics.node_snapshot().await;
+    let routes = diagnostics
         .route_snapshots()
         .await
         .into_iter()
@@ -70,12 +68,12 @@ where
             vpn_portal_cfg: None,
             peer_id: node.peer_id,
         }),
-        events: instance.management_events(),
+        events: diagnostics.management_events(),
         routes,
         peers,
         peer_route_pairs,
         running,
         error_msg: instance.latest_error(),
-        foreign_network_summary: Some(instance.foreign_network_route_summary().await),
+        foreign_network_summary: Some(diagnostics.foreign_network_route_summary().await),
     })
 }

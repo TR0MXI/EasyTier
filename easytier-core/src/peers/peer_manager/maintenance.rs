@@ -2,6 +2,7 @@
 use super::{PeerManagerCore, init_packet_process_pipeline};
 use super::{RecentTrafficTracker, close_untrusted_credential_peers};
 use crate::events::CoreEventSink;
+use crate::foundation::time::Instant;
 use crate::peers::error::Error;
 use crate::peers::{
     conn::{peer_map::PeerMap, peer_session::PeerSessionStore},
@@ -11,7 +12,6 @@ use crate::peers::{
     traffic_metrics::TrafficMetricRecorder,
 };
 use parking_lot::Mutex as SyncMutex;
-use quanta::Instant;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 

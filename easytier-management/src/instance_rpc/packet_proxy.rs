@@ -106,13 +106,14 @@ where
         request: ListTcpProxyEntryRequest,
     ) -> rpc_types::error::Result<ListTcpProxyEntryResponse> {
         let instance = resolve_instance(&self.manager, request.instance.as_ref())?;
+        let diagnostics = instance.diagnostics();
         let (snapshots, transport_type) = match self.source {
             TcpProxySource::Tcp => (
-                instance.tcp_proxy_entry_snapshots(),
+                diagnostics.tcp_proxy_entry_snapshots(),
                 TcpProxyEntryTransportType::Tcp,
             ),
             TcpProxySource::Wrapped(transport, role) => {
-                if !instance.wrapped_transport_is_started(transport, role) {
+                if !diagnostics.wrapped_transport_is_started(transport, role) {
                     return Err(anyhow::anyhow!("wrapped TCP proxy is not available").into());
                 }
                 let transport_type = match transport {
@@ -120,7 +121,7 @@ where
                     WrappedTransportKind::Quic => TcpProxyEntryTransportType::Quic,
                 };
                 (
-                    instance.wrapped_tcp_proxy_entry_snapshots(transport, role),
+                    diagnostics.wrapped_tcp_proxy_entry_snapshots(transport, role),
                     transport_type,
                 )
             }

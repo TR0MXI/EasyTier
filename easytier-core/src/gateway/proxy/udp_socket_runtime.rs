@@ -33,7 +33,7 @@ where
     S: VirtualUdpSocket,
 {
     socket: Arc<S>,
-    receive_task: std::sync::Mutex<Option<AbortOnDropHandle<()>>>,
+    receive_task: parking_lot::Mutex<Option<AbortOnDropHandle<()>>>,
     closed: AtomicBool,
 }
 
@@ -49,7 +49,7 @@ struct UdpSocketEntrySlot<S>
 where
     S: VirtualUdpSocket,
 {
-    state: std::sync::Mutex<UdpSocketEntryState<S>>,
+    state: parking_lot::Mutex<UdpSocketEntryState<S>>,
     changed: Notify,
     closed: AtomicBool,
 }
@@ -60,7 +60,7 @@ where
 {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: std::sync::Mutex::new(UdpSocketEntryState {
+            state: parking_lot::Mutex::new(UdpSocketEntryState {
                 entry: None,
                 error: None,
             }),
@@ -73,7 +73,7 @@ where
         loop {
             let changed = self.changed.notified();
             {
-                let state = self.state.lock().unwrap();
+                let state = self.state.lock();
                 if let Some(entry) = &state.entry {
                     return Ok(entry.clone());
                 }
@@ -91,20 +91,19 @@ where
     }
 
     fn fail(&self, error: &ProxyRuntimeError) {
-        self.state.lock().unwrap().error = Some(error.to_string());
+        self.state.lock().error = Some(error.to_string());
         self.changed.notify_waiters();
     }
 
     fn cancel_creation(&self) {
         self.closed.store(true, Ordering::Release);
-        self.state.lock().unwrap().error =
-            Some("UDP proxy socket creation was cancelled".to_owned());
+        self.state.lock().error = Some("UDP proxy socket creation was cancelled".to_owned());
         self.changed.notify_waiters();
     }
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Some(entry) = self.state.lock().unwrap().entry.take() {
+        if let Some(entry) = self.state.lock().entry.take() {
             entry.stop();
         }
         self.changed.notify_waiters();
@@ -177,7 +176,7 @@ where
     fn new(socket: Arc<S>) -> Arc<Self> {
         Arc::new(Self {
             socket,
-            receive_task: std::sync::Mutex::new(None),
+            receive_task: parking_lot::Mutex::new(None),
             closed: AtomicBool::new(false),
         })
     }
@@ -222,7 +221,7 @@ where
             }
         }));
 
-        let mut receive_task = self.receive_task.lock().unwrap();
+        let mut receive_task = self.receive_task.lock();
         if self.closed.load(Ordering::Acquire) {
             drop(task);
         } else {
@@ -232,7 +231,7 @@ where
 
     fn stop(&self) {
         self.closed.store(true, Ordering::Release);
-        self.receive_task.lock().unwrap().take();
+        self.receive_task.lock().take();
     }
 }
 
@@ -317,7 +316,7 @@ where
         };
         let candidate = UdpSocketNatEntry::new(socket);
         {
-            let mut state = slot.state.lock().unwrap();
+            let mut state = slot.state.lock();
             if slot.closed.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {
                 candidate.stop();
                 drop(state);
@@ -429,7 +428,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingSocket {
-        sent: std::sync::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
+        sent: parking_lot::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
     }
 
     #[async_trait::async_trait]
@@ -443,7 +442,7 @@ mod tests {
         }
 
         async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
-            self.sent.lock().unwrap().push((data.to_vec(), addr));
+            self.sent.lock().push((data.to_vec(), addr));
             Ok(data.len())
         }
 
@@ -454,7 +453,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingFactory {
-        options: std::sync::Mutex<Vec<UdpBindOptions>>,
+        options: parking_lot::Mutex<Vec<UdpBindOptions>>,
         socket: Arc<RecordingSocket>,
     }
 
@@ -463,7 +462,7 @@ mod tests {
         type Socket = RecordingSocket;
 
         async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
-            self.options.lock().unwrap().push(options);
+            self.options.lock().push(options);
             Ok(self.socket.clone())
         }
     }
@@ -555,12 +554,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(factory.options.lock().unwrap().len(), 1);
+        assert_eq!(factory.options.lock().len(), 1);
         assert_eq!(
-            factory.options.lock().unwrap()[0].purpose,
+            factory.options.lock()[0].purpose,
             UdpSocketPurpose::ProxyNat
         );
-        assert_eq!(factory.socket.sent.lock().unwrap().len(), 2);
+        assert_eq!(factory.socket.sent.lock().len(), 2);
 
         runtime.close_udp_socket(entry_id);
         runtime
@@ -572,7 +571,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(factory.options.lock().unwrap().len(), 2);
+        assert_eq!(factory.options.lock().len(), 2);
     }
 
     #[test]
@@ -630,7 +629,7 @@ mod tests {
         let error = send_task.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("closed while being created"));
         assert_eq!(factory.bind_calls.load(AtomicOrdering::Acquire), 1);
-        assert!(factory.socket.sent.lock().unwrap().is_empty());
+        assert!(factory.socket.sent.lock().is_empty());
         assert!(runtime.entries.is_empty());
     }
 
@@ -678,6 +677,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(factory.bind_calls.load(AtomicOrdering::Acquire), 2);
-        assert_eq!(factory.socket.sent.lock().unwrap().len(), 1);
+        assert_eq!(factory.socket.sent.lock().len(), 1);
     }
 }

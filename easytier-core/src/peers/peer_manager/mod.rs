@@ -21,7 +21,6 @@ use pipeline::{PeerPacketPipeline, PipelineEntry};
 
 #[cfg(test)]
 use super::{BoxNicPacketFilter, BoxPeerPacketFilter};
-use std::time::SystemTime;
 use std::{
     net::IpAddr,
     sync::{Arc, Weak},
@@ -39,7 +38,8 @@ use crate::{
     packet::{CompressorAlgo, PacketType, ZCPacket},
     proto::core_peer::peer::Route as CoreRoute,
     tunnel::encrypt::{
-        Encryptor, NullCipher, create_encryptor, derive_key_128, derive_key_256, validate_algorithm,
+        Encryptor, NullCipher, create_encryptor_with_factory, derive_key_128, derive_key_256,
+        validate_algorithm_with_factory,
     },
 };
 
@@ -402,12 +402,14 @@ impl PeerManagerCore {
             .network_secret
             .as_deref()
             .unwrap_or_default();
+        let aead_factory = adapters.aead_factory.as_deref();
         let encryptor: Arc<dyn Encryptor> = if flags.enable_encryption {
-            validate_algorithm(&flags.encryption_algorithm)?;
-            create_encryptor(
+            validate_algorithm_with_factory(&flags.encryption_algorithm, aead_factory)?;
+            create_encryptor_with_factory(
                 &flags.encryption_algorithm,
                 derive_key_128(secret),
                 derive_key_256(secret),
+                aead_factory,
             )
         } else {
             Arc::new(NullCipher)
@@ -797,7 +799,7 @@ impl RouteInterface for PeerManagerRouteInterface {
 
             let last_update = foreign_network_manager
                 .get_foreign_network_last_update(&info.network_name)
-                .unwrap_or(SystemTime::now());
+                .unwrap_or_else(crate::foundation::time::wall_now);
             ret.insert(
                 ForeignNetworkRouteInfoKey {
                     peer_id: self.my_peer_id,

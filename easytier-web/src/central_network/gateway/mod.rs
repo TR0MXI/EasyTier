@@ -10,7 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 use async_trait::async_trait;
 use base64::Engine as _;
 use easytier::{
-    common::config::{ConfigLoader as _, NetworkIdentity, TomlConfigLoader},
+    common::config::{NetworkIdentity, TomlConfigLoader},
     instance::factory::{NativeCoreInstance, create_native_instance},
     tunnel::IpScheme,
 };
@@ -135,7 +135,7 @@ struct NativeGatewayRuntime(Arc<NativeCoreInstance>);
 #[async_trait]
 impl GatewayRuntime for NativeGatewayRuntime {
     async fn start(&self) -> anyhow::Result<()> {
-        self.0.start().await
+        Ok(self.0.start().await?)
     }
 
     async fn stop(&self) {
@@ -147,10 +147,11 @@ impl GatewayRuntime for NativeGatewayRuntime {
     }
 
     async fn observe_network(&self) -> Option<GatewayNetworkObservation> {
-        let peers = self.0.peer_snapshots().await;
+        let diagnostics = self.0.diagnostics();
+        let peers = diagnostics.peer_snapshots().await;
         Some(GatewayNetworkObservation {
             connections: peers.into_iter().flat_map(|peer| peer.conns).collect(),
-            routes: self.0.route_snapshots().await,
+            routes: diagnostics.route_snapshots().await,
         })
     }
 }

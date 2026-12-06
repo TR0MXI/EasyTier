@@ -208,7 +208,7 @@ where
 {
     policy: Arc<CoreProxyRuntime<H>>,
     host: Arc<dyn IcmpProxyHost>,
-    socket: std::sync::Mutex<Option<Arc<dyn IcmpProxySocket>>>,
+    socket: parking_lot::Mutex<Option<Arc<dyn IcmpProxySocket>>>,
     context: SocketContext,
 }
 
@@ -234,12 +234,12 @@ where
 
     async fn start_icmp(&self) -> Result<Arc<Self::Socket>, ProxyRuntimeError> {
         let socket = self.host.open_icmp_v4(self.context.clone()).await?;
-        self.socket.lock().unwrap().replace(socket.clone());
+        self.socket.lock().replace(socket.clone());
         Ok(socket)
     }
 
     fn stop_icmp(&self) {
-        if let Some(socket) = self.socket.lock().unwrap().take() {
+        if let Some(socket) = self.socket.lock().take() {
             socket.close();
         }
     }
@@ -298,7 +298,7 @@ where
                 Arc::new(CoreIcmpProxyRuntime {
                     policy: runtime.clone(),
                     host,
-                    socket: std::sync::Mutex::new(None),
+                    socket: parking_lot::Mutex::new(None),
                     context: datagram_context.clone().with_ip_version(IpVersion::V4),
                 }),
                 cidr_table.clone(),

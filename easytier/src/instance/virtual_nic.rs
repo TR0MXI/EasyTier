@@ -1782,10 +1782,7 @@ mod tests {
     async fn windows_device_identity_survives_recreation(#[case] dev_name: Option<&str>) {
         use crate::{
             arch::windows::list_interface_firewall_rules,
-            common::{
-                config::{ConfigLoader, TomlConfigLoader},
-                ifcfg::RegistryManager,
-            },
+            common::{config::TomlConfigLoader, ifcfg::RegistryManager},
             instance::test_instance::TestInstance,
         };
         use easytier_core::process_runtime::CoreProcessRuntime;

@@ -5,7 +5,9 @@ impl PeerConn {
         *need_retry = false;
 
         let mut locked = self.recv.lock().await;
-        let recv = locked.as_mut().unwrap();
+        let recv = locked
+            .as_mut()
+            .ok_or_else(|| Error::WaitRespError("conn recv stream already consumed".to_owned()))?;
         let rsp = match recv.next().await {
             Some(Ok(rsp)) => rsp,
             Some(Err(e)) => {
@@ -151,7 +153,9 @@ impl PeerConn {
         expected_pkt_type: Option<PacketType>,
     ) -> Result<ZCPacket, Error> {
         let mut locked = self.recv.lock().await;
-        let recv = locked.as_mut().unwrap();
+        let recv = locked
+            .as_mut()
+            .ok_or_else(|| Error::WaitRespError("conn recv stream already consumed".to_owned()))?;
 
         loop {
             let Some(ret) = recv.next().await else {
@@ -173,9 +177,7 @@ impl PeerConn {
                 continue;
             };
 
-            if expected_pkt_type.is_none()
-                || peer_mgr_hdr.packet_type == *expected_pkt_type.as_ref().unwrap() as u8
-            {
+            if expected_pkt_type.is_none_or(|expected| peer_mgr_hdr.packet_type == expected as u8) {
                 return Ok(pkt);
             }
         }
@@ -825,10 +827,11 @@ impl PeerConn {
             )));
         }
 
-        self.liveness
-            .set_remote_features(&self.info.as_ref().unwrap().features);
-        if let Some(fec) = &self.fec {
-            fec.set_remote_features(&self.info.as_ref().unwrap().features);
+        if let Some(info) = self.info.as_ref() {
+            self.liveness.set_remote_features(&info.features);
+            if let Some(fec) = &self.fec {
+                fec.set_remote_features(&info.features);
+            }
         }
 
         if self.get_peer_id() == self.my_peer_id {
@@ -860,10 +863,11 @@ impl PeerConn {
             self.is_client = Some(true);
         }
 
-        self.liveness
-            .set_remote_features(&self.info.as_ref().unwrap().features);
-        if let Some(fec) = &self.fec {
-            fec.set_remote_features(&self.info.as_ref().unwrap().features);
+        if let Some(info) = self.info.as_ref() {
+            self.liveness.set_remote_features(&info.features);
+            if let Some(fec) = &self.fec {
+                fec.set_remote_features(&info.features);
+            }
         }
 
         if self.get_peer_id() == self.my_peer_id {

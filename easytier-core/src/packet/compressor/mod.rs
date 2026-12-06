@@ -34,7 +34,9 @@ impl DefaultCompressor {
             return Ok(());
         }
 
-        let pm_header = zc_packet.peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or_else(|| anyhow::anyhow!("Packet missing peer manager header"))?;
         if pm_header.is_compressed() {
             return Ok(());
         }
@@ -51,7 +53,7 @@ impl DefaultCompressor {
 
         zc_packet
             .mut_peer_manager_header()
-            .unwrap()
+            .expect("peer manager header verified on entry")
             .set_compressed(true);
 
         let payload_offset = zc_packet.payload_offset();
@@ -63,7 +65,9 @@ impl DefaultCompressor {
     }
 
     pub(crate) fn decompress_packet(zc_packet: &mut ZCPacket) -> Result<(), Error> {
-        let pm_header = zc_packet.peer_manager_header().unwrap();
+        let pm_header = zc_packet
+            .peer_manager_header()
+            .ok_or_else(|| anyhow::anyhow!("Packet missing peer manager header"))?;
         if !pm_header.is_compressed() {
             return Ok(());
         }
@@ -76,7 +80,7 @@ impl DefaultCompressor {
         let text_len = payload_len - COMPRESSOR_TAIL_SIZE;
 
         let tail = CompressorTail::ref_from_suffix(zc_packet.payload())
-            .unwrap()
+            .expect("payload length verified >= COMPRESSOR_TAIL_SIZE")
             .1
             .clone();
 
@@ -97,7 +101,7 @@ impl DefaultCompressor {
 
         zc_packet
             .mut_peer_manager_header()
-            .unwrap()
+            .expect("peer manager header verified on entry")
             .set_compressed(false);
 
         let payload_offset = zc_packet.payload_offset();

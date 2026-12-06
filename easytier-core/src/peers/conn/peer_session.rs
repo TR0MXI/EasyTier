@@ -1,13 +1,15 @@
+use parking_lot::RwLock;
 use std::sync::{
-    Arc, RwLock,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::anyhow;
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashMap;
 
+use crate::foundation::time::Instant;
 use crate::peers::util::shrink_dashmap;
 use crate::tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSession};
 use crate::{config::PeerId, packet::ZCPacket};
@@ -346,7 +348,7 @@ impl PeerSession {
         let Some(peer_static_pubkey) = peer_static_pubkey else {
             return Ok(());
         };
-        let mut guard = self.peer_static_pubkey.write().unwrap();
+        let mut guard = self.peer_static_pubkey.write();
         if let Some(existing) = *guard {
             if existing != peer_static_pubkey {
                 return Err(anyhow!("peer static pubkey mismatch"));

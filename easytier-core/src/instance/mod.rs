@@ -34,9 +34,11 @@
 mod adapters;
 mod build_capabilities;
 mod connectivity;
+mod error;
 mod gateway;
 mod host;
 use connectivity::{ConnectivityBootstrap, ConnectivityRuntime};
+pub use error::InstanceError;
 use gateway::GatewayRuntime;
 pub use host::{
     ConnectivityAdapters, CoreHostAdapters, CoreInstanceHost, GatewayAdapters, InstanceRuntimeHost,
@@ -46,8 +48,6 @@ mod config;
 mod config_patch;
 #[cfg(feature = "web-client")]
 pub use config_patch::ConfigPatchPersistence;
-#[cfg(feature = "proxy-smoltcp-stack")]
-mod data_plane_extension;
 mod lifecycle;
 mod management;
 #[cfg(feature = "web-client")]
@@ -61,12 +61,14 @@ mod running_info;
 pub use running_info::network_instance_running_info;
 mod packet_io;
 mod packet_plane;
-#[cfg(feature = "proxy-packet")]
-mod packet_proxy_extension;
 #[cfg(feature = "public-ipv6-provider")]
 mod public_ipv6_extension;
+mod views;
 #[cfg(feature = "vpn-portal")]
 mod vpn_portal_extension;
+#[cfg(feature = "proxy-smoltcp-stack")]
+pub use views::CoreInstanceDataPlane;
+pub use views::{CoreInstanceConnectors, CoreInstanceCredentials, CoreInstanceDiagnostics};
 
 use std::sync::{
     Arc,
@@ -273,7 +275,7 @@ where
     pub fn new(
         config: CoreInstanceConfig,
         adapters: CoreHostAdapters<H>,
-    ) -> anyhow::Result<Arc<Self>> {
+    ) -> Result<Arc<Self>, InstanceError> {
         Self::new_inner(config, None, adapters)
     }
 
@@ -281,8 +283,9 @@ where
     pub fn from_toml(
         toml_config: TomlConfig,
         adapters: CoreHostAdapters<H>,
-    ) -> anyhow::Result<Arc<Self>> {
-        let config = CoreInstanceConfig::from_toml_with_host(&toml_config, &adapters.config)?;
+    ) -> Result<Arc<Self>, InstanceError> {
+        let config = CoreInstanceConfig::from_toml_with_host(&toml_config, &adapters.config)
+            .map_err(InstanceError::ConfigInvalid)?;
         Self::new_inner(config, Some(toml_config), adapters)
     }
 
@@ -290,7 +293,7 @@ where
         config: CoreInstanceConfig,
         toml_config: Option<TomlConfig>,
         mut adapters: CoreHostAdapters<H>,
-    ) -> anyhow::Result<Arc<Self>> {
+    ) -> Result<Arc<Self>, InstanceError> {
         #[cfg(not(feature = "web-client"))]
         let _ = toml_config;
         build_capabilities::validate(&config)?;
@@ -312,19 +315,23 @@ where
             &mut adapters.connectivity,
             &config.connectivity,
         );
-        let peer_manager = Arc::new(PeerManagerCore::new(
-            config.peer,
-            config.managed_credentials,
-            runtime_config.clone(),
-            CorePeerContextAdapters {
-                stun_info_source: Some(bootstrap.peer_stun()),
-                events: events.clone(),
-                credential_storage: adapters.credential_storage.take(),
-            },
-            packet_tx,
-            public_ipv6_runtime,
-            bootstrap.foreign_registrar(&adapters.platform.host),
-        )?);
+        let peer_manager = Arc::new(
+            PeerManagerCore::new(
+                config.peer,
+                config.managed_credentials,
+                runtime_config.clone(),
+                CorePeerContextAdapters {
+                    stun_info_source: Some(bootstrap.peer_stun()),
+                    events: events.clone(),
+                    credential_storage: adapters.credential_storage.take(),
+                    aead_factory: adapters.aead_factory.take(),
+                },
+                packet_tx,
+                public_ipv6_runtime,
+                bootstrap.foreign_registrar(&adapters.platform.host),
+            )
+            .map_err(InstanceError::ConfigInvalid)?,
+        );
         let services = ServiceContext {
             platform: &adapters.platform,
             events: &events,
@@ -338,13 +345,15 @@ where
             &config.connectivity,
             &bootstrap.running_listeners,
             config.vpn_portal,
-        )?;
+        )
+        .map_err(InstanceError::ConfigInvalid)?;
         let connectivity = ConnectivityRuntime::new(
             bootstrap,
             &services,
             adapters.connectivity,
             config.connectivity,
-        )?;
+        )
+        .map_err(InstanceError::ConfigInvalid)?;
         let peer_center = Arc::new(PeerCenterInstance::new(peer_manager.clone()));
         let packet_plane = Arc::new(CorePacketPlane::new(
             peer_manager.clone(),
@@ -397,7 +406,7 @@ where
     pub async fn update_runtime_config(
         &self,
         config: CoreInstanceRuntimeConfig,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), InstanceError> {
         let _operation = self.operation.lock().await;
         self.update_runtime_config_under_operation(config).await
     }
@@ -405,17 +414,25 @@ where
     pub(crate) async fn update_runtime_config_under_operation(
         &self,
         config: CoreInstanceRuntimeConfig,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), InstanceError> {
+        let state = self.state();
         if matches!(
-            self.state(),
+            state,
             CoreInstanceState::Stopping | CoreInstanceState::Stopped
         ) {
-            anyhow::bail!("runtime config cannot update while instance is stopping or stopped");
+            return Err(InstanceError::InvalidState {
+                operation: "update runtime config",
+                state,
+            });
         }
         self.validate_runtime_config_capabilities(&config)?;
-        let prepared = self.prepare_port_forwards(&config).await?;
+        let prepared = self
+            .prepare_port_forwards(&config)
+            .await
+            .map_err(InstanceError::HostPrepareFailed)?;
         self.commit_runtime_config_under_operation(config, prepared, || ())
             .await
+            .map_err(InstanceError::HostPrepareFailed)
     }
 
     pub(crate) async fn prepare_port_forwards(
@@ -462,9 +479,12 @@ where
     pub(crate) fn validate_runtime_config_capabilities(
         &self,
         config: &CoreInstanceRuntimeConfig,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), InstanceError> {
         build_capabilities::validate_runtime(config)?;
-        self.gateway.vpn_portal.validate_runtime_config(config)?;
+        self.gateway
+            .vpn_portal
+            .validate_runtime_config(config)
+            .map_err(InstanceError::ConfigInvalid)?;
         Ok(())
     }
 

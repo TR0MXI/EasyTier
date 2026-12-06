@@ -1,4 +1,8 @@
 //! 将本地数据包解码、计量并交给注册的入站过滤器。
+use std::sync::Arc;
+
+use arc_swap::cache::Cache;
+
 use crate::{
     foundation::stats::CounterHandle,
     packet::{ZCPacket, compressor::DefaultCompressor},
@@ -10,14 +14,8 @@ use crate::{
         route::ArcRoute,
         traffic_metrics::TrafficMetricRecorder,
     },
-    tunnel::{
-        encrypt::Encryptor,
-        rx_stage::{RxCheck, RxResult, RxSink, RxStage, in_place},
-    },
+    tunnel::encrypt::Encryptor,
 };
-use arc_swap::cache::Cache;
-use futures::{Stream, TryStreamExt, stream};
-use std::{convert::Infallible, sync::Arc};
 
 type PipelineCache<'a> =
     Cache<&'a arc_swap::ArcSwap<Vec<PeerPipelineEntry>>, Arc<Vec<PeerPipelineEntry>>>;
@@ -39,6 +37,15 @@ impl<'a> WorkerPipeline<'a> {
         self.cached
             .get_or_insert_with(|| Cache::new(self.pipeline.as_ref()))
             .load()
+    }
+
+    pub(super) async fn deliver(&mut self, packet: ZCPacket) {
+        tracing::trace!(?packet, "try_process_packet_from_peer");
+        process_peer_packet(self.entries(), packet).await;
+    }
+
+    pub(super) fn on_idle(&mut self) {
+        self.cached = None;
     }
 }
 
@@ -70,29 +77,28 @@ impl LocalPacket {
     }
 }
 
-impl RxSink<LocalPacket> for WorkerPipeline<'_> {
-    type Error = Infallible;
-
-    fn idle(&mut self) {
-        self.cached = None;
-    }
-
-    async fn consume(&mut self, item: LocalPacket) -> Result<(), Infallible> {
-        let packet = item.packet;
-        tracing::trace!(?packet, "try_process_packet_from_peer");
-        process_peer_packet(self.entries(), packet).await;
-        Ok(())
-    }
+/// 本地入站交付工作器，持有当前任务的管线快照缓存，按固定顺序执行解密、计量、解压、ACL 与管线投递。
+pub(super) struct LocalDeliveryWorker<'a> {
+    delivery: &'a LocalPacketDelivery,
+    pipeline: WorkerPipeline<'a>,
 }
 
-struct RecordReceived<'a>(&'a LocalPacketDelivery);
+impl<'a> LocalDeliveryWorker<'a> {
+    pub(super) async fn deliver(&mut self, mut local: LocalPacket) {
+        if let Some(decryptor) = &self.delivery.decryptor
+            && let Err(err) = decryptor.decrypt(&mut local.packet)
+        {
+            tracing::error!(?err, "decrypt failed");
+            return;
+        }
 
-impl RxCheck<LocalPacket> for RecordReceived<'_> {
-    async fn check(&self, local: &mut LocalPacket) -> bool {
-        let header = local.packet.peer_manager_header().unwrap();
-        self.0.self_rx_bytes.add(local.wire_len);
-        self.0.self_rx_packets.inc();
-        self.0
+        let Some(header) = local.packet.peer_manager_header() else {
+            tracing::error!(packet = ?local.packet, "cannot decode peer manager header");
+            return;
+        };
+        self.delivery.self_rx_bytes.add(local.wire_len);
+        self.delivery.self_rx_packets.inc();
+        self.delivery
             .traffic_metrics
             .record_rx(
                 header.from_peer_id.get(),
@@ -100,76 +106,40 @@ impl RxCheck<LocalPacket> for RecordReceived<'_> {
                 local.wire_len,
             )
             .await;
-        self.0.compress_rx_bytes_before.add(local.wire_len);
-        true
+        self.delivery.compress_rx_bytes_before.add(local.wire_len);
+
+        if let Err(err) = DefaultCompressor::decompress_packet(&mut local.packet) {
+            tracing::error!(?err, "decompress failed");
+            return;
+        }
+        self.delivery
+            .compress_rx_bytes_after
+            .add(local.packet.buf_len() as u64);
+
+        if !self.delivery.acl_filter.process_packet_with_acl(
+            &local.packet,
+            true,
+            || self.delivery.settings.ipv4().map(|x| x.address()),
+            |dst| self.delivery.settings.is_ip_local_ipv6(&dst),
+            self.delivery.route.as_ref(),
+        ) {
+            return;
+        }
+
+        self.pipeline.deliver(local.packet).await;
+    }
+
+    pub(super) fn on_idle(&mut self) {
+        self.pipeline.on_idle();
     }
 }
 
 impl LocalPacketDelivery {
-    fn checks(
-        &self,
-    ) -> impl RxCheck<LocalPacket> + RxStage<Input = LocalPacket, Output = LocalPacket> + '_ {
-        let decrypt = in_place(|local: &mut LocalPacket| {
-            if let Some(decryptor) = &self.decryptor
-                && let Err(err) = decryptor.decrypt(&mut local.packet)
-            {
-                tracing::error!(?err, "decrypt failed");
-                return false;
-            }
-            true
-        });
-        let decompress = in_place(|local: &mut LocalPacket| {
-            if let Err(err) = DefaultCompressor::decompress_packet(&mut local.packet) {
-                tracing::error!(?err, "decompress failed");
-                return false;
-            }
-            self.compress_rx_bytes_after
-                .add(local.packet.buf_len() as u64);
-            true
-        });
-        let acl = in_place(|local: &mut LocalPacket| {
-            self.acl_filter.process_packet_with_acl(
-                &local.packet,
-                true,
-                || self.settings.ipv4().map(|x| x.address()),
-                |dst| self.settings.is_ip_local_ipv6(&dst),
-                self.route.as_ref(),
-            )
-        });
-
-        decrypt
-            .then(in_place(RecordReceived(self)))
-            .then(decompress)
-            .then(acl)
-    }
-
-    pub(super) fn worker(&self) -> impl RxSink<LocalPacket, Error = Infallible> + Send + '_ {
-        self.checks()
-            .finish_with(WorkerPipeline::new(&self.pipeline))
-    }
-}
-
-// 已确定在本机消费的流可以直接接入这组检查，路由和队列使用已取出的成员。
-impl RxStage for &LocalPacketDelivery {
-    type Input = ZCPacket;
-    type Output = ZCPacket;
-
-    fn bind(
-        self,
-        input: impl Stream<Item = RxResult<ZCPacket>> + Send,
-    ) -> impl Stream<Item = RxResult<ZCPacket>> + Send {
-        let members = input
-            .map_ok(|batch| {
-                stream::iter(
-                    batch
-                        .into_batch()
-                        .map(|packet| Ok(LocalPacket::new(packet))),
-                )
-            })
-            .try_flatten();
-        in_place(self.checks())
-            .bind(members)
-            .map_ok(|local| local.packet)
+    pub(super) fn worker(&self) -> LocalDeliveryWorker<'_> {
+        LocalDeliveryWorker {
+            delivery: self,
+            pipeline: WorkerPipeline::new(&self.pipeline),
+        }
     }
 }
 

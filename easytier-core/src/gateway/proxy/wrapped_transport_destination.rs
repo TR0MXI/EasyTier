@@ -4,7 +4,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use dashmap::DashMap;
@@ -31,7 +30,7 @@ struct DestinationEntry {
     transport: WrappedTransportKind,
     src: SocketAddr,
     dst: SocketAddr,
-    mapped_dst: std::sync::RwLock<SocketAddr>,
+    mapped_dst: parking_lot::RwLock<SocketAddr>,
     start_time: u64,
     state: AtomicU8,
 }
@@ -42,20 +41,14 @@ impl DestinationEntry {
             transport,
             src,
             dst,
-            mapped_dst: std::sync::RwLock::new(dst),
-            start_time: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or_default(),
+            mapped_dst: parking_lot::RwLock::new(dst),
+            start_time: crate::foundation::time::unix_timestamp(),
             state: AtomicU8::new(TcpNatEntryState::ConnectingDst as u8),
         }
     }
 
     fn set_mapped_dst(&self, mapped_dst: SocketAddr) {
-        *self
-            .mapped_dst
-            .write()
-            .expect("wrapped destination entry mutex poisoned") = mapped_dst;
+        *self.mapped_dst.write() = mapped_dst;
     }
 
     fn set_state(&self, state: TcpNatEntryState) {
@@ -70,10 +63,7 @@ impl DestinationEntry {
         TcpNatEntrySnapshot {
             src: self.src,
             dst: self.dst,
-            mapped_dst: *self
-                .mapped_dst
-                .read()
-                .expect("wrapped destination entry mutex poisoned"),
+            mapped_dst: *self.mapped_dst.read(),
             start_time: self.start_time,
             state,
         }

@@ -497,7 +497,7 @@ mod tests {
     use std::collections::HashSet;
 
     use easytier::{
-        common::config::{ConfigLoader as _, ConfigSource, TomlConfig},
+        common::config::{ConfigSource, TomlConfig},
         proto::api::manage::{ConfigSource as RpcConfigSource, NetworkConfig, NetworkMeta},
     };
     use easytier_management::remote_client::ListNetworkProps;

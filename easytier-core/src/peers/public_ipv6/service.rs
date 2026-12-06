@@ -69,10 +69,10 @@ pub(crate) struct PublicIpv6Service {
     route_control: Arc<dyn PublicIpv6RouteControl>,
     sync_trigger: Arc<dyn PublicIpv6SyncTrigger>,
 
-    provider_state: std::sync::Mutex<Option<PublicIpv6ProviderState>>,
-    client_state: std::sync::Mutex<Option<PublicIpv6ClientState>>,
-    route_cache: std::sync::Mutex<BTreeSet<Ipv6Inet>>,
-    pub(super) my_addr_cache: std::sync::Mutex<Option<Ipv6Inet>>,
+    provider_state: parking_lot::Mutex<Option<PublicIpv6ProviderState>>,
+    client_state: parking_lot::Mutex<Option<PublicIpv6ClientState>>,
+    route_cache: parking_lot::Mutex<BTreeSet<Ipv6Inet>>,
+    pub(super) my_addr_cache: parking_lot::Mutex<Option<Ipv6Inet>>,
 }
 
 impl PublicIpv6Service {
@@ -87,10 +87,10 @@ impl PublicIpv6Service {
             peer_rpc,
             route_control,
             sync_trigger,
-            provider_state: std::sync::Mutex::new(None),
-            client_state: std::sync::Mutex::new(None),
-            route_cache: std::sync::Mutex::new(BTreeSet::new()),
-            my_addr_cache: std::sync::Mutex::new(None),
+            provider_state: parking_lot::Mutex::new(None),
+            client_state: parking_lot::Mutex::new(None),
+            route_cache: parking_lot::Mutex::new(BTreeSet::new()),
+            my_addr_cache: parking_lot::Mutex::new(None),
         }
     }
 
@@ -109,15 +109,15 @@ impl PublicIpv6Service {
     }
 
     fn current_provider_state(&self) -> Option<PublicIpv6ProviderState> {
-        self.provider_state.lock().unwrap().clone()
+        self.provider_state.lock().clone()
     }
 
     fn current_client_state(&self) -> Option<PublicIpv6ClientState> {
-        self.client_state.lock().unwrap().clone()
+        self.client_state.lock().clone()
     }
 
     fn set_provider_state(&self, next: Option<PublicIpv6ProviderState>) -> bool {
-        let mut guard = self.provider_state.lock().unwrap();
+        let mut guard = self.provider_state.lock();
         if *guard == next {
             return false;
         }
@@ -126,7 +126,7 @@ impl PublicIpv6Service {
     }
 
     fn set_client_state(&self, next: Option<PublicIpv6ClientState>) -> bool {
-        let mut guard = self.client_state.lock().unwrap();
+        let mut guard = self.client_state.lock();
         if *guard == next {
             return false;
         }
@@ -204,7 +204,7 @@ impl PublicIpv6Service {
             my_addr = None;
         }
 
-        let mut cached_my_addr = self.my_addr_cache.lock().unwrap();
+        let mut cached_my_addr = self.my_addr_cache.lock();
         if *cached_my_addr != my_addr {
             let old = *cached_my_addr;
             *cached_my_addr = my_addr;
@@ -212,7 +212,7 @@ impl PublicIpv6Service {
         }
         drop(cached_my_addr);
 
-        let mut cached_routes = self.route_cache.lock().unwrap();
+        let mut cached_routes = self.route_cache.lock();
         if *cached_routes != routes {
             let added = routes
                 .difference(&cached_routes)
@@ -313,7 +313,7 @@ impl PublicIpv6Service {
             leases: BTreeMap::new(),
         });
         state.provider = provider.clone();
-        let now = SystemTime::now();
+        let now = crate::foundation::time::wall_now();
         state.leases.retain(|_, lease| lease.valid_until > now);
         state
     }
@@ -338,7 +338,7 @@ impl PublicIpv6Service {
                 return Err("requested lease does not match the active allocation".to_string());
             }
             existing.peer_id = requester_peer_id;
-            existing.valid_until = SystemTime::now() + PUBLIC_IPV6_LEASE_TTL;
+            existing.valid_until = crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL;
             existing.reused = true;
             let lease = existing.clone();
             self.set_provider_state(Some(state));
@@ -368,7 +368,7 @@ impl PublicIpv6Service {
             ));
         };
         lease.peer_id = requester_peer_id;
-        lease.valid_until = SystemTime::now() + PUBLIC_IPV6_LEASE_TTL;
+        lease.valid_until = crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL;
 
         state.leases.insert(requester_inst_id, lease.clone());
         self.set_provider_state(Some(state));
@@ -461,7 +461,8 @@ impl PublicIpv6Service {
         let current = self.current_client_state();
         let need_rpc = current.as_ref().is_none_or(|state| {
             state.provider != provider
-                || state.lease.valid_until <= SystemTime::now() + PUBLIC_IPV6_RENEW_INTERVAL
+                || state.lease.valid_until
+                    <= crate::foundation::time::wall_now() + PUBLIC_IPV6_RENEW_INTERVAL
         });
 
         if !need_rpc {
@@ -537,7 +538,7 @@ impl PublicIpv6Service {
                 let valid_until = reply
                     .valid_until
                     .and_then(|ts| SystemTime::try_from(ts).ok())
-                    .unwrap_or_else(|| SystemTime::now() + PUBLIC_IPV6_LEASE_TTL);
+                    .unwrap_or_else(|| crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL);
                 let next_state = PublicIpv6ClientState {
                     provider: provider.clone(),
                     lease: PublicIpv6ProviderLease {
@@ -554,7 +555,7 @@ impl PublicIpv6Service {
             Ok(_) | Err(_) => {
                 let should_clear = current
                     .as_ref()
-                    .map(|state| state.lease.valid_until <= SystemTime::now())
+                    .map(|state| state.lease.valid_until <= crate::foundation::time::wall_now())
                     .unwrap_or(true);
                 if should_clear {
                     state_changed |= self.set_client_state(None);
@@ -595,11 +596,11 @@ impl PublicIpv6Service {
     }
 
     pub fn list_routes(&self) -> BTreeSet<Ipv6Inet> {
-        self.route_cache.lock().unwrap().clone()
+        self.route_cache.lock().clone()
     }
 
     pub fn my_addr(&self) -> Option<Ipv6Inet> {
-        *self.my_addr_cache.lock().unwrap()
+        *self.my_addr_cache.lock()
     }
 
     pub fn provider_peer_id_for_client(&self) -> Option<PeerId> {

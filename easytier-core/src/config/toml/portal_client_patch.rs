@@ -1,4 +1,4 @@
-use super::{ConfigLoader as _, TomlConfig};
+use super::TomlConfig;
 use anyhow::Context as _;
 use easytier_proto::api::config::{ConfigPatchAction, VpnPortalClientPatch};
 

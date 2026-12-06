@@ -10,9 +10,9 @@ use std::{
     time::Duration,
 };
 
+use crate::foundation::time::Instant;
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::DashMap;
-use quanta::Instant;
 use tokio::{
     select,
     sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore},
@@ -94,7 +94,7 @@ struct UdpClientReservation {
 }
 
 struct PortForwardListener {
-    config: Arc<std::sync::Mutex<PortForwardConfig>>,
+    config: Arc<parking_lot::Mutex<PortForwardConfig>>,
     cancel: CancellationToken,
     task: AbortOnDropHandle<()>,
     udp_tasks: TaskTracker,
@@ -132,7 +132,7 @@ where
             consumer_lease,
         } = self;
         let _runtime = adapter.runtime_handle.as_ref().map(|handle| handle.enter());
-        let mut listeners = adapter.listeners.lock().unwrap();
+        let mut listeners = adapter.listeners.lock();
         let mut removed = Vec::new();
         let mut response_tasks = Vec::new();
         let removed_keys = listeners
@@ -145,14 +145,14 @@ where
             listener.cancel.cancel();
             listener.task.abort();
             {
-                let current = listener.config.lock().unwrap();
+                let current = listener.config.lock();
                 tracing::info!(?current, "port-forward removed by runtime config reload");
                 adapter.remove_udp_clients(&current, &mut response_tasks);
             }
             removed.push(listener);
         }
         for (key, listener) in listeners.iter() {
-            let mut current = listener.config.lock().unwrap();
+            let mut current = listener.config.lock();
             if let Some(next) = configs.get(key)
                 && *current != *next
             {
@@ -173,7 +173,7 @@ where
             adapter.events.emit(CoreEvent::GatewayPortForwardAdded(cfg));
         }
         drop(listeners);
-        let mut lease = adapter.consumer_lease.lock().unwrap();
+        let mut lease = adapter.consumer_lease.lock();
         if let Some(consumer_lease) = consumer_lease {
             lease.replace(consumer_lease);
         }
@@ -210,13 +210,13 @@ where
     host: Arc<H>,
     socket_context: SocketContext,
     events: Arc<dyn CoreEventSink>,
-    tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
-    listeners: std::sync::Mutex<HashMap<(String, SocketAddr), PortForwardListener>>,
+    tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
+    listeners: parking_lot::Mutex<HashMap<(String, SocketAddr), PortForwardListener>>,
     udp_clients: Arc<DashMap<UdpClientKey, Arc<UdpClientInfo<H>>>>,
     udp_response_tasks: Arc<DashMap<UdpClientKey, AbortOnDropHandle<()>>>,
     udp_client_admission: Arc<Mutex<()>>,
     udp_client_slots: Arc<Semaphore>,
-    consumer_lease: std::sync::Mutex<Option<DataPlaneConsumerLease>>,
+    consumer_lease: parking_lot::Mutex<Option<DataPlaneConsumerLease>>,
 }
 
 impl<H> PortForwardAdapter<H>
@@ -240,13 +240,13 @@ where
             host,
             socket_context,
             events,
-            tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
-            listeners: std::sync::Mutex::new(HashMap::new()),
+            tasks: Arc::new(parking_lot::Mutex::new(JoinSet::new())),
+            listeners: parking_lot::Mutex::new(HashMap::new()),
             udp_clients: Arc::new(DashMap::new()),
             udp_response_tasks: Arc::new(DashMap::new()),
             udp_client_admission: Arc::new(Mutex::new(())),
             udp_client_slots: Arc::new(Semaphore::new(MAX_ACTIVE_UDP_CLIENTS)),
-            consumer_lease: std::sync::Mutex::new(None),
+            consumer_lease: parking_lot::Mutex::new(None),
         })
     }
 
@@ -255,7 +255,7 @@ where
         if self.started.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.tasks.lock().unwrap().spawn(reap_joinset_background(
+        self.tasks.lock().spawn(reap_joinset_background(
             Arc::downgrade(&self.tasks),
             "port-forward adapter",
         ));
@@ -333,8 +333,7 @@ where
                 );
             }
         }
-        let consumer_lease = if !configs.is_empty() && self.consumer_lease.lock().unwrap().is_none()
-        {
+        let consumer_lease = if !configs.is_empty() && self.consumer_lease.lock().is_none() {
             Some(self.data_plane.acquire_consumer_lease()?)
         } else {
             None
@@ -344,7 +343,7 @@ where
             let mut cfg = cfg.clone();
             cfg.proto.make_ascii_lowercase();
             let key = (cfg.proto.clone(), cfg.bind_addr);
-            if self.listeners.lock().unwrap().contains_key(&key)
+            if self.listeners.lock().contains_key(&key)
                 || sockets
                     .iter()
                     .any(|(bound, _): &(PortForwardConfig, PortForwardSocket<H>)| {
@@ -414,13 +413,13 @@ where
         let options = self.tcp_listen_options(bind_addr);
         tracing::info!(?bind_addr, ?dst_addr, "TCP port-forward listener bound");
         let cancel = CancellationToken::new();
-        let config = Arc::new(std::sync::Mutex::new(cfg.clone()));
+        let config = Arc::new(parking_lot::Mutex::new(cfg.clone()));
         let task_cancel = cancel.clone();
         let task_config = config.clone();
 
         let data_plane = self.data_plane.clone();
-        let connections = Arc::new(std::sync::Mutex::new(JoinSet::new()));
-        connections.lock().unwrap().spawn(reap_joinset_background(
+        let connections = Arc::new(parking_lot::Mutex::new(JoinSet::new()));
+        connections.lock().spawn(reap_joinset_background(
             Arc::downgrade(&connections),
             "TCP port-forward connections",
         ));
@@ -434,7 +433,7 @@ where
                 else {
                     break;
                 };
-                let dst_addr = task_config.lock().unwrap().dst_addr;
+                let dst_addr = task_config.lock().dst_addr;
                 tracing::info!(
                     ?bind_addr,
                     ?source_addr,
@@ -442,7 +441,7 @@ where
                     "port-forward accepted local connection"
                 );
                 let data_plane = data_plane.clone();
-                connections.lock().unwrap().spawn(async move {
+                connections.lock().spawn(async move {
                     tracing::info!(
                         ?source_addr,
                         ?dst_addr,
@@ -485,7 +484,7 @@ where
     ) -> PortForwardListener {
         let bind_addr = cfg.bind_addr;
         let cancel = CancellationToken::new();
-        let config = Arc::new(std::sync::Mutex::new(cfg.clone()));
+        let config = Arc::new(parking_lot::Mutex::new(cfg.clone()));
         let task_cancel = cancel.clone();
         let task_config = config.clone();
         let udp_tasks = TaskTracker::new();
@@ -518,7 +517,7 @@ where
                         }
                     },
                 };
-                let forward = task_config.lock().unwrap().clone();
+                let forward = task_config.lock().clone();
                 let dst_addr = forward.dst_addr;
                 let key = UdpClientKey {
                     client_addr,
@@ -555,7 +554,7 @@ where
                         };
                         let UdpClientReservation { slot, admission } = reservation;
                         // 提交阶段用同一把锁替换目的地址并移除关联流。异步打开返回后仍须保证旧流不会重新发布。
-                        let current = task_config.lock().unwrap();
+                        let current = task_config.lock();
                         if *current != forward || cancel.is_cancelled() {
                             continue;
                         }
@@ -623,7 +622,7 @@ where
     fn start_udp_reaper(&self) {
         let udp_clients = self.udp_clients.clone();
         let response_tasks = self.udp_response_tasks.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(30)).await;
                 let now = Instant::now();
@@ -639,7 +638,7 @@ where
 
     async fn stop_inner(&self) {
         self.started.store(false, Ordering::Release);
-        let listeners = std::mem::take(&mut *self.listeners.lock().unwrap());
+        let listeners = std::mem::take(&mut *self.listeners.lock());
         tracing::info!(
             forward_count = listeners.len(),
             "port-forward adapter stopping"
@@ -660,9 +659,9 @@ where
             tracker.close();
             tracker.wait().await;
         }
-        self.consumer_lease.lock().unwrap().take();
+        self.consumer_lease.lock().take();
         let mut tasks = {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock();
             std::mem::replace(&mut *tasks, JoinSet::new())
         };
         tasks.shutdown().await;

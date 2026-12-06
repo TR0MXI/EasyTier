@@ -2846,7 +2846,6 @@ dependencies = [
  "arc-swap",
  "ariadne",
  "async-ringbuf",
- "async-stream",
  "async-trait",
  "atomic-shim",
  "auto_impl",
@@ -2884,7 +2883,6 @@ dependencies = [
  "prost",
  "prost-reflect",
  "prost-types",
- "quanta",
  "rand 0.10.4",
  "rapidhash",
  "reed-solomon-erasure",
@@ -3159,6 +3157,7 @@ dependencies = [
  "easytier-management",
  "easytier-proto",
  "prost",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "tokio",
@@ -3166,6 +3165,7 @@ dependencies = [
  "url",
  "uuid",
  "wasm-bindgen",
+ "zerocopy 0.8.66",
 ]
 
 [[package]]

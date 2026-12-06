@@ -13,20 +13,20 @@ pub(super) struct PeerRouteServiceImpl {
 
     pub(super) interface: Mutex<Option<RouteInterfaceBox>>,
 
-    pub(super) cost_calculator: std::sync::RwLock<Option<RouteCostCalculator>>,
+    pub(super) cost_calculator: parking_lot::RwLock<Option<RouteCostCalculator>>,
     pub(super) route_table: OspfRouteTable,
     pub(super) route_table_with_cost: OspfRouteTable,
     pub(super) foreign_network_owner_map: DashMap<CoreNetworkIdentity, Vec<PeerId>>,
     pub(super) foreign_network_my_peer_id_map: DashMap<(String, PeerId), PeerId>,
     pub(super) synced_route_info: SyncedRouteInfo,
-    pub(super) public_ipv6_service: std::sync::Mutex<Weak<PublicIpv6Service>>,
-    pub(super) self_public_ipv6_addr_lease: std::sync::Mutex<Option<Ipv6Inet>>,
-    pub(super) cached_local_conn_map: std::sync::Mutex<RouteConnBitmap>,
+    pub(super) public_ipv6_service: parking_lot::Mutex<Weak<PublicIpv6Service>>,
+    pub(super) self_public_ipv6_addr_lease: parking_lot::Mutex<Option<Ipv6Inet>>,
+    pub(super) cached_local_conn_map: parking_lot::Mutex<RouteConnBitmap>,
     cached_local_conn_map_version: AtomicVersion,
-    pub(super) cached_interface_peer_snapshot: std::sync::Mutex<Arc<InterfacePeerSnapshot>>,
+    pub(super) cached_interface_peer_snapshot: parking_lot::Mutex<Arc<InterfacePeerSnapshot>>,
     interface_peers_generation: AtomicU64,
     applied_interface_peers_generation: AtomicU64,
-    applied_interface_peers: std::sync::Mutex<BTreeSet<PeerId>>,
+    applied_interface_peers: parking_lot::Mutex<BTreeSet<PeerId>>,
     pub(super) self_conn_info_withdrawn: AtomicBool,
 
     last_update_my_foreign_network: AtomicCell<Option<Instant>>,
@@ -49,10 +49,7 @@ impl Debug for PeerRouteServiceImpl {
                 "foreign_network_my_peer_id_map",
                 &self.foreign_network_my_peer_id_map,
             )
-            .field(
-                "cached_local_conn_map",
-                &self.cached_local_conn_map.lock().unwrap(),
-            )
+            .field("cached_local_conn_map", &self.cached_local_conn_map.lock())
             .finish()
     }
 }
@@ -70,7 +67,7 @@ impl PeerRouteServiceImpl {
 
             interface: Mutex::new(None),
 
-            cost_calculator: std::sync::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
+            cost_calculator: parking_lot::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
             route_table: OspfRouteTable::new(),
             route_table_with_cost: OspfRouteTable::new(),
@@ -93,16 +90,16 @@ impl PeerRouteServiceImpl {
                 ),
                 version: AtomicVersion::new(),
             },
-            public_ipv6_service: std::sync::Mutex::new(Weak::new()),
-            self_public_ipv6_addr_lease: std::sync::Mutex::new(None),
-            cached_local_conn_map: std::sync::Mutex::new(RouteConnBitmap::default()),
+            public_ipv6_service: parking_lot::Mutex::new(Weak::new()),
+            self_public_ipv6_addr_lease: parking_lot::Mutex::new(None),
+            cached_local_conn_map: parking_lot::Mutex::new(RouteConnBitmap::default()),
             cached_local_conn_map_version: AtomicVersion::new(),
-            cached_interface_peer_snapshot: std::sync::Mutex::new(Arc::new(
+            cached_interface_peer_snapshot: parking_lot::Mutex::new(Arc::new(
                 InterfacePeerSnapshot::default(),
             )),
             interface_peers_generation: AtomicU64::new(1),
             applied_interface_peers_generation: AtomicU64::new(0),
-            applied_interface_peers: std::sync::Mutex::new(BTreeSet::new()),
+            applied_interface_peers: parking_lot::Mutex::new(BTreeSet::new()),
             self_conn_info_withdrawn: AtomicBool::new(false),
 
             last_update_my_foreign_network: AtomicCell::new(None),
@@ -125,11 +122,11 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn set_public_ipv6_service(&self, service: Weak<PublicIpv6Service>) {
-        *self.public_ipv6_service.lock().unwrap() = service;
+        *self.public_ipv6_service.lock() = service;
     }
 
     pub(super) fn public_ipv6_service(&self) -> Option<Arc<PublicIpv6Service>> {
-        self.public_ipv6_service.lock().unwrap().upgrade()
+        self.public_ipv6_service.lock().upgrade()
     }
 
     fn notify_public_ipv6_route_change(&self) -> bool {
@@ -192,7 +189,9 @@ impl PeerRouteServiceImpl {
 
     async fn interface_peer_snapshot_uncached(&self) -> InterfacePeerSnapshot {
         let interface = self.interface.lock().await;
-        let interface = interface.as_ref().unwrap();
+        let interface = interface
+            .as_ref()
+            .expect("OSPF route interface must be installed before snapshots");
 
         let peers: BTreeSet<_> = interface.list_peers().await.into_iter().collect();
         let mut identity_types = BTreeMap::new();
@@ -216,7 +215,7 @@ impl PeerRouteServiceImpl {
         loop {
             let start_generation = self.interface_peers_generation.load(Ordering::Acquire);
             {
-                let cached = self.cached_interface_peer_snapshot.lock().unwrap();
+                let cached = self.cached_interface_peer_snapshot.lock();
                 if cached.generation == start_generation {
                     return cached.clone();
                 }
@@ -227,7 +226,7 @@ impl PeerRouteServiceImpl {
             if start_generation == end_generation {
                 snapshot.generation = end_generation;
                 let snapshot = Arc::new(snapshot);
-                *self.cached_interface_peer_snapshot.lock().unwrap() = snapshot.clone();
+                *self.cached_interface_peer_snapshot.lock() = snapshot.clone();
                 return snapshot;
             }
         }
@@ -246,7 +245,7 @@ impl PeerRouteServiceImpl {
             .lock()
             .await
             .as_ref()
-            .unwrap()
+            .expect("OSPF route interface must be installed before queries")
             .get_peer_identity_type(peer_id)
             .await
     }
@@ -264,7 +263,7 @@ impl PeerRouteServiceImpl {
             .lock()
             .await
             .as_ref()
-            .unwrap()
+            .expect("OSPF route interface must be installed before queries")
             .get_peer_public_key(peer_id)
             .await
     }
@@ -378,7 +377,7 @@ impl PeerRouteServiceImpl {
             self.my_peer_route_id,
             &self.settings,
             &self.trust,
-            *self.self_public_ipv6_addr_lease.lock().unwrap(),
+            *self.self_public_ipv6_addr_lease.lock(),
         )
     }
 
@@ -396,7 +395,7 @@ impl PeerRouteServiceImpl {
                 .as_ref()
                 .map(|x| x.need_periodic_requery_peers())
                 .unwrap_or(false);
-            let snapshot = self.cached_interface_peer_snapshot.lock().unwrap().clone();
+            let snapshot = self.cached_interface_peer_snapshot.lock().clone();
             let need_peer_relay_metadata = self.peer_relay_projection_enabled()
                 && snapshot.public_keys.len() != snapshot.peers.len();
             if !need_periodic_requery && !need_peer_relay_metadata {
@@ -409,7 +408,7 @@ impl PeerRouteServiceImpl {
         let snapshot = self.interface_peer_snapshot().await;
         let generation = snapshot.generation;
         let interface_snapshot_changed = {
-            let mut applied_peers = self.applied_interface_peers.lock().unwrap();
+            let mut applied_peers = self.applied_interface_peers.lock();
             if *applied_peers == snapshot.peers {
                 false
             } else {
@@ -425,10 +424,9 @@ impl PeerRouteServiceImpl {
 
     pub(super) async fn update_my_foreign_network(&self) -> bool {
         let last_time = self.last_update_my_foreign_network.load();
-        if last_time.is_some()
-            && last_time.unwrap().elapsed().as_secs()
-                < self.settings.ospf_update_my_foreign_network_interval_sec()
-        {
+        if last_time.is_some_and(|t| {
+            t.elapsed().as_secs() < self.settings.ospf_update_my_foreign_network_interval_sec()
+        }) {
             return false;
         }
 
@@ -440,7 +438,7 @@ impl PeerRouteServiceImpl {
             .lock()
             .await
             .as_ref()
-            .unwrap()
+            .expect("OSPF route interface must be installed before updates")
             .list_foreign_networks()
             .await;
 
@@ -458,12 +456,7 @@ impl PeerRouteServiceImpl {
             return snapshot;
         }
 
-        let local_connected_peers = self
-            .cached_interface_peer_snapshot
-            .lock()
-            .unwrap()
-            .peers
-            .clone();
+        let local_connected_peers = self.cached_interface_peer_snapshot.lock().peers.clone();
         if let Some(self_row) = snapshot
             .conn_map
             .iter_mut()
@@ -475,38 +468,35 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn update_route_table(&self) {
-        self.cost_calculator
-            .write()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .begin_update();
+        if let Some(calc) = self.cost_calculator.write().as_mut() {
+            calc.begin_update();
+        }
 
-        let calc_locked = self.cost_calculator.read().unwrap();
+        let calc_locked = self.cost_calculator.read();
+        let calc = calc_locked
+            .as_ref()
+            .expect("OSPF route cost calculator is always installed");
         let route_snapshot = self.local_route_snapshot();
 
         self.route_table.build_from_snapshot(
             self.my_peer_id,
             &route_snapshot,
             NextHopPolicy::LeastHop,
-            calc_locked.as_ref().unwrap(),
+            calc,
         );
 
         self.route_table_with_cost.build_from_snapshot(
             self.my_peer_id,
             &route_snapshot,
             NextHopPolicy::LeastCost,
-            calc_locked.as_ref().unwrap(),
+            calc,
         );
 
         drop(calc_locked);
 
-        self.cost_calculator
-            .write()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .end_update();
+        if let Some(calc) = self.cost_calculator.write().as_mut() {
+            calc.end_update();
+        }
     }
 
     pub(super) fn update_foreign_network_owner_map(&self) {
@@ -547,7 +537,6 @@ impl PeerRouteServiceImpl {
     pub(super) fn cost_calculator_need_update(&self) -> bool {
         self.cost_calculator
             .read()
-            .unwrap()
             .as_ref()
             .map(|x| x.need_update())
             .unwrap_or(false)
@@ -618,7 +607,7 @@ impl PeerRouteServiceImpl {
         }
         drop(locked_conn_map);
 
-        let mut locked = self.cached_local_conn_map.lock().unwrap();
+        let mut locked = self.cached_local_conn_map.lock();
         if self
             .cached_local_conn_map_version
             .set_if_larger(synced_version)

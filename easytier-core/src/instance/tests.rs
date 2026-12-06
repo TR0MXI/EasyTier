@@ -6,7 +6,6 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::{
-    config::toml::ConfigLoader as _,
     listener::{ExternalListenerRequest, transport::TransportListenerConfig},
     socket::{
         SocketContext, SocketListener,
@@ -418,7 +417,7 @@ mod portable_runtime {
         let mut adapters = test_adapters(None);
         adapters.connectivity.stun = Some(Arc::new(FixedStun));
         let instance = CoreInstance::new(test_config("injected-stun"), adapters).unwrap();
-        let snapshot = instance.node_snapshot().await;
+        let snapshot = instance.diagnostics().node_snapshot().await;
         assert_eq!(snapshot.stun_info.public_ip, ["203.0.113.19"]);
         assert_eq!(
             snapshot.ip_list.public_ipv4.map(std::net::Ipv4Addr::from),
@@ -434,11 +433,35 @@ mod portable_runtime {
     ) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
         let mut adapters = test_adapters(None);
         adapters.gateway.wrapped_transports = engines;
-        CoreInstance::new(config, adapters)
+        Ok(CoreInstance::new(config, adapters)?)
     }
 
     fn build_instance(config: CoreInstanceConfig) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
-        CoreInstance::new(config, test_adapters(None))
+        Ok(CoreInstance::new(config, test_adapters(None))?)
+    }
+
+    #[tokio::test]
+    async fn instance_lifecycle_returns_structured_instance_errors() {
+        let instance = build_instance(test_config("structured-errors")).unwrap();
+        instance.start().await.unwrap();
+        let err = instance.start().await.unwrap_err();
+        assert!(matches!(
+            err,
+            InstanceError::InvalidState {
+                operation: "start",
+                state: CoreInstanceState::Running
+            }
+        ));
+        let snapshot = (*instance.runtime_config.snapshot()).clone();
+        instance.stop().await;
+        let err = instance.update_runtime_config(snapshot).await.unwrap_err();
+        assert!(matches!(
+            err,
+            InstanceError::InvalidState {
+                operation: "update runtime config",
+                state: CoreInstanceState::Stopped
+            }
+        ));
     }
 
     #[cfg(feature = "management-server")]
@@ -786,6 +809,96 @@ mod portable_runtime {
             assert_eq!(instance.peer_id(), peer_id);
             assert_eq!(instance.state(), CoreInstanceState::Running);
         }
+        instance.stop().await;
+    }
+
+    #[cfg(feature = "management-server")]
+    #[tokio::test]
+    async fn config_patch_batches_pure_config_sections_into_single_persistence() {
+        use easytier_proto::api::config::{
+            ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, ProxyNetworkPatch, RoutePatch,
+            UrlPatch,
+        };
+
+        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str(
+            "[network_identity]\nnetwork_name = 'patch-batch'\nnetwork_secret = 'secret'",
+        )
+        .unwrap();
+        let instance =
+            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
+        instance.start().await.unwrap();
+        let persistence = RecordingConfigPatchPersistence {
+            writes: std::sync::Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        };
+
+        // 1. 空补丁不触发持久化写入。
+        instance
+            .apply_config_patch(InstanceConfigPatch::default(), Some(&persistence))
+            .await
+            .unwrap();
+        assert_eq!(persistence.writes.lock().unwrap().len(), 0);
+
+        // 2. 单字段修改只触发 1 次持久化写入。
+        instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    hostname: Some("node-alpha".to_owned()),
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await
+            .unwrap();
+        assert_eq!(persistence.writes.lock().unwrap().len(), 1);
+
+        // 3. 多段纯配置修改（routes + proxy_networks + exit_nodes + mapped_listeners + hostname + flags）合并为 1 次持久化写入。
+        instance
+            .apply_config_patch(
+                InstanceConfigPatch {
+                    hostname: Some("node-beta".to_owned()),
+                    disable_relay_data: Some(true),
+                    enable_manual_routes: Some(true),
+                    routes: vec![RoutePatch {
+                        action: ConfigPatchAction::Add as i32,
+                        cidr: Some("10.30.0.0/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
+                    }],
+                    proxy_networks: vec![ProxyNetworkPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        cidr: Some("10.40.0.0/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
+                        mapped_cidr: None,
+                    }],
+                    exit_nodes: vec![ExitNodePatch {
+                        action: ConfigPatchAction::Add as i32,
+                        node: Some("10.50.0.1".parse::<std::net::IpAddr>().unwrap().into()),
+                    }],
+                    mapped_listeners: vec![UrlPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        url: Some("tcp://1.2.3.4:11010".parse::<url::Url>().unwrap().into()),
+                    }],
+                    ..Default::default()
+                },
+                Some(&persistence),
+            )
+            .await
+            .unwrap();
+        assert_eq!(persistence.writes.lock().unwrap().len(), 2);
+        let toml = instance.toml_config().unwrap();
+        assert_eq!(toml.get_hostname(), "node-beta");
+        assert!(toml.get_flags().disable_relay_data);
+        assert_eq!(
+            toml.get_routes(),
+            Some(vec!["10.30.0.0/24".parse().unwrap()])
+        );
+        assert_eq!(
+            toml.get_exit_nodes(),
+            vec!["10.50.0.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            toml.get_mapped_listeners(),
+            vec!["tcp://1.2.3.4:11010".parse().unwrap()]
+        );
         instance.stop().await;
     }
 
@@ -1284,7 +1397,7 @@ virtual_ip = "10.82.0.2/24"
                 .port_forwards
                 .is_empty()
         );
-        assert!(instance.list_connectors().is_empty());
+        assert!(instance.connectors().list_connectors().is_empty());
         instance.stop().await;
     }
 
@@ -1377,7 +1490,10 @@ virtual_ip = "10.82.0.2/24"
                 (): Self::CreateContext,
             ) -> Result<Arc<Self::Instance>, Self::Error> {
                 let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-                CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink)))
+                Ok(CoreInstance::from_toml(
+                    config,
+                    adapters(None, Arc::new(packet_sink)),
+                )?)
             }
         }
 
@@ -1831,6 +1947,7 @@ virtual_ip = "10.82.0.2/24"
 
         assert!(
             !instance
+                .diagnostics()
                 .node_snapshot()
                 .await
                 .feature_flags
@@ -1842,6 +1959,7 @@ virtual_ip = "10.82.0.2/24"
         instance.update_runtime_config(enabled).await.unwrap();
         assert!(
             instance
+                .diagnostics()
                 .node_snapshot()
                 .await
                 .feature_flags
@@ -1853,6 +1971,7 @@ virtual_ip = "10.82.0.2/24"
         instance.update_runtime_config(disabled).await.unwrap();
         assert!(
             !instance
+                .diagnostics()
                 .node_snapshot()
                 .await
                 .feature_flags
@@ -1871,7 +1990,7 @@ virtual_ip = "10.82.0.2/24"
         let instance = build_instance(config.clone()).unwrap();
         instance.start().await.unwrap();
 
-        let original = instance.node_snapshot().await;
+        let original = instance.diagnostics().node_snapshot().await;
         let mut full = runtime_snapshot(&config);
         full.services.dhcp_ipv4 = true;
         full.services.acl.tcp_whitelist = vec!["80".to_owned()];
@@ -1912,9 +2031,12 @@ virtual_ip = "10.82.0.2/24"
 
         let final_config = instance.runtime_config.snapshot();
         assert!(final_config.services.dhcp_ipv4);
-        assert_eq!(instance.acl_whitelist_snapshot().tcp_ports, ["80"]);
+        assert_eq!(
+            instance.diagnostics().acl_whitelist_snapshot().tcp_ports,
+            ["80"]
+        );
         assert_eq!(instance.acl_reload_count.load(Ordering::Relaxed), 1);
-        let node = instance.node_snapshot().await;
+        let node = instance.diagnostics().node_snapshot().await;
         assert_eq!(node.peer_id, original.peer_id);
         assert_eq!(node.instance_id, original.instance_id);
         assert_eq!(
@@ -1961,7 +2083,7 @@ virtual_ip = "10.82.0.2/24"
             .hostname = Some("accepted".to_owned());
         instance.update_runtime_config(unrelated).await.unwrap();
         assert_eq!(instance.acl_reload_count.load(Ordering::Relaxed), 0);
-        let before = instance.node_snapshot().await;
+        let before = instance.diagnostics().node_snapshot().await;
 
         let mut rejected = runtime_snapshot(&config);
         rejected.services.dhcp_ipv4 = true;
@@ -1971,9 +2093,18 @@ virtual_ip = "10.82.0.2/24"
         let error = instance.update_runtime_config(rejected).await.unwrap_err();
         assert!(error.to_string().contains("Invalid port number"));
         assert!(!instance.runtime_config.snapshot().services.dhcp_ipv4);
-        assert!(instance.acl_whitelist_snapshot().tcp_ports.is_empty());
+        assert!(
+            instance
+                .diagnostics()
+                .acl_whitelist_snapshot()
+                .tcp_ports
+                .is_empty()
+        );
         assert_eq!(instance.acl_reload_count.load(Ordering::Relaxed), 0);
-        assert_eq!(instance.node_snapshot().await.hostname, before.hostname);
+        assert_eq!(
+            instance.diagnostics().node_snapshot().await.hostname,
+            before.hostname
+        );
         instance.stop().await;
     }
 
@@ -1997,8 +2128,8 @@ virtual_ip = "10.82.0.2/24"
         .unwrap();
 
         assert_eq!(instance.state(), CoreInstanceState::Created);
-        assert_eq!(instance.list_connectors().len(), 1);
-        assert_eq!(instance.list_connectors()[0].url, initial_peer);
+        assert_eq!(instance.connectors().list_connectors().len(), 1);
+        assert_eq!(instance.connectors().list_connectors()[0].url, initial_peer);
         instance.start().await.unwrap();
         assert_eq!(instance.state(), CoreInstanceState::Running);
         assert!(instance.is_ready());
@@ -2043,7 +2174,8 @@ virtual_ip = "10.82.0.2/24"
         disabled.start().await.unwrap();
         assert_eq!(disabled.state(), CoreInstanceState::Running);
         let socket = disabled
-            .data_plane_udp_bind(0, Duration::from_secs(1))
+            .data_plane()
+            .udp_bind(0, Duration::from_secs(1))
             .await
             .expect("startup plan must not disable the data-plane runtime");
         drop(socket);
@@ -2360,13 +2492,14 @@ virtual_ip = "10.82.0.2/24"
 
         instance.start().await.unwrap();
         assert!(
-            instance.wrapped_transport_is_started(
+            instance.diagnostics().wrapped_transport_is_started(
                 WrappedTransportKind::Kcp,
                 WrappedTransportRole::Source,
             )
         );
         assert!(
             instance
+                .diagnostics()
                 .wrapped_tcp_proxy_entry_snapshots(
                     WrappedTransportKind::Kcp,
                     WrappedTransportRole::Source,
@@ -2376,7 +2509,7 @@ virtual_ip = "10.82.0.2/24"
 
         instance.stop().await;
         assert!(
-            !instance.wrapped_transport_is_started(
+            !instance.diagnostics().wrapped_transport_is_started(
                 WrappedTransportKind::Kcp,
                 WrappedTransportRole::Source,
             )
@@ -2405,7 +2538,7 @@ virtual_ip = "10.82.0.2/24"
         let instance = CoreInstance::new(config, adapters).unwrap();
 
         instance.start().await.unwrap();
-        assert!(instance.wrapped_transport_is_started(
+        assert!(instance.diagnostics().wrapped_transport_is_started(
             WrappedTransportKind::Kcp,
             WrappedTransportRole::Destination,
         ));
@@ -2436,7 +2569,7 @@ virtual_ip = "10.82.0.2/24"
         assert_eq!(connected_destination, destination);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                let entries = instance.wrapped_tcp_proxy_entry_snapshots(
+                let entries = instance.diagnostics().wrapped_tcp_proxy_entry_snapshots(
                     WrappedTransportKind::Kcp,
                     WrappedTransportRole::Destination,
                 );
@@ -2456,6 +2589,7 @@ virtual_ip = "10.82.0.2/24"
         drop(destination_stream);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !instance
+                .diagnostics()
                 .wrapped_tcp_proxy_entry_snapshots(
                     WrappedTransportKind::Kcp,
                     WrappedTransportRole::Destination,
@@ -2490,6 +2624,7 @@ virtual_ip = "10.82.0.2/24"
         assert_eq!(connected_destination, destination);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while instance
+                .diagnostics()
                 .wrapped_tcp_proxy_entry_snapshots(
                     WrappedTransportKind::Kcp,
                     WrappedTransportRole::Destination,
@@ -2507,6 +2642,7 @@ virtual_ip = "10.82.0.2/24"
             .expect("stop should cancel core-owned destination sessions");
         assert!(
             instance
+                .diagnostics()
                 .wrapped_tcp_proxy_entry_snapshots(
                     WrappedTransportKind::Kcp,
                     WrappedTransportRole::Destination,
@@ -2546,7 +2682,15 @@ virtual_ip = "10.82.0.2/24"
         )
         .unwrap();
 
-        assert_eq!(instance.node_snapshot().await.proxy_networks.len(), 1);
+        assert_eq!(
+            instance
+                .diagnostics()
+                .node_snapshot()
+                .await
+                .proxy_networks
+                .len(),
+            1
+        );
         instance.start().await.unwrap();
         assert_eq!(proxy.start_calls.load(Ordering::Relaxed), 1);
 
@@ -2556,7 +2700,7 @@ virtual_ip = "10.82.0.2/24"
             .routes
             .proxy_networks = vec![proxy_network("203.0.113.0/24", Some("10.20.30.0/24"))];
         instance.update_runtime_config(updated).await.unwrap();
-        let proxy_networks = instance.node_snapshot().await.proxy_networks;
+        let proxy_networks = instance.diagnostics().node_snapshot().await.proxy_networks;
         assert_eq!(proxy_networks.len(), 1);
         assert_eq!(
             proxy_networks[0].real.address(),
@@ -2576,13 +2720,22 @@ virtual_ip = "10.82.0.2/24"
     async fn runtime_core_rejects_invalid_acl_runtime_snapshot() {
         let config = test_config("explicit-acl");
         let instance = build_instance(config.clone()).unwrap();
-        assert_eq!(instance.acl_whitelist_snapshot(), Default::default());
+        assert_eq!(
+            instance.diagnostics().acl_whitelist_snapshot(),
+            Default::default()
+        );
 
         let mut updated = runtime_snapshot(&config);
         updated.services.acl.tcp_whitelist = vec!["invalid".to_owned()];
         let error = instance.update_runtime_config(updated).await.unwrap_err();
         assert!(error.to_string().contains("Invalid port number"));
-        assert!(instance.acl_whitelist_snapshot().tcp_ports.is_empty());
+        assert!(
+            instance
+                .diagnostics()
+                .acl_whitelist_snapshot()
+                .tcp_ports
+                .is_empty()
+        );
         instance.start().await.unwrap();
         instance.stop().await;
     }
@@ -2898,7 +3051,15 @@ virtual_ip = "10.82.0.2/24"
             assert!(error.to_string().contains("test host rejected TCP bind"));
             assert_eq!(host.active_tcp_listeners.load(Ordering::Relaxed), 0);
             // 配置先于资源启动发布；重试同一更新时仍需激活已发布的代理网段。
-            assert_eq!(instance.node_snapshot().await.proxy_networks.len(), 1);
+            assert_eq!(
+                instance
+                    .diagnostics()
+                    .node_snapshot()
+                    .await
+                    .proxy_networks
+                    .len(),
+                1
+            );
             *host.reject_tcp_bind.lock().unwrap() = None;
             instance.update_runtime_config(updated).await.unwrap();
             assert_eq!(host.active_tcp_listeners.load(Ordering::Relaxed), 1);
@@ -3111,7 +3272,7 @@ virtual_ip = "10.82.0.2/24"
 
         assert!(start_task.await.unwrap().is_err());
         stop_task.await.unwrap();
-        assert_eq!(instance.list_connectors().len(), 1);
+        assert_eq!(instance.connectors().list_connectors().len(), 1);
         assert_eq!(instance.state(), CoreInstanceState::Stopped);
         assert!(!instance.is_ready());
         assert_eq!(proxy.start_calls.load(Ordering::Relaxed), 1);
@@ -3155,7 +3316,7 @@ virtual_ip = "10.82.0.2/24"
         start.await.unwrap().unwrap();
         update.await.unwrap();
         assert_eq!(
-            instance.node_snapshot().await.hostname,
+            instance.diagnostics().node_snapshot().await.hostname,
             "updated-after-start"
         );
         instance.stop().await;
@@ -3222,6 +3383,7 @@ virtual_ip = "10.82.0.2/24"
         let server = instance(server_config);
         server.start().await.unwrap();
         let remote = server
+            .connectors()
             .running_listeners()
             .into_iter()
             .find(|url| url.scheme() == "ring")
@@ -3231,14 +3393,16 @@ virtual_ip = "10.82.0.2/24"
             let mut config = test_config(network);
             config.connectivity.startup_plan.connectivity = CoreConnectivityMode::OutboundOnly;
             let client = instance(config);
-            client.add_connector(remote.clone()).unwrap();
+            client.connectors().add_connector(remote.clone()).unwrap();
             assert_eq!(
-                client.list_connectors()[0].status,
+                client.connectors().list_connectors()[0].status,
                 ManualConnectorStatus::Disconnected
             );
             client.start().await.unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
-                while client.list_connectors()[0].status != ManualConnectorStatus::Connected {
+                while client.connectors().list_connectors()[0].status
+                    != ManualConnectorStatus::Connected
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -3277,6 +3441,7 @@ virtual_ip = "10.82.0.2/24"
         let server = CoreInstance::new(server_config, server_adapters).unwrap();
         server.start().await.unwrap();
         let ring = server
+            .connectors()
             .running_listeners()
             .into_iter()
             .find(|url| url.scheme() == "ring")
@@ -3293,7 +3458,7 @@ virtual_ip = "10.82.0.2/24"
         client.start().await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let peers = client.list_connectors();
+                let peers = client.connectors().list_connectors();
                 if peers[0].url == bootstrap && peers[0].status == ManualConnectorStatus::Connected
                 {
                     break;
@@ -3331,12 +3496,24 @@ virtual_ip = "10.82.0.2/24"
         let connector_a: Url = "tcp://127.0.0.1:21001".parse().unwrap();
         let connector_b: Url = "udp://127.0.0.1:21002".parse().unwrap();
 
-        instance_a.add_connector(connector_a.clone()).unwrap();
-        instance_b.add_connector(connector_b.clone()).unwrap();
-        assert_eq!(instance_a.list_connectors()[0].url, connector_a);
-        assert_eq!(instance_b.list_connectors()[0].url, connector_b);
-        instance_a.clear_connectors();
-        instance_b.clear_connectors();
+        instance_a
+            .connectors()
+            .add_connector(connector_a.clone())
+            .unwrap();
+        instance_b
+            .connectors()
+            .add_connector(connector_b.clone())
+            .unwrap();
+        assert_eq!(
+            instance_a.connectors().list_connectors()[0].url,
+            connector_a
+        );
+        assert_eq!(
+            instance_b.connectors().list_connectors()[0].url,
+            connector_b
+        );
+        instance_a.connectors().clear_connectors();
+        instance_b.connectors().clear_connectors();
 
         let (start_a, start_b) = tokio::join!(instance_a.start(), instance_b.start());
         start_a.unwrap();
@@ -3422,10 +3599,14 @@ virtual_ip = "10.82.0.2/24"
         instance.start().await.unwrap();
         assert!(
             instance
+                .connectors()
                 .running_listeners()
                 .contains(&"tcp://0.0.0.0:20000".parse().unwrap())
         );
-        assert_eq!(advertised_listeners().await, instance.running_listeners());
+        assert_eq!(
+            advertised_listeners().await,
+            instance.connectors().running_listeners()
+        );
         instance.stop().await;
         assert!(advertised_listeners().await.is_empty());
     }
@@ -3448,14 +3629,17 @@ virtual_ip = "10.82.0.2/24"
         .unwrap();
 
         instance.start().await.unwrap();
-        let running = instance.running_listeners();
+        let running = instance.connectors().running_listeners();
         assert_eq!(running.len(), 2);
         assert!(running.iter().any(|url| url.scheme() == "ring"));
         assert!(running.contains(&external_url));
-        assert_eq!(instance.node_snapshot().await.listeners, running);
+        assert_eq!(
+            instance.diagnostics().node_snapshot().await.listeners,
+            running
+        );
 
         instance.stop().await;
-        assert!(instance.running_listeners().is_empty());
+        assert!(instance.connectors().running_listeners().is_empty());
     }
 
     #[tokio::test]
@@ -3479,14 +3663,20 @@ virtual_ip = "10.82.0.2/24"
 
         assert!(
             instance
+                .connectors()
                 .add_connector("tcp://127.0.0.1:11010".parse().unwrap())
                 .is_err()
         );
         instance.start().await.unwrap();
-        assert!(instance.running_listeners().contains(&external_url));
+        assert!(
+            instance
+                .connectors()
+                .running_listeners()
+                .contains(&external_url)
+        );
 
         instance.stop().await;
-        assert!(instance.running_listeners().is_empty());
+        assert!(instance.connectors().running_listeners().is_empty());
     }
 
     #[tokio::test]
@@ -3539,7 +3729,7 @@ virtual_ip = "10.82.0.2/24"
         let instance = CoreInstance::new(config, adapters).unwrap();
 
         instance.start().await.unwrap();
-        assert!(instance.running_listeners().is_empty());
+        assert!(instance.connectors().running_listeners().is_empty());
 
         instance.stop().await;
     }

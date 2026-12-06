@@ -1,7 +1,4 @@
-use crate::{
-    common::config::{ConfigLoader, TomlConfigLoader},
-    common::global_ctx::tests::get_mock_global_ctx,
-};
+use crate::{common::config::TomlConfigLoader, common::global_ctx::tests::get_mock_global_ctx};
 
 #[tokio::test]
 async fn test_ipv6_config_support() {

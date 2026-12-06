@@ -515,11 +515,11 @@ fn socket_url(scheme: &str, addr: SocketAddr) -> Url {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use parking_lot::Mutex;
     use std::{
         collections::VecDeque,
         io,
         pin::Pin,
-        sync::Mutex,
         task::{Context, Poll},
     };
 
@@ -659,7 +659,7 @@ pub(crate) mod tests {
         }
 
         async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)> {
-            let result = { self.accepts.lock().unwrap().pop_front() };
+            let result = { self.accepts.lock().pop_front() };
             match result {
                 Some(result) => result,
                 None => std::future::pending().await,

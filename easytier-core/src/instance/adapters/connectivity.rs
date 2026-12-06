@@ -6,8 +6,8 @@ use std::{
 };
 use url::Url;
 
+use crate::foundation::time::Instant;
 use async_trait::async_trait;
-use quanta::Instant;
 
 use crate::{
     config::{P2pPolicyFlags, PeerConnId, PeerConnectionOrigin, PeerId},

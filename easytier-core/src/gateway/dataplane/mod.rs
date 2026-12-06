@@ -4,7 +4,7 @@
 //! let instance = CoreInstance::new(...);
 //! instance.start().await?;
 //!
-//! let socket = instance.data_plane_udp_bind(local_port, timeout).await?;
+//! let socket = instance.data_plane().udp_bind(local_port, timeout).await?;
 //! socket.send_to(buf, peer_addr).await?;
 //! ```
 
@@ -197,13 +197,13 @@ where
     pub(super) host: Arc<H>,
     pub(super) socket_context: SocketContext,
 
-    pub(super) runtime_tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
+    pub(super) runtime_tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
     packet_sender: mpsc::Sender<ZCPacket>,
     packet_recv: Arc<Mutex<mpsc::Receiver<ZCPacket>>>,
 
     net: Arc<Mutex<Option<SmoltcpPlane>>>,
     pub(super) entries: FlowSet,
-    udp_fragments: Arc<std::sync::Mutex<UdpFragments>>,
+    udp_fragments: Arc<parking_lot::Mutex<UdpFragments>>,
 
     data_plane_consumers: Arc<DataPlaneConsumers>,
     // 标记 smoltcp 网络栈是否已可供数据面调用。
@@ -288,7 +288,7 @@ where
                 if Some(destination) != local_ip {
                     return PeerPacketFilterResult::Pass(packet);
                 }
-                return self.udp_fragments.lock().unwrap().process(
+                return self.udp_fragments.lock().process(
                     packet,
                     local_ip,
                     &self.entries,
@@ -348,13 +348,13 @@ where
             host,
             socket_context,
 
-            runtime_tasks: Arc::new(std::sync::Mutex::new(JoinSet::new())),
+            runtime_tasks: Arc::new(parking_lot::Mutex::new(JoinSet::new())),
             packet_recv: Arc::new(Mutex::new(packet_recv)),
             packet_sender,
 
             net: Arc::new(Mutex::new(None)),
             entries: Arc::new(FlowTable::default()),
-            udp_fragments: Arc::new(std::sync::Mutex::new(UdpFragments::default())),
+            udp_fragments: Arc::new(parking_lot::Mutex::new(UdpFragments::default())),
 
             data_plane_consumers: Arc::new(DataPlaneConsumers::new()),
             data_plane_net_ready: tokio::sync::watch::channel(false).0,
@@ -380,7 +380,7 @@ where
         let udp_fragments = self.udp_fragments.clone();
         let data_plane_consumers = self.data_plane_consumers.clone();
         let data_plane_net_ready = self.data_plane_net_ready.clone();
-        self.runtime_tasks.lock().unwrap().spawn(async move {
+        self.runtime_tasks.lock().spawn(async move {
             let mut prev_ipv4 = None;
             let mut fragment_gc = tokio::time::interval(Duration::from_secs(1));
             let mut peer_changes = runtime_config.subscribe_peer_runtime_changes();
@@ -388,7 +388,7 @@ where
                 // 无论 select 的哪个分支唤醒任务，都执行维护操作。
                 let cur_ipv4 = Self::runtime_ipv4(&runtime_config);
                 {
-                    let mut fragments = udp_fragments.lock().unwrap();
+                    let mut fragments = udp_fragments.lock();
                     fragments.set_local_ip(cur_ipv4.map(|ip| ip.address()));
                     fragments.remove_expired();
                 }
@@ -491,13 +491,10 @@ where
         let guard = packet_io.register_peer_filter(self.clone());
         self.pipeline_guard.lock().await.replace(guard);
 
-        self.runtime_tasks
-            .lock()
-            .unwrap()
-            .spawn(reap_joinset_background(
-                Arc::downgrade(&self.runtime_tasks),
-                "data plane runtime",
-            ));
+        self.runtime_tasks.lock().spawn(reap_joinset_background(
+            Arc::downgrade(&self.runtime_tasks),
+            "data plane runtime",
+        ));
         self.run_net_update_task().await;
 
         tracing::trace!("data plane peer packet pipeline registered");
@@ -517,9 +514,9 @@ where
         Ok(())
     }
 
-    async fn shutdown_tasks(tasks: &Arc<std::sync::Mutex<JoinSet<()>>>) {
+    async fn shutdown_tasks(tasks: &Arc<parking_lot::Mutex<JoinSet<()>>>) {
         let mut tasks = {
-            let mut guard = tasks.lock().unwrap();
+            let mut guard = tasks.lock();
             std::mem::replace(&mut *guard, JoinSet::new())
         };
         tasks.shutdown().await;
@@ -538,7 +535,7 @@ where
         let _ = self.data_plane_net_ready.send_replace(false);
         self.entries.clear();
         Self::shutdown_tasks(&self.runtime_tasks).await;
-        *self.udp_fragments.lock().unwrap() = UdpFragments::default();
+        *self.udp_fragments.lock() = UdpFragments::default();
     }
 
     pub(crate) async fn stop_runtime(&self) {

@@ -23,10 +23,7 @@ use super::{
 };
 use crate::{
     common::{
-        config::{ConfigLoader, TomlConfigLoader},
-        error::Error,
-        global_ctx::GlobalCtxEvent,
-        netns::NetNS,
+        config::TomlConfigLoader, error::Error, global_ctx::GlobalCtxEvent, netns::NetNS,
         stun::MockStunInfoCollector,
     },
     instance::test_instance::TestInstance as Instance,
@@ -950,6 +947,7 @@ async fn peer_has_udp_conn_to_remote_addr(
     expected_remote_addr: SocketAddr,
 ) -> bool {
     let Some(peer) = core
+        .diagnostics()
         .peer_snapshots()
         .await
         .into_iter()
@@ -991,6 +989,7 @@ async fn wait_instance_route(
     let now = std::time::Instant::now();
     while now.elapsed() < Duration::from_secs(5) {
         if core
+            .diagnostics()
             .route_snapshots()
             .await
             .iter()
@@ -1172,11 +1171,13 @@ async fn instances_build_direct_connection_via_upnp_udp_hole_punch() {
                     core_a.connected_peers().await.contains(&peer_id_c)
                         && core_c.connected_peers().await.contains(&peer_id_a)
                         && core_a
+                            .diagnostics()
                             .route_snapshots()
                             .await
                             .iter()
                             .any(|route| route.peer_id == peer_id_c && route.cost == 1)
                         && core_c
+                            .diagnostics()
                             .route_snapshots()
                             .await
                             .iter()

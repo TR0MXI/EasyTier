@@ -134,6 +134,7 @@ fn build_foreign_peer_context(
             stun_info_source: Some(settings.clone()),
             events: Arc::new(()),
             credential_storage: None,
+            aead_factory: None,
         },
         parent_context,
     ))
@@ -227,10 +228,10 @@ pub(crate) trait ForeignNetworkRpcRegistrar: Send + Sync + 'static {
 
 impl ForeignNetworkRpcRegistrar for () {}
 
-async fn abort_and_join_persistent_tasks(tasks: &std::sync::Mutex<JoinSet<()>>) {
-    tasks.lock().unwrap().abort_all();
+async fn abort_and_join_persistent_tasks(tasks: &parking_lot::Mutex<JoinSet<()>>) {
+    tasks.lock().abort_all();
     future::poll_fn(|cx| {
-        let mut tasks = tasks.lock().unwrap();
+        let mut tasks = tasks.lock();
         loop {
             match tasks.poll_join_next(cx) {
                 std::task::Poll::Ready(Some(_)) => continue,
@@ -276,7 +277,7 @@ struct ForeignNetworkManagerData {
     peer_network_map: DashMap<PeerId, HashSet<String>>,
     network_peer_last_update: DashMap<String, SystemTime>,
     global_peer_map: Weak<PeerMap>,
-    lock: std::sync::Mutex<()>,
+    lock: parking_lot::Mutex<()>,
 }
 
 impl ForeignNetworkManagerData {
@@ -314,7 +315,7 @@ impl ForeignNetworkManagerData {
         network_name: &String,
         expected_entry: &Arc<ForeignNetworkEntry>,
     ) -> bool {
-        let _l = self.lock.lock().unwrap();
+        let _l = self.lock.lock();
         self.network_peer_maps
             .get(network_name)
             .is_some_and(|entry| Arc::ptr_eq(entry.value(), expected_entry))
@@ -326,7 +327,7 @@ impl ForeignNetworkManagerData {
         network_name: &String,
         expected_entry: &Weak<ForeignNetworkEntry>,
     ) {
-        let _l = self.lock.lock().unwrap();
+        let _l = self.lock.lock();
         let Some(expected_entry) = expected_entry.upgrade() else {
             return;
         };
@@ -377,7 +378,7 @@ impl ForeignNetworkManagerData {
         expected_entry: &Arc<ForeignNetworkEntry>,
         peer_id: PeerId,
     ) -> bool {
-        let _l = self.lock.lock().unwrap();
+        let _l = self.lock.lock();
         let is_current = self
             .network_peer_maps
             .get(network_name)
@@ -392,7 +393,7 @@ impl ForeignNetworkManagerData {
             .insert(network_name.clone());
         expected_entry.indexed_peers.lock().insert(peer_id);
         self.network_peer_last_update
-            .insert(network_name.clone(), SystemTime::now());
+            .insert(network_name.clone(), crate::foundation::time::wall_now());
         true
     }
 
@@ -424,7 +425,7 @@ impl ForeignNetworkManagerData {
         network_name: &String,
         expected_entry: &Weak<ForeignNetworkEntry>,
     ) -> Option<Arc<ForeignNetworkEntry>> {
-        let _l = self.lock.lock().unwrap();
+        let _l = self.lock.lock();
         let expected_entry = expected_entry.upgrade()?;
         let old = self
             .network_peer_maps
@@ -445,7 +446,7 @@ impl ForeignNetworkManagerData {
         network_name: &String,
         expected_entry: &Weak<ForeignNetworkEntry>,
     ) {
-        let _l = self.lock.lock().unwrap();
+        let _l = self.lock.lock();
         let Some(expected_entry) = expected_entry.upgrade() else {
             return;
         };
@@ -472,7 +473,7 @@ impl ForeignNetworkManagerData {
     ) -> Option<(Arc<ForeignNetworkEntry>, bool)> {
         let mut new_added = false;
 
-        let l = self.lock.lock().unwrap();
+        let l = self.lock.lock();
         if !allow_create
             && !self
                 .network_peer_maps
@@ -520,7 +521,7 @@ pub(crate) struct ForeignNetworkManager {
 
     data: Arc<ForeignNetworkManagerData>,
 
-    tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
+    tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
     task_reaper: Mutex<Option<tokio::task::JoinHandle<()>>>,
     lifecycle: RwLock<ForeignNetworkManagerState>,
 }
@@ -555,10 +556,10 @@ impl ForeignNetworkManager {
             peer_network_map: DashMap::new(),
             network_peer_last_update: DashMap::new(),
             global_peer_map,
-            lock: std::sync::Mutex::new(()),
+            lock: parking_lot::Mutex::new(()),
         });
 
-        let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
+        let tasks = Arc::new(parking_lot::Mutex::new(JoinSet::new()));
         let task_reaper = tokio::spawn(reap_joinset_background(
             Arc::downgrade(&tasks),
             "ForeignNetworkManager",
@@ -783,7 +784,7 @@ impl ForeignNetworkManager {
         let network_name = entry.network.network_name.clone();
         let entry_for_cleanup = Arc::downgrade(entry);
         let traffic_metrics = Arc::downgrade(&entry.traffic_metrics);
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 match s.recv().await {
                     Ok(e) => {
@@ -794,7 +795,7 @@ impl ForeignNetworkManager {
                                     traffic_metrics.remove_peer(*peer_id);
                                 }
                                 data.network_peer_last_update
-                                    .insert(network_name.clone(), SystemTime::now());
+                                    .insert(network_name.clone(), crate::foundation::time::wall_now());
                                 data.remove_peer(
                                     *peer_id,
                                     &network_name,
@@ -808,7 +809,7 @@ impl ForeignNetworkManager {
                             PeerContextEvent::PeerAdded(_) => {
                                 tracing::info!(?e, "add peer to foreign network manager");
                                 data.network_peer_last_update
-                                    .insert(network_name.clone(), SystemTime::now());
+                                    .insert(network_name.clone(), crate::foundation::time::wall_now());
                             }
                             _ => continue,
                         }
@@ -988,7 +989,7 @@ impl Drop for ForeignNetworkManager {
         {
             reaper.abort();
         }
-        self.tasks.lock().unwrap().abort_all();
+        self.tasks.lock().abort_all();
         self.data.peer_network_map.clear();
         self.data.network_peer_maps.clear();
     }

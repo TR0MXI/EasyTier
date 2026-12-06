@@ -16,10 +16,7 @@ use easytier_proto::{
 };
 
 use easytier_core::{
-    config::{
-        ProxyNetworkConfig,
-        toml::{ConfigLoader as _, TomlConfig},
-    },
+    config::{ProxyNetworkConfig, toml::TomlConfig},
     connectivity::manual::{ManualConnectorSnapshot, ManualConnectorStatus},
     instance::{
         CoreInstance, CoreInstanceHost,
@@ -439,6 +436,7 @@ where
     ) -> rpc_types::error::Result<ListPeerResponse> {
         let peer_infos = self
             .instance(request.instance.as_ref())?
+            .diagnostics()
             .peer_snapshots()
             .await
             .into_iter()
@@ -466,6 +464,7 @@ where
     ) -> rpc_types::error::Result<ListPublicIpv6InfoResponse> {
         Ok(self
             .instance(request.instance.as_ref())?
+            .diagnostics()
             .local_public_ipv6_info()
             .await
             .into())
@@ -479,6 +478,7 @@ where
         Ok(ListRouteResponse {
             routes: self
                 .instance(request.instance.as_ref())?
+                .diagnostics()
                 .route_snapshots()
                 .await
                 .into_iter()
@@ -493,7 +493,11 @@ where
         request: DumpRouteRequest,
     ) -> rpc_types::error::Result<DumpRouteResponse> {
         Ok(DumpRouteResponse {
-            result: self.instance(request.instance.as_ref())?.dump_route().await,
+            result: self
+                .instance(request.instance.as_ref())?
+                .diagnostics()
+                .dump_route()
+                .await,
         })
     }
 
@@ -505,6 +509,7 @@ where
         Ok(ListForeignNetworkResponse {
             foreign_networks: self
                 .instance(request.instance.as_ref())?
+                .diagnostics()
                 .foreign_network_snapshots(request.include_trusted_keys)
                 .await
                 .into_iter()
@@ -521,6 +526,7 @@ where
         let mut response = ListGlobalForeignNetworkResponse::default();
         let route_infos = self
             .instance(request.instance.as_ref())?
+            .diagnostics()
             .foreign_network_route_infos()
             .await;
         for info in &route_infos.infos {
@@ -556,6 +562,7 @@ where
         Ok(GetForeignNetworkSummaryResponse {
             summary: Some(
                 self.instance(request.instance.as_ref())?
+                    .diagnostics()
                     .foreign_network_route_summary()
                     .await,
             ),
@@ -569,7 +576,7 @@ where
     ) -> rpc_types::error::Result<ShowNodeInfoResponse> {
         let instance = self.instance(request.instance.as_ref())?;
         let config = projection::node_config(instance.as_ref())?;
-        let snapshot = instance.node_snapshot().await;
+        let snapshot = instance.diagnostics().node_snapshot().await;
         Ok(ShowNodeInfoResponse {
             node_info: Some(NodeInfo {
                 peer_id: snapshot.peer_id,
@@ -615,7 +622,9 @@ where
     ) -> rpc_types::error::Result<ListConnectorResponse> {
         Ok(ListConnectorResponse {
             connectors: connector_snapshots_to_api(
-                self.instance(request.instance.as_ref())?.list_connectors(),
+                self.instance(request.instance.as_ref())?
+                    .connectors()
+                    .list_connectors(),
             ),
         })
     }

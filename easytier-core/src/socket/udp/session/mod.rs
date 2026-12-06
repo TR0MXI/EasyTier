@@ -1,11 +1,12 @@
 mod send;
 
+use parking_lot::Mutex as StdMutex;
 pub use send::UdpSessionSendBurst;
 use send::forward_udp_session_to_socket;
 use std::{
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{Arc, Weak},
 };
 
 use async_trait::async_trait;
@@ -617,10 +618,7 @@ impl std::fmt::Debug for UdpSessionCleanup {
             .field("has_session_close", &self.session_close.is_some())
             .field("has_shutdown", &self.shutdown.is_some())
             .field("tasks", &self.tasks.len())
-            .field(
-                "has_layer_guard",
-                &self.layer_guard.lock().unwrap().is_some(),
-            )
+            .field("has_layer_guard", &self.layer_guard.lock().is_some())
             .finish()
     }
 }
@@ -708,7 +706,7 @@ impl UdpSession {
     where
         T: Send + Sync + 'static,
     {
-        let mut guard = self._cleanup.layer_guard.lock().unwrap();
+        let mut guard = self._cleanup.layer_guard.lock();
         // 接受会话可能在关闭之后才返回，须与清理同步，避免已关闭的会话继续持有失效监听器的套接字。
         if !*self.closed.borrow() {
             *guard = Some(Box::new(layer_guard));
@@ -937,7 +935,7 @@ async fn close_udp_session_on_shutdown(
         }
     }
     send_task.abort();
-    layer_guard.lock().unwrap().take();
+    layer_guard.lock().take();
 }
 
 pub(super) fn dispatch_payload_to_session(
@@ -947,7 +945,7 @@ pub(super) fn dispatch_payload_to_session(
 ) -> bool {
     let payload = payload.into();
     let result = {
-        let mut incoming = incoming.lock().unwrap();
+        let mut incoming = incoming.lock();
         match policy {
             UdpSessionEnqueuePolicy::Lossy => incoming.try_send(payload),
             UdpSessionEnqueuePolicy::Reliable => incoming.force_send(payload),

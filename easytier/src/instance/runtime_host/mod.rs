@@ -229,7 +229,7 @@ mod tests {
     #[cfg(feature = "web-client")]
     #[test]
     fn runtime_host_synchronizes_normalized_config_without_management() {
-        use easytier_core::{config::toml::ConfigLoader as _, instance::InstanceRuntimeHost as _};
+        use easytier_core::instance::InstanceRuntimeHost as _;
 
         let config = TomlConfig::default();
         config.set_hostname(Some("before".to_owned()));
@@ -273,7 +273,7 @@ mod tests {
     #[cfg(feature = "web-client")]
     #[test]
     fn runtime_host_preserves_dhcp_ipv4_during_config_synchronization() {
-        use easytier_core::{config::toml::ConfigLoader as _, instance::InstanceRuntimeHost as _};
+        use easytier_core::instance::InstanceRuntimeHost as _;
 
         let config = TomlConfig::default();
         config.set_dhcp(true);

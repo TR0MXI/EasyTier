@@ -1,20 +1,19 @@
 #[cfg(test)]
 use crate::config::{NodeConfig, RouteConfig};
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     net::IpAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use arc_swap::ArcSwap;
 use cidr::{Ipv4Cidr, Ipv4Inet, Ipv6Cidr, Ipv6Inet};
 use dashmap::DashMap;
 use easytier_proto::{
-    acl::Acl,
     common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo, TunnelInfo},
     peer_rpc::{PeerGroupInfo, TrustedCredentialPubkeyProof},
 };
@@ -24,14 +23,9 @@ use tokio::sync::Semaphore;
 
 pub use crate::config::{NetworkIdentity, NetworkSecretDigest};
 use crate::{
-    config::peers::{
-        HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot,
-        PeerRuntimeSnapshotInput,
-    },
+    config::peers::{HostRoutingPolicy, PeerGroupIdentity, PeerRuntimeConfig, PeerRuntimeSnapshot},
     config::runtime::CoreRuntimeConfigStore,
-    config::{
-        CoreConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig, TrafficConfig, checked_ipv4_cidr,
-    },
+    config::{PeerId, ProxyNetworkConfig, checked_ipv4_cidr},
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
@@ -40,9 +34,8 @@ use crate::{
         credential_manager::{CredentialManager, CredentialStorage},
         fec_metrics::PeerConnFecMetrics,
         util::shrink_dashmap,
-        whitelist::check_network_in_relay_whitelist,
     },
-    tunnel::mpsc::NETWORK_QUEUE_SLOTS,
+    tunnel::{HostAeadFactory, mpsc::NETWORK_QUEUE_SLOTS},
 };
 
 pub(crate) const SECRET_PROOF_PREFIX: &[u8] = b"easytier secret proof";
@@ -66,6 +59,10 @@ struct PeerTrafficLimits {
 }
 
 impl PeerTrafficLimits {
+    fn from_snapshot(snapshot: &PeerRuntimeSnapshot) -> Self {
+        Self::from_portable(&snapshot.runtime, &snapshot.flags)
+    }
+
     fn from_portable(runtime: &PeerRuntimeConfig, flags: &Flags) -> Self {
         let traffic = &runtime.core.traffic;
         Self {
@@ -88,117 +85,6 @@ impl PeerTrafficLimits {
             None => None,
         }
     }
-}
-
-impl PeerRuntimeSnapshot {
-    /// 从宿主输入构建节点上下文配置。
-    pub fn from_host_input(input: PeerRuntimeSnapshotInput) -> Self {
-        let PeerRuntimeSnapshotInput {
-            node,
-            routes,
-            network_identity,
-            stun_info,
-            flags,
-            secure_mode,
-            host_routing,
-            acl,
-            easytier_version,
-            pinned_peers,
-            ospf_update_my_foreign_network_interval_sec,
-            max_direct_conns_per_peer_in_foreign_network,
-            hmac_secret_digest,
-        } = input;
-        let feature_flags = PeerFeatureFlag {
-            kcp_input: !flags.disable_kcp_input,
-            no_relay_kcp: flags.disable_relay_kcp,
-            support_conn_list_sync: true,
-            quic_input: !flags.disable_quic_input,
-            no_relay_quic: flags.disable_relay_quic,
-            need_p2p: flags.need_p2p,
-            disable_p2p: flags.disable_p2p,
-            avoid_relay_data: flags.disable_relay_data,
-            ..Default::default()
-        };
-        let peer_policy = PeerPolicyConfig {
-            p2p_enabled: !flags.disable_p2p,
-            relay_peer_rpc: flags.relay_all_peer_rpc,
-            relay_data: !flags.disable_relay_data,
-            latency_first: flags.latency_first,
-            encryption_required: flags.enable_encryption,
-        };
-        let traffic = TrafficConfig {
-            mtu: u16::try_from(flags.mtu)
-                .ok()
-                .filter(|configured| *configured != 0),
-            instance_recv_bps_limit: (flags.instance_recv_bps_limit != u64::MAX)
-                .then_some(flags.instance_recv_bps_limit),
-            foreign_relay_bps_limit: (flags.foreign_relay_bps_limit != u64::MAX)
-                .then_some(flags.foreign_relay_bps_limit),
-        };
-        let avoid_relay_data_preference = check_network_in_relay_whitelist(
-            &flags.relay_network_whitelist,
-            &network_identity.network_name,
-        )
-        .is_err();
-        let (acl_group_declarations, peer_group_memberships) = peer_acl_groups(acl.as_ref());
-
-        Self {
-            runtime: PeerRuntimeConfig {
-                core: CoreConfig {
-                    node,
-                    routes,
-                    peer_policy,
-                    traffic,
-                },
-                network_identity,
-                stun_info,
-                feature_flags,
-                secure_mode,
-                host_routing,
-            },
-            easytier_version,
-            avoid_relay_data_preference,
-            flags,
-            pinned_peers,
-            peer_group_memberships,
-            acl_group_declarations,
-            ospf_update_my_foreign_network_interval_sec,
-            max_direct_conns_per_peer_in_foreign_network,
-            hmac_secret_digest,
-        }
-    }
-
-    fn traffic_limits(&self) -> PeerTrafficLimits {
-        PeerTrafficLimits::from_portable(&self.runtime, &self.flags)
-    }
-}
-
-fn peer_acl_groups(acl: Option<&Acl>) -> (Vec<PeerGroupIdentity>, Vec<PeerGroupIdentity>) {
-    let group = acl
-        .and_then(|acl| acl.acl_v1.as_ref())
-        .and_then(|acl| acl.group.as_ref());
-    let declarations = group.map_or_else(Vec::new, |group| {
-        group
-            .declares
-            .iter()
-            .map(|identity| PeerGroupIdentity {
-                group_name: identity.group_name.clone(),
-                group_secret: identity.group_secret.clone(),
-            })
-            .collect()
-    });
-    let memberships = group.map_or_else(Vec::new, |group| {
-        group
-            .declares
-            .iter()
-            .filter(|identity| group.members.contains(&identity.group_name))
-            .map(|identity| PeerGroupIdentity {
-                group_name: identity.group_name.clone(),
-                group_secret: identity.group_secret.clone(),
-            })
-            .collect()
-    });
-    (declarations, memberships)
 }
 
 /// 提供实例最近观测到的 STUN 信息。
@@ -232,6 +118,7 @@ pub(crate) struct CorePeerContextAdapters {
     pub stun_info_source: Option<Arc<dyn PeerStunInfoSource>>,
     pub events: Arc<dyn CoreEventSink>,
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
+    pub aead_factory: Option<Arc<dyn HostAeadFactory>>,
 }
 
 mod settings;
@@ -371,10 +258,7 @@ pub(crate) struct TrustedKeyMetadata {
 impl TrustedKeyMetadata {
     pub fn is_expired(&self) -> bool {
         if let Some(expiry) = self.expiry_unix {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
+            let now = crate::foundation::time::unix_timestamp() as i64;
             return now >= expiry;
         }
         false
@@ -498,8 +382,11 @@ pub(crate) mod tests {
     #![allow(clippy::field_reassign_with_default)]
 
     use super::*;
+    use crate::config::CoreConfig;
+    use crate::config::peers::{PeerRuntimeSnapshotInput, peer_acl_groups};
     use crate::config::runtime::{CoreRuntimeConfig, CoreRuntimeConfigStore};
     use crate::peers::test_support::TestPeerConfig;
+    use easytier_proto::acl::Acl;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     impl PeerRuntimeSnapshot {
@@ -533,7 +420,7 @@ pub(crate) mod tests {
             if matches!(&event, CoreEvent::CredentialChanged) {
                 self.credential_changed.store(true, Ordering::Release);
             }
-            self.events.lock().unwrap().push(event);
+            self.events.lock().push(event);
         }
     }
 
@@ -542,6 +429,7 @@ pub(crate) mod tests {
             stun_info_source: Some(Arc::new(())),
             events,
             credential_storage: None,
+            aead_factory: None,
         }
     }
 
@@ -746,8 +634,14 @@ pub(crate) mod tests {
 
         let snapshot = PeerRuntimeSnapshot::new(runtime, flags);
 
-        assert_eq!(snapshot.traffic_limits().instance_recv_bps, Some(0));
-        assert_eq!(snapshot.traffic_limits().foreign_relay_bps, Some(2048));
+        assert_eq!(
+            PeerTrafficLimits::from_snapshot(&snapshot).instance_recv_bps,
+            Some(0)
+        );
+        assert_eq!(
+            PeerTrafficLimits::from_snapshot(&snapshot).foreign_relay_bps,
+            Some(2048)
+        );
     }
 
     #[test]
@@ -759,8 +653,14 @@ pub(crate) mod tests {
 
         let snapshot = PeerRuntimeSnapshot::new(runtime, flags);
 
-        assert_eq!(snapshot.traffic_limits().instance_recv_bps, Some(1024));
-        assert_eq!(snapshot.traffic_limits().foreign_relay_bps, None);
+        assert_eq!(
+            PeerTrafficLimits::from_snapshot(&snapshot).instance_recv_bps,
+            Some(1024)
+        );
+        assert_eq!(
+            PeerTrafficLimits::from_snapshot(&snapshot).foreign_relay_bps,
+            None
+        );
     }
 
     #[test]
@@ -774,7 +674,10 @@ pub(crate) mod tests {
 
         let snapshot = PeerRuntimeSnapshot::new(runtime, flags);
 
-        assert_eq!(snapshot.traffic_limits(), PeerTrafficLimits::default());
+        assert_eq!(
+            PeerTrafficLimits::from_snapshot(&snapshot),
+            PeerTrafficLimits::default()
+        );
     }
 
     #[test]
@@ -783,7 +686,10 @@ pub(crate) mod tests {
 
         let snapshot = PeerRuntimeSnapshot::new(runtime, Flags::default());
 
-        assert_eq!(snapshot.traffic_limits(), PeerTrafficLimits::default());
+        assert_eq!(
+            PeerTrafficLimits::from_snapshot(&snapshot),
+            PeerTrafficLimits::default()
+        );
     }
 
     fn submitted_config(snapshot: PeerRuntimeSnapshot) -> CoreRuntimeConfigStore {
@@ -829,7 +735,7 @@ pub(crate) mod tests {
 
         assert_eq!(events.recv().await.unwrap(), PeerContextEvent::PeerAdded(7));
         assert!(matches!(
-            sink.events.lock().unwrap().as_slice(),
+            sink.events.lock().as_slice(),
             [CoreEvent::PeerAdded(7)]
         ));
     }
@@ -1129,6 +1035,7 @@ pub(crate) mod tests {
                 stun_info_source,
                 events: Arc::new(()),
                 credential_storage: None,
+                aead_factory: None,
             },
         )
     }

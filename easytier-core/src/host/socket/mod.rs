@@ -2,13 +2,14 @@
 //!
 //! [`HostSocketRuntime`] 分派完成通知，[`HostTcpStream`] 将宿主 TCP 流接入核心。套接字创建、TCP 监听及 UDP 收发分别位于 [`factory`]、[`listener`] 和 [`udp`]。
 
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     fmt, io,
     io::IoSlice,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex, atomic::Ordering},
+    sync::{Arc, LazyLock, atomic::Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -75,7 +76,7 @@ pub(in crate::host) struct WakerRegistry {
 
 impl WakerRegistry {
     fn register(&self, operation: HostOperationId, waker: &Waker) {
-        let mut wakers = self.wakers.lock().expect("host waker registry poisoned");
+        let mut wakers = self.wakers.lock();
         match wakers.get_mut(&operation) {
             Some(registered) if registered.will_wake(waker) => {}
             Some(registered) => *registered = waker.clone(),
@@ -86,15 +87,12 @@ impl WakerRegistry {
     }
 
     pub(in crate::host) fn remove(&self, operation: HostOperationId) {
-        self.wakers
-            .lock()
-            .expect("host waker registry poisoned")
-            .remove(&operation);
+        self.wakers.lock().remove(&operation);
     }
 
     fn wake_all(&self) {
         let wakers = {
-            let mut registered = self.wakers.lock().expect("host waker registry poisoned");
+            let mut registered = self.wakers.lock();
             std::mem::take(&mut *registered)
         };
         for waker in wakers.into_values() {
@@ -545,7 +543,7 @@ mod tests {
 
     impl WakerRegistry {
         pub(crate) fn len(&self) -> usize {
-            self.wakers.lock().unwrap().len()
+            self.wakers.lock().len()
         }
     }
 
@@ -573,7 +571,6 @@ mod tests {
         fn operation(&self, read: bool) -> HostOperationId {
             self.operations
                 .lock()
-                .unwrap()
                 .iter()
                 .find_map(|(id, operation)| match (read, operation) {
                     (true, TestOperation::Read { .. }) | (false, TestOperation::Write { .. }) => {
@@ -585,7 +582,7 @@ mod tests {
         }
 
         fn write_source(&self, operation: HostOperationId) -> Vec<u8> {
-            let operations = self.operations.lock().unwrap();
+            let operations = self.operations.lock();
             let TestOperation::Write { source, .. } = operations.get(&operation).unwrap() else {
                 panic!("operation is not a write");
             };
@@ -593,7 +590,7 @@ mod tests {
         }
 
         fn read_capacity(&self, operation: HostOperationId) -> usize {
-            let operations = self.operations.lock().unwrap();
+            let operations = self.operations.lock();
             let TestOperation::Read { capacity, .. } = operations.get(&operation).unwrap() else {
                 panic!("operation is not a read");
             };
@@ -601,7 +598,7 @@ mod tests {
         }
 
         fn complete_read(&self, operation: HostOperationId, data: Vec<u8>) {
-            let mut operations = self.operations.lock().unwrap();
+            let mut operations = self.operations.lock();
             let TestOperation::Read { result, .. } = operations.get_mut(&operation).unwrap() else {
                 panic!("operation is not a read");
             };
@@ -609,7 +606,7 @@ mod tests {
         }
 
         fn complete_write(&self, operation: HostOperationId) {
-            let mut operations = self.operations.lock().unwrap();
+            let mut operations = self.operations.lock();
             let TestOperation::Write { result, .. } = operations.get_mut(&operation).unwrap()
             else {
                 panic!("operation is not a write");
@@ -618,7 +615,7 @@ mod tests {
         }
 
         fn fail_write(&self, operation: HostOperationId) {
-            let mut operations = self.operations.lock().unwrap();
+            let mut operations = self.operations.lock();
             let TestOperation::Write { result, .. } = operations.get_mut(&operation).unwrap()
             else {
                 panic!("operation is not a write");
@@ -629,13 +626,13 @@ mod tests {
 
     impl HostSocketIo for TestHostIo {
         fn cancel_operation(&self, operation: HostOperationId) -> io::Result<()> {
-            self.operations.lock().unwrap().remove(&operation);
-            self.cancelled.lock().unwrap().push(operation);
+            self.operations.lock().remove(&operation);
+            self.cancelled.lock().push(operation);
             Ok(())
         }
 
         fn close(&self, handle: HostSocketHandle) -> io::Result<()> {
-            self.closed.lock().unwrap().insert(handle);
+            self.closed.lock().insert(handle);
             Ok(())
         }
     }
@@ -647,7 +644,7 @@ mod tests {
             operation: HostOperationId,
             capacity: usize,
         ) -> io::Result<()> {
-            self.operations.lock().unwrap().insert(
+            self.operations.lock().insert(
                 operation,
                 TestOperation::Read {
                     capacity,
@@ -659,15 +656,10 @@ mod tests {
 
         fn take_read(&self, operation: HostOperationId) -> Poll<io::Result<Vec<u8>>> {
             if self.notify_during_take.swap(false, Ordering::SeqCst) {
-                self.runtime
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .notify_completions();
+                self.runtime.lock().as_ref().unwrap().notify_completions();
                 return Poll::Pending;
             }
-            let mut operations = self.operations.lock().unwrap();
+            let mut operations = self.operations.lock();
             let Some(TestOperation::Read { result, .. }) = operations.get_mut(&operation) else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -687,7 +679,7 @@ mod tests {
             operation: HostOperationId,
             source: &[u8],
         ) -> io::Result<()> {
-            self.operations.lock().unwrap().insert(
+            self.operations.lock().insert(
                 operation,
                 TestOperation::Write {
                     source: source.to_vec(),
@@ -698,7 +690,7 @@ mod tests {
         }
 
         fn take_write(&self, operation: HostOperationId) -> Poll<io::Result<()>> {
-            let mut operations = self.operations.lock().unwrap();
+            let mut operations = self.operations.lock();
             let Some(TestOperation::Write { result, .. }) = operations.get_mut(&operation) else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -715,7 +707,7 @@ mod tests {
 
     fn test_stream(io: Arc<TestHostIo>) -> (HostSocketRuntime, HostTcpStream) {
         let runtime = HostSocketRuntime::new();
-        *io.runtime.lock().unwrap() = Some(runtime.clone());
+        *io.runtime.lock() = Some(runtime.clone());
         let stream = runtime.tcp_stream(
             io,
             HostSocketHandle(7),
@@ -762,7 +754,7 @@ mod tests {
         runtime.notify_completions();
         write_task.await.unwrap();
 
-        assert!(io.closed.lock().unwrap().contains(&HostSocketHandle(7)));
+        assert!(io.closed.lock().contains(&HostSocketHandle(7)));
     }
 
     #[tokio::test]
@@ -848,7 +840,7 @@ mod tests {
 
         let error = stream.shutdown().await.unwrap_err();
         assert_eq!(error.to_string(), "write failed");
-        assert!(io.closed.lock().unwrap().contains(&HostSocketHandle(7)));
+        assert!(io.closed.lock().contains(&HostSocketHandle(7)));
     }
 
     #[tokio::test]
@@ -890,8 +882,8 @@ mod tests {
         let _ = read_task.await;
 
         assert_eq!(runtime.inner.wakers.len(), 0);
-        assert_eq!(*io.cancelled.lock().unwrap(), vec![operation]);
-        assert!(io.closed.lock().unwrap().contains(&HostSocketHandle(7)));
+        assert_eq!(*io.cancelled.lock(), vec![operation]);
+        assert!(io.closed.lock().contains(&HostSocketHandle(7)));
     }
 
     #[test]

@@ -26,6 +26,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::foundation::time::Instant;
 use atomic_shim::AtomicU64;
 use cidr::{IpCidr, Ipv4Cidr, Ipv6Inet};
 use crossbeam_utils::atomic::AtomicCell;
@@ -33,7 +34,6 @@ use dashmap::DashMap;
 use ordered_hash_map::OrderedHashMap;
 use parking_lot::{RwLock, lock_api::RwLockUpgradableReadGuard};
 use prost::Message;
-use quanta::Instant;
 use tokio::{
     select,
     sync::{Mutex, RwLock as AsyncRwLock},
@@ -298,7 +298,7 @@ impl Default for RouteConnInfo {
         Self {
             connected_peers: BTreeSet::new(),
             version: AtomicVersion::new(),
-            last_update: SystemTime::now(),
+            last_update: crate::foundation::time::wall_now(),
         }
     }
 }

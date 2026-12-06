@@ -4,7 +4,7 @@ use easytier_utils::collections::SharedArcMap;
 
 use crate::proto::common::RpcDescriptor;
 use crate::proto::rpc_types;
-#[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
+#[cfg(any(feature = "encoded-rpc-session", all(feature = "management-rpc", test)))]
 use crate::proto::rpc_types::descriptor::MethodDescriptor;
 use crate::proto::rpc_types::descriptor::ServiceDescriptor;
 use crate::proto::rpc_types::handler::{Handler, HandlerExt};
@@ -34,20 +34,20 @@ impl From<&RpcDescriptor> for ServiceKey {
 
 struct ServiceEntry {
     service: Box<dyn HandlerExt<Controller = RpcController>>,
-    #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
+    #[cfg(any(feature = "encoded-rpc-session", all(feature = "management-rpc", test)))]
     methods: Vec<(String, u8)>,
 }
 
 impl ServiceEntry {
     fn new<H: Handler<Controller = RpcController>>(h: H) -> Self {
-        #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
+        #[cfg(any(feature = "encoded-rpc-session", all(feature = "management-rpc", test)))]
         let descriptor = h.service_descriptor();
-        #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
+        #[cfg(any(feature = "encoded-rpc-session", all(feature = "management-rpc", test)))]
         let service_name = match descriptor.package() {
             "" => descriptor.proto_name().to_owned(),
             package => format!("{package}.{}", descriptor.proto_name()),
         };
-        #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
+        #[cfg(any(feature = "encoded-rpc-session", all(feature = "management-rpc", test)))]
         let methods = descriptor
             .methods()
             .iter()
@@ -60,7 +60,7 @@ impl ServiceEntry {
             .collect();
         Self {
             service: Box::new(h),
-            #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
+            #[cfg(any(feature = "encoded-rpc-session", all(feature = "management-rpc", test)))]
             methods,
         }
     }
@@ -123,7 +123,7 @@ impl ServiceRegistry {
         Some(method_name)
     }
 
-    #[cfg(all(feature = "management-rpc", any(test, target_os = "wasi")))]
+    #[cfg(any(feature = "encoded-rpc-session", all(feature = "management-rpc", test)))]
     pub(crate) fn resolve_method(
         &self,
         domain_name: &str,

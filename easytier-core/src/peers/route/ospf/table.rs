@@ -242,7 +242,10 @@ impl OspfRouteTable {
             }
         }
 
-        (graph, start_node_idx.unwrap())
+        (
+            graph,
+            start_node_idx.expect("my_peer_id is always inserted into route graph"),
+        )
     }
 
     pub fn clean_expired_route_info(&self) {
@@ -306,7 +309,9 @@ impl OspfRouteTable {
         }
 
         for edge in graph.edge_references() {
-            let (src, tgt) = graph.edge_endpoints(edge.id()).unwrap();
+            let (src, tgt) = graph
+                .edge_endpoints(edge.id())
+                .expect("edge from graph.edge_references exists in graph");
             let Some(src_path_len) = path_len_map.get(&src) else {
                 continue;
             };
@@ -319,7 +324,9 @@ impl OspfRouteTable {
         }
 
         // 再对子图运行 Dijkstra 算法，从最少跳数的路径中选取代价最低者。
-        self.gen_next_hop_map_with_least_cost(&subgraph, &start_node_idx.unwrap(), version);
+        if let Some(start_node_idx) = start_node_idx {
+            self.gen_next_hop_map_with_least_cost(&subgraph, &start_node_idx, version);
+        }
     }
 
     fn gen_next_hop_map_with_least_cost(
@@ -339,13 +346,21 @@ impl OspfRouteTable {
         let (costs, next_hops) = dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
 
         for (dst, (next_hop, path_len)) in next_hops.iter() {
+            let Some(&next_hop_peer_id) = graph.node_weight(*next_hop) else {
+                continue;
+            };
+            let Some(&cost) = costs.get(dst) else {
+                continue;
+            };
+            let Some(&dst_peer_id) = graph.node_weight(*dst) else {
+                continue;
+            };
             let info = OspfNextHopInfo {
-                next_hop_peer_id: *graph.node_weight(*next_hop).unwrap(),
-                path_latency: (*costs.get(dst).unwrap() % AVOID_RELAY_COST) as i32,
+                next_hop_peer_id,
+                path_latency: (cost % AVOID_RELAY_COST) as i32,
                 path_len: *path_len,
                 version,
             };
-            let dst_peer_id = *graph.node_weight(*dst).unwrap();
             self.next_hop_map
                 .entry(dst_peer_id)
                 .and_modify(|x| {
@@ -439,7 +454,7 @@ impl OspfRouteTable {
                 }
                 let old_next_hop = self.get_next_hop(old_peer.peer_id);
                 let new_next_hop = item.value();
-                old_next_hop.is_none() || new_next_hop.path_len < old_next_hop.unwrap().path_len
+                old_next_hop.is_none_or(|old| new_next_hop.path_len < old.path_len)
             };
 
             if let Some(ipv4_addr) = info.ipv4_addr {
@@ -550,12 +565,12 @@ impl OspfRouteTable {
             IpAddr::V4(ipv4) => self
                 .cidr_peer_id_map
                 .load()
-                .get_lpm(&Ipv4Cidr::new(*ipv4, 32).unwrap())
+                .get_lpm(&Ipv4Cidr::new_host(*ipv4))
                 .map(|x| x.1.peer_id),
             IpAddr::V6(ipv6) => self
                 .cidr_v6_peer_id_map
                 .load()
-                .get_lpm(&Ipv6Cidr::new(*ipv6, 128).unwrap())
+                .get_lpm(&Ipv6Cidr::new_host(*ipv6))
                 .map(|x| x.1.peer_id),
         }
     }

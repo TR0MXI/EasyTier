@@ -37,7 +37,7 @@ type WasiDataPlaneSession = DataPlaneSession<
 
 impl WasiInstance {
     fn data_plane_session(&self) -> std::sync::Arc<WasiDataPlaneSession> {
-        self.core.core().data_plane_session()
+        self.core.core().data_plane().session()
     }
 
     fn submit_data_plane<T>(

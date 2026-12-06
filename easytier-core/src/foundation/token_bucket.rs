@@ -1,14 +1,15 @@
 use dashmap::DashMap;
 use parking_lot::Mutex;
+use parking_lot::Mutex as StdMutex;
 use std::sync::{
-    Arc, Mutex as StdMutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::foundation::time;
+use crate::foundation::time::{self, Instant};
 
 pub(crate) trait ByteLimiter: Send + Sync {
     fn try_consume(&self, bytes: u64) -> bool;
@@ -257,7 +258,7 @@ impl TokenBucketManager {
     }
 
     pub async fn stop(&self) {
-        let retain_task = self.retain_task.lock().unwrap().take();
+        let retain_task = self.retain_task.lock().take();
         if let Some(retain_task) = retain_task {
             retain_task.abort();
             let _ = retain_task.await;

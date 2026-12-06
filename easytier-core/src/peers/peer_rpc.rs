@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 use futures::{SinkExt as _, StreamExt};
 use tokio::task::JoinSet;
@@ -56,7 +57,7 @@ impl PeerRpcManager {
         let ret = self.bidirect_rpc.run_and_create_tunnel();
         let (mut rx, mut tx) = ret.split();
         let tspt = self.tspt.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             while let Some(Ok(packet)) = rx.next().await {
                 let dst_peer_id = packet.peer_manager_header().unwrap().to_peer_id.into();
                 if let Err(e) = tspt.send(packet, dst_peer_id).await {
@@ -66,7 +67,7 @@ impl PeerRpcManager {
         });
 
         let tspt = self.tspt.clone();
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             while let Ok(packet) = tspt.recv().await {
                 if let Err(e) = tx.send(packet).await {
                     tracing::error!("send to rpc tspt error: {:?}", e);
@@ -78,7 +79,7 @@ impl PeerRpcManager {
     pub async fn stop(&self) {
         self.bidirect_rpc.stop().await;
         let mut tasks = {
-            let mut task_slot = self.tasks.lock().unwrap();
+            let mut task_slot = self.tasks.lock();
             std::mem::replace(&mut *task_slot, JoinSet::new())
         };
         tasks.abort_all();

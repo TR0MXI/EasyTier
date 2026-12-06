@@ -29,7 +29,7 @@ fn peer_relay_projection_suppresses_only_covered_credential_leaves() {
         Some(BTreeSet::from([2, 5]))
     );
 
-    *service_impl.cached_interface_peer_snapshot.lock().unwrap() = Arc::new(snapshot.clone());
+    *service_impl.cached_interface_peer_snapshot.lock() = Arc::new(snapshot.clone());
     let local_snapshot = service_impl.local_route_snapshot();
     assert_eq!(
         local_snapshot

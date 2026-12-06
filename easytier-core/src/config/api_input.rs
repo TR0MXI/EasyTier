@@ -5,17 +5,14 @@ use std::net::SocketAddr;
 use anyhow::Context;
 use easytier_proto::{api::manage, common::FlagsPatch};
 
-#[cfg(all(
-    feature = "browser-config",
-    any(test, all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "browser-config")]
 use easytier_proto::common::Flags;
 use optionize::{Optionizable, Optionized};
 
 use crate::config::{
     MappedListenerPolicy, normalize_secure_mode_config,
     toml::{
-        ConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfig, TomlConfigLoader,
+        NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfig, TomlConfigLoader,
         VpnPortalClientConfig, VpnPortalConfig,
     },
 };
@@ -114,10 +111,7 @@ fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
         .unwrap_or_default();
 }
 
-#[cfg(all(
-    feature = "browser-config",
-    any(test, all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "browser-config")]
 const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "hostname",
     "dns",
@@ -144,10 +138,7 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "managed_credentials",
 ];
 
-#[cfg(all(
-    feature = "browser-config",
-    any(test, all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(feature = "browser-config")]
 /// 将表单管理的字段写回 TOML，并保留未在表单中建模的配置。
 pub fn merge_network_config_toml(
     original_toml: &str,
@@ -179,12 +170,11 @@ pub fn merge_network_config_toml(
 
     // 将原 [flags] 中的驼峰别名还原为规范字段名，使合并后的表中每个字段只出现一次。
     for field in Flags::flags() {
-        if let (Some(name), Some(json_name)) = (field.name.as_deref(), field.json_name.as_deref()) {
-            if name != json_name
-                && let Some(val) = merged_flags.remove(json_name)
-            {
-                merged_flags.entry(name.to_owned()).or_insert(val);
-            }
+        if let (Some(name), Some(json_name)) = (field.name.as_deref(), field.json_name.as_deref())
+            && name != json_name
+            && let Some(val) = merged_flags.remove(json_name)
+        {
+            merged_flags.entry(name.to_owned()).or_insert(val);
         }
     }
 

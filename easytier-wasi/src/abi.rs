@@ -5,9 +5,15 @@
 /// WASI 运行时须提供的 WebAssembly 导入模块名。
 pub const HOST_IMPORT_MODULE: &str = "easytier_host";
 
-pub use easytier_core::tunnel::{
-    AEAD_AES_128_GCM, AEAD_AES_256_GCM, AEAD_CHACHA20_POLY1305, HOST_CRYPTO_AUTH_FAILED,
-};
+/// 可选宿主加密接口中 AES-128-GCM 的算法标识。
+pub const AEAD_AES_128_GCM: u32 = 1;
+/// 宿主 AEAD 接口中 AES-256-GCM 的算法编号。
+pub const AEAD_AES_256_GCM: u32 = 2;
+/// 宿主 AEAD 接口中 ChaCha20-Poly1305 的算法编号。
+pub const AEAD_CHACHA20_POLY1305: u32 = 3;
+
+/// 宿主未能验证 AEAD 记录。就地解密可能已改写缓冲区，因此收到此状态后须直接报告认证失败。
+pub const HOST_CRYPTO_AUTH_FAILED: i32 = -10;
 
 /// `easytier_instance_create` 接受的 JSON 文档版本。
 pub const CORE_INSTANCE_CONFIG_VERSION: u32 = 14;

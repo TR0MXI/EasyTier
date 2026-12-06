@@ -3,9 +3,9 @@
 #[cfg(test)]
 use super::{BoxNicPacketFilter, PipelineEntry};
 use super::{PeerManagerCore, PeerPacketBinding};
+use crate::foundation::time::Instant;
 use crate::{foundation::task::ExternalTaskSignal, host::packet::HostPacketSender};
 use anyhow::Context as _;
-use quanta::Instant;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
@@ -408,7 +408,11 @@ impl PeerPacketIo {
         msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
 
         let packet_policy = self.settings.packet_policy();
-        let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
+        let cur_to_peer_id = msg
+            .peer_manager_header()
+            .ok_or_else(|| Error::from(anyhow::anyhow!("packet missing peer manager header")))?
+            .to_peer_id
+            .into();
         if cur_to_peer_id != 0 {
             self.mark_recent_traffic_with_policy(cur_to_peer_id, packet_policy);
             return send_msg_internal(
@@ -444,7 +448,7 @@ impl PeerPacketIo {
             .add(msg.buf_len() as u64);
 
         msg.mut_peer_manager_header()
-            .unwrap()
+            .expect("peer manager header verified on entry")
             .set_latency_first(packet_policy.latency_first)
             .set_exit_node(is_exit_node);
 
@@ -462,12 +466,16 @@ impl PeerPacketIo {
             }
 
             let mut msg = if i == total_dst_peers - 1 {
-                msg.take().unwrap()
+                msg.take()
+                    .expect("msg remains Some until the last destination peer")
             } else {
-                msg.clone().unwrap()
+                msg.clone()
+                    .expect("msg remains Some for all non-final destination peers")
             };
 
-            let hdr = msg.mut_peer_manager_header().unwrap();
+            let hdr = msg
+                .mut_peer_manager_header()
+                .expect("peer manager header verified on entry");
             hdr.to_peer_id.set(*peer_id);
 
             if !self.host_routing.local_exit_node_fallback
@@ -526,9 +534,12 @@ pub(crate) async fn send_msg_internal(
     dst_peer_id: PeerId,
     p2p_only: bool,
 ) -> Result<(), Error> {
-    let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
-    let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
-    let packet_type = msg.peer_manager_header().unwrap().packet_type;
+    let hdr = msg
+        .peer_manager_header()
+        .ok_or_else(|| Error::from(anyhow::anyhow!("packet missing peer manager header")))?;
+    let is_latency_first = hdr.is_latency_first();
+    let policy = get_next_hop_policy(is_latency_first);
+    let packet_type = hdr.packet_type;
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
     let latency_first_gateway = if is_latency_first {

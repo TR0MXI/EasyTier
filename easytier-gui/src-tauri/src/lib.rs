@@ -27,7 +27,7 @@ use easytier::proto::rpc_types::controller::BaseController;
 use easytier::web_client::{self, WebClient};
 use easytier::{
     common::{
-        config::{ConfigLoader, FileLoggerConfig, LoggingConfig, NetworkConfig, TomlConfig},
+        config::{FileLoggerConfig, LoggingConfig, NetworkConfig, TomlConfig},
         log,
     },
     instance::factory::{MobileTunConfig, NativeInstanceManager, native_instance_manager},

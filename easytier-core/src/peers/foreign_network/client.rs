@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 use tokio_util::task::AbortOnDropHandle;
 
@@ -81,7 +82,7 @@ impl ForeignNetworkClient {
 
     pub async fn run(&self) {
         let peer_map = Arc::downgrade(&self.peer_map);
-        *self.task.lock().unwrap() = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+        *self.task.lock() = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 crate::foundation::time::sleep(crate::foundation::time::Duration::from_secs(1))
                     .await;
@@ -94,7 +95,7 @@ impl ForeignNetworkClient {
     }
 
     pub(crate) fn stop(&self) {
-        self.task.lock().unwrap().take();
+        self.task.lock().take();
     }
 
     pub fn get_peer_map(&self) -> Arc<PeerMap> {

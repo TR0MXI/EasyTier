@@ -7,9 +7,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use easytier::{
-    common::config::{
-        ConfigFileControl, ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader,
-    },
+    common::config::{ConfigFileControl, NetworkIdentity, PeerConfig, TomlConfigLoader},
     instance::factory::{NativeInstanceManager, native_instance_manager},
 };
 use serde::{Deserialize, Serialize};

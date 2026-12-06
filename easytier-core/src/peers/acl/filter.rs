@@ -1,14 +1,15 @@
+use parking_lot::Mutex;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 use std::{
     net::IpAddr,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
 };
 
+use crate::foundation::time::Instant;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use easytier_proto::acl::{Acl, AclStats, Action, ChainType, Protocol};
-use quanta::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
@@ -125,7 +126,7 @@ impl AclFilter {
     }
 
     pub(crate) async fn stop_cleanup_task(&self) {
-        let task = self.clean_task.lock().unwrap().take();
+        let task = self.clean_task.lock().take();
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -388,7 +389,7 @@ mod tests {
         sync::Arc,
     };
 
-    use quanta::Instant;
+    use crate::foundation::time::Instant;
 
     use easytier_proto::acl::{Acl, AclV1, Action, Chain, ChainType, Protocol, Rule};
 
@@ -409,7 +410,7 @@ mod tests {
 
     impl AclFilter {
         pub(crate) fn cleanup_task_is_stopped(&self) -> bool {
-            self.clean_task.lock().unwrap().is_none()
+            self.clean_task.lock().is_none()
         }
     }
 

@@ -144,10 +144,7 @@ impl TestConfigPatcher {
 
 #[cfg(test)]
 mod tests {
-    use easytier_core::config::{
-        normalize_secure_mode_config,
-        toml::{ConfigLoader as _, TomlConfig},
-    };
+    use easytier_core::config::{normalize_secure_mode_config, toml::TomlConfig};
 
     use super::*;
 

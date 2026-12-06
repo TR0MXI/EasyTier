@@ -10,7 +10,7 @@ use crate::{
         gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig},
         peers::{AclRuleConfig, HostRoutingPolicy, PublicIpv6ProviderConfig},
         runtime::CoreRuntimeConfig,
-        toml::{ConfigLoader as _, Flags, TomlConfig},
+        toml::{Flags, TomlConfig},
     },
     connectivity::{
         direct::DirectConnectorOptions,

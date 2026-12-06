@@ -21,9 +21,9 @@ pub struct UdpProxyService<P: DatagramPeer, R: UdpProxyRuntime + 'static> {
     runtime: Arc<R>,
     engine: Arc<UdpProxyEngine>,
     response_tx: Sender<ZCPacket>,
-    response_rx: std::sync::Mutex<Option<Receiver<ZCPacket>>>,
-    pipeline_guard: std::sync::Mutex<Option<P::Registration>>,
-    tasks: std::sync::Mutex<JoinSet<()>>,
+    response_rx: parking_lot::Mutex<Option<Receiver<ZCPacket>>>,
+    pipeline_guard: parking_lot::Mutex<Option<P::Registration>>,
+    tasks: parking_lot::Mutex<JoinSet<()>>,
     started: AtomicBool,
 }
 
@@ -40,9 +40,9 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyService<P, R> {
             runtime,
             engine: Arc::new(UdpProxyEngine::new(cidr_table, fragment_timeout)),
             response_tx,
-            response_rx: std::sync::Mutex::new(Some(response_rx)),
-            pipeline_guard: std::sync::Mutex::new(None),
-            tasks: std::sync::Mutex::new(JoinSet::new()),
+            response_rx: parking_lot::Mutex::new(Some(response_rx)),
+            pipeline_guard: parking_lot::Mutex::new(None),
+            tasks: parking_lot::Mutex::new(JoinSet::new()),
             started: AtomicBool::new(false),
         })
     }
@@ -57,11 +57,11 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyService<P, R> {
             .register_peer_filter(Arc::new(UdpProxyServiceFilter {
                 service: Arc::downgrade(self),
             }));
-        self.pipeline_guard.lock().unwrap().replace(guard);
+        self.pipeline_guard.lock().replace(guard);
 
-        if let Some(mut response_rx) = self.response_rx.lock().unwrap().take() {
+        if let Some(mut response_rx) = self.response_rx.lock().take() {
             let service = Arc::downgrade(self);
-            self.tasks.lock().unwrap().spawn(async move {
+            self.tasks.lock().spawn(async move {
                 while let Some(mut packet) = response_rx.recv().await {
                     let Some(service) = service.upgrade() else {
                         break;
@@ -85,7 +85,7 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyService<P, R> {
         }
 
         let service = Arc::downgrade(self);
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(15)).await;
                 let Some(service) = service.upgrade() else {
@@ -100,7 +100,7 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyService<P, R> {
         });
 
         let service = Arc::downgrade(self);
-        self.tasks.lock().unwrap().spawn(async move {
+        self.tasks.lock().spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(1)).await;
                 let Some(service) = service.upgrade() else {
@@ -115,8 +115,8 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyService<P, R> {
         if !self.started.swap(false, Ordering::AcqRel) {
             return;
         }
-        drop(self.pipeline_guard.lock().unwrap().take());
-        self.tasks.lock().unwrap().abort_all();
+        drop(self.pipeline_guard.lock().take());
+        self.tasks.lock().abort_all();
         for entry_id in self.engine.entry_ids() {
             self.engine.remove_entry(entry_id);
             self.runtime.close_udp_socket(entry_id);

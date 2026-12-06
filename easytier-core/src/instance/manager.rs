@@ -1,12 +1,13 @@
 //! 进程级实例集合及其生命周期管理。
 
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, hash_map::Entry},
     error::Error,
     fmt,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -14,8 +15,6 @@ use std::{
 use easytier_utils::collections::SharedMap;
 use uuid::Uuid;
 
-#[cfg(any(test, feature = "web-client"))]
-use crate::config::toml::ConfigLoader as _;
 use crate::config::toml::TomlConfig;
 use crate::instance::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 use crate::process_runtime::CoreProcessRuntime;
@@ -318,7 +317,7 @@ impl<F: InstanceFactory> InstanceManager<F> {
             .create(config, context)
             .map_err(InstanceCreateError::Factory)?;
         let instance_id = instance.instance_id();
-        let mut instances = self.instances.lock().expect("instance map lock poisoned");
+        let mut instances = self.instances.lock();
 
         match instances.entry(instance_id) {
             Entry::Vacant(entry) => {
@@ -331,28 +330,16 @@ impl<F: InstanceFactory> InstanceManager<F> {
 
     /// 取得指定 UUID 的实例。
     pub fn get(&self, instance_id: Uuid) -> Option<Arc<F::Instance>> {
-        self.instances
-            .lock()
-            .expect("instance map lock poisoned")
-            .get(&instance_id)
-            .cloned()
+        self.instances.lock().get(&instance_id).cloned()
     }
 
     /// 取得已注册实例的快照。
     pub fn list(&self) -> Vec<Arc<F::Instance>> {
-        self.instances
-            .lock()
-            .expect("instance map lock poisoned")
-            .values()
-            .cloned()
-            .collect()
+        self.instances.lock().values().cloned().collect()
     }
 
     pub(crate) fn remove(&self, instance_id: Uuid) -> Option<Arc<F::Instance>> {
-        self.instances
-            .lock()
-            .expect("instance map lock poisoned")
-            .remove(&instance_id)
+        self.instances.lock().remove(&instance_id)
     }
 
     /// 读取配置文件控制信息。
@@ -602,7 +589,7 @@ where
         instance_id: &Uuid,
     ) -> Option<Arc<crate::gateway::DataPlaneSession<H>>> {
         self.instance(*instance_id)
-            .map(|instance| instance.data_plane_session())
+            .map(|instance| instance.data_plane().session())
     }
 
     /// 通过指定实例发起 TCP 连接。
@@ -616,7 +603,8 @@ where
         Ok(self
             .instance(*instance_id)
             .ok_or_else(|| anyhow::anyhow!("instance {instance_id} not found"))?
-            .data_plane_tcp_connect(dst_addr, timeout)
+            .data_plane()
+            .tcp_connect(dst_addr, timeout)
             .await?)
     }
 
@@ -631,7 +619,8 @@ where
         Ok(self
             .instance(*instance_id)
             .ok_or_else(|| anyhow::anyhow!("instance {instance_id} not found"))?
-            .data_plane_tcp_bind(local_port, timeout)
+            .data_plane()
+            .tcp_bind(local_port, timeout)
             .await?)
     }
 
@@ -646,7 +635,8 @@ where
         Ok(self
             .instance(*instance_id)
             .ok_or_else(|| anyhow::anyhow!("instance {instance_id} not found"))?
-            .data_plane_udp_bind(local_port, timeout)
+            .data_plane()
+            .udp_bind(local_port, timeout)
             .await?)
     }
 }

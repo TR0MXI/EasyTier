@@ -23,7 +23,7 @@ use super::Digest;
 #[derive(Debug, Clone)]
 struct PeerCenterInfoEntry {
     peer_info: PeerInfoForGlobalMap,
-    update_time: std::time::Instant,
+    update_time: crate::foundation::time::Instant,
 }
 
 #[derive(Debug, Default)]
@@ -111,7 +111,7 @@ impl PeerCenterRpc for PeerCenterServer {
             my_peer_id,
             PeerCenterInfoEntry {
                 peer_info: peers,
-                update_time: std::time::Instant::now(),
+                update_time: crate::foundation::time::Instant::now(),
             },
         );
         state.digest = PeerCenterServer::calc_global_digest_data(&state.peer_infos);
@@ -361,7 +361,7 @@ mod tests {
         {
             let mut state = server.data.state.write();
             state.peer_infos.get_mut(&99).unwrap().update_time =
-                std::time::Instant::now() - std::time::Duration::from_secs(181);
+                crate::foundation::time::Instant::now() - std::time::Duration::from_secs(181);
         }
 
         PeerCenterServer::clean_outdated_peer_data(&server.data).await;
