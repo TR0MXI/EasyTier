@@ -4,7 +4,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures::{SinkExt, Stream, StreamExt};
+use futures::{SinkExt, Stream};
 use tokio::task::JoinHandle;
 
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
         StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
         filter::TunnelFilter,
         mpsc::{MpscTunnelReceiver, MpscTunnelSender},
+        rx_stage::{RxResult, RxStage, filter_results},
     },
 };
 
@@ -47,11 +48,7 @@ impl PeerConnFecIo {
         let task = tokio::spawn(writer(receiver, sink, filter.clone(), fec.clone()));
         Self {
             sender: Some(sender),
-            stream: Some(Box::pin(ReceiveStream {
-                stream,
-                filter,
-                fec: fec.clone(),
-            })),
+            stream: Some(Box::pin(receive_stage(fec.clone(), filter).bind(stream))),
             task,
             fec,
             _tunnel: tunnel,
@@ -180,61 +177,106 @@ async fn writer<F: TunnelFilter + 'static>(
     let _ = timeout(Duration::from_secs(5), sink.close()).await;
 }
 
-struct ReceiveStream<F> {
-    stream: Pin<Box<dyn ZCPacketStream>>,
-    filter: Arc<F>,
+fn receive_stage(
     fec: Arc<PeerConnFec>,
+    filter: impl TunnelFilter,
+) -> impl RxStage<Input = ZCPacket, Output = ZCPacket> {
+    FecReceive(fec).then(filter_results(
+        64,
+        move |item: RxResult<Option<ZCPacket>>| filter.after_received(item.transpose()?),
+    ))
 }
 
-impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
-    type Item = StreamItem;
+// 每次轮询返回一次解码尝试。修复帧、重复帧与下游过滤器丢弃的包共用轮询额度。
+struct FecReceive(Arc<PeerConnFec>);
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        this.fec.reader_wake.register(cx.waker());
-        for _ in 0..64 {
-            if this.fec.closed() {
-                return Poll::Ready(None);
-            }
-            if let Some(packet) = this.fec.take_received(Instant::now()) {
-                if let Some(result) = this.filter.after_received(Ok(packet)) {
-                    return Poll::Ready(Some(result));
-                }
-                continue;
-            }
-            match this.stream.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(packet))) => {
-                    // 所有节点过滤器之前先识别帧类型，握手时也如此。封装帧可能早于最后的普通握手包到达。
-                    let packet = if wire::classify(&packet) == wire::FrameKind::Plain {
-                        Some(packet)
-                    } else {
-                        this.fec.receive(packet, Instant::now())
-                    };
-                    if let Some(packet) = packet
-                        && let Some(result) = this.filter.after_received(Ok(packet))
-                    {
-                        return Poll::Ready(Some(result));
-                    }
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    if let Some(result) = this.filter.after_received(Err(error)) {
-                        return Poll::Ready(Some(result));
-                    }
-                }
-                Poll::Ready(None) => {
-                    this.fec.close();
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => return Poll::Pending,
-            }
+impl RxStage for FecReceive {
+    type Input = ZCPacket;
+    type Output = Option<ZCPacket>;
+
+    fn bind(
+        self,
+        input: impl Stream<Item = StreamItem> + Send,
+    ) -> impl Stream<Item = RxResult<Self::Output>> + Send {
+        ReceiveFrames {
+            input,
+            guard: CloseOnDrop(self.0),
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
-impl<F> Drop for ReceiveStream<F> {
-    fn drop(&mut self) {
-        self.fec.close();
+pin_project_lite::pin_project! {
+    struct ReceiveFrames<S> {
+        #[pin]
+        input: S,
+        guard: CloseOnDrop,
+    }
+}
+
+impl<S: Stream<Item = StreamItem>> Stream for ReceiveFrames<S> {
+    type Item = RxResult<Option<ZCPacket>>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.project();
+        let fec = &this.guard.0;
+        fec.reader_wake.register(cx.waker());
+        if fec.closed() {
+            return Poll::Ready(None);
+        }
+        if let Some(packet) = fec.take_received(Instant::now()) {
+            return Poll::Ready(Some(Ok(Some(packet))));
+        }
+        let Some(item) = futures::ready!(this.input.poll_next(cx)) else {
+            fec.close();
+            return Poll::Ready(None);
+        };
+        Poll::Ready(Some(item.map(|packet| {
+            if wire::classify(&packet) == wire::FrameKind::Plain {
+                Some(packet)
+            } else {
+                fec.receive(packet, Instant::now())
+            }
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::common::Flags;
+    use futures::{StreamExt, stream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropEmptyPayload;
+    impl TunnelFilter for DropEmptyPayload {
+        type FilterOutput = ();
+        fn filter_output(&self) {}
+
+        fn after_received(&self, item: StreamItem) -> Option<StreamItem> {
+            item.map(|packet| (!packet.payload().is_empty()).then_some(packet))
+                .transpose()
+        }
+    }
+
+    #[tokio::test]
+    async fn fec_and_filter_drops_share_one_poll_budget() {
+        let reads = AtomicUsize::new(0);
+        let fec = Arc::new(PeerConnFec::new(&Flags::default(), None));
+        let input = stream::iter((0..65).map(|index| {
+            let mut packet = ZCPacket::new_with_payload(if index == 64 { &[42] } else { &[] });
+            packet.fill_peer_manager_hdr(1, 2, if index % 2 == 1 { 0xc0 } else { 1 });
+            Ok(packet)
+        }))
+        .inspect(|_| {
+            reads.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let mut output = std::pin::pin!(receive_stage(fec.clone(), DropEmptyPayload).bind(input));
+        assert!(futures::poll!(output.next()).is_pending());
+        assert_eq!(reads.load(Ordering::Relaxed), 64);
+        assert_eq!(fec.stats().invalid_packets, 32);
+        assert_eq!(output.next().await.unwrap().unwrap().payload(), &[42]);
+        assert!(output.next().await.is_none());
+        assert!(fec.closed());
     }
 }

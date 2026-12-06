@@ -143,14 +143,16 @@ pub(crate) async fn send_peer_packet_to_chan(
     ingress: PeerPacketIngress,
 ) -> Result<(), SendError<ZCPacket>> {
     let envelope = PeerPacketEnvelope::from_peer(packet, ingress);
-    match sender.0.try_send(envelope) {
+    send_to_queue(&sender.0, envelope)
+        .await
+        .map_err(|error| SendError(error.0.packet))
+}
+
+async fn send_to_queue<T>(sender: &mpsc::Sender<T>, item: T) -> Result<(), SendError<T>> {
+    match sender.try_send(item) {
         Ok(()) => Ok(()),
-        Err(TrySendError::Full(envelope)) => sender
-            .0
-            .send(envelope)
-            .await
-            .map_err(|error| SendError(error.0.packet)),
-        Err(TrySendError::Closed(envelope)) => Err(SendError(envelope.packet)),
+        Err(TrySendError::Full(item)) => sender.send(item).await,
+        Err(TrySendError::Closed(item)) => Err(SendError(item)),
     }
 }
 

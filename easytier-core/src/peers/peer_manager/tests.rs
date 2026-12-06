@@ -19,7 +19,6 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::*;
-use crate::peers::local_delivery::process_peer_packet;
 use crate::peers::{context::PeerStunInfoSource, public_ipv6::CorePublicIpv6Runtime};
 use crate::{
     config::EncryptionAlgorithm,
@@ -29,6 +28,10 @@ use crate::{
     host::packet::{HostPacketSender, host_packet_channel},
     proto::common::{PeerFeatureFlag, StunInfo},
     tunnel::encrypt::algorithm_is_available,
+};
+use crate::{
+    peers::local_delivery::{LocalPacket, WorkerPipeline},
+    tunnel::rx_stage::RxSink,
 };
 
 use crate::config::peers::{PeerRuntimeConfig, PeerRuntimeSnapshot};
@@ -124,6 +127,52 @@ async fn direct_and_routed_data_reach_the_same_host_receiver() {
             remote.send_msg(packet).await.unwrap();
             assert_eq!(host_rx.recv().await.unwrap().payload(), &payload);
         }
+        core.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routed_batch_drops_only_the_invalid_compressed_member() {
+    use crate::foundation::stats::{LabelSet, LabelType, MetricName};
+    let mut config = PeerNetworkConfig::for_test(portable_runtime_config("local-batch"));
+    config.snapshot.flags.enable_encryption = true;
+    let (host_tx, mut host_rx) = host_packet_channel();
+    let core = PeerManagerCore::new_portable_for_test(config, host_tx).unwrap();
+    let (local_id, remote_id) = (core.my_peer_id(), core.my_peer_id() ^ 1);
+    let batch = ZCPacket::batch(
+        (1..=32)
+            .map(|seq| {
+                let mut bytes = [0; 21];
+                bytes[0] = 0x45;
+                bytes[2..4].copy_from_slice(&21u16.to_be_bytes());
+                bytes[20] = seq;
+                let mut packet = ZCPacket::new_with_payload(&bytes);
+                packet.fill_peer_manager_hdr(remote_id, local_id, PacketType::Data as u8);
+                if seq == 7 {
+                    packet
+                        .mut_peer_manager_header()
+                        .unwrap()
+                        .set_compressed(true);
+                }
+                core.encoding.encryptor.encrypt(&mut packet).unwrap();
+                packet
+            })
+            .collect(),
+    );
+    let wire_bytes = batch.batch_buf_len() as u64;
+    let rx_bytes = core.context.traffic.stats_manager().get_counter(
+        MetricName::TrafficBytesSelfRx,
+        LabelSet::new().with_label_type(LabelType::NetworkName(core.network_name.clone())),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        core.run().await.unwrap();
+        core.peers.send_msg_directly(batch, local_id).await.unwrap();
+        for seq in (1..=32).filter(|seq| *seq != 7) {
+            assert_eq!(host_rx.recv().await.unwrap().payload()[20], seq);
+        }
+        assert_eq!(rx_bytes.get(), wire_bytes);
         core.stop().await;
     })
     .await
@@ -263,7 +312,11 @@ async fn packet_batches_resume_at_next_filter_in_order() {
             }))
         })
         .collect::<Vec<_>>();
-    process_peer_packet(&pipelines, ZCPacket::new_with_payload(&[0])).await;
+    let pipeline = Arc::new(ArcSwap::from_pointee(pipelines));
+    WorkerPipeline::new(&pipeline)
+        .consume(LocalPacket::new(ZCPacket::new_with_payload(&[0])))
+        .await
+        .unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
         vec![
@@ -1490,11 +1543,14 @@ async fn bench_inbound_pipeline() {
                 .map(|_| PeerPipelineEntry::permanent(Arc::new(Pass)))
                 .collect::<Vec<_>>(),
         ));
-        let mut worker = crate::peers::local_delivery::WorkerPipeline::new(&pipeline);
+        let mut worker = WorkerPipeline::new(&pipeline);
         for sample in 0..10 {
             let start = std::time::Instant::now();
             for _ in 0..20_000 {
-                process_peer_packet(worker.entries(), std::hint::black_box(packet.clone())).await;
+                worker
+                    .consume(LocalPacket::new(std::hint::black_box(packet.clone())))
+                    .await
+                    .unwrap();
             }
             if sample > 0 {
                 println!("inbound_{count}_ns {}", start.elapsed().as_nanos() / 20_000);
@@ -1567,16 +1623,17 @@ async fn builtin_delivery_keeps_its_registration_priority() {
     init_packet_process_pipeline(pipeline, nic, rpc).await;
     let (last, mut last_rx) = mpsc::unbounded_channel();
     let last = core.packet_io.register_peer_filter(Arc::new(Capture(last)));
+    let mut worker = WorkerPipeline::new(pipeline);
     let make = |kind, seq| {
         let mut packet = ZCPacket::new_with_payload(&[seq]);
         packet.fill_peer_manager_hdr(1, 2, kind as u8);
-        packet
+        LocalPacket::new(packet)
     };
 
-    process_peer_packet(&pipeline.load_full(), make(PacketType::Data, 1)).await;
+    worker.consume(make(PacketType::Data, 1)).await.unwrap();
     assert_eq!(last_rx.try_recv().unwrap(), 1);
     last.close();
-    process_peer_packet(&pipeline.load_full(), make(PacketType::Data, 2)).await;
+    worker.consume(make(PacketType::Data, 2)).await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(1), nic_rx.recv())
             .await
@@ -1585,8 +1642,11 @@ async fn builtin_delivery_keeps_its_registration_priority() {
             .payload(),
         &[2]
     );
-    process_peer_packet(&pipeline.load_full(), make(PacketType::RpcReq, 3)).await;
+    worker.consume(make(PacketType::RpcReq, 3)).await.unwrap();
     assert_eq!(rpc_rx.try_recv().unwrap().payload(), &[3]);
-    process_peer_packet(&pipeline.load_full(), make(PacketType::HandShake, 4)).await;
+    worker
+        .consume(make(PacketType::HandShake, 4))
+        .await
+        .unwrap();
     assert_eq!(first_rx.try_recv().unwrap(), 4);
 }

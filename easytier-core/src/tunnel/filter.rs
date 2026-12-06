@@ -3,8 +3,9 @@ use std::{
     task::{Context, Poll},
 };
 
+use super::rx_stage::{RxStage, Then, filter_results};
 use auto_impl::auto_impl;
-use futures::{Sink, SinkExt, Stream, StreamExt};
+use futures::{Sink, SinkExt, Stream};
 
 use crate::{
     packet::ZCPacket,
@@ -27,53 +28,42 @@ pub trait TunnelFilter: Send + Sync {
 
     /// 在接收后处理包或错误。
     fn after_received(&self, data: StreamItem) -> Option<StreamItem> {
-        match data {
-            Ok(v) => Some(Ok(v)),
-            Err(e) => Some(Err(e)),
-        }
+        Some(data)
     }
 
     /// 获取过滤器维护的状态。
     fn filter_output(&self) -> Self::FilterOutput;
 }
 
-/// 按顺序组合两个隧道过滤器。
-pub struct TunnelFilterChain<A, B> {
-    a: A,
-    b: B,
-}
-
-impl<A, B, OA, OB> TunnelFilter for TunnelFilterChain<A, B>
-where
-    A: TunnelFilter<FilterOutput = OA>,
-    B: TunnelFilter<FilterOutput = OB>,
-{
-    type FilterOutput = (OA, OB);
+// then 按接收顺序组装，发送沿同一组过滤器反向经过。
+impl<A: TunnelFilter, B: TunnelFilter> TunnelFilter for Then<A, B> {
+    type FilterOutput = (B::FilterOutput, A::FilterOutput);
 
     fn before_send(&self, data: SinkItem) -> Option<SinkItem> {
-        let data = self.a.before_send(data)?;
-        self.b.before_send(data)
+        self.0.before_send(self.1.before_send(data)?)
     }
 
     fn after_received(&self, data: StreamItem) -> Option<StreamItem> {
-        let data = self.b.after_received(data)?;
-        self.a.after_received(data)
+        self.1.after_received(self.0.after_received(data)?)
     }
 
     fn filter_output(&self) -> Self::FilterOutput {
-        (self.a.filter_output(), self.b.filter_output())
+        (self.1.filter_output(), self.0.filter_output())
     }
 }
+
+/// 按发送顺序组合两个隧道过滤器。
+pub type TunnelFilterChain<A, B> = Then<B, A>;
 
 impl<A, B> TunnelFilterChain<A, B> {
     /// 将两个过滤器组合成一个过滤器。
     pub fn new(a: A, b: B) -> Self {
-        Self { a, b }
+        Then(b, a)
     }
 
     /// 将下一过滤器接到链上。
     pub fn chain<T: TunnelFilter>(self, c: T) -> TunnelFilterChain<Self, T> {
-        TunnelFilterChain::new(self, c)
+        Then(c, self)
     }
 }
 
@@ -93,7 +83,7 @@ pub trait ToTunnelChain {
     where
         Self: Sized,
     {
-        TunnelFilterChain::new(EmptyFilter, self)
+        Then(self, EmptyFilter)
     }
 }
 
@@ -165,48 +155,17 @@ where
 
         SinkWrapper { sink, filter }
     }
+}
 
-    fn wrap_stream<S: ZCPacketStream + Unpin + 'static>(
-        filter: Arc<F>,
-        stream: S,
-    ) -> impl ZCPacketStream {
-        struct StreamWrapper<F, S> {
-            stream: S,
-            filter: Arc<F>,
-        }
+impl<F: TunnelFilter> RxStage for Arc<F> {
+    type Input = ZCPacket;
+    type Output = ZCPacket;
 
-        impl<F, S> Stream for StreamWrapper<F, S>
-        where
-            F: TunnelFilter + 'static,
-            S: ZCPacketStream + 'static + Unpin,
-        {
-            type Item = StreamItem;
-
-            fn poll_next(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut Context<'_>,
-            ) -> Poll<Option<Self::Item>> {
-                let self_mut = self.get_mut();
-                loop {
-                    match self_mut.stream.poll_next_unpin(cx) {
-                        Poll::Ready(Some(ret)) => {
-                            let Some(ret) = self_mut.filter.after_received(ret) else {
-                                continue;
-                            };
-                            return Poll::Ready(Some(ret));
-                        }
-                        Poll::Ready(None) => {
-                            return Poll::Ready(None);
-                        }
-                        Poll::Pending => {
-                            return Poll::Pending;
-                        }
-                    }
-                }
-            }
-        }
-
-        StreamWrapper { stream, filter }
+    fn bind(
+        self,
+        input: impl Stream<Item = StreamItem> + Send,
+    ) -> impl Stream<Item = StreamItem> + Send {
+        filter_results(usize::MAX, move |item| self.after_received(item)).bind(input)
     }
 }
 
@@ -228,7 +187,7 @@ where
         let (stream, sink) = self.inner.split();
         let filter = self.filter.clone();
         (
-            Box::pin(Self::wrap_stream(filter.clone(), stream)),
+            Box::pin(filter.clone().bind(stream)),
             Box::pin(Self::wrap_sink(filter, sink)),
         )
     }

@@ -2846,6 +2846,7 @@ dependencies = [
  "arc-swap",
  "ariadne",
  "async-ringbuf",
+ "async-stream",
  "async-trait",
  "atomic-shim",
  "auto_impl",

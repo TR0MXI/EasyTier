@@ -1,4 +1,5 @@
 mod handshake;
+mod ingress;
 pub(crate) mod session_filter;
 use session_filter::PeerSessionTunnelFilter;
 
@@ -65,8 +66,9 @@ use crate::{
     },
     tunnel::{
         Tunnel, TunnelError, ZCPacketStream,
-        filter::{StatsRecorderTunnelFilter, TunnelFilter, TunnelFilterChain, TunnelWithFilter},
+        filter::{StatsRecorderTunnelFilter, TunnelFilter, TunnelWithFilter},
         mpsc::{MpscTunnel, MpscTunnelSender, is_heartbeat},
+        rx_stage::RxStage,
         stats::{Throughput, WindowLatency},
     },
 };
@@ -236,8 +238,9 @@ impl PeerConn {
         let peer_conn_tunnel_filter = StatsRecorderTunnelFilter::new();
         let throughput = peer_conn_tunnel_filter.filter_output();
         let liveness = PeerConnLiveness::new();
-        let filter_chain = TunnelFilterChain::new(session_filter.clone(), peer_conn_tunnel_filter)
-            .chain(liveness.clone());
+        let filter_chain = Arc::new(liveness.clone())
+            .then(Arc::new(peer_conn_tunnel_filter))
+            .then(Arc::new(session_filter.clone()));
         let fec = tunnel_info
             .as_ref()
             .is_some_and(|info| info.tunnel_type == "udp")
@@ -383,12 +386,9 @@ impl PeerConn {
         general: PacketRecvChan,
         data_sender: Option<mpsc::Sender<ZCPacket>>,
     ) {
-        let mut stream = self.recv.get_mut().take().unwrap();
-        let sink = self.sink.clone();
+        let stream = self.recv.get_mut().take().unwrap();
         let close_event_notifier = self.close_event_notifier.clone();
-        let ctrl_sender = self.ctrl_resp_sender.clone();
         let conn_info_for_instrument = self.get_conn_info();
-        let context = self.context.clone();
         let ingress = PeerPacketIngress::Peer {
             peer_id: self.get_peer_id(),
             conn_id: self.conn_id,
@@ -411,72 +411,22 @@ impl PeerConn {
             .limits
             .recv_limiter(&conn_info_for_instrument.network_name, is_foreign_network);
 
+        let dispatch = ingress::PacketDispatch {
+            direct_data,
+            general,
+            ingress,
+            network_name: control_network_name,
+            traffic: self.context.traffic.clone(),
+            control: self.ctrl_resp_sender.clone(),
+            sink: self.sink.clone(),
+        };
         self.tasks.spawn(
             async move {
                 tracing::info!("start recving peer conn packet");
-                let mut task_ret = Ok(());
-                while let Some(ret) = stream.next().await {
-                    if ret.is_err() {
-                        tracing::error!(error = ?ret, "peer conn recv error");
-                        task_ret = Err(ret.err().unwrap());
-                        break;
-                    }
-
-                    let mut zc_packet = ret.unwrap();
-                    let buf_len = zc_packet.buf_len() as u64;
-                    if let Some(limiter) = &recv_limiter
-                        && let Some(payload_len) = data_packet_payload_len(&zc_packet)
-                        && !limiter.try_consume(payload_len)
-                    {
-                        continue;
-                    }
-                    let Some(peer_mgr_hdr) = zc_packet.peer_manager_header() else {
-                        tracing::error!(
-                            "unexpected packet: {:?}, cannot decode peer manager hdr",
-                            zc_packet
-                        );
-                        break;
-                    };
-
-                    if peer_mgr_hdr.packet_type == PacketType::Ping as u8 {
-                        context
-                            .traffic
-                            .record_control_rx(&control_network_name, buf_len);
-                        zc_packet.mut_peer_manager_header().unwrap().packet_type =
-                            PacketType::Pong as u8;
-                        if let Err(e) = sink.send(zc_packet).await {
-                            tracing::error!(?e, "peer conn send req error");
-                        } else {
-                            context
-                                .traffic
-                                .record_control_tx(&control_network_name, buf_len);
-                        }
-                    } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
-                        context
-                            .traffic
-                            .record_control_rx(&control_network_name, buf_len);
-                        if let Err(e) = ctrl_sender.send(zc_packet) {
-                            tracing::error!(?e, "peer conn send ctrl resp error");
-                        }
-                    } else {
-                        let sent = match &direct_data {
-                            Some(data) if data.accepts(peer_mgr_hdr, zc_packet.batch_len()) => {
-                                data.sender.send(zc_packet).await
-                            }
-                            _ => send_peer_packet_to_chan(&general, zc_packet, ingress).await,
-                        };
-                        if sent.is_err() {
-                            break;
-                        }
-                    }
-                }
-
+                let result = ingress::run(stream, recv_limiter, dispatch).await;
                 tracing::info!("end recving peer conn packet");
-
-                drop(sink);
                 close_event_notifier.notify_close();
-
-                task_ret
+                result
             }
             .instrument(
                 tracing::info_span!("peer conn recv loop", conn_info = ?conn_info_for_instrument),

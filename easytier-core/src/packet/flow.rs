@@ -177,10 +177,7 @@ mod tests {
     #[cfg(all(feature = "zstd", feature = "aes-gcm"))]
     #[tokio::test]
     async fn compression_and_encryption_preserve_local_flow_metadata() {
-        use crate::packet::{
-            CompressorAlgo,
-            compressor::{Compressor, DefaultCompressor},
-        };
+        use crate::packet::{CompressorAlgo, compressor::DefaultCompressor};
         let mut original = ipv4(17, 0, 0);
         let offset = original.payload_offset();
         original.mut_inner().resize(offset + 1024, 0);
@@ -201,7 +198,7 @@ mod tests {
         assert_eq!(packet.flow_key, key);
         let mut packet = packet.convert_type(ZCPacketType::UDP);
         encryptor.decrypt(&mut packet).unwrap();
-        compressor.decompress(&mut packet).await.unwrap();
+        DefaultCompressor::decompress_packet(&mut packet).unwrap();
         assert_eq!(packet.flow_key, key);
         assert_eq!(packet.payload(), original.payload());
     }

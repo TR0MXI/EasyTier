@@ -282,15 +282,17 @@ impl AclFilter {
     fn classify_chain_type(
         is_in: bool,
         packet_info: &PacketInfo,
-        my_ipv4: Option<Ipv4Addr>,
+        my_ipv4: impl FnOnce() -> Option<Ipv4Addr>,
         is_local_ipv6: impl Fn(Ipv6Addr) -> bool,
     ) -> ChainType {
         if !is_in {
             return ChainType::Outbound;
         }
 
-        let is_local_dst = packet_info.dst_ip == my_ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED)
-            || matches!(packet_info.dst_ip, IpAddr::V6(dst) if is_local_ipv6(dst));
+        let is_local_dst = match packet_info.dst_ip {
+            IpAddr::V4(dst) => dst == my_ipv4().unwrap_or(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(dst) => is_local_ipv6(dst),
+        };
 
         if is_local_dst {
             ChainType::Inbound
@@ -304,7 +306,7 @@ impl AclFilter {
         &self,
         packet: &ZCPacket,
         is_in: bool,
-        my_ipv4: Option<Ipv4Addr>,
+        my_ipv4: impl FnOnce() -> Option<Ipv4Addr>,
         is_local_ipv6: impl Fn(Ipv6Addr) -> bool,
         route: &(dyn crate::peers::route::Route + Send + Sync + 'static),
     ) -> bool {
@@ -547,7 +549,7 @@ mod tests {
         let packet_info = packet_info(IpAddr::V6(leased_ipv6));
 
         let chain =
-            AclFilter::classify_chain_type(true, &packet_info, None, |ip| ip == leased_ipv6);
+            AclFilter::classify_chain_type(true, &packet_info, || None, |ip| ip == leased_ipv6);
 
         assert_eq!(chain, ChainType::Inbound);
     }
@@ -560,7 +562,7 @@ mod tests {
         )));
 
         let chain =
-            AclFilter::classify_chain_type(true, &packet_info, None, |ip| ip == leased_ipv6);
+            AclFilter::classify_chain_type(true, &packet_info, || None, |ip| ip == leased_ipv6);
 
         assert_eq!(chain, ChainType::Forward);
     }
@@ -743,10 +745,10 @@ mod tests {
                 }),
             }));
             assert_eq!(
-                filter.process_packet_with_acl(&packet, true, None, |ip| ip == dst, &TestRoute),
+                filter.process_packet_with_acl(&packet, true, || None, |ip| ip == dst, &TestRoute),
                 action == Action::Allow,
             );
-            assert!(filter.process_packet_with_acl(&packet, false, None, |_| false, &TestRoute));
+            assert!(filter.process_packet_with_acl(&packet, false, || None, |_| false, &TestRoute));
             assert!(filter.outbound_allow_records.is_empty());
         }
     }

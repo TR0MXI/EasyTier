@@ -12,16 +12,6 @@ fn decompressed_size_limit(compressed_len: usize) -> usize {
     compressed_len.saturating_mul(32).max(64 * 1024)
 }
 
-#[async_trait::async_trait]
-pub trait Compressor {
-    async fn compress(
-        &self,
-        packet: &mut ZCPacket,
-        compress_algo: CompressorAlgo,
-    ) -> Result<(), Error>;
-    async fn decompress(&self, packet: &mut ZCPacket) -> Result<(), Error>;
-}
-
 pub struct DefaultCompressor {}
 
 impl Default for DefaultCompressor {
@@ -35,42 +25,7 @@ impl DefaultCompressor {
         DefaultCompressor {}
     }
 
-    pub async fn compress_raw(
-        &self,
-        data: &[u8],
-        compress_algo: CompressorAlgo,
-    ) -> Result<Vec<u8>, Error> {
-        match compress_algo {
-            CompressorAlgo::ZstdDefault => zstd::compress(data, compress_algo),
-            CompressorAlgo::Lzo => lzo::compress(data, compress_algo),
-            CompressorAlgo::None => Ok(data.to_vec()),
-        }
-    }
-
-    pub async fn decompress_raw(
-        &self,
-        data: &[u8],
-        compress_algo: CompressorAlgo,
-    ) -> Result<Vec<u8>, Error> {
-        decompress_payload(data, compress_algo, None)
-    }
-}
-
-fn decompress_payload(
-    data: &[u8],
-    algo: CompressorAlgo,
-    expected_len: Option<usize>,
-) -> Result<Vec<u8>, Error> {
-    match algo {
-        CompressorAlgo::ZstdDefault => zstd::decompress(data, algo, expected_len),
-        CompressorAlgo::Lzo => lzo::decompress(data, algo),
-        CompressorAlgo::None => Ok(data.to_vec()),
-    }
-}
-
-#[async_trait::async_trait]
-impl Compressor for DefaultCompressor {
-    async fn compress(
+    pub(crate) async fn compress(
         &self,
         zc_packet: &mut ZCPacket,
         compress_algo: CompressorAlgo,
@@ -107,7 +62,7 @@ impl Compressor for DefaultCompressor {
         Ok(())
     }
 
-    async fn decompress(&self, zc_packet: &mut ZCPacket) -> Result<(), Error> {
+    pub(crate) fn decompress_packet(zc_packet: &mut ZCPacket) -> Result<(), Error> {
         let pm_header = zc_packet.peer_manager_header().unwrap();
         if !pm_header.is_compressed() {
             return Ok(());
@@ -151,6 +106,38 @@ impl Compressor for DefaultCompressor {
 
         Ok(())
     }
+
+    pub async fn compress_raw(
+        &self,
+        data: &[u8],
+        compress_algo: CompressorAlgo,
+    ) -> Result<Vec<u8>, Error> {
+        match compress_algo {
+            CompressorAlgo::ZstdDefault => zstd::compress(data, compress_algo),
+            CompressorAlgo::Lzo => lzo::compress(data, compress_algo),
+            CompressorAlgo::None => Ok(data.to_vec()),
+        }
+    }
+
+    pub async fn decompress_raw(
+        &self,
+        data: &[u8],
+        compress_algo: CompressorAlgo,
+    ) -> Result<Vec<u8>, Error> {
+        decompress_payload(data, compress_algo, None)
+    }
+}
+
+fn decompress_payload(
+    data: &[u8],
+    algo: CompressorAlgo,
+    expected_len: Option<usize>,
+) -> Result<Vec<u8>, Error> {
+    match algo {
+        CompressorAlgo::ZstdDefault => zstd::decompress(data, algo, expected_len),
+        CompressorAlgo::Lzo => lzo::decompress(data, algo),
+        CompressorAlgo::None => Ok(data.to_vec()),
+    }
 }
 
 pub(super) fn zstd_available() -> bool {
@@ -186,7 +173,7 @@ pub mod tests {
         );
         assert!(packet.peer_manager_header().unwrap().is_compressed());
 
-        compressor.decompress(&mut packet).await.unwrap();
+        DefaultCompressor::decompress_packet(&mut packet).unwrap();
         assert_eq!(packet.payload(), text);
         assert!(!packet.peer_manager_header().unwrap().is_compressed());
     }
@@ -206,7 +193,7 @@ pub mod tests {
             .unwrap();
         assert!(!packet.peer_manager_header().unwrap().is_compressed());
 
-        compressor.decompress(&mut packet).await.unwrap();
+        DefaultCompressor::decompress_packet(&mut packet).unwrap();
         assert_eq!(packet.payload(), text);
         assert!(!packet.peer_manager_header().unwrap().is_compressed());
     }
@@ -244,7 +231,7 @@ pub mod tests {
             assert!(header.is_compressed());
             header.len.set(declared_len);
 
-            let result = compressor.decompress(&mut packet).await;
+            let result = DefaultCompressor::decompress_packet(&mut packet);
             if valid {
                 result.unwrap();
                 assert_eq!(packet.payload(), payload);

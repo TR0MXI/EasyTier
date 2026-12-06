@@ -2652,11 +2652,27 @@ virtual_ip = "10.82.0.2/24"
             packet
         }
 
-        // Current-thread Ring transport measures node forwarding, ACL and the real proxy
-        // filter without requiring a TUN device or privileges.
         #[tokio::test]
         #[ignore = "release performance baseline"]
         async fn bench_proxy_ring_delivery() {
+            bench_proxy_delivery(1, false).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "release performance baseline"]
+        async fn bench_proxy_ring_burst() {
+            bench_proxy_delivery(32, false).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "release performance baseline"]
+        async fn bench_proxy_routed_batch() {
+            bench_proxy_delivery(32, true).await;
+        }
+
+        // The Ring workload sends a window before waiting for delivery. The routed
+        // workload puts the entire batch in one queue slot on the receiving peer.
+        async fn bench_proxy_delivery(window: usize, routed_batch: bool) {
             let mut config = test_config("proxy-benchmark");
             config.peer.snapshot.runtime.core.routes.ipv4 = Some("10.0.0.1/24".parse().unwrap());
             config.peer.snapshot.runtime.core.routes.proxy_networks =
@@ -2682,23 +2698,46 @@ virtual_ip = "10.82.0.2/24"
             client.unwrap();
             server.unwrap();
             let packet = echo_request(source.peer_id(), instance.peer_id());
-            let expected = Ipv4Addr::new(192, 0, 2, 42);
+            let local = instance.peer_manager.local_packet_sender();
+            let mut packets = Vec::with_capacity(window);
+            let mut expected = Vec::with_capacity(window);
+            for index in 0..window {
+                let mut packet = packet.clone();
+                let mut ipv4 = Ipv4Packet::new_unchecked(packet.mut_payload());
+                let host = 42 + index as u8;
+                ipv4.set_dst_addr(Ipv4Addr::new(198, 51, 100, host));
+                ipv4.fill_checksum();
+                packets.push(packet);
+                expected.push(Ipv4Addr::new(192, 0, 2, host));
+            }
+            let groups = 1000_usize.div_ceil(window);
             for sample in 0..10 {
                 let start = std::time::Instant::now();
                 tokio::time::timeout(Duration::from_secs(20), async {
-                    for _ in 0..1000 {
-                        source
-                            .peer_manager
-                            .send_msg_for_proxy(packet.clone(), instance.peer_id())
-                            .await
-                            .unwrap();
-                        assert_eq!(destinations.recv().await, Some(expected));
+                    for _ in 0..groups {
+                        if routed_batch {
+                            local.send(ZCPacket::batch(packets.clone())).await.unwrap();
+                        } else {
+                            for packet in &packets {
+                                source
+                                    .peer_manager
+                                    .send_msg_for_proxy(packet.clone(), instance.peer_id())
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        for &destination in &expected {
+                            assert_eq!(destinations.recv().await, Some(destination));
+                        }
                     }
                 })
                 .await
                 .unwrap();
                 if sample > 0 {
-                    println!("proxy_ring_ns {}", start.elapsed().as_nanos() / 1000);
+                    println!(
+                        "proxy_ring_ns {}",
+                        start.elapsed().as_nanos() / (groups * window) as u128
+                    );
                 }
             }
             source.stop().await;

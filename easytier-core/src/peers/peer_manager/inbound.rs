@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::{BoxPeerPacketFilter, PipelineEntry, pipeline};
+use crate::tunnel::rx_stage::RxSink;
 use std::sync::Arc;
 
 use super::{
@@ -14,11 +15,11 @@ use crate::{
         traffic::{TrafficKind, is_relay_data_packet_type, traffic_kind},
     },
     peers::{
-        PacketRecvChanReceiver, PeerPacketIngress,
+        PacketRecvChanReceiver, PeerPacketEnvelope, PeerPacketIngress,
         conn::peer_map::PeerMap,
         context::PeerSettings,
         foreign_network::{ForeignNetworkManager, client::ForeignNetworkClient},
-        local_delivery::{LocalPacketDelivery, WorkerPipeline},
+        local_delivery::{LocalPacket, LocalPacketDelivery},
         recv_packet_envelope_from_chan,
         relay_peer_map::RelayPeerMap,
         route::NextHopPolicy,
@@ -111,25 +112,26 @@ struct PeerPacketRouter {
 
 impl PeerPacketRouter {
     async fn run(self, mut packet_recv: PacketRecvChanReceiver) {
-        let mut pipeline = WorkerPipeline::new(&self.local.pipeline);
+        let mut worker = self.local.worker();
         while let Ok(envelope) = recv_packet_envelope_from_chan(&mut packet_recv).await {
-            let (packet, ingress) = envelope.into_parts();
-            self.handle_packet(packet, ingress, &mut pipeline).await;
+            if let Some(batch) = self.route_packet(envelope).await {
+                for packet in batch.into_batch() {
+                    if let Some(local) = self.handle_relay(LocalPacket::new(packet)).await {
+                        let Ok(()) = worker.consume(local).await;
+                    }
+                }
+            }
             if packet_recv.0.is_empty() {
-                pipeline.release();
+                worker.idle();
             }
         }
     }
 
-    async fn handle_packet(
-        &self,
-        mut ret: ZCPacket,
-        ingress: PeerPacketIngress,
-        pipeline: &mut WorkerPipeline<'_>,
-    ) {
+    async fn route_packet(&self, envelope: PeerPacketEnvelope) -> Option<ZCPacket> {
+        let (mut ret, ingress) = envelope.into_parts();
         let Some(header) = ret.peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet, skip");
-            return;
+            return None;
         };
         let foreign = header.packet_type == PacketType::ForeignNetworkPacket as u8;
         let to_peer_id = header.to_peer_id.get();
@@ -138,7 +140,7 @@ impl PeerPacketRouter {
                 self.peers.has_direct_attached_peer(to_peer_id)
             }) {
                 tracing::debug!(?to_peer_id, connection = ?ingress.peer_connection(), "dropping disabled relay data");
-                return;
+                return None;
             }
             if foreign {
                 match try_handle_foreign_network_packet(
@@ -150,19 +152,16 @@ impl PeerPacketRouter {
                 )
                 .await
                 {
-                    Ok(()) => return,
+                    Ok(()) => return None,
                     Err(packet) => ret = packet,
                 }
             }
         }
         if to_peer_id == self.my_peer_id {
-            for packet in ret.into_batch() {
-                self.handle_local_packet(packet, pipeline).await;
-            }
-            return;
+            return Some(ret);
         }
-
         self.forward_packet(ret).await;
+        None
     }
 
     async fn forward_packet(&self, mut ret: ZCPacket) {
@@ -253,32 +252,38 @@ impl PeerPacketRouter {
         }
     }
 
-    async fn handle_local_packet(&self, mut ret: ZCPacket, pipeline: &mut WorkerPipeline<'_>) {
-        let wire_len = ret.buf_len();
-        let header = ret.peer_manager_header().unwrap();
+    async fn handle_relay(&self, mut local: LocalPacket) -> Option<LocalPacket> {
+        let header = local.packet.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
         let is_encrypted = header.is_encrypted();
         if packet_type == PacketType::RelayHandshake as u8
             || packet_type == PacketType::RelayHandshakeAck as u8
         {
-            let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
-            return;
+            let _ = self
+                .relay_peer_map
+                .handle_handshake_packet(local.packet)
+                .await;
+            return None;
         }
         if self.encoding.is_secure_mode_enabled && is_encrypted {
-            match self.relay_peer_map.decrypt_if_needed(&mut ret).await {
+            match self
+                .relay_peer_map
+                .decrypt_if_needed(&mut local.packet)
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::error!("secure session not found");
-                    return;
+                    return None;
                 }
                 Err(e) => {
                     tracing::error!(?e, "secure decrypt failed");
-                    return;
+                    return None;
                 }
             }
         }
 
-        self.local.deliver(ret, wire_len, pipeline).await;
+        Some(local)
     }
 }
 

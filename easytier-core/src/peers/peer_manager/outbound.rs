@@ -19,10 +19,7 @@ use super::{
 };
 use crate::{
     config::{PeerId, peers::HostRoutingPolicy},
-    packet::{
-        CompressorAlgo, PacketType, ZCPacket,
-        compressor::{Compressor as _, DefaultCompressor},
-    },
+    packet::{CompressorAlgo, PacketType, ZCPacket, compressor::DefaultCompressor},
     peers::{
         acl::AclFilter,
         conn::peer_map::PeerMap,
@@ -141,7 +138,7 @@ impl PeerPacketIo {
         if !self.acl_filter.process_packet_with_acl(
             &data,
             false,
-            None,
+            || None,
             |_| false,
             self.route.as_ref(),
         ) {

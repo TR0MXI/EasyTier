@@ -5,9 +5,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::{
     PeerPacketIngress,
-    local_delivery::{LocalPacketDelivery, WorkerPipeline},
+    local_delivery::{LocalPacket, LocalPacketDelivery},
 };
-use crate::config::PeerConnectionOrigin;
+use crate::{config::PeerConnectionOrigin, tunnel::rx_stage::RxSink};
 use crate::{
     config::PeerId,
     packet::{PacketType, PeerManagerHeader, ZCPacket},
@@ -77,12 +77,11 @@ impl PeerDataWorkers {
                             value.as_ref().unwrap().clone()
                         };
                         drop(ready);
-                        let mut pipeline = WorkerPipeline::new(&delivery.pipeline);
+                        let mut worker = delivery.worker();
                         while let Some(packet) = receiver.recv().await {
-                            let wire_len = packet.buf_len();
-                            delivery.deliver(packet, wire_len, &mut pipeline).await;
+                            let Ok(()) = worker.consume(LocalPacket::new(packet)).await;
                             if receiver.is_empty() {
-                                pipeline.release();
+                                worker.idle();
                             }
                         }
                     })
