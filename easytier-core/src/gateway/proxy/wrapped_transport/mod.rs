@@ -163,6 +163,17 @@ struct WrappedTransportPeerFilter {
 
 #[async_trait]
 impl PeerPacketFilter for WrappedTransportPeerFilter {
+    fn sync_mode(&self) -> crate::peers::FilterSyncMode {
+        crate::peers::FilterSyncMode::SkipCheck
+    }
+
+    fn should_skip_peer_packet(&self, packet: &ZCPacket) -> bool {
+        let Some(header) = packet.peer_manager_header() else {
+            return true;
+        };
+        header.packet_type != self.transport.incoming_packet_type(self.role) as u8
+    }
+
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let Some(header) = packet.peer_manager_header() else {
             return PeerPacketFilterResult::Pass(packet);

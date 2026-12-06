@@ -7,7 +7,7 @@ use crate::{
     foundation::stats::CounterHandle,
     packet::{ZCPacket, compressor::DefaultCompressor},
     peers::{
-        PeerPacketFilterResult,
+        FilterSyncMode, PeerPacketFilterResult,
         acl::AclFilter,
         context::PeerSettings,
         pipeline::{PeerPacketPipeline, PeerPipelineEntry},
@@ -46,6 +46,10 @@ impl<'a> WorkerPipeline<'a> {
 
     pub(super) fn on_idle(&mut self) {
         self.cached = None;
+    }
+
+    pub(super) fn has_cache(&self) -> bool {
+        self.cached.is_some()
     }
 }
 
@@ -132,6 +136,10 @@ impl<'a> LocalDeliveryWorker<'a> {
     pub(super) fn on_idle(&mut self) {
         self.pipeline.on_idle();
     }
+
+    pub(super) fn has_cache(&self) -> bool {
+        self.pipeline.has_cache()
+    }
 }
 
 impl LocalPacketDelivery {
@@ -152,7 +160,17 @@ async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) 
             let Some(filter) = pipeline.filter_if_active() else {
                 continue;
             };
-            match filter.try_process_packet_from_peer(packet).await {
+            let result = match pipeline.sync_mode() {
+                FilterSyncMode::Async => filter.try_process_packet_from_peer(packet).await,
+                FilterSyncMode::SkipCheck => {
+                    if filter.should_skip_peer_packet(&packet) {
+                        continue;
+                    }
+                    filter.try_process_packet_from_peer(packet).await
+                }
+                FilterSyncMode::SyncOnly => filter.process_peer_packet_sync(packet),
+            };
+            match result {
                 PeerPacketFilterResult::Consumed => continue 'packets,
                 PeerPacketFilterResult::Pass(next) => packet = next,
                 PeerPacketFilterResult::PassBatch(packets) => {

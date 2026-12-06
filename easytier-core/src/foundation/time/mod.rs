@@ -1,14 +1,16 @@
 //! 统一的单调时钟、墙上时钟与 Tokio 异步定时接口。原生平台直接使用 Tokio，WASI 记录截止时间供宿主按需推进入站计时任务。
 
 #[cfg(not(any(test, target_os = "wasi")))]
-pub use tokio::time::{Duration, Instant, Interval, error, interval, sleep, sleep_until, timeout};
+pub use tokio::time::{
+    Duration, Instant, Interval, Sleep, error, interval, sleep, sleep_until, timeout,
+};
 
 #[doc(hidden)]
 #[cfg(any(test, target_os = "wasi", feature = "test-utils"))]
 pub mod virtual_clock;
 #[cfg(any(test, target_os = "wasi"))]
 pub use virtual_clock::{
-    Duration, Instant, Interval, error, interval, sleep, sleep_until, timeout,
+    Duration, Instant, Interval, Sleep, error, interval, sleep, sleep_until, timeout,
 };
 
 #[cfg(target_os = "wasi")]

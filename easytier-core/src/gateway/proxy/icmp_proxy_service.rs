@@ -255,6 +255,22 @@ struct IcmpProxyServiceFilter<P: DatagramPeer, R: IcmpProxyRuntime + 'static> {
 impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> PeerPacketFilter
     for IcmpProxyServiceFilter<P, R>
 {
+    fn sync_mode(&self) -> crate::peers::FilterSyncMode {
+        crate::peers::FilterSyncMode::SkipCheck
+    }
+
+    fn should_skip_peer_packet(&self, packet: &ZCPacket) -> bool {
+        let Some(hdr) = packet.peer_manager_header() else {
+            return true;
+        };
+        if hdr.packet_type != crate::packet::PacketType::Data as u8 || hdr.is_no_proxy() {
+            return true;
+        }
+        let payload = packet.payload();
+        // 快速过滤非 IPv4 或非 ICMP 载荷，避免为 TCP/UDP 包装箱异步 Future。
+        payload.len() < 20 || (payload[0] >> 4) != 4 || payload[9] != 1
+    }
+
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let Some(service) = self.service.upgrade() else {
             return PeerPacketFilterResult::Pass(packet);

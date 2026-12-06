@@ -216,6 +216,16 @@ impl<H> PeerPacketFilter for DataPlaneRuntime<H>
 where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
 {
+    fn sync_mode(&self) -> crate::peers::FilterSyncMode {
+        crate::peers::FilterSyncMode::SkipCheck
+    }
+
+    fn should_skip_peer_packet(&self, packet: &ZCPacket) -> bool {
+        self.entries.is_idle()
+            && !packet::is_udp_fragment(packet)
+            && !tracing::enabled!(tracing::Level::TRACE)
+    }
+
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         if self.entries.is_idle() && !packet::is_udp_fragment(&packet) {
             if tracing::enabled!(tracing::Level::TRACE)

@@ -142,7 +142,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl VirtualUdpSocket for MockSocket {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok("127.0.0.1:0".parse().unwrap())

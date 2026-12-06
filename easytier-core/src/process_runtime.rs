@@ -186,7 +186,6 @@ mod tests {
 
     struct TestUdpSocket;
 
-    #[async_trait]
     impl VirtualUdpSocket for TestUdpSocket {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok("127.0.0.1:1".parse().unwrap())

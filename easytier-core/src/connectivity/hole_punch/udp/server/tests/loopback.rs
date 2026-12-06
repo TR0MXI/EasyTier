@@ -9,7 +9,6 @@ use crate::{
     socket::udp::{UdpSessionSocket, UdpSocketPurpose, new_sack_packet, new_syn_packet},
 };
 
-#[async_trait]
 impl VirtualUdpSocket for UdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         UdpSocket::local_addr(self)

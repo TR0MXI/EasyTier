@@ -47,7 +47,6 @@ pub struct UdpSocketDatagram {
 }
 
 /// 可移植的 UDP 套接字收发接口。
-#[async_trait]
 pub trait VirtualUdpSocket: Send + Sync + 'static {
     /// 查询实际绑定的本地地址。
     fn local_addr(&self) -> std::io::Result<SocketAddr>;
@@ -58,7 +57,11 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
     }
 
     /// 向指定对端发送数据报。
-    async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize>;
+    fn send_to(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+    ) -> impl Future<Output = std::io::Result<usize>> + Send;
 
     /// 上一读者移交套接字后、新会话开始接收前进行准备，探测方仍可写入。出错时停用该套接字，再次移交已准备的套接字时保留未读数据报。
     fn prepare_session(&self) -> io::Result<()>;
@@ -69,16 +72,18 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
     }
 
     /// 返回已提交的字节数，其范围覆盖开头若干完整数据报。出错时均未提交；不支持分段时可逐个重试。
-    async fn send_session_datagram(
+    fn send_session_datagram(
         &self,
         data: &[u8],
         addr: SocketAddr,
         segment_size: Option<usize>,
-    ) -> io::Result<usize> {
-        if segment_size.is_some() {
-            return Err(io::ErrorKind::Unsupported.into());
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        async move {
+            if segment_size.is_some() {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            self.send_to(data, addr).await
         }
-        self.send_to(data, addr).await
     }
 
     /// 提交已就绪的会话数据。具有共享可写回调的后端可以连续发送有限数量的数据报，默认实现只提交第一个。
@@ -94,43 +99,72 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
     }
 
     /// 接收数据报及其对端地址。
-    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
+    fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> impl Future<Output = std::io::Result<(usize, SocketAddr)>> + Send;
 
     /// 使用指定元数据向对端发送数据报。
-    async fn send_to_with_meta(
+    fn send_to_with_meta(
         &self,
         data: &[u8],
         addr: SocketAddr,
         meta: UdpSocketSendMeta,
-    ) -> std::io::Result<usize> {
-        let _ = meta;
-        self.send_to(data, addr).await
+    ) -> impl Future<Output = std::io::Result<usize>> + Send {
+        async move {
+            let _ = meta;
+            self.send_to(data, addr).await
+        }
     }
 
     /// 接收数据报并返回对端地址和可用的接收元数据。
-    async fn recv_from_with_meta(
+    fn recv_from_with_meta(
         &self,
         buf: &mut [u8],
-    ) -> std::io::Result<(usize, SocketAddr, UdpSocketRecvMeta)> {
-        let (len, addr) = self.recv_from(buf).await?;
-        Ok((len, addr, UdpSocketRecvMeta::default()))
+    ) -> impl Future<Output = std::io::Result<(usize, SocketAddr, UdpSocketRecvMeta)>> + Send {
+        async move {
+            let (len, addr) = self.recv_from(buf).await?;
+            Ok((len, addr, UdpSocketRecvMeta::default()))
+        }
     }
 
     /// 接收拥有独立存储的数据报，丢弃超过上限的报文。
-    async fn recv_datagram(&self, max_len: usize) -> io::Result<UdpSocketDatagram> {
-        // 某些宿主会静默截断数据报，预留一个字节检测超长输入。
-        let capacity = max_len.saturating_add(1).min(MAX_UDP_DATAGRAM_SIZE);
-        let mut payload = BytesMut::zeroed(capacity);
-        loop {
-            let (len, remote_addr, meta) = self.recv_from_with_meta(&mut payload).await?;
-            if len <= max_len {
-                payload.truncate(len);
-                return Ok(UdpSocketDatagram {
-                    payload,
-                    remote_addr,
-                    meta,
-                });
+    fn recv_datagram(
+        &self,
+        max_len: usize,
+    ) -> impl Future<Output = io::Result<UdpSocketDatagram>> + Send {
+        async move {
+            // 某些宿主会静默截断数据报，预留一个字节检测超长输入。
+            let capacity = max_len.saturating_add(1).min(MAX_UDP_DATAGRAM_SIZE);
+            let mut payload = BytesMut::zeroed(capacity);
+            loop {
+                let (len, remote_addr, meta) = self.recv_from_with_meta(&mut payload).await?;
+                if len <= max_len {
+                    payload.truncate(len);
+                    return Ok(UdpSocketDatagram {
+                        payload,
+                        remote_addr,
+                        meta,
+                    });
+                }
             }
+        }
+    }
+
+    /// 批量接收最多 `max_batch` 个数据报，默认实现回退到单包 `recv_datagram`。
+    fn recv_datagrams(
+        &self,
+        max_len: usize,
+        max_batch: usize,
+        out: &mut Vec<UdpSocketDatagram>,
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        async move {
+            if max_batch == 0 {
+                return Ok(0);
+            }
+            let datagram = self.recv_datagram(max_len).await?;
+            out.push(datagram);
+            Ok(1)
         }
     }
 }

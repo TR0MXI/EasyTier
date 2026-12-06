@@ -10,7 +10,8 @@ pub(crate) struct PeerSettings {
 
 impl PeerSettings {
     pub(crate) fn max_direct_conns_per_peer_in_foreign_network(&self) -> usize {
-        self.snapshot().max_direct_conns_per_peer_in_foreign_network
+        self.config
+            .with_snapshot(|snapshot| snapshot.peer.max_direct_conns_per_peer_in_foreign_network)
     }
 
     pub(crate) fn network_identity(&self) -> NetworkIdentity {
@@ -27,7 +28,8 @@ impl PeerSettings {
     }
 
     pub(crate) fn host_routing_policy(&self) -> HostRoutingPolicy {
-        self.snapshot().runtime.host_routing
+        self.config
+            .with_snapshot(|snapshot| snapshot.peer.runtime.host_routing)
     }
 
     pub(crate) fn secure_mode(&self) -> Option<SecureModeConfig> {
@@ -35,13 +37,16 @@ impl PeerSettings {
     }
 
     pub(crate) fn instance_id(&self) -> uuid::Uuid {
-        self.snapshot()
-            .runtime
-            .core
-            .node
-            .instance_id
-            .map(uuid::Uuid::from_bytes)
-            .unwrap_or_else(uuid::Uuid::nil)
+        self.config.with_snapshot(|snapshot| {
+            snapshot
+                .peer
+                .runtime
+                .core
+                .node
+                .instance_id
+                .map(uuid::Uuid::from_bytes)
+                .unwrap_or_else(uuid::Uuid::nil)
+        })
     }
 
     pub(crate) fn ipv4(&self) -> Option<Ipv4Inet> {
@@ -50,7 +55,8 @@ impl PeerSettings {
     }
 
     pub(crate) fn ipv6(&self) -> Option<Ipv6Inet> {
-        self.snapshot().runtime.core.routes.ipv6
+        self.config
+            .with_snapshot(|snapshot| snapshot.peer.runtime.core.routes.ipv6)
     }
 
     pub(crate) fn is_ip_local_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
@@ -108,11 +114,13 @@ impl PeerSettings {
     }
 
     pub(crate) fn ospf_update_my_foreign_network_interval_sec(&self) -> u64 {
-        self.snapshot().ospf_update_my_foreign_network_interval_sec
+        self.config
+            .with_snapshot(|snapshot| snapshot.peer.ospf_update_my_foreign_network_interval_sec)
     }
 
     pub(crate) fn hmac_secret_digest(&self) -> bool {
-        self.snapshot().hmac_secret_digest
+        self.config
+            .with_snapshot(|snapshot| snapshot.peer.hmac_secret_digest)
     }
 
     pub(crate) fn advertised_ipv6_public_addr_prefix(&self) -> Option<Ipv6Cidr> {

@@ -665,24 +665,20 @@ impl UdpSession {
         }
         let writer_stopped = CancellationToken::new();
         let writer_guard = writer_stopped.clone().drop_guard();
-        let forward = forward_udp_session_to_socket(
-            socket,
-            peer_addr,
-            codec,
-            rings.session_send_rx,
-            close.clone(),
-        );
+        let layer_guard = Arc::new(StdMutex::new(None));
+        let task_layer_guard = layer_guard.clone();
+        let task_close = close.clone();
         let send_task = tokio::spawn(async move {
             let _guard = writer_guard;
-            forward.await;
+            let forward = forward_udp_session_to_socket(
+                socket,
+                peer_addr,
+                codec,
+                rings.session_send_rx,
+                task_close.clone(),
+            );
+            run_udp_session_until_closed(shutdown, task_close, task_layer_guard, forward).await;
         });
-        let layer_guard = Arc::new(StdMutex::new(None));
-        let shutdown_task = tokio::spawn(close_udp_session_on_shutdown(
-            shutdown,
-            close.clone(),
-            send_task.abort_handle(),
-            layer_guard.clone(),
-        ));
 
         Self {
             local_addr,
@@ -696,7 +692,7 @@ impl UdpSession {
             _cleanup: UdpSessionCleanup {
                 session_close: Some(close),
                 shutdown: None,
-                tasks: vec![send_task, shutdown_task],
+                tasks: vec![send_task],
                 layer_guard,
             },
         }
@@ -833,14 +829,10 @@ pub(super) struct UdpSessionRingParts {
 }
 
 pub(super) fn create_udp_session_rings() -> UdpSessionRingParts {
-    let (session_recv_rx_socket, session_recv_tx_socket) =
-        RingSocket::pair(UDP_SESSION_QUEUE_CAPACITY);
-    let (session_send_rx_socket, session_send_tx_socket) =
-        RingSocket::pair(UDP_SESSION_QUEUE_CAPACITY);
-    let (session_recv_rx, _unused_session_recv_tx) = session_recv_rx_socket.split();
-    let (_unused_session_recv_peer_rx, session_recv_tx) = session_recv_tx_socket.split();
-    let (session_send_rx, _unused_session_send_peer_tx) = session_send_rx_socket.split();
-    let (_unused_session_send_rx, session_send_tx) = session_send_tx_socket.split();
+    let (session_recv_tx, session_recv_rx) =
+        RingSocket::unidirectional(UDP_SESSION_QUEUE_CAPACITY);
+    let (session_send_tx, session_send_rx) =
+        RingSocket::unidirectional(UDP_SESSION_QUEUE_CAPACITY);
     let (close_tx, close_rx) = watch::channel(false);
     UdpSessionRingParts {
         session_recv_rx,
@@ -912,11 +904,11 @@ pub(super) enum UdpSessionEnqueuePolicy {
     Reliable,
 }
 
-async fn close_udp_session_on_shutdown(
+async fn run_udp_session_until_closed<F: Future<Output = ()>>(
     mut shutdown: watch::Receiver<bool>,
     close: UdpSessionClose,
-    send_task: tokio::task::AbortHandle,
     layer_guard: Arc<StdMutex<Option<Box<dyn Send + Sync>>>>,
+    forward: F,
 ) {
     let mut closed = close.close.subscribe();
     if !*closed.borrow() {
@@ -930,11 +922,11 @@ async fn close_udp_session_on_shutdown(
                     if !*closed.borrow() {
                         close.close();
                     }
-                },
+                }
+                _ = forward => {},
             }
         }
     }
-    send_task.abort();
     layer_guard.lock().take();
 }
 
@@ -1006,12 +998,11 @@ mod tests {
         sessions.insert(key, udp_session_registry_entry(&old));
         let close = UdpSessionClose::easy_tier(key, old.close_tx.clone(), sessions.clone());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let send_task = tokio::spawn(std::future::pending::<()>());
-        let mut cleanup = Box::pin(close_udp_session_on_shutdown(
+        let mut cleanup = Box::pin(run_udp_session_until_closed(
             shutdown_rx,
             close.clone(),
-            send_task.abort_handle(),
             Arc::new(StdMutex::new(None)),
+            std::future::pending::<()>(),
         ));
         assert!(futures::poll!(&mut cleanup).is_pending());
         close.close();

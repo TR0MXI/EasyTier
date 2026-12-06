@@ -238,7 +238,6 @@ mod tests {
         sends: Mutex<Vec<(Vec<u8>, SocketAddr)>>,
     }
 
-    #[async_trait::async_trait]
     impl VirtualUdpSocket for MockSocket {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok("[::]:42000".parse().unwrap())

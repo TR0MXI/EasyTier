@@ -13,7 +13,6 @@ struct BatchSocket {
     submissions: mpsc::UnboundedSender<Submission>,
 }
 
-#[async_trait]
 impl VirtualUdpSocket for BatchSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(([127, 0, 0, 1], 10000).into())
@@ -242,7 +241,6 @@ struct BurstSocket {
     writable: Semaphore,
 }
 
-#[async_trait]
 impl VirtualUdpSocket for BurstSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(([127, 0, 0, 1], 10000).into())
@@ -260,35 +258,29 @@ impl VirtualUdpSocket for BurstSocket {
         unreachable!()
     }
 
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "async_trait would rewrite the trait's unboxed future signature"
-    )]
-    fn send_session_burst(
+    async fn send_session_burst(
         &self,
         _: SocketAddr,
         burst: &mut UdpSessionSendBurst<'_>,
-    ) -> impl Future<Output = io::Result<()>> + Send {
-        async move {
-            loop {
-                let mut attempted = Vec::new();
-                let result = burst.try_send_with(|bytes| {
-                    let id = bytes[UDP_TUNNEL_HEADER_SIZE];
-                    attempted.push(id);
-                    match id {
-                        b'B' if self.block_once.swap(false, Ordering::Relaxed) => {
-                            Err(io::ErrorKind::WouldBlock.into())
-                        }
-                        b'X' => Err(io::ErrorKind::PermissionDenied.into()),
-                        _ => Ok(()),
+    ) -> io::Result<()> {
+        loop {
+            let mut attempted = Vec::new();
+            let result = burst.try_send_with(|bytes| {
+                let id = bytes[UDP_TUNNEL_HEADER_SIZE];
+                attempted.push(id);
+                match id {
+                    b'B' if self.block_once.swap(false, Ordering::Relaxed) => {
+                        Err(io::ErrorKind::WouldBlock.into())
                     }
-                });
-                self.attempts.send(attempted).unwrap();
-                if matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
-                    self.writable.acquire().await.unwrap().forget();
-                } else {
-                    return result;
+                    b'X' => Err(io::ErrorKind::PermissionDenied.into()),
+                    _ => Ok(()),
                 }
+            });
+            self.attempts.send(attempted).unwrap();
+            if matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                self.writable.acquire().await.unwrap().forget();
+            } else {
+                return result;
             }
         }
     }

@@ -10,7 +10,6 @@ use std::{
     task::{Context, Poll},
 };
 
-use async_trait::async_trait;
 use futures::{FutureExt, Sink, SinkExt, StreamExt, task::AtomicWaker};
 
 use crate::{
@@ -34,7 +33,6 @@ use super::{ENABLED_FEATURE, FEATURE, MAX_SYMBOL_SIZE, PeerConnFec, PeerConnFecI
 
 struct LoopbackSocket(tokio::net::UdpSocket);
 
-#[async_trait]
 impl VirtualUdpSocket for LoopbackSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.local_addr()

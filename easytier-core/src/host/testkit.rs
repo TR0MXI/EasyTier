@@ -100,7 +100,6 @@ impl VirtualTcpListener for TestTcpListener {
 
 pub struct TestUdpSocket(pub SocketAddr);
 
-#[async_trait::async_trait]
 impl VirtualUdpSocket for TestUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.0)

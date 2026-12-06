@@ -1,6 +1,7 @@
+use bytes::BytesMut;
 use zerocopy::{FromBytes as _, IntoBytes as _};
 
-use super::{COMPRESSOR_TAIL_SIZE, CompressorAlgo, CompressorTail, ZCPacket};
+use super::{COMPRESSOR_TAIL_SIZE, CompressorAlgo, CompressorTail, TAIL_RESERVED_SIZE, ZCPacket};
 
 mod lzo;
 mod zstd;
@@ -42,26 +43,41 @@ impl DefaultCompressor {
         }
 
         let tail = CompressorTail::new(compress_algo);
-        let buf = self
-            .compress_raw(zc_packet.payload(), compress_algo)
-            .await?;
-
-        if buf.len() + COMPRESSOR_TAIL_SIZE > pm_header.len.get() as usize {
-            // 压缩后比原文更大，保留原始数据。
-            return Ok(());
-        }
-
-        zc_packet
-            .mut_peer_manager_header()
-            .expect("peer manager header verified on entry")
-            .set_compressed(true);
-
+        let original_len = pm_header.len.get() as usize;
         let payload_offset = zc_packet.payload_offset();
-        zc_packet.mut_inner().truncate(payload_offset);
-        zc_packet.mut_inner().extend_from_slice(&buf);
-        zc_packet.mut_inner().extend_from_slice(tail.as_bytes());
-
-        Ok(())
+        match compress_algo {
+            CompressorAlgo::ZstdDefault => {
+                let compressed_len = zstd::compress_to_scratch(zc_packet.payload(), compress_algo)?;
+                if compressed_len + COMPRESSOR_TAIL_SIZE > original_len {
+                    return Ok(());
+                }
+                zc_packet
+                    .mut_peer_manager_header()
+                    .expect("peer manager header verified on entry")
+                    .set_compressed(true);
+                zc_packet.mut_inner().truncate(payload_offset);
+                zstd::with_scratch(|buf| {
+                    zc_packet.mut_inner().extend_from_slice(buf);
+                });
+                zc_packet.mut_inner().extend_from_slice(tail.as_bytes());
+                Ok(())
+            }
+            CompressorAlgo::Lzo => {
+                let buf = lzo::compress(zc_packet.payload(), compress_algo)?;
+                if buf.len() + COMPRESSOR_TAIL_SIZE > original_len {
+                    return Ok(());
+                }
+                zc_packet
+                    .mut_peer_manager_header()
+                    .expect("peer manager header verified on entry")
+                    .set_compressed(true);
+                zc_packet.mut_inner().truncate(payload_offset);
+                zc_packet.mut_inner().extend_from_slice(&buf);
+                zc_packet.mut_inner().extend_from_slice(tail.as_bytes());
+                Ok(())
+            }
+            CompressorAlgo::None => Ok(()),
+        }
     }
 
     pub(crate) fn decompress_packet(zc_packet: &mut ZCPacket) -> Result<(), Error> {
@@ -89,6 +105,34 @@ impl DefaultCompressor {
             .ok_or(anyhow::anyhow!("Unknown algo: {:?}", tail))?;
 
         let expected_len = pm_header.len.get() as usize;
+        let payload_offset = zc_packet.payload_offset();
+
+        if matches!(algo, CompressorAlgo::ZstdDefault) {
+            let mut out =
+                BytesMut::with_capacity(payload_offset + expected_len + TAIL_RESERVED_SIZE);
+            out.extend_from_slice(&zc_packet.mut_inner()[..payload_offset]);
+            out.resize(payload_offset + expected_len, 0);
+            let actual_len = zstd::decompress_into(
+                &zc_packet.payload()[..text_len],
+                algo,
+                expected_len,
+                &mut out[payload_offset..payload_offset + expected_len],
+            )?;
+            if actual_len != expected_len {
+                anyhow::bail!(
+                    "Decompressed length mismatch: decompressed len {} != pm header len {}",
+                    actual_len,
+                    expected_len
+                );
+            }
+            *zc_packet.mut_inner() = out;
+            zc_packet
+                .mut_peer_manager_header()
+                .expect("peer manager header verified on entry")
+                .set_compressed(false);
+            return Ok(());
+        }
+
         let buf = decompress_payload(&zc_packet.payload()[..text_len], algo, Some(expected_len))?;
 
         if buf.len() != expected_len {
@@ -104,7 +148,6 @@ impl DefaultCompressor {
             .expect("peer manager header verified on entry")
             .set_compressed(false);
 
-        let payload_offset = zc_packet.payload_offset();
         zc_packet.mut_inner().truncate(payload_offset);
         zc_packet.mut_inner().extend_from_slice(&buf);
 
@@ -139,7 +182,7 @@ fn decompress_payload(
 ) -> Result<Vec<u8>, Error> {
     match algo {
         CompressorAlgo::ZstdDefault => zstd::decompress(data, algo, expected_len),
-        CompressorAlgo::Lzo => lzo::decompress(data, algo),
+        CompressorAlgo::Lzo => lzo::decompress(data, algo, expected_len),
         CompressorAlgo::None => Ok(data.to_vec()),
     }
 }

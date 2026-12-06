@@ -1,23 +1,22 @@
 use std::{
+    future::Future,
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use futures::SinkExt;
 use tokio::{
-    sync::{
-        OwnedSemaphorePermit, Semaphore,
-        mpsc::{Receiver, Sender, channel, error::TrySendError},
-    },
+    sync::mpsc::{Receiver, Sender, channel, error::TrySendError},
     task::JoinHandle,
 };
 
 use crate::{
-    foundation::time::{Instant, timeout},
+    foundation::time::{Instant, Sleep, sleep, timeout},
     packet::{
         PacketType, ZCPacket,
         traffic::{TrafficKind, traffic_kind},
@@ -29,9 +28,57 @@ use crate::{
 const ORDINARY_QUEUE_CAPACITY: usize = 32;
 pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
 
+/// 轻量无锁队列槽位池，替代 Tokio `OwnedSemaphorePermit` 以消除热路径信号量等待队列开销。
+pub(crate) struct AtomicSlotPool {
+    available: AtomicUsize,
+}
+
+impl AtomicSlotPool {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            available: AtomicUsize::new(capacity),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<AtomicSlotPermit> {
+        let mut current = self.available.load(Ordering::Relaxed);
+        loop {
+            if current == 0 {
+                return None;
+            }
+            match self.available.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(AtomicSlotPermit { pool: self.clone() }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.available.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) struct AtomicSlotPermit {
+    pool: Arc<AtomicSlotPool>,
+}
+
+impl Drop for AtomicSlotPermit {
+    #[inline]
+    fn drop(&mut self) {
+        self.pool.available.fetch_add(1, Ordering::Release);
+    }
+}
+
 struct QueuedPacket {
     packet: ZCPacket,
-    _slot: Option<OwnedSemaphorePermit>,
+    _slot: Option<AtomicSlotPermit>,
     enqueued_at: Option<Instant>,
 }
 
@@ -59,13 +106,13 @@ fn can_expire(packet: &ZCPacket) -> bool {
 pub struct MpscTunnelSender {
     sender: Sender<QueuedPacket>,
     heartbeat: Option<Sender<QueuedPacket>>,
-    base_slots: Option<Arc<Semaphore>>,
-    network_slots: Option<Arc<Semaphore>>,
+    base_slots: Option<Arc<AtomicSlotPool>>,
+    network_slots: Option<Arc<AtomicSlotPool>>,
     max_queue_delay_us: Option<Arc<AtomicU32>>,
 }
 
 impl MpscTunnelSender {
-    pub(crate) fn set_network_slots(&mut self, slots: Arc<Semaphore>) {
+    pub(crate) fn set_network_slots(&mut self, slots: Arc<AtomicSlotPool>) {
         self.network_slots = Some(slots);
     }
 
@@ -97,22 +144,20 @@ impl MpscTunnelSender {
         let slot = if let Some(base_slots) = &self.base_slots {
             Some(
                 base_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .ok()
-                    .or_else(|| {
-                        self.network_slots
-                            .as_ref()?
-                            .clone()
-                            .try_acquire_owned()
-                            .ok()
-                    })
+                    .try_acquire()
+                    .or_else(|| self.network_slots.as_ref()?.try_acquire())
                     .ok_or(TunnelError::BufferFull)?,
             )
         } else {
             None
         };
-        let enqueued_at = (slot.is_some() && can_expire(&packet)).then(Instant::now);
+        let enqueued_at = (slot.is_some()
+            && self
+                .max_queue_delay_us
+                .as_ref()
+                .is_some_and(|delay| delay.load(Ordering::Relaxed) != 0)
+            && can_expire(&packet))
+        .then(Instant::now);
         Ok((
             &self.sender,
             QueuedPacket {
@@ -175,7 +220,8 @@ impl MpscTunnelReceiver {
             MpscTunnelSender {
                 sender,
                 heartbeat: heartbeat_tx,
-                base_slots: connection.then(|| Arc::new(Semaphore::new(ORDINARY_QUEUE_CAPACITY))),
+                base_slots: connection
+                    .then(|| Arc::new(AtomicSlotPool::new(ORDINARY_QUEUE_CAPACITY))),
                 network_slots: None,
                 max_queue_delay_us: max_queue_delay_us.clone(),
             },
@@ -287,8 +333,16 @@ impl<T: Tunnel> MpscTunnel<T> {
         let (stream, mut sink) = tunnel.split();
 
         let task = tokio::spawn(async move {
+            let mut timeout_sleep = send_timeout.map(|_| Box::pin(sleep(Duration::ZERO)));
             loop {
-                if let Err(e) = Self::forward_one_round(&mut rx, &mut sink, send_timeout).await {
+                if let Err(e) = Self::forward_one_round(
+                    &mut rx,
+                    &mut sink,
+                    send_timeout,
+                    timeout_sleep.as_mut(),
+                )
+                .await
+                {
                     tracing::error!(?e, "forward error");
                     break;
                 }
@@ -311,10 +365,11 @@ impl<T: Tunnel> MpscTunnel<T> {
         rx: &mut MpscTunnelReceiver,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         send_timeout_ms: Option<Duration>,
+        timeout_sleep: Option<&mut Pin<Box<Sleep>>>,
     ) -> Result<(), TunnelError> {
         let item = rx.recv().await.ok_or(TunnelError::Shutdown)?;
-        if let Some(timeout_ms) = send_timeout_ms {
-            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms).await
+        if let (Some(timeout_ms), Some(sleep_timer)) = (send_timeout_ms, timeout_sleep) {
+            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms, sleep_timer).await
         } else {
             Self::forward_one_round_no_timeout(rx, sink, item).await
         }
@@ -332,8 +387,14 @@ impl<T: Tunnel> MpscTunnel<T> {
             return sink.flush().await;
         }
 
-        // 分轮刷新并限制每轮等待时间，以免大型 RPC 独占一次七秒发送操作。每个分片之间均检查 Ping/Pong。
-        let limit = if connection { 8 } else { usize::MAX };
+        // 常规数据合批上限提升至 32 减少刷新次数；展开大型 RPC 批次时维持 8 包上限，防止慢链路触发发送超时。
+        let limit = if !connection {
+            usize::MAX
+        } else if !rx.pending.as_slice().is_empty() {
+            8
+        } else {
+            32
+        };
         for _ in 1..limit {
             let Some(item) = rx.try_recv() else {
                 break;
@@ -356,20 +417,39 @@ impl<T: Tunnel> MpscTunnel<T> {
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
         timeout_ms: Duration,
+        sleep_timer: &mut Pin<Box<Sleep>>,
     ) -> Result<(), TunnelError> {
-        match timeout(timeout_ms, async move {
-            Self::forward_one_round_no_timeout(rx, sink, initial_item).await
+        let fut = Self::forward_one_round_no_timeout(rx, sink, initial_item);
+        tokio::pin!(fut);
+        // 绝大多数批次在首次轮询即可直接落盘，仅在底层真正背压挂起时才惰性读取时钟并武装复用定时器。
+        let mut armed = false;
+        let result = std::future::poll_fn(|cx: &mut Context<'_>| {
+            if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                return Poll::Ready(Ok(res));
+            }
+            if !armed {
+                sleep_timer.as_mut().reset(Instant::now() + timeout_ms);
+                armed = true;
+            }
+            if sleep_timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(()));
+            }
+            Poll::Pending
         })
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
+        .await;
+        match result {
+            Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 tracing::error!(?e, "forward error");
                 Err(e)
             }
-            Err(e) => {
-                tracing::error!(?e, "forward timeout");
-                Err(e.into())
+            Err(()) => {
+                tracing::error!("forward timeout");
+                let Err(elapsed) = timeout(Duration::ZERO, std::future::pending::<()>()).await
+                else {
+                    unreachable!("zero-timeout pending future always elapses");
+                };
+                Err(elapsed.into())
             }
         }
     }
@@ -444,7 +524,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn expired_data_releases_shared_slots_and_preserves_control_and_fifo() {
-        let network_slots = Arc::new(Semaphore::new(1));
+        let network_slots = Arc::new(AtomicSlotPool::new(1));
         let (mut sender, mut receiver) = MpscTunnelReceiver::channel(true);
         sender.set_network_slots(network_slots.clone());
         let make_packet = |kind: PacketType, payload: &[u8]| {
@@ -495,7 +575,7 @@ mod tests {
 
     #[test]
     fn connections_compete_for_shared_slots_and_keep_their_base() {
-        let network_slots = Arc::new(Semaphore::new(1));
+        let network_slots = Arc::new(AtomicSlotPool::new(1));
         let (mut first, first_rx) = MpscTunnelReceiver::channel(true);
         let (mut second, second_rx) = MpscTunnelReceiver::channel(true);
         for sender in [&mut first, &mut second] {
@@ -526,7 +606,7 @@ mod tests {
         let (mut newcomer, _newcomer_rx) = MpscTunnelReceiver::channel(true);
         newcomer.set_network_slots(network_slots.clone());
         let (mut other, _other_rx) = MpscTunnelReceiver::channel(true);
-        other.set_network_slots(Arc::new(Semaphore::new(1)));
+        other.set_network_slots(Arc::new(AtomicSlotPool::new(1)));
         for _ in 0..ORDINARY_QUEUE_CAPACITY {
             newcomer.try_send(rpc_fragment(b"base")).unwrap();
             other.try_send(rpc_fragment(b"base")).unwrap();
@@ -551,7 +631,7 @@ mod tests {
 
     #[test]
     fn borrowed_rpc_batch_uses_one_slot_and_expands_in_fifo_order() {
-        let network_slots = Arc::new(Semaphore::new(1));
+        let network_slots = Arc::new(AtomicSlotPool::new(1));
         let (mut sender, mut receiver) = MpscTunnelReceiver::channel(true);
         sender.set_network_slots(network_slots.clone());
         for _ in 0..ORDINARY_QUEUE_CAPACITY {

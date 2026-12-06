@@ -14,6 +14,7 @@ use crate::{
 };
 
 const PEER_CAPACITY: usize = 32;
+const WORKER_CACHE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) struct PeerReceiveQueue {
     pub(super) sender: mpsc::Sender<ZCPacket>,
@@ -78,10 +79,34 @@ impl PeerDataWorkers {
                         };
                         drop(ready);
                         let mut worker = delivery.worker();
-                        while let Some(packet) = receiver.recv().await {
+                        loop {
+                            let packet = if worker.has_cache() {
+                                match crate::foundation::time::timeout(
+                                    WORKER_CACHE_IDLE_TIMEOUT,
+                                    receiver.recv(),
+                                )
+                                .await
+                                {
+                                    Ok(Some(packet)) => packet,
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        worker.on_idle();
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                match receiver.recv().await {
+                                    Some(packet) => packet,
+                                    None => break,
+                                }
+                            };
                             worker.deliver(LocalPacket::new(packet)).await;
-                            if receiver.is_empty() {
-                                worker.on_idle();
+                            // 队列非空时短批次排空，减少任务调度与缓存刷新开销。
+                            for _ in 0..31 {
+                                let Ok(packet) = receiver.try_recv() else {
+                                    break;
+                                };
+                                worker.deliver(LocalPacket::new(packet)).await;
                             }
                         }
                     })

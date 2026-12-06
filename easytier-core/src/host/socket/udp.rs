@@ -1,7 +1,5 @@
 use std::{fmt, io, net::SocketAddr, sync::Arc, task::Poll};
 
-use async_trait::async_trait;
-
 use crate::socket::{
     SocketContext,
     udp::{
@@ -142,7 +140,6 @@ impl fmt::Debug for HostUdpSocket {
     }
 }
 
-#[async_trait]
 impl VirtualUdpSocket for HostUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)

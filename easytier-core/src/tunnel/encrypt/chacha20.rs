@@ -1,5 +1,5 @@
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, aead::AeadInOut};
-use rand::{TryRng as _, rngs::SysRng};
+use rand::Rng as _;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
@@ -90,9 +90,7 @@ impl Encryptor for ChaCha20Cipher {
             .transpose()?
             .unwrap_or_else(|| {
                 let mut nonce = [0u8; StandardAeadTail::NONCE_SIZE];
-                SysRng
-                    .try_fill_bytes(&mut nonce)
-                    .expect("system entropy unavailable");
+                rand::rng().fill_bytes(&mut nonce);
                 nonce.into()
             });
 

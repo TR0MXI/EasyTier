@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio::task::JoinHandle;
 
-use crate::host::packet::{HostPacketReceiver, PacketSink};
+use crate::host::packet::{HostPacketReceiver, PacketSink, PacketSinkTryWriteResult};
 
 /// 负责将实例出站包交给宿主的接口。
 #[async_trait::async_trait]
@@ -42,9 +42,19 @@ impl PacketEgressHost for PacketSinkEgress {
         }
         let sink = self.sink.clone();
         let task = tokio::spawn(async move {
-            while let Some(packet) = receiver.recv().await {
-                if let Err(error) = sink.write_packet(packet).await {
-                    tracing::warn!(?error, "host packet sink rejected an egress packet");
+            let mut batch = Vec::with_capacity(32);
+            while receiver.recv_many(&mut batch, 32).await > 0 {
+                for packet in batch.drain(..) {
+                    let result = match sink.try_write_packet(packet) {
+                        Ok(PacketSinkTryWriteResult::Written) => Ok(()),
+                        Ok(PacketSinkTryWriteResult::WouldBlock(packet)) => {
+                            sink.write_packet(packet).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(?error, "host packet sink rejected an egress packet");
+                    }
                 }
             }
         });

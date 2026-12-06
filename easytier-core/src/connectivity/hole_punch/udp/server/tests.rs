@@ -35,7 +35,6 @@ struct MockSocket {
     incoming_notify: tokio::sync::Notify,
 }
 
-#[async_trait]
 impl VirtualUdpSocket for MockSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)

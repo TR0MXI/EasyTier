@@ -53,10 +53,13 @@ pub fn new_host_tunnel(
                 )
                 .await;
             let item = match result {
-                Ok(message) => Ok(ZCPacket::new_from_buf(
-                    bytes::BytesMut::from(message.as_slice()),
-                    ZCPacketType::DummyTunnel,
-                )),
+                Ok(message) => {
+                    let mut buf = bytes::BytesMut::with_capacity(
+                        message.len() + crate::packet::TAIL_RESERVED_SIZE,
+                    );
+                    buf.extend_from_slice(&message);
+                    Ok(ZCPacket::new_from_buf(buf, ZCPacketType::DummyTunnel))
+                }
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return None,
                 Err(error) => Err(TunnelError::IOError(error)),
             };

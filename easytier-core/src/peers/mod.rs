@@ -103,10 +103,26 @@ impl PeerPacketEnvelope {
 #[derive(Clone)]
 pub(crate) struct PacketRecvChan(mpsc::Sender<PeerPacketEnvelope>);
 
+pub(crate) enum TrySendPacketResult {
+    Sent,
+    Full(ZCPacket),
+    Closed,
+}
+
 impl PacketRecvChan {
     #[cfg(feature = "proxy-packet")]
     pub(crate) fn try_send(&self, packet: ZCPacket) -> bool {
         self.0.try_send(PeerPacketEnvelope::local(packet)).is_ok()
+    }
+
+    pub(crate) fn try_send_packet(&self, packet: ZCPacket) -> TrySendPacketResult {
+        match self.0.try_send(PeerPacketEnvelope::local(packet)) {
+            Ok(()) => TrySendPacketResult::Sent,
+            Err(mpsc::error::TrySendError::Full(envelope)) => {
+                TrySendPacketResult::Full(envelope.packet)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => TrySendPacketResult::Closed,
+        }
     }
 
     /// 注入由本地子系统产生的数据包。节点层将它标记为本地来源，附属连接的权限仅随经过认证的连接传递。
@@ -199,10 +215,36 @@ impl From<Option<ZCPacket>> for PeerPacketFilterResult {
     }
 }
 
+/// 过滤器同步快路径模式，在注册入管线时缓存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterSyncMode {
+    /// 纯异步过滤器，直接走异步方法（零额外分支与值拷贝）。
+    Async,
+    /// 支持按 `&ZCPacket` 零拷贝快速跳过不匹配的包，命中时再走异步方法。
+    SkipCheck,
+    /// 完全同步处理，无需构造任何异步 Future。
+    SyncOnly,
+}
+
 /// 多线程管理器可以并发过滤不同节点的包，同一节点直接交付的本地数据按队列顺序处理。
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub(crate) trait PeerPacketFilter {
+    /// 声明同步快路径模式；在注册入管线时缓存。
+    fn sync_mode(&self) -> FilterSyncMode {
+        FilterSyncMode::Async
+    }
+
+    /// 当 `sync_mode() == FilterSyncMode::SkipCheck` 时调用，返回 `true` 表示零拷贝直接放行。
+    fn should_skip_peer_packet(&self, _packet: &ZCPacket) -> bool {
+        false
+    }
+
+    /// 当 `sync_mode() == FilterSyncMode::SyncOnly` 时调用，完全同步处理数据包。
+    fn process_peer_packet_sync(&self, zc_packet: ZCPacket) -> PeerPacketFilterResult {
+        PeerPacketFilterResult::Pass(zc_packet)
+    }
+
     /// 处理来自对端的数据包，返回后续过滤器应接收的包。
     async fn try_process_packet_from_peer(&self, zc_packet: ZCPacket) -> PeerPacketFilterResult {
         PeerPacketFilterResult::Pass(zc_packet)
@@ -213,6 +255,21 @@ pub(crate) trait PeerPacketFilter {
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(Arc)]
 pub(crate) trait NicPacketFilter {
+    /// 声明同步快路径模式；在注册入管线时缓存。
+    fn sync_mode(&self) -> FilterSyncMode {
+        FilterSyncMode::Async
+    }
+
+    /// 当 `sync_mode() == FilterSyncMode::SkipCheck` 时调用，返回 `true` 表示零拷贝直接放行。
+    fn should_skip_nic_packet(&self, _data: &ZCPacket) -> bool {
+        false
+    }
+
+    /// 当 `sync_mode() == FilterSyncMode::SyncOnly` 时调用，完全同步处理数据包。
+    fn process_nic_packet_sync(&self, data: ZCPacket) -> Option<ZCPacket> {
+        Some(data)
+    }
+
     /// 返回需要继续转发的数据包，或消费该包并返回空值。
     async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket>;
 }

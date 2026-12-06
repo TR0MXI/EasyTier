@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use openssl::symm::{Cipher, Crypter, Mode};
 use rand::Rng as _;
 use zerocopy::{FromBytes as _, FromZeros as _, IntoBytes as _};
@@ -5,6 +7,10 @@ use zerocopy::{FromBytes as _, FromZeros as _, IntoBytes as _};
 use crate::packet::{StandardAeadTail, ZCPacket};
 
 use super::{Encryptor, Error};
+
+thread_local! {
+    static OPENSSL_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone)]
 pub struct OpenSslCipher {
@@ -71,15 +77,20 @@ impl Encryptor for OpenSslCipher {
             .map_err(|_| Error::DecryptionFailed)?;
 
         let text_len = payload_len - StandardAeadTail::SIZE;
-        let mut output = vec![0; text_len + cipher.block_size()];
-        let mut written = decrypter
-            .update(&packet.payload()[..text_len], &mut output)
-            .map_err(|_| Error::DecryptionFailed)?;
-        written += decrypter
-            .finalize(&mut output[written..])
-            .map_err(|_| Error::DecryptionFailed)?;
-
-        packet.mut_payload()[..written].copy_from_slice(&output[..written]);
+        let needed = text_len + cipher.block_size();
+        let written = OPENSSL_SCRATCH.with_borrow_mut(|output| -> Result<usize, Error> {
+            if output.len() < needed {
+                output.resize(needed, 0);
+            }
+            let mut written = decrypter
+                .update(&packet.payload()[..text_len], output)
+                .map_err(|_| Error::DecryptionFailed)?;
+            written += decrypter
+                .finalize(&mut output[written..])
+                .map_err(|_| Error::DecryptionFailed)?;
+            packet.mut_payload()[..written].copy_from_slice(&output[..written]);
+            Ok(written)
+        })?;
         packet
             .mut_peer_manager_header()
             .expect("peer manager header verified on entry")
@@ -116,14 +127,20 @@ impl Encryptor for OpenSslCipher {
         let mut encrypter = Crypter::new(cipher, Mode::Encrypt, key, Some(&tail.nonce))
             .map_err(|_| Error::EncryptionFailed)?;
         let payload_len = packet.payload().len();
-        let mut output = vec![0; payload_len + cipher.block_size()];
-        let mut written = encrypter
-            .update(packet.payload(), &mut output)
-            .map_err(|_| Error::EncryptionFailed)?;
-        written += encrypter
-            .finalize(&mut output[written..])
-            .map_err(|_| Error::EncryptionFailed)?;
-        packet.mut_payload()[..written].copy_from_slice(&output[..written]);
+        let needed = payload_len + cipher.block_size();
+        OPENSSL_SCRATCH.with_borrow_mut(|output| -> Result<(), Error> {
+            if output.len() < needed {
+                output.resize(needed, 0);
+            }
+            let mut written = encrypter
+                .update(packet.payload(), output)
+                .map_err(|_| Error::EncryptionFailed)?;
+            written += encrypter
+                .finalize(&mut output[written..])
+                .map_err(|_| Error::EncryptionFailed)?;
+            packet.mut_payload()[..written].copy_from_slice(&output[..written]);
+            Ok(())
+        })?;
         encrypter
             .get_tag(&mut tail.tag)
             .map_err(|_| Error::EncryptionFailed)?;

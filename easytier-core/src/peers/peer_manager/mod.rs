@@ -29,7 +29,7 @@ use std::{
 use crate::config::peers::{PeerNetworkConfig, RoutingAlgorithm};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex as SyncMutex;
-use tokio::sync::{Mutex, RwLock, mpsc::UnboundedSender};
+use tokio::sync::{Mutex, mpsc::UnboundedSender};
 use tokio::task::JoinSet;
 
 use crate::{
@@ -187,9 +187,8 @@ struct NicPacketProcessor {
     nic_channel: HostPacketSender,
 }
 
-#[async_trait::async_trait]
-impl PeerPacketFilter for NicPacketProcessor {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+impl NicPacketProcessor {
+    fn process_sync(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let hdr = packet.peer_manager_header().unwrap();
         if hdr.packet_type == PacketType::Data as u8 && !hdr.is_not_send_to_tun() {
             if hdr.is_encrypted() || hdr.is_compressed() {
@@ -219,13 +218,27 @@ impl PeerPacketFilter for NicPacketProcessor {
     }
 }
 
+#[async_trait::async_trait]
+impl PeerPacketFilter for NicPacketProcessor {
+    fn sync_mode(&self) -> super::FilterSyncMode {
+        super::FilterSyncMode::SyncOnly
+    }
+
+    fn process_peer_packet_sync(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+        self.process_sync(packet)
+    }
+
+    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+        self.process_sync(packet)
+    }
+}
+
 struct PeerRpcPacketProcessor {
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
 }
 
-#[async_trait::async_trait]
-impl PeerPacketFilter for PeerRpcPacketProcessor {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+impl PeerRpcPacketProcessor {
+    fn process_sync(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let hdr = packet.peer_manager_header().unwrap();
         if hdr.packet_type == PacketType::TaRpc as u8
             || hdr.packet_type == PacketType::RpcReq as u8
@@ -236,6 +249,21 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
         } else {
             PeerPacketFilterResult::Pass(packet)
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerPacketFilter for PeerRpcPacketProcessor {
+    fn sync_mode(&self) -> super::FilterSyncMode {
+        super::FilterSyncMode::SyncOnly
+    }
+
+    fn process_peer_packet_sync(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+        self.process_sync(packet)
+    }
+
+    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+        self.process_sync(packet)
     }
 }
 
@@ -297,7 +325,7 @@ pub(crate) struct PeerManagerCore {
 
 pub(crate) struct PeerPacketBinding {
     nic_channel: HostPacketSender,
-    exit_nodes: Option<Arc<RwLock<Vec<IpAddr>>>>,
+    exit_nodes: Option<Arc<ArcSwap<Vec<IpAddr>>>>,
 }
 
 impl From<HostPacketSender> for PeerPacketBinding {
@@ -585,7 +613,7 @@ impl PeerManagerCore {
         let nic_packet_process_pipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let exit_nodes = binding
             .exit_nodes
-            .unwrap_or_else(|| Arc::new(RwLock::new(exit_nodes)));
+            .unwrap_or_else(|| Arc::new(ArcSwap::from_pointee(exit_nodes)));
         let relay_peer_map = super::foreign_network::relay_transport::new_relay_peer_map(
             peers.clone(),
             Some(foreign_network_client.clone()),

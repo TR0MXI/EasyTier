@@ -386,7 +386,7 @@ async fn full_host_packet_queue_does_not_block_peer_packet_processing() {
 #[test]
 fn managed_nic_pipeline_removal_preserves_in_flight_snapshot() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let pipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
+    let pipeline: pipeline::NicPacketPipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
     let registration =
         pipeline::register(&pipeline, Arc::new(DropCountingNicFilter(drops.clone())));
     let reader = pipeline.load_full();
@@ -403,7 +403,7 @@ fn managed_nic_pipeline_removal_preserves_in_flight_snapshot() {
 #[test]
 fn managed_pipeline_guard_releases_filter_without_a_runtime() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let pipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
+    let pipeline: pipeline::NicPacketPipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
     let registration =
         pipeline::register(&pipeline, Arc::new(DropCountingNicFilter(drops.clone())));
 

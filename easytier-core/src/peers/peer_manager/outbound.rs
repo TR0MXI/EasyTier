@@ -6,11 +6,54 @@ use super::{PeerManagerCore, PeerPacketBinding};
 use crate::foundation::time::Instant;
 use crate::{foundation::task::ExternalTaskSignal, host::packet::HostPacketSender};
 use anyhow::Context as _;
+use arc_swap::ArcSwap;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
-use tokio::sync::RwLock;
+
+enum DstPeers {
+    Empty,
+    One(PeerId),
+    Many(Vec<PeerId>),
+}
+
+impl DstPeers {
+    #[inline]
+    fn as_slice(&self) -> &[PeerId] {
+        match self {
+            DstPeers::Empty => &[],
+            DstPeers::One(peer) => std::slice::from_ref(peer),
+            DstPeers::Many(peers) => peers.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            DstPeers::Empty => true,
+            DstPeers::One(_) => false,
+            DstPeers::Many(peers) => peers.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, peer: PeerId) {
+        match self {
+            DstPeers::Empty => *self = DstPeers::One(peer),
+            DstPeers::One(first) => *self = DstPeers::Many(vec![*first, peer]),
+            DstPeers::Many(peers) => peers.push(peer),
+        }
+    }
+
+    fn into_vec(self) -> Vec<PeerId> {
+        match self {
+            DstPeers::Empty => Vec::new(),
+            DstPeers::One(peer) => vec![peer],
+            DstPeers::Many(peers) => peers,
+        }
+    }
+}
 
 use super::{
     PeerManagerTrafficCounters, RecentTrafficTracker, get_next_hop_policy,
@@ -71,7 +114,7 @@ pub(crate) struct PeerPacketIo {
     pub(super) relay_peer_map: Arc<RelayPeerMap>,
     pub(super) nic_packet_process_pipeline: NicPacketPipeline,
     pub(super) encoding: PeerPacketEncoding,
-    pub(super) exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+    pub(super) exit_nodes: Arc<ArcSwap<Vec<IpAddr>>>,
     pub(super) recent_traffic: RecentTrafficTracker,
     pub(super) traffic_metrics: Arc<TrafficMetricRecorder>,
     pub(super) acl_filter: Arc<AclFilter>,
@@ -146,10 +189,56 @@ impl PeerPacketIo {
             return None;
         }
 
-        let pipelines = self.nic_packet_process_pipeline.load_full();
-        for pipeline in pipelines.iter().rev() {
-            if let Some(filter) = pipeline.filter_if_active() {
-                data = filter.try_process_packet_from_nic(data).await?;
+        let mut async_from = None;
+        {
+            let pipelines = self.nic_packet_process_pipeline.load();
+            if pipelines.is_empty() {
+                return Some(data);
+            }
+            for (index, pipeline) in pipelines.iter().enumerate().rev() {
+                let Some(filter) = pipeline.filter_if_active() else {
+                    continue;
+                };
+                match pipeline.sync_mode() {
+                    crate::peers::FilterSyncMode::SyncOnly => {
+                        data = filter.process_nic_packet_sync(data)?;
+                    }
+                    crate::peers::FilterSyncMode::SkipCheck => {
+                        if !filter.should_skip_nic_packet(&data) {
+                            async_from = Some((Arc::clone(&*pipelines), index));
+                            break;
+                        }
+                    }
+                    crate::peers::FilterSyncMode::Async => {
+                        async_from = Some((Arc::clone(&*pipelines), index));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((pipelines, start_index)) = async_from {
+            for (offset, pipeline) in pipelines[..=start_index].iter().rev().enumerate() {
+                let Some(filter) = pipeline.filter_if_active() else {
+                    continue;
+                };
+                if offset == 0 {
+                    data = filter.try_process_packet_from_nic(data).await?;
+                } else {
+                    match pipeline.sync_mode() {
+                        crate::peers::FilterSyncMode::SyncOnly => {
+                            data = filter.process_nic_packet_sync(data)?;
+                        }
+                        crate::peers::FilterSyncMode::SkipCheck => {
+                            if !filter.should_skip_nic_packet(&data) {
+                                data = filter.try_process_packet_from_nic(data).await?;
+                            }
+                        }
+                        crate::peers::FilterSyncMode::Async => {
+                            data = filter.try_process_packet_from_nic(data).await?;
+                        }
+                    }
+                }
             }
         }
 
@@ -307,18 +396,21 @@ impl PeerPacketIo {
             .collect()
     }
 
-    pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
+    fn resolve_dst_peers_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (DstPeers, bool) {
         let mut is_exit_node = false;
-        let mut dst_peers = vec![];
+        let mut dst_peers = DstPeers::Empty;
         if self.is_all_peers_broadcast_ipv4(ipv4_addr) {
-            dst_peers.extend(self.peers.list_broadcast_peer_ids(true));
+            let peers = self.peers.list_broadcast_peer_ids(true);
+            if !peers.is_empty() {
+                dst_peers = DstPeers::Many(peers);
+            }
         } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr) {
-            dst_peers.push(peer_id);
+            dst_peers = DstPeers::One(peer_id);
         } else if !self
             .settings
             .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
         {
-            for exit_node in self.exit_nodes.read().await.iter() {
+            for exit_node in self.exit_nodes.load().iter() {
                 let IpAddr::V4(exit_node) = exit_node else {
                     continue;
                 };
@@ -339,26 +431,29 @@ impl PeerPacketIo {
                 %ipv4_addr,
                 "no peer route for external IPv4; use local exit-node fallback"
             );
-            dst_peers.push(self.my_peer_id);
+            dst_peers = DstPeers::One(self.my_peer_id);
             is_exit_node = true;
         }
         (dst_peers, is_exit_node)
     }
 
-    pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
+    fn resolve_dst_peers_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (DstPeers, bool) {
         let mut is_exit_node = false;
-        let mut dst_peers = vec![];
+        let mut dst_peers = DstPeers::Empty;
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
-            dst_peers.extend(self.peers.list_broadcast_peer_ids(false));
+            let peers = self.peers.list_broadcast_peer_ids(false);
+            if !peers.is_empty() {
+                dst_peers = DstPeers::Many(peers);
+            }
         } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr) {
-            dst_peers.push(peer_id);
+            dst_peers = DstPeers::One(peer_id);
         } else if !ipv6_addr.is_unicast_link_local()
             && let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id()
         {
-            dst_peers.push(peer_id);
+            dst_peers = DstPeers::One(peer_id);
         } else if !ipv6_addr.is_unicast_link_local() {
             // 链路本地地址只能在本链路转发。
-            for exit_node in self.exit_nodes.read().await.iter() {
+            for exit_node in self.exit_nodes.load().iter() {
                 let IpAddr::V6(exit_node) = exit_node else {
                     continue;
                 };
@@ -371,6 +466,16 @@ impl PeerPacketIo {
         }
 
         (dst_peers, is_exit_node)
+    }
+
+    pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
+        let (peers, is_exit_node) = self.resolve_dst_peers_ipv4(ipv4_addr);
+        (peers.into_vec(), is_exit_node)
+    }
+
+    pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
+        let (peers, is_exit_node) = self.resolve_dst_peers_ipv6(ipv6_addr);
+        (peers.into_vec(), is_exit_node)
     }
 
     pub async fn send_msg_by_ip(
@@ -426,9 +531,10 @@ impl PeerPacketIo {
         }
 
         let (dst_peers, is_exit_node) = match ip_addr {
-            IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(&ipv4_addr).await,
-            IpAddr::V6(ipv6_addr) => self.get_msg_dst_peer_ipv6(&ipv6_addr).await,
+            IpAddr::V4(ipv4_addr) => self.resolve_dst_peers_ipv4(&ipv4_addr),
+            IpAddr::V6(ipv6_addr) => self.resolve_dst_peers_ipv6(&ipv6_addr),
         };
+        let dst_peers = dst_peers.as_slice();
 
         if dst_peers.is_empty() {
             tracing::trace!("no peer id for ip: {}", ip_addr);
@@ -547,11 +653,18 @@ pub(crate) async fn send_msg_internal(
     } else {
         None
     };
+    let is_forwarded = !peers.is_self(hdr.from_peer_id.get());
     let send_result = async {
-        if let Some(gateway) = latency_first_gateway
-            && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
-        {
-            return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
+        if let Some(gateway) = latency_first_gateway {
+            if !relay_peer_map.is_secure_mode_enabled() || is_forwarded {
+                if peers.has_peer(gateway) {
+                    return peers.send_msg_directly(msg, gateway).await;
+                } else if foreign_network_client.has_next_hop(gateway) {
+                    return foreign_network_client.send_msg(msg, gateway).await;
+                }
+            } else if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
+                return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
+            }
         }
         let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
             match peer.try_send_msg(msg).await? {
@@ -569,7 +682,20 @@ pub(crate) async fn send_msg_internal(
         } else if foreign_network_client.has_next_hop(dst_peer_id) {
             foreign_network_client.send_msg(msg, dst_peer_id).await
         } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()) {
-            if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
+            if !relay_peer_map.is_secure_mode_enabled() || is_forwarded {
+                if peers.has_peer(gateway) {
+                    peers.send_msg_directly(msg, gateway).await
+                } else if foreign_network_client.has_next_hop(gateway) {
+                    foreign_network_client.send_msg(msg, gateway).await
+                } else {
+                    tracing::warn!(
+                        ?gateway,
+                        ?dst_peer_id,
+                        "cannot send msg to peer through gateway"
+                    );
+                    Err(Error::RouteError(None))
+                }
+            } else if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
                 relay_peer_map.send_msg(msg, dst_peer_id, policy).await
             } else {
                 tracing::warn!(
@@ -664,7 +790,7 @@ impl PeerManagerCore {
 
     /// 替换出口节点地址列表。
     pub async fn update_exit_nodes(&self, exit_nodes: Vec<IpAddr>) {
-        *self.packet_io.exit_nodes.write().await = exit_nodes;
+        self.packet_io.exit_nodes.store(Arc::new(exit_nodes));
     }
 
     pub(crate) fn attached_packet_binding(

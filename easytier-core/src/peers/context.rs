@@ -19,7 +19,6 @@ use easytier_proto::{
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use tokio::sync::Semaphore;
 
 pub use crate::config::{NetworkIdentity, NetworkSecretDigest};
 use crate::{
@@ -35,7 +34,10 @@ use crate::{
         fec_metrics::PeerConnFecMetrics,
         util::shrink_dashmap,
     },
-    tunnel::{HostAeadFactory, mpsc::NETWORK_QUEUE_SLOTS},
+    tunnel::{
+        HostAeadFactory,
+        mpsc::{AtomicSlotPool, NETWORK_QUEUE_SLOTS},
+    },
 };
 
 pub(crate) const SECRET_PROOF_PREFIX: &[u8] = b"easytier secret proof";
@@ -224,7 +226,7 @@ impl CorePeerContext {
             traffic: Arc::new(PeerTraffic::new(
                 config,
                 stats_manager,
-                Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
+                Arc::new(AtomicSlotPool::new(NETWORK_QUEUE_SLOTS)),
             )),
             events: Arc::new(PeerEvents {
                 subscribers: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,

@@ -22,7 +22,6 @@ struct ReloadUdpSocket {
     sent: mpsc::UnboundedSender<Datagram>,
 }
 
-#[async_trait::async_trait]
 impl VirtualUdpSocket for ReloadUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.address)

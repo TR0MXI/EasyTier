@@ -443,7 +443,6 @@ mod tests {
         sent: parking_lot::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
     }
 
-    #[async_trait::async_trait]
     impl VirtualUdpSocket for RecordingSocket {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok("127.0.0.1:40000".parse().unwrap())

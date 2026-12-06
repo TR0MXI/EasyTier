@@ -224,7 +224,9 @@ impl ZCPacket {
 
     /// 根据给定载荷创建数据包。
     pub fn new_with_payload(payload: &[u8]) -> Self {
-        let mut buf = BytesMut::with_capacity(PAYLOAD_OFFSET_FOR_NIC_PACKET + payload.len());
+        let mut buf = BytesMut::with_capacity(
+            PAYLOAD_OFFSET_FOR_NIC_PACKET + payload.len() + TAIL_RESERVED_SIZE,
+        );
         buf.extend_from_slice(&[0; PAYLOAD_OFFSET_FOR_NIC_PACKET]);
         buf.extend_from_slice(payload);
         Self::new_from_buf(buf, ZCPacketType::NIC)
@@ -250,7 +252,9 @@ impl ZCPacket {
         let total_payload_len =
             foreign_network_hdr.get_header_len() + foreign_zc_packet.tunnel_payload().len();
 
-        let mut buf = BytesMut::with_capacity(PAYLOAD_OFFSET_FOR_NIC_PACKET + total_payload_len);
+        let mut buf = BytesMut::with_capacity(
+            PAYLOAD_OFFSET_FOR_NIC_PACKET + total_payload_len + TAIL_RESERVED_SIZE,
+        );
         buf.extend_from_slice(&[0; PAYLOAD_OFFSET_FOR_NIC_PACKET]);
         buf.extend_from_slice(foreign_network_hdr.as_bytes());
         buf.extend_from_slice(network_name.as_bytes());
@@ -472,7 +476,8 @@ impl ZCPacket {
             let new_pm_offset = target_packet_type
                 .get_packet_offsets()
                 .peer_manager_header_offset;
-            let mut buf = BytesMut::with_capacity(new_pm_offset + tunnel_payload.len());
+            let mut buf =
+                BytesMut::with_capacity(new_pm_offset + tunnel_payload.len() + TAIL_RESERVED_SIZE);
             buf.resize(new_pm_offset, 0);
             buf.extend_from_slice(tunnel_payload);
             let mut packet = Self::new_from_buf(buf, target_packet_type);

@@ -411,7 +411,6 @@ impl MockVirtualUdpSocket {
     }
 }
 
-#[async_trait]
 impl VirtualUdpSocket for MockVirtualUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
@@ -516,7 +515,6 @@ fn easytier_stun_request(change_ip: bool, change_port: bool) -> Vec<u8> {
 #[test]
 fn udp_session_setup_failure_precedes_reader_start() {
     struct UnavailableSocket;
-    #[async_trait]
     impl VirtualUdpSocket for UnavailableSocket {
         fn prepare_session(&self) -> io::Result<()> {
             Err(io::Error::other("unavailable"))
@@ -539,7 +537,6 @@ struct FailingSendVirtualUdpSocket {
     local_addr: SocketAddr,
 }
 
-#[async_trait]
 impl VirtualUdpSocket for FailingSendVirtualUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
@@ -779,7 +776,6 @@ async fn hole_punch_observer_registry_does_not_keep_listener_alive() {
     assert_eq!(Arc::strong_count(&socket), 1);
 }
 
-#[async_trait]
 impl VirtualUdpSocket for AutoSackVirtualUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
@@ -1704,6 +1700,7 @@ async fn udp_session_recv_loop_error_closes_registered_sessions() {
     }
     .run(
         classified_sessions.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
         classified_accepts,
         Arc::new(NoopUdpSessionStunResponder),
     )
@@ -1760,6 +1757,7 @@ async fn udp_session_layer_accepts_syn_and_sends_sack() {
         socket.clone(),
         sessions.clone(),
         mux_accepted_tx,
+        Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
         peer_addr,
         conn_id,
         &new_syn_packet(conn_id, magic),
@@ -1804,6 +1802,7 @@ async fn duplicate_syn_sack_send_failure_closes_existing_session() {
         socket,
         sessions.clone(),
         mux_accepted_tx,
+        Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
         peer_addr,
         conn_id,
         &new_syn_packet(conn_id, magic),
@@ -1833,6 +1832,7 @@ async fn delayed_sack_send_failure_preserves_replacement() {
         socket.clone(),
         sessions.clone(),
         accepted,
+        Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
         peer_addr,
         key.conn_id,
         &new_syn_packet(key.conn_id, 1),
@@ -1886,6 +1886,7 @@ async fn full_accept_queue_does_not_block_udp_session_recv_loop() {
         socket.clone(),
         sessions.clone(),
         mux_accepted_tx,
+        Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
         peer_addr,
         conn_id,
         &new_syn_packet(conn_id, magic),
@@ -2091,6 +2092,7 @@ async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
         }
         .run(
             classified_sessions,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             classified_accepts,
             stun_responder.clone(),
         ),

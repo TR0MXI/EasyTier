@@ -270,8 +270,8 @@ fn parse_quic_varint(data: &[u8]) -> Option<(u64, usize)> {
     Some((value, len))
 }
 
-/// 从 QUIC Initial 中提取目的连接标识。
-pub fn parse_quic_initial_dcid(data: &[u8]) -> Option<Vec<u8>> {
+/// 从 QUIC Initial 中借用目的连接标识（零堆分配）。
+fn parse_quic_initial_dcid_slice(data: &[u8]) -> Option<&[u8]> {
     const QUIC_INITIAL_HEADER_FORM_AND_FIXED_BIT: u8 = 0xC0;
     const QUIC_LONG_PACKET_TYPE_MASK: u8 = 0x30;
     const QUIC_MIN_INITIAL_DATAGRAM_LEN: usize = 1200;
@@ -313,11 +313,16 @@ pub fn parse_quic_initial_dcid(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    Some(dcid.to_vec())
+    Some(dcid)
+}
+
+/// 从 QUIC Initial 中提取目的连接标识。
+pub fn parse_quic_initial_dcid(data: &[u8]) -> Option<Vec<u8>> {
+    parse_quic_initial_dcid_slice(data).map(ToOwned::to_owned)
 }
 
 fn is_quic_packet(data: &[u8]) -> bool {
-    parse_quic_initial_dcid(data).is_some()
+    parse_quic_initial_dcid_slice(data).is_some()
 }
 
 pub(super) fn inspect_easytier_udp_datagram(

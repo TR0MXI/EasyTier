@@ -28,7 +28,7 @@ impl ControlTrafficCounters {
 pub(crate) struct PeerTraffic {
     pub(super) config: CoreRuntimeConfigStore,
     pub(super) stats_manager: Arc<StatsManager>,
-    pub(super) send_queue_slots: Arc<Semaphore>,
+    pub(super) send_queue_slots: Arc<AtomicSlotPool>,
     control_counters: RapidDashMap<String, ControlTrafficCounters>,
 }
 
@@ -36,7 +36,7 @@ impl PeerTraffic {
     pub(super) fn new(
         config: CoreRuntimeConfigStore,
         stats_manager: Arc<StatsManager>,
-        send_queue_slots: Arc<Semaphore>,
+        send_queue_slots: Arc<AtomicSlotPool>,
     ) -> Self {
         Self {
             config,
@@ -151,7 +151,7 @@ impl PeerTraffic {
         )
     }
 
-    pub(crate) fn send_queue_slots(&self) -> Arc<Semaphore> {
+    pub(crate) fn send_queue_slots(&self) -> Arc<AtomicSlotPool> {
         self.send_queue_slots.clone()
     }
 

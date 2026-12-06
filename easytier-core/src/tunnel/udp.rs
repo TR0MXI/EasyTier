@@ -274,7 +274,6 @@ mod tests {
     use parking_lot::Mutex as StdMutex;
     use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
-    use async_trait::async_trait;
     use futures::{SinkExt, StreamExt};
     use tokio::{
         sync::mpsc::{Receiver, channel},
@@ -305,7 +304,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl VirtualUdpSocket for MockVirtualUdpSocket {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok(self.local_addr)

@@ -469,7 +469,10 @@ impl PeerConn {
         );
     }
 
-    pub(super) fn set_network_queue_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
+    pub(super) fn set_network_queue_slots(
+        &mut self,
+        slots: Arc<crate::tunnel::mpsc::AtomicSlotPool>,
+    ) {
         self.sink.set_network_slots(slots);
     }
 

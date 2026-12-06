@@ -29,6 +29,11 @@ impl HostPacketReceiver {
     pub async fn recv(&mut self) -> Option<HostPacket> {
         self.receiver.recv().await
     }
+
+    /// 批量接收最多 `limit` 个 IP 数据包。
+    pub async fn recv_many(&mut self, buffer: &mut Vec<HostPacket>, limit: usize) -> usize {
+        self.receiver.recv_many(buffer, limit).await
+    }
 }
 
 pub(crate) fn host_packet_channel() -> (HostPacketSender, HostPacketReceiver) {
@@ -90,15 +95,40 @@ impl fmt::Debug for HostPacket {
     }
 }
 
+/// 同步尝试向宿主写入数据包的结果。
+pub enum PacketSinkTryWriteResult {
+    /// 数据包已被宿主同步接管。
+    Written,
+    /// 宿主当前不可写，归还数据包供异步路径等待发送。
+    WouldBlock(HostPacket),
+}
+
 /// 接收从组网发出的 IP 包并接管其所有权。宿主决定将包交给 TUN、Go 回调或其他后端。
 #[async_trait]
 pub trait PacketSink: Send + Sync + 'static {
+    /// 同步快路径：队列未满或底层可写时直接交付，避免每包异步装箱。
+    fn try_write_packet(&self, packet: HostPacket) -> anyhow::Result<PacketSinkTryWriteResult> {
+        Ok(PacketSinkTryWriteResult::WouldBlock(packet))
+    }
+
     /// 将一个数据包写入宿主。
     async fn write_packet(&self, packet: HostPacket) -> anyhow::Result<()>;
 }
 
 #[async_trait]
 impl PacketSink for mpsc::Sender<Vec<u8>> {
+    fn try_write_packet(&self, packet: HostPacket) -> anyhow::Result<PacketSinkTryWriteResult> {
+        match self.try_send(packet.payload().to_vec()) {
+            Ok(()) => Ok(PacketSinkTryWriteResult::Written),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Ok(PacketSinkTryWriteResult::WouldBlock(packet))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(anyhow::anyhow!("packet sink channel is closed"))
+            }
+        }
+    }
+
     async fn write_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
         self.send(packet.payload().to_vec())
             .await
@@ -120,6 +150,18 @@ impl HostPacketChannelSink {
 
 #[async_trait]
 impl PacketSink for HostPacketChannelSink {
+    fn try_write_packet(&self, packet: HostPacket) -> anyhow::Result<PacketSinkTryWriteResult> {
+        match self.sender.try_send(packet) {
+            Ok(()) => Ok(PacketSinkTryWriteResult::Written),
+            Err(mpsc::error::TrySendError::Full(packet)) => {
+                Ok(PacketSinkTryWriteResult::WouldBlock(packet))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(anyhow::anyhow!("packet sink channel is closed"))
+            }
+        }
+    }
+
     async fn write_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
         self.sender
             .send(packet)
@@ -204,6 +246,16 @@ impl<I> PacketSink for HostPacketSink<I>
 where
     I: HostPacketIo,
 {
+    fn try_write_packet(&self, packet: HostPacket) -> anyhow::Result<PacketSinkTryWriteResult> {
+        match self.io.try_write_packet(self.handle, packet.payload()) {
+            Ok(()) => Ok(PacketSinkTryWriteResult::Written),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Ok(PacketSinkTryWriteResult::WouldBlock(packet))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn write_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
         loop {
             match self.io.try_write_packet(self.handle, packet.payload()) {

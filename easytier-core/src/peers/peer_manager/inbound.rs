@@ -79,6 +79,7 @@ impl PeerManagerCore {
                 compress_tx_bytes_after: self.counters.compress_tx_bytes_after.clone(),
             },
             stats_mgr: stats,
+            relay_handshake_permits: Arc::new(tokio::sync::Semaphore::new(16)),
         };
 
         let mut tasks = self.tasks.lock();
@@ -144,22 +145,42 @@ struct PeerPacketRouter {
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
     counters: PeerPacketRouterCounters,
+    relay_handshake_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl PeerPacketRouter {
+    const CACHE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
     async fn run(self, mut packet_recv: PacketRecvChanReceiver) {
         let mut worker = self.local.worker();
         let mut foreign_counters = HashMap::new();
-        while let Ok(envelope) = recv_packet_envelope_from_chan(&mut packet_recv).await {
+        loop {
+            let envelope = if worker.has_cache() {
+                match crate::foundation::time::timeout(
+                    Self::CACHE_IDLE_TIMEOUT,
+                    recv_packet_envelope_from_chan(&mut packet_recv),
+                )
+                .await
+                {
+                    Ok(Ok(envelope)) => envelope,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        worker.on_idle();
+                        continue;
+                    }
+                }
+            } else {
+                match recv_packet_envelope_from_chan(&mut packet_recv).await {
+                    Ok(envelope) => envelope,
+                    Err(_) => break,
+                }
+            };
             if let Some(batch) = self.route_packet(envelope, &mut foreign_counters).await {
                 for packet in batch.into_batch() {
                     if let Some(local) = self.handle_relay(LocalPacket::new(packet)).await {
                         worker.deliver(local).await;
                     }
                 }
-            }
-            if packet_recv.0.is_empty() {
-                worker.on_idle();
             }
         }
     }
@@ -302,9 +323,21 @@ impl PeerPacketRouter {
         let header = local.packet.peer_manager_header()?;
         let packet_type = header.packet_type;
         let is_encrypted = header.is_encrypted();
-        if packet_type == PacketType::RelayHandshake as u8
-            || packet_type == PacketType::RelayHandshakeAck as u8
-        {
+        if packet_type == PacketType::RelayHandshake as u8 {
+            // Msg1 包含 X25519 Noise 握手与挂起包刷出，移交有界异步任务避免阻塞单包路由器。
+            if let Ok(permit) = self.relay_handshake_permits.clone().try_acquire_owned() {
+                let relay_peer_map = self.relay_peer_map.clone();
+                let packet = local.packet;
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = relay_peer_map.handle_handshake_packet(packet).await;
+                });
+            } else {
+                tracing::debug!("dropping relay handshake msg1 because concurrency limit reached");
+            }
+            return None;
+        }
+        if packet_type == PacketType::RelayHandshakeAck as u8 {
             let _ = self
                 .relay_peer_map
                 .handle_handshake_packet(local.packet)

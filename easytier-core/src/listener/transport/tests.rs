@@ -166,7 +166,6 @@ impl MockUdpSocket {
     }
 }
 
-#[async_trait]
 impl VirtualUdpSocket for MockUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)

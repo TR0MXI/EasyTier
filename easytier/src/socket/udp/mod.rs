@@ -97,7 +97,6 @@ impl RuntimeUdpSocket {
     }
 }
 
-#[async_trait]
 impl VirtualUdpSocket for RuntimeUdpSocket {
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.socket.local_addr()
@@ -132,24 +131,23 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
             .await
     }
 
-    #[cfg(target_os = "freebsd")]
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "async_trait would rewrite the trait's unboxed future signature"
-    )]
-    fn send_session_burst(
+    async fn send_session_burst(
         &self,
         addr: SocketAddr,
         burst: &mut easytier_core::socket::udp::UdpSessionSendBurst<'_>,
-    ) -> impl Future<Output = io::Result<()>> + Send {
-        async move {
-            let session = self.prepared_session()?;
-            self.socket
-                .async_io(Interest::WRITABLE, || {
-                    burst.try_send_with(|data| session.try_send(&self.socket, addr, data, None))
+    ) -> io::Result<()> {
+        let session = self.prepared_session()?;
+        self.socket
+            .async_io(Interest::WRITABLE, || {
+                burst.try_send_with(|data| {
+                    #[cfg(target_vendor = "apple")]
+                    if data.is_empty() {
+                        return self.socket.try_send_to(data, addr).map(|_| ());
+                    }
+                    session.try_send(&self.socket, addr, data, None)
                 })
-                .await
-        }
+            })
+            .await
     }
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {

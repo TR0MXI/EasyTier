@@ -57,6 +57,18 @@ struct RingSocketParts<T> {
 }
 
 impl<T> RingSocket<T> {
+    /// 创建单向环形通道（仅分配 1 个底层环形缓冲区，零 UUID 生成与 Mutex 包装）。
+    pub fn unidirectional(capacity: usize) -> (RingSocketSender<T>, RingSocketReceiver<T>) {
+        let capacity = std::cmp::max(RING_SOCKET_RESERVED_CAPACITY * 2, capacity);
+        let rb = AsyncHeapRb::new(capacity);
+        let (send, recv) = rb.split();
+        let id = Uuid::nil();
+        (
+            RingSocketSender { id, send },
+            RingSocketReceiver { id, recv },
+        )
+    }
+
     /// 创建指定容量的互连端点对。
     pub fn pair(capacity: usize) -> (Arc<Self>, Arc<Self>) {
         Self::pair_with_ids(Uuid::new_v4(), Uuid::new_v4(), capacity)

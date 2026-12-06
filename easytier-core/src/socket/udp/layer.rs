@@ -55,10 +55,12 @@ pub struct UdpSessionLayer<S, R = NoopUdpSessionStunResponder> {
     _stun_responder: Arc<R>,
     pub(super) sessions: Arc<UdpSessionRegistry>,
     classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
+    has_classified_sessions: Arc<std::sync::atomic::AtomicBool>,
     pub(super) classified_accepts: Arc<ClassifiedUdpSessionAccepts>,
     pub(super) pending_connects: Arc<PendingUdpSessionConnects>,
     hole_punch_observers: UdpHolePunchObserverRegistry,
     mux_accepted_rx: TokioMutex<mpsc::Receiver<UdpSession>>,
+    #[cfg(test)]
     _control_rx: TokioMutex<mpsc::Receiver<UdpSessionLayerControl>>,
     session_shutdown_tx: watch::Sender<bool>,
     recv_task: JoinHandle<()>,
@@ -103,11 +105,15 @@ where
         socket.prepare_session().map_err(UdpSessionSetupError)?;
         let sessions = Arc::new(DashMap::new());
         let classified_sessions = Arc::new(DashMap::new());
+        let has_classified_sessions = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let classified_accepts = create_classified_udp_session_accepts();
         let pending_connects = Arc::new(DashMap::new());
         let hole_punch_observers = Arc::new(DashMap::new());
         let (mux_accepted_tx, mux_accepted_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
+        #[cfg(test)]
         let (control_tx, control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
+        #[cfg(not(test))]
+        let (control_tx, _control_rx) = mpsc::channel(1);
         let (session_shutdown_tx, session_shutdown_rx) = watch::channel(false);
         let recv_task = tokio::spawn(
             EasyTierUdpDispatcher {
@@ -122,6 +128,7 @@ where
             }
             .run(
                 classified_sessions.clone(),
+                has_classified_sessions.clone(),
                 classified_accepts.clone(),
                 stun_responder.clone(),
             ),
@@ -132,6 +139,7 @@ where
             _stun_responder: stun_responder,
             sessions,
             classified_sessions,
+            has_classified_sessions,
             classified_accepts,
             pending_connects,
             hole_punch_observers: UdpHolePunchObserverRegistry {
@@ -139,6 +147,7 @@ where
                 shutdown: session_shutdown_rx,
             },
             mux_accepted_rx: TokioMutex::new(mux_accepted_rx),
+            #[cfg(test)]
             _control_rx: TokioMutex::new(control_rx),
             session_shutdown_tx,
             recv_task,
@@ -177,6 +186,7 @@ where
         match self.classified_sessions.entry(key) {
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 entry.insert(udp_session_registry_entry(&rings));
+                self.has_classified_sessions.store(true, Ordering::Release);
             }
             dashmap::mapref::entry::Entry::Occupied(_) => {
                 return Err(io::Error::new(
@@ -494,6 +504,7 @@ impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
     pub(super) async fn run<R: UdpSessionStunResponder<S>>(
         self,
         classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
+        has_classified_sessions: Arc<std::sync::atomic::AtomicBool>,
         classified_accepts: Arc<ClassifiedUdpSessionAccepts>,
         stun_responder: Arc<R>,
     ) {
@@ -511,21 +522,25 @@ impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
                     self.hole_punch_observers.clear();
                     close_all_udp_sessions(&self.sessions);
                     close_all_classified_udp_sessions(&classified_sessions);
+                    has_classified_sessions.store(false, Ordering::Relaxed);
                     break;
                 }
             };
             let payload = datagram.payload;
             let remote_addr = datagram.remote_addr;
             let recv_meta = datagram.meta;
-            let quic_key = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
-            if let Some(entry) = classified_sessions.get(&quic_key) {
-                dispatch_to_registered_session(
-                    &classified_sessions,
-                    entry,
-                    UdpSessionDatagram::new(payload, recv_meta),
-                    UdpSessionEnqueuePolicy::Reliable,
-                );
-                continue;
+            // 无活跃 QUIC/WG 分类会话时直接跳过分类表分片哈希查询。
+            if has_classified_sessions.load(Ordering::Acquire) {
+                let quic_key = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
+                if let Some(entry) = classified_sessions.get(&quic_key) {
+                    dispatch_to_registered_session(
+                        &classified_sessions,
+                        entry,
+                        UdpSessionDatagram::new(payload, recv_meta),
+                        UdpSessionEnqueuePolicy::Reliable,
+                    );
+                    continue;
+                }
             }
             match classify_udp_datagram(payload) {
                 UdpDatagramClassification::Stun(datagram_payload) => {
@@ -551,6 +566,7 @@ impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
                     dispatch_session_udp_datagram(
                         self.socket.clone(),
                         &classified_sessions,
+                        &has_classified_sessions,
                         &classified_accepts,
                         self.shutdown.subscribe(),
                         remote_addr,
@@ -570,6 +586,7 @@ impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
                         dispatch_session_udp_datagram(
                             self.socket.clone(),
                             &classified_sessions,
+                            &has_classified_sessions,
                             &classified_accepts,
                             self.shutdown.subscribe(),
                             remote_addr,
@@ -604,6 +621,7 @@ impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
                 self.socket.clone(),
                 self.sessions.clone(),
                 self.mux_accepted.clone(),
+                self.control_permits.clone(),
                 remote_addr,
                 conn_id,
                 &packet,
@@ -688,9 +706,14 @@ pub(super) fn dispatch_data_packet(
     None
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "内部会话分派路径透传共享注册表与原子快路径标记"
+)]
 fn dispatch_session_udp_datagram<S>(
     socket: Arc<S>,
     classified_sessions: &Arc<ClassifiedUdpSessionRegistry>,
+    has_classified_sessions: &std::sync::atomic::AtomicBool,
     classified_accepts: &Arc<ClassifiedUdpSessionAccepts>,
     session_shutdown: watch::Receiver<bool>,
     remote_addr: SocketAddr,
@@ -703,6 +726,7 @@ fn dispatch_session_udp_datagram<S>(
         UdpSessionPacketKind::Classified(protocol) => dispatch_classified_udp_datagram(
             socket,
             classified_sessions,
+            has_classified_sessions,
             classified_accepts,
             protocol,
             session_shutdown,
@@ -715,9 +739,14 @@ fn dispatch_session_udp_datagram<S>(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "内部会话分派路径透传共享注册表与原子快路径标记"
+)]
 fn dispatch_classified_udp_datagram<S>(
     socket: Arc<S>,
     classified_sessions: &Arc<ClassifiedUdpSessionRegistry>,
+    has_classified_sessions: &std::sync::atomic::AtomicBool,
     classified_accepts: &Arc<ClassifiedUdpSessionAccepts>,
     protocol: UdpSessionProtocol,
     session_shutdown: watch::Receiver<bool>,
@@ -771,6 +800,7 @@ fn dispatch_classified_udp_datagram<S>(
     match classified_sessions.entry(key) {
         dashmap::mapref::entry::Entry::Vacant(entry) => {
             entry.insert(udp_session_registry_entry(&rings));
+            has_classified_sessions.store(true, Ordering::Release);
         }
         dashmap::mapref::entry::Entry::Occupied(entry) => {
             dispatch_to_registered_session(
@@ -808,10 +838,15 @@ fn dispatch_classified_udp_datagram<S>(
     accept_permit.send(session);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "UDP SYN 建连分派需要共享会话表、接受通道和并发许可"
+)]
 pub(super) fn handle_new_easy_tier_mux_connect<S>(
     socket: Arc<S>,
     sessions: Arc<UdpSessionRegistry>,
     mux_accepted: mpsc::Sender<UdpSession>,
+    control_permits: Arc<Semaphore>,
     remote_addr: SocketAddr,
     conn_id: u32,
     packet: &ZCPacket,
@@ -835,7 +870,12 @@ where
     let key = UdpSessionKey::new(remote_addr, conn_id);
     let sack_packet = new_sack_packet(conn_id, magic).into_bytes();
     if let Some(close) = sessions.get(&key).map(|entry| entry.close.clone()) {
+        let Ok(permit) = control_permits.try_acquire_owned() else {
+            tracing::debug!(?key, "udp resend sack dropped because control permits full");
+            return true;
+        };
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = socket
                 .send_session_datagram(&sack_packet, remote_addr, None)
                 .await

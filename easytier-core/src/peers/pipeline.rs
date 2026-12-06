@@ -7,27 +7,54 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::peers::{NicPacketFilter, PeerPacketFilter};
+use crate::peers::{FilterSyncMode, NicPacketFilter, PeerPacketFilter};
+
+pub(super) trait SyncCapableFilter {
+    fn filter_sync_mode(&self) -> FilterSyncMode;
+}
+
+impl SyncCapableFilter for Arc<dyn PeerPacketFilter + Send + Sync> {
+    fn filter_sync_mode(&self) -> FilterSyncMode {
+        self.sync_mode()
+    }
+}
+
+impl SyncCapableFilter for Arc<dyn NicPacketFilter + Send + Sync> {
+    fn filter_sync_mode(&self) -> FilterSyncMode {
+        self.sync_mode()
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct PipelineEntry<T> {
     active: Option<Arc<AtomicBool>>,
+    sync_mode: FilterSyncMode,
     filter: T,
 }
 
-impl<T> PipelineEntry<T> {
+impl<T: SyncCapableFilter> PipelineEntry<T> {
     pub(super) fn permanent(filter: T) -> Self {
+        let sync_mode = filter.filter_sync_mode();
         Self {
             active: None,
+            sync_mode,
             filter,
         }
     }
+}
 
+impl<T> PipelineEntry<T> {
+    #[inline]
     pub(super) fn filter_if_active(&self) -> Option<&T> {
         self.active
             .as_ref()
             .is_none_or(|active| active.load(Ordering::Acquire))
             .then_some(&self.filter)
+    }
+
+    #[inline]
+    pub(super) fn sync_mode(&self) -> FilterSyncMode {
+        self.sync_mode
     }
 }
 
@@ -50,15 +77,17 @@ pub(super) fn append<T: Clone>(pipeline: &Pipeline<T>, entry: PipelineEntry<T>) 
     });
 }
 
-pub(super) fn register<T: Clone + Send + Sync + 'static>(
+pub(super) fn register<T: Clone + SyncCapableFilter + Send + Sync + 'static>(
     pipeline: &Pipeline<T>,
     filter: T,
 ) -> PipelineRegistrationGuard {
     let active = Arc::new(AtomicBool::new(true));
+    let sync_mode = filter.filter_sync_mode();
     append(
         pipeline,
         PipelineEntry {
             active: Some(active.clone()),
+            sync_mode,
             filter,
         },
     );

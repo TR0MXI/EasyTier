@@ -5,6 +5,7 @@ use super::{Encryptor, Error};
 #[derive(Clone)]
 pub struct XorCipher {
     pub(crate) key: Vec<u8>,
+    key16: Option<([u8; 16], u128)>,
 }
 
 impl XorCipher {
@@ -12,10 +13,32 @@ impl XorCipher {
         if key.is_empty() {
             panic!("XOR key cannot be empty");
         }
-        Self { key: key.to_vec() }
+        let key16 = 16usize.is_multiple_of(key.len()).then(|| {
+            let mut block = [0u8; 16];
+            for (i, byte) in block.iter_mut().enumerate() {
+                *byte = key[i % key.len()];
+            }
+            (block, u128::from_ne_bytes(block))
+        });
+        Self {
+            key: key.to_vec(),
+            key16,
+        }
     }
 
+    #[inline]
     fn xor_data(&self, data: &mut [u8]) {
+        if let Some((block, key128)) = self.key16 {
+            let mut chunks = data.chunks_exact_mut(16);
+            for chunk in &mut chunks {
+                let v = u128::from_ne_bytes(chunk.try_into().expect("chunk len is 16"));
+                chunk.copy_from_slice(&(v ^ key128).to_ne_bytes());
+            }
+            for (byte, &k) in chunks.into_remainder().iter_mut().zip(&block) {
+                *byte ^= k;
+            }
+            return;
+        }
         for (i, byte) in data.iter_mut().enumerate() {
             *byte ^= self.key[i % self.key.len()];
         }

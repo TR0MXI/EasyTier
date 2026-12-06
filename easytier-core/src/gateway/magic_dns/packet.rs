@@ -167,9 +167,8 @@ pub(crate) fn magic_dns_packet_filter(
     })
 }
 
-#[async_trait]
-impl NicPacketFilter for MagicDnsPacketFilter {
-    async fn try_process_packet_from_nic(&self, packet: ZCPacket) -> Option<ZCPacket> {
+impl MagicDnsPacketFilter {
+    fn process_sync(&self, packet: ZCPacket) -> Option<ZCPacket> {
         let Some(info) = MagicDnsPacketInfo::parse(&packet, self.fake_ip) else {
             return Some(packet);
         };
@@ -180,6 +179,21 @@ impl NicPacketFilter for MagicDnsPacketFilter {
         self.state
             .submit(packet, info, query, self.resolver.clone());
         None
+    }
+}
+
+#[async_trait]
+impl NicPacketFilter for MagicDnsPacketFilter {
+    fn sync_mode(&self) -> crate::peers::FilterSyncMode {
+        crate::peers::FilterSyncMode::SyncOnly
+    }
+
+    fn process_nic_packet_sync(&self, packet: ZCPacket) -> Option<ZCPacket> {
+        self.process_sync(packet)
+    }
+
+    async fn try_process_packet_from_nic(&self, packet: ZCPacket) -> Option<ZCPacket> {
+        self.process_sync(packet)
     }
 }
 

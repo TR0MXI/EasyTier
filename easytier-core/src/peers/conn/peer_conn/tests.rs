@@ -43,7 +43,7 @@ async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
             Box::new(RingTunnel::new(local, Some(info))),
             Arc::new(PeerSessionStore::new()),
         );
-        let network_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let network_slots = Arc::new(crate::tunnel::mpsc::AtomicSlotPool::new(1));
         conn.set_network_queue_slots(network_slots.clone());
         let stats = StatsManager::new();
         conn.set_send_queue_full_counter(
