@@ -293,7 +293,8 @@ func TestTCPCloseWithBlockedWrite(t *testing.T) {
 
 	written := make(chan error, 1)
 	go func() {
-		_, err := clientConnection.Write(make([]byte, 1024*1024))
+		// Exceed combined smoltcp TCP send/recv windows so Write blocks until Close.
+		_, err := clientConnection.Write(make([]byte, 8*1024*1024))
 		written <- err
 	}()
 	// Observe real data before withholding reads to fill the TCP windows.

@@ -4,14 +4,11 @@ mod tests;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-use atomic_shim::AtomicU64;
+use atomic_shim::{AtomicI64, AtomicU64};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use parking_lot::Mutex;
 use x25519_dalek::{PublicKey, StaticSecret};

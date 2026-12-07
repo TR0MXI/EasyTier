@@ -34,6 +34,16 @@ pub enum NextHopPolicy {
     LeastCost,
 }
 
+pub(crate) fn forwarded_next_hop_policy(
+    header: Option<&crate::packet::PeerManagerHeader>,
+) -> NextHopPolicy {
+    if header.is_some_and(|hdr| hdr.is_latency_first() && hdr.forward_counter <= 2) {
+        NextHopPolicy::LeastCost
+    } else {
+        NextHopPolicy::LeastHop
+    }
+}
+
 pub type ForeignNetworkRouteInfoMap =
     DashMap<ForeignNetworkRouteInfoKey, ForeignNetworkRouteInfoEntry>;
 

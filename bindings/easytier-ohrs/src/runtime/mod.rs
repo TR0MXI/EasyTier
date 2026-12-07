@@ -5,16 +5,22 @@ pub mod state;
 pub mod tun_watcher;
 
 use easytier::instance::factory::{NativeInstanceManager, native_instance_manager_with_runtime};
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
+
+static ASYNC_RUNTIME_READY: AtomicBool = AtomicBool::new(false);
+static INSTANCE_MANAGER_READY: AtomicBool = AtomicBool::new(false);
 
 /// Compact Tokio runtime for HarmonyOS control-plane tasks (event watchers,
 /// local authoritative DNS, web-client, and N-API bridge calls).
 /// Instance data planes run on their own upstream `NativeInstanceExecutor`s, so
 /// a single worker thread with a 512 KiB stack is sufficient here.
 pub static ASYNC_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
-    Builder::new_multi_thread()
+    let rt = Builder::new_multi_thread()
         .worker_threads(1)
         .max_blocking_threads(4)
         .thread_keep_alive(Duration::from_secs(10))
@@ -22,14 +28,18 @@ pub static ASYNC_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
         .thread_name("et-core-rt")
         .enable_all()
         .build()
-        .expect("tokio runtime for easytier-ohrs")
+        .expect("tokio runtime for easytier-ohrs");
+    ASYNC_RUNTIME_READY.store(true, Ordering::Release);
+    rt
 });
 
 /// Process-wide EasyTier instance manager backed by the upstream native factory.
 pub static INSTANCE_MANAGER: LazyLock<Arc<NativeInstanceManager>> = LazyLock::new(|| {
-    Arc::new(native_instance_manager_with_runtime(
+    let manager = Arc::new(native_instance_manager_with_runtime(
         ASYNC_RUNTIME.handle().clone(),
-    ))
+    ));
+    INSTANCE_MANAGER_READY.store(true, Ordering::Release);
+    manager
 });
 
 /// Flushes jemalloc thread caches on the calling thread, the control-plane
@@ -46,14 +56,14 @@ pub fn flush_runtime_allocators() {
             let _ = mallopt(-1002, 0);
         };
         flush_here();
-        if let Some(rt) = Lazy::get(&ASYNC_RUNTIME) {
-            rt.spawn(async move {
+        if ASYNC_RUNTIME_READY.load(Ordering::Acquire) {
+            ASYNC_RUNTIME.spawn(async move {
                 flush_here();
             });
         }
-        if let Some(manager) = Lazy::get(&INSTANCE_MANAGER) {
-            for id in manager.instance_ids() {
-                if let Some(handle) = manager.data_plane_runtime_handle(&id) {
+        if INSTANCE_MANAGER_READY.load(Ordering::Acquire) {
+            for id in INSTANCE_MANAGER.instance_ids() {
+                if let Some(handle) = INSTANCE_MANAGER.data_plane_runtime_handle(&id) {
                     let probes = handle.metrics().num_workers().clamp(1, 4);
                     for _ in 0..probes {
                         handle.spawn(async move {

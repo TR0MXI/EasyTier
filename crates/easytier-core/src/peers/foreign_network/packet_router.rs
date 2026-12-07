@@ -183,7 +183,7 @@ impl ForeignNetworkPacketRouter {
                     }
                 }
 
-                let policy = crate::peers::peer_manager::forwarded_next_hop_policy(Some(hdr));
+                let policy = crate::peers::route::forwarded_next_hop_policy(Some(hdr));
                 let gateway_peer_id = peer_map.get_gateway_peer_id(to_peer_id, policy.clone());
 
                 match gateway_peer_id {

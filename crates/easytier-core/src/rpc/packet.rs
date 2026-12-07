@@ -62,7 +62,7 @@ pub async fn decompress_packet(
 }
 
 const MAX_RPC_PIECES: u32 = 32 * 1024;
-const MAX_RPC_MERGER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RPC_MERGER_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MergerIdentity {

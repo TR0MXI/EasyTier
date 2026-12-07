@@ -83,7 +83,7 @@ impl LinkQuality {
         let _ = self
             .probation_remaining
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur > 0).then_some(cur - 1)
+                cur.checked_sub(1)
             });
     }
 
@@ -317,6 +317,9 @@ mod tests {
         assert!(!q.in_probation());
         assert!(q.snapshot(0).is_ready());
         assert_eq!(q.snapshot(0).effective_latency_ms(), Some(base_ms));
+        // 非考察期调用 on_probation_pong 必须保持为 0 且不触发无符号下溢。
+        q.on_probation_pong(0, 500);
+        assert!(!q.in_probation());
     }
 
     #[test]
