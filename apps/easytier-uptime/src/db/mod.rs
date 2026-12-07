@@ -278,13 +278,14 @@ impl entity::health_records::Model {
         status: HealthStatus,
         response_time: Option<i32>,
         error_message: Option<String>,
+        checked_at: chrono::DateTime<chrono::Utc>,
     ) -> entity::health_records::ActiveModel {
         entity::health_records::ActiveModel {
             node_id: Set(node_id),
             status: Set(status.to_string()),
             response_time: Set(response_time.unwrap_or(0)),
             error_message: Set(error_message.unwrap_or_default()),
-            checked_at: Set(chrono::Utc::now().fixed_offset()),
+            checked_at: Set(checked_at.fixed_offset()),
             ..Default::default()
         }
     }

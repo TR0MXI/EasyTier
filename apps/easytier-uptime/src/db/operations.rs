@@ -164,9 +164,15 @@ impl HealthOperations {
         status: HealthStatus,
         response_time: Option<i32>,
         error_message: Option<String>,
+        checked_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), DbErr> {
-        let record =
-            health_records::Model::new_active_model(node_id, status, response_time, error_message);
+        let record = health_records::Model::new_active_model(
+            node_id,
+            status,
+            response_time,
+            error_message,
+            checked_at,
+        );
 
         health_records::Entity::insert(record)
             .exec_without_returning(db.orm_db())
@@ -456,6 +462,7 @@ mod tests {
             HealthStatus::Healthy,
             Some(100),
             None,
+            chrono::Utc::now(),
         )
         .await
         .unwrap();

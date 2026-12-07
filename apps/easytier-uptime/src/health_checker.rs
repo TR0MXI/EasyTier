@@ -160,11 +160,11 @@ impl HealthyMemRecord {
         status: HealthStatus,
         response_time: Option<i32>,
         error_message: Option<String>,
+        checked_at: DateTime<Utc>,
     ) {
-        let now = Utc::now();
-        self.count_check(bucket_id(now), status == HealthStatus::Healthy);
+        self.count_check(bucket_id(checked_at), status == HealthStatus::Healthy);
         self.current_health_status = status;
-        self.last_check_time = now;
+        self.last_check_time = checked_at;
         self.last_response_time = response_time;
         self.last_error_info = error_message;
     }
@@ -515,6 +515,39 @@ impl HealthChecker {
         Ok((version, response_time, conn_count))
     }
 
+    async fn record_health_status_at(
+        db: &Db,
+        node_records: &Arc<DashMap<i32, HealthyMemRecord>>,
+        node_id: i32,
+        status: HealthStatus,
+        response_time: Option<i32>,
+        error_message: Option<String>,
+        checked_at: DateTime<Utc>,
+    ) {
+        // 写入数据库
+        if let Err(e) = HealthOperations::create_health_record(
+            db,
+            node_id,
+            status.clone(),
+            response_time,
+            error_message.clone(),
+            checked_at,
+        )
+        .await
+        {
+            error!("Failed to create health record for node {}: {}", node_id, e);
+        }
+
+        // 更新内存记录
+        if let Some(mut record) = node_records.get_mut(&node_id) {
+            record.update_health_status(status, response_time, error_message, checked_at);
+        } else {
+            let mut new_record = HealthyMemRecord::new(node_id);
+            new_record.update_health_status(status, response_time, error_message, checked_at);
+            node_records.insert(node_id, new_record);
+        }
+    }
+
     async fn node_health_check_task(
         node_id: i32,
         inst_id: uuid::Uuid,
@@ -532,27 +565,17 @@ impl HealthChecker {
             response_time: Option<i32>,
             error_message: Option<String>,
         ) {
-            // 写入数据库
-            if let Err(e) = HealthOperations::create_health_record(
+            let checked_at = Utc::now();
+            HealthChecker::record_health_status_at(
                 db,
+                node_records,
                 node_id,
-                status.clone(),
+                status,
                 response_time,
-                error_message.clone(),
+                error_message,
+                checked_at,
             )
-            .await
-            {
-                error!("Failed to create health record for node {}: {}", node_id, e);
-            }
-
-            // 更新内存记录
-            if let Some(mut record) = node_records.get_mut(&node_id) {
-                record.update_health_status(status, response_time, error_message);
-            } else {
-                let mut new_record = HealthyMemRecord::new(node_id);
-                new_record.update_health_status(status, response_time, error_message);
-                node_records.insert(node_id, new_record);
-            }
+            .await;
         }
         let mut tick = tokio::time::interval(probe_interval);
         loop {
@@ -751,5 +774,71 @@ mod tests {
 
         let no_match = [public_server, self_probe, indirect_missing_flag];
         assert!(find_direct_target_peer(&no_match).is_none());
+    }
+
+    #[tokio::test]
+    async fn single_probe_shares_checked_at_between_db_and_memory() {
+        use crate::api::CreateNodeRequest;
+
+        let db = Db::memory_db().await;
+        let node = NodeOperations::create_node(
+            &db,
+            CreateNodeRequest {
+                name: "Boundary Node".to_string(),
+                host: "boundary.example.com".to_string(),
+                port: 11010,
+                protocol: "tcp".to_string(),
+                description: None,
+                max_connections: 100,
+                allow_relay: false,
+                network_name: "net".to_string(),
+                network_secret: Some("sec".to_string()),
+                qq_number: None,
+                wechat: None,
+                mail: Some("ops@example.com".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Pick a timestamp in the previous 15-minute bucket so Utc::now() is already across
+        // the bucket boundary when recording completes.
+        let now = Utc::now();
+        let prev_bucket_end = DateTime::from_timestamp(bucket_id(now) * BUCKET_SECONDS - 1, 0)
+            .expect("valid timestamp");
+        let node_records = Arc::new(DashMap::new());
+
+        HealthChecker::record_health_status_at(
+            &db,
+            &node_records,
+            node.id,
+            HealthStatus::Healthy,
+            Some(42),
+            None,
+            prev_bucket_end,
+        )
+        .await;
+
+        let db_records = HealthOperations::get_node_health_records(&db, node.id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(db_records.len(), 1);
+        assert_eq!(db_records[0].checked_at.to_utc(), prev_bucket_end);
+
+        let live_snapshot = node_records.get(&node.id).unwrap().snapshot(now);
+        let restored_snapshot = HealthyMemRecord::from_db_records(node.id, &db_records).snapshot(now);
+
+        assert_eq!(live_snapshot.last_check_time, Some(prev_bucket_end));
+        assert_eq!(restored_snapshot.last_check_time, Some(prev_bucket_end));
+        assert_eq!(
+            live_snapshot.health_record_total_counter_ring,
+            restored_snapshot.health_record_total_counter_ring
+        );
+        assert_eq!(
+            live_snapshot.health_record_healthy_counter_ring,
+            restored_snapshot.health_record_healthy_counter_ring
+        );
+        // Bucket 0 is current bucket (0 counts); bucket 1 is previous bucket (1 count).
+        assert_eq!(&live_snapshot.health_record_total_counter_ring[..2], &[0, 1]);
     }
 }
