@@ -4,15 +4,17 @@ use parking_lot::Mutex as StdMutex;
 pub use send::UdpSessionSendBurst;
 use send::forward_udp_session_to_socket;
 use std::{
-    io,
+    io::{self, IoSliceMut},
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    pin::Pin,
     sync::{Arc, Weak},
+    task::{Context, Poll},
 };
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex as TokioMutex, mpsc, oneshot, watch},
@@ -28,7 +30,8 @@ use crate::{
 };
 
 use super::{
-    MAX_UDP_SESSION_DATAGRAM_SIZE, UDP_SESSION_QUEUE_CAPACITY,
+    MAX_UDP_SESSION_DATAGRAM_SIZE, UDP_SESSION_RX_QUEUE_CAPACITY, UDP_SESSION_RX_RESERVED_CAPACITY,
+    UDP_SESSION_TX_QUEUE_CAPACITY,
     packet::{new_data_packet, udp_session_payload_len},
     virtual_socket::{PreferredIpv6Source, UdpBindOptions, UdpSocketRecvMeta, VirtualUdpSocket},
 };
@@ -457,6 +460,7 @@ pub struct UdpSession {
     peer_addr: SocketAddr,
     kind: UdpSessionKind,
     codec: UdpSessionCodec,
+    max_gso_segments: usize,
     incoming: TokioMutex<RingSocketReceiver<UdpSessionDatagram>>,
     outgoing: TokioMutex<RingSocketSender<UdpSessionOutbound>>,
     closed: watch::Receiver<bool>,
@@ -468,6 +472,7 @@ type SendCompletion = (oneshot::Sender<io::Result<usize>>, usize);
 
 pub(crate) struct UdpSessionOutbound {
     bytes: Bytes,
+    segment_size: Option<usize>,
     completion: Option<SendCompletion>,
 }
 
@@ -475,6 +480,7 @@ impl UdpSessionOutbound {
     pub(crate) fn tunnel_packet(codec: UdpSessionCodec, packet: ZCPacket) -> io::Result<Self> {
         Ok(Self {
             bytes: codec.encode_tunnel_packet(packet)?,
+            segment_size: None,
             completion: None,
         })
     }
@@ -668,6 +674,7 @@ impl UdpSession {
         let layer_guard = Arc::new(StdMutex::new(None));
         let task_layer_guard = layer_guard.clone();
         let task_close = close.clone();
+        let max_gso_segments = socket.max_gso_segments().max(1);
         let send_task = tokio::spawn(async move {
             let _guard = writer_guard;
             let forward = forward_udp_session_to_socket(
@@ -685,6 +692,7 @@ impl UdpSession {
             peer_addr,
             kind,
             codec,
+            max_gso_segments,
             incoming: TokioMutex::new(rings.session_recv_rx),
             outgoing: TokioMutex::new(rings.session_send_tx),
             closed: rings.close_rx,
@@ -706,6 +714,20 @@ impl UdpSession {
         // 接受会话可能在关闭之后才返回，须与清理同步，避免已关闭的会话继续持有失效监听器的套接字。
         if !*self.closed.borrow() {
             *guard = Some(Box::new(layer_guard));
+        }
+    }
+
+    /// 将会话转换为直连环形收发句柄，供 QUIC 等上层直接做零拷贝批量 poll 与 GSO 透传。
+    pub fn into_direct_io(self) -> UdpSessionDirectIo {
+        UdpSessionDirectIo {
+            local_addr: self.local_addr,
+            peer_addr: self.peer_addr,
+            codec: self.codec,
+            max_gso_segments: self.max_gso_segments,
+            incoming: StdMutex::new(self.incoming.into_inner()),
+            outgoing: StdMutex::new(self.outgoing.into_inner()),
+            closed: self.closed,
+            _cleanup: self._cleanup,
         }
     }
 
@@ -731,6 +753,142 @@ impl UdpSession {
             closed,
             cleanup: _cleanup,
         }
+    }
+}
+
+/// 直接访问底层会话环形缓冲区的非阻塞收发句柄，免除中间通道与每包 `oneshot` 等待。
+#[derive(Debug)]
+pub struct UdpSessionDirectIo {
+    local_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    codec: UdpSessionCodec,
+    max_gso_segments: usize,
+    incoming: StdMutex<RingSocketReceiver<UdpSessionDatagram>>,
+    outgoing: StdMutex<RingSocketSender<UdpSessionOutbound>>,
+    closed: watch::Receiver<bool>,
+    _cleanup: UdpSessionCleanup,
+}
+
+impl UdpSessionDirectIo {
+    /// 返回会话本地地址。
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// 返回会话对端地址。
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    /// 返回底层套接字单次 GSO 允许的最大分段数。
+    pub fn max_gso_segments(&self) -> usize {
+        self.max_gso_segments
+    }
+
+    /// 非阻塞入队单个数据报或 GSO 聚合载荷（仅支持 `Identity` 透传会话）。
+    pub fn try_send_datagram(&self, payload: Bytes, segment_size: Option<usize>) -> io::Result<()> {
+        if *self.closed.borrow() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "udp session closed",
+            ));
+        }
+        if let Some(stride) = segment_size {
+            if stride == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UDP GSO segment size cannot be zero",
+                ));
+            }
+            self.codec.validate_datagram_size(stride)?;
+        } else {
+            self.codec.validate_datagram_size(payload.len())?;
+        }
+        let outbound = UdpSessionOutbound {
+            bytes: payload,
+            segment_size,
+            completion: None,
+        };
+        let mut outgoing = self.outgoing.lock();
+        outgoing.force_send(outbound).map_err(|err| match err {
+            RingSocketSendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "udp session send ring full")
+            }
+            RingSocketSendError::Closed(_) => {
+                io::Error::new(io::ErrorKind::BrokenPipe, "udp session closed")
+            }
+        })
+    }
+
+    /// 轮询发送环形队列是否有可用槽位。
+    pub fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if *self.closed.borrow() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "udp session closed",
+            )));
+        }
+        let mut outgoing = self.outgoing.lock();
+        Pin::new(&mut *outgoing)
+            .poll_ready(cx)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "udp session closed"))
+    }
+
+    /// 批量轮询并取出已到达的 UDP 数据报，填入调用方提供的多块接收缓冲区。
+    pub fn poll_recv_datagrams(
+        &self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        meta: &mut [(usize, Option<IpAddr>)],
+    ) -> Poll<io::Result<usize>> {
+        let limit = buffers.len().min(meta.len());
+        if limit == 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp recv buffers are empty",
+            )));
+        }
+        if *self.closed.borrow() {
+            return Poll::Ready(Err(udp_session_closed_error()));
+        }
+        let mut incoming = self.incoming.lock();
+        let mut count = 0usize;
+        while count < limit {
+            let datagram = if count == 0 {
+                match Pin::new(&mut *incoming).poll_next(cx) {
+                    Poll::Ready(Some(Ok(datagram))) => datagram,
+                    Poll::Ready(Some(Err(err))) => {
+                        return Poll::Ready(Err(ring_socket_error_to_io(err)));
+                    }
+                    Poll::Ready(None) => return Poll::Ready(Err(udp_session_closed_error())),
+                    Poll::Pending => {
+                        if *self.closed.borrow() {
+                            return Poll::Ready(Err(udp_session_closed_error()));
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            } else {
+                let Some(datagram) = incoming.try_recv() else {
+                    break;
+                };
+                datagram
+            };
+            let payload = datagram.payload();
+            if buffers[count].len() < payload.len() {
+                tracing::debug!(
+                    payload_len = payload.len(),
+                    recv_buf_len = buffers[count].len(),
+                    peer_addr = ?self.peer_addr,
+                    "drop oversized direct UDP session datagram"
+                );
+                continue;
+            }
+            buffers[count][..payload.len()].copy_from_slice(payload);
+            meta[count] = (payload.len(), datagram.dst_ip);
+            count += 1;
+        }
+        Poll::Ready(Ok(count))
     }
 }
 
@@ -769,6 +927,7 @@ impl UdpSessionSocket for UdpSession {
         let (completion, mut sent) = oneshot::channel();
         let outbound = UdpSessionOutbound {
             bytes,
+            segment_size: None,
             completion: Some((completion, data.len())),
         };
         tokio::select! {
@@ -829,8 +988,12 @@ pub(super) struct UdpSessionRingParts {
 }
 
 pub(super) fn create_udp_session_rings() -> UdpSessionRingParts {
-    let (session_recv_tx, session_recv_rx) = RingSocket::unidirectional(UDP_SESSION_QUEUE_CAPACITY);
-    let (session_send_tx, session_send_rx) = RingSocket::unidirectional(UDP_SESSION_QUEUE_CAPACITY);
+    let (session_recv_tx, session_recv_rx) = RingSocket::unidirectional_with_reserved(
+        UDP_SESSION_RX_QUEUE_CAPACITY,
+        UDP_SESSION_RX_RESERVED_CAPACITY,
+    );
+    let (session_send_tx, session_send_rx) =
+        RingSocket::unidirectional(UDP_SESSION_TX_QUEUE_CAPACITY);
     let (close_tx, close_rx) = watch::channel(false);
     UdpSessionRingParts {
         session_recv_rx,

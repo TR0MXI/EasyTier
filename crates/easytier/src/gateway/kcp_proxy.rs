@@ -1,7 +1,9 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow};
-use bytes::Bytes;
+use arc_swap::ArcSwapOption;
+use bytes::{Bytes, BytesMut};
+use easytier_core::packet::{TAIL_RESERVED_SIZE, ZCPacketType};
 use kcp_sys::{
     endpoint::{KcpEndpoint, KcpPacketReceiver},
     ffi_safe::KcpConfig,
@@ -43,17 +45,22 @@ async fn handle_kcp_output(
     role: WrappedTransportRole,
     datagrams: tokio::sync::mpsc::Sender<WrappedTransportDatagram>,
 ) {
+    let header_len = ZCPacketType::NIC.get_packet_offsets().payload_offset;
     while let Some(packet) = output_receiver.recv().await {
         let peer_id = match role {
             WrappedTransportRole::Source => packet.header().dst_session_id(),
             WrappedTransportRole::Destination => packet.header().src_session_id(),
         };
+        let raw = packet.inner();
+        let mut buf = BytesMut::with_capacity(header_len + raw.len() + TAIL_RESERVED_SIZE);
+        buf.resize(header_len, 0);
+        buf.extend_from_slice(&raw);
         if datagrams
             .send(WrappedTransportDatagram {
                 transport: WrappedTransportKind::Kcp,
                 role,
                 peer_id,
-                buffer: WrappedTransportDatagramBuffer::copy_from_payload(&packet.inner().freeze()),
+                buffer: WrappedTransportDatagramBuffer::from_packet_buffer(buf, ZCPacketType::NIC),
             })
             .await
             .is_err()
@@ -70,28 +77,28 @@ async fn connect_kcp_source(
     src: SocketAddr,
     dst: SocketAddr,
 ) -> anyhow::Result<KcpStream> {
-    let conn_data = KcpConnData {
-        src: Some(src.into()),
-        dst: Some(dst.into()),
-    };
+    let conn_data = Bytes::from(
+        KcpConnData {
+            src: Some(src.into()),
+            dst: Some(dst.into()),
+        }
+        .encode_to_vec(),
+    );
 
-    (0..5)
+    // KCP v1 内置单 conv 200ms SYN 重传；仅在显著超时（1.5s）后发起一次兜底尝试，避免高延迟链路制造重复远端 TCP 连接。
+    (0..2)
         .map(|_| {
             let kcp_endpoint = kcp_endpoint.clone();
+            let conn_data = conn_data.clone();
             async move {
                 let conn_id = kcp_endpoint
-                    .connect(
-                        Duration::from_secs(10),
-                        my_peer_id,
-                        dst_peer_id,
-                        Bytes::from(conn_data.encode_to_vec()),
-                    )
+                    .connect(Duration::from_secs(10), my_peer_id, dst_peer_id, conn_data)
                     .await?;
 
                 KcpStream::new(&kcp_endpoint, conn_id).context("failed to create kcp stream")
             }
         })
-        .hedge(Duration::from_millis(200))
+        .hedge_with(Duration::from_millis(1500), |_| true)
         .await
         .context("failed to connect to peer")
 }
@@ -170,6 +177,7 @@ impl KcpProxyDst {
         destination_ingress: WrappedTransportDestinationIngress,
     ) -> anyhow::Result<()> {
         let mut conn_data = kcp_stream.conn_data().clone();
+        let initial_acl_packet_size = conn_data.len();
         let parsed_conn_data = KcpConnData::decode(&mut conn_data)
             .with_context(|| format!("failed to decode kcp conn data: {:?}", conn_data))?;
         let dst_socket: SocketAddr = parsed_conn_data
@@ -185,7 +193,7 @@ impl KcpProxyDst {
             .submit(WrappedTransportAcceptedStream {
                 src: src_socket,
                 dst: dst_socket,
-                initial_acl_packet_size: conn_data.len(),
+                initial_acl_packet_size,
                 stream: Box::new(kcp_stream),
             })
             .await
@@ -258,12 +266,16 @@ impl KcpProxyServiceState {
 
 pub struct KcpProxyService {
     state: Mutex<Option<KcpProxyServiceState>>,
+    src_endpoint: ArcSwapOption<KcpEndpoint>,
+    dst_endpoint: ArcSwapOption<KcpEndpoint>,
 }
 
 impl KcpProxyService {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(None),
+            src_endpoint: ArcSwapOption::empty(),
+            dst_endpoint: ArcSwapOption::empty(),
         }
     }
 }
@@ -293,6 +305,10 @@ impl WrappedTransportEngine for KcpProxyService {
             None
         };
 
+        self.src_endpoint
+            .store(src.as_ref().map(KcpProxySrc::get_kcp_endpoint));
+        self.dst_endpoint
+            .store(dst.as_ref().map(|d| d.kcp_endpoint.clone()));
         *state = Some(KcpProxyServiceState { src, dst });
         Ok(())
     }
@@ -314,24 +330,15 @@ impl WrappedTransportEngine for KcpProxyService {
         _from_peer_id: u32,
         payload: Bytes,
     ) -> anyhow::Result<()> {
-        let endpoint = {
-            let state = self.state.lock().await;
-            match (state.as_ref(), role) {
-                (Some(state), WrappedTransportRole::Source) => {
-                    state.src.as_ref().map(KcpProxySrc::get_kcp_endpoint)
-                }
-                (Some(state), WrappedTransportRole::Destination) => {
-                    state.dst.as_ref().map(|dst| dst.kcp_endpoint.clone())
-                }
-                (None, _) => None,
-            }
+        let endpoint = match role {
+            WrappedTransportRole::Source => self.src_endpoint.load_full(),
+            WrappedTransportRole::Destination => self.dst_endpoint.load_full(),
         }
         .ok_or_else(|| anyhow!("KCP {role:?} endpoint is not active"))?;
 
         endpoint
             .input_sender_ref()
-            .send(KcpPacket::from(bytes::BytesMut::from(payload)))
-            .await
+            .try_send(KcpPacket::from(BytesMut::from(payload)))
             .map_err(|error| anyhow!("failed to inject KCP datagram: {error}"))
     }
 
@@ -339,14 +346,10 @@ impl WrappedTransportEngine for KcpProxyService {
         &self,
         request: WrappedTransportConnect,
     ) -> anyhow::Result<Box<dyn TcpProxyStream>> {
-        let endpoint = {
-            let state = self.state.lock().await;
-            state
-                .as_ref()
-                .and_then(|state| state.src.as_ref())
-                .map(KcpProxySrc::get_kcp_endpoint)
-        }
-        .ok_or_else(|| anyhow!("KCP source endpoint is not prepared"))?;
+        let endpoint = self
+            .src_endpoint
+            .load_full()
+            .ok_or_else(|| anyhow!("KCP source endpoint is not prepared"))?;
         let stream = connect_kcp_source(
             endpoint,
             request.my_peer_id,
@@ -360,6 +363,8 @@ impl WrappedTransportEngine for KcpProxyService {
 
     async fn stop(&self) {
         let mut state = self.state.lock().await;
+        self.src_endpoint.store(None);
+        self.dst_endpoint.store(None);
         if let Some(active) = state.as_mut() {
             active.stop().await;
         }

@@ -6,8 +6,8 @@ use super::{SendCompletion, UdpSessionClose, UdpSessionCodec, UdpSessionOutbound
 use crate::socket::{ring::RingSocketReceiver, udp::VirtualUdpSocket};
 
 // 限制每次为单个对端处理的工作量，以及每个繁忙会话保留的临时缓冲空间。
-const MAX_BATCH_PACKETS: usize = 4;
-const MAX_BATCH_BYTES: usize = 32 * 1024;
+const MAX_BATCH_PACKETS: usize = 16;
+const MAX_BATCH_BYTES: usize = 64 * 1024;
 
 fn complete(completion: Option<SendCompletion>, result: io::Result<()>) {
     if let Some((notify, payload_len)) = completion {
@@ -46,7 +46,7 @@ impl UdpSessionSendBurst<'_> {
             send(&self.current.bytes)?;
             self.packets_left -= 1;
             if self.packets_left > 0
-                && let Some(next) = self.outgoing.try_recv()
+                && let Some(next) = self.outgoing.try_recv_if(|p| p.segment_size.is_none())
             {
                 complete(self.current.completion.take(), Ok(()));
                 *self.current = next;
@@ -133,8 +133,7 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
     mut outgoing: RingSocketReceiver<UdpSessionOutbound>,
     close: UdpSessionClose,
 ) {
-    let mut allow_gso =
-        matches!(codec, UdpSessionCodec::EasyTierData { .. }) && socket.max_gso_segments() > 1;
+    let mut allow_gso = socket.max_gso_segments() > 1;
     let mut batch = SendBatch::default();
     while let Some(item) = outgoing.next().await {
         let Ok(mut packet) = item else {
@@ -144,15 +143,38 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
         if *close.close.borrow() {
             break;
         }
+        if let Some(stride) = packet.segment_size {
+            let result = send_segmented_identity(
+                &*socket,
+                peer_addr,
+                &packet.bytes,
+                stride,
+                &mut allow_gso,
+                &close,
+            )
+            .await;
+            match result {
+                Ok(()) => complete(packet.completion, Ok(())),
+                Err(err) => {
+                    tracing::debug!(?err, ?peer_addr, "udp session segmented send error");
+                    complete(packet.completion, Err(err));
+                    close.close();
+                    break;
+                }
+            }
+            continue;
+        }
         let stride = packet.bytes.len();
-        let limit = if allow_gso {
+        let limit = if allow_gso && matches!(codec, UdpSessionCodec::EasyTierData { .. }) {
             socket.max_gso_segments().min(MAX_BATCH_PACKETS)
         } else {
             1
         };
         let take_next = |outgoing: &mut RingSocketReceiver<UdpSessionOutbound>, budget: usize| {
             outgoing.try_recv_if(|next| {
-                !next.bytes.is_empty() && next.bytes.len() <= stride.min(budget)
+                next.segment_size.is_none()
+                    && !next.bytes.is_empty()
+                    && next.bytes.len() <= stride.min(budget)
             })
         };
 
@@ -187,6 +209,15 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
                     };
                     socket.send_session_burst(peer_addr, &mut burst).await
                 }
+                UdpSessionCodec::Identity if packet.completion.is_none() => {
+                    let mut burst = UdpSessionSendBurst {
+                        current: &mut packet,
+                        outgoing: &mut outgoing,
+                        close: &close,
+                        packets_left: MAX_BATCH_PACKETS,
+                    };
+                    socket.send_session_burst(peer_addr, &mut burst).await
+                }
                 UdpSessionCodec::Identity => socket
                     .send_to(&packet.bytes, peer_addr)
                     .await
@@ -203,6 +234,56 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
             }
         }
     }
+}
+
+async fn send_segmented_identity<S: VirtualUdpSocket>(
+    socket: &S,
+    peer_addr: SocketAddr,
+    bytes: &[u8],
+    stride: usize,
+    allow_gso: &mut bool,
+    close: &UdpSessionClose,
+) -> io::Result<()> {
+    if stride == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "zero UDP GSO segment size",
+        ));
+    }
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        if *close.close.borrow() {
+            return Err(super::udp_session_closed_error());
+        }
+        let max_gso_bytes = socket
+            .max_gso_segments()
+            .min(MAX_BATCH_PACKETS)
+            .saturating_mul(stride)
+            .min(MAX_BATCH_BYTES);
+        let segmented = *allow_gso && remaining.len() > stride && max_gso_bytes > stride;
+        let chunk = if segmented {
+            &remaining[..remaining.len().min(max_gso_bytes)]
+        } else {
+            &remaining[..stride.min(remaining.len())]
+        };
+        let result = socket
+            .send_session_datagram(chunk, peer_addr, segmented.then_some(stride))
+            .await;
+        match result {
+            Ok(n)
+                if n == chunk.len()
+                    || (segmented && n > 0 && n < chunk.len() && n % stride == 0) =>
+            {
+                remaining = &remaining[n..];
+            }
+            Err(err) if segmented && err.kind() == io::ErrorKind::Unsupported => {
+                *allow_gso = false;
+            }
+            Err(err) => return Err(err),
+            Ok(_) => return Err(invalid_send_count()),
+        }
+    }
+    Ok(())
 }
 
 fn check_datagram_sent(sent: usize, len: usize) -> io::Result<()> {

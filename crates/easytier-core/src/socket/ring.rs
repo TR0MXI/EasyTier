@@ -59,12 +59,20 @@ struct RingSocketParts<T> {
 impl<T> RingSocket<T> {
     /// 创建单向环形通道（仅分配 1 个底层环形缓冲区，零 UUID 生成与 Mutex 包装）。
     pub fn unidirectional(capacity: usize) -> (RingSocketSender<T>, RingSocketReceiver<T>) {
-        let capacity = std::cmp::max(RING_SOCKET_RESERVED_CAPACITY * 2, capacity);
+        Self::unidirectional_with_reserved(capacity, RING_SOCKET_RESERVED_CAPACITY)
+    }
+
+    /// 创建带自定义预留控制容量的单向环形通道。
+    pub fn unidirectional_with_reserved(
+        capacity: usize,
+        reserved: usize,
+    ) -> (RingSocketSender<T>, RingSocketReceiver<T>) {
+        let capacity = std::cmp::max(reserved.saturating_mul(2).max(8), capacity);
         let rb = AsyncHeapRb::new(capacity);
         let (send, recv) = rb.split();
         let id = Uuid::nil();
         (
-            RingSocketSender { id, send },
+            RingSocketSender { id, send, reserved },
             RingSocketReceiver { id, recv },
         )
     }
@@ -132,6 +140,7 @@ impl<T> RingSocket<T> {
             RingSocketSender {
                 id: self.id,
                 send: parts.send,
+                reserved: RING_SOCKET_RESERVED_CAPACITY,
             },
         ))
     }
@@ -190,6 +199,7 @@ impl<T> Debug for RingSocketReceiver<T> {
 pub struct RingSocketSender<T> {
     id: RingSocketId,
     send: AsyncHeapProd<T>,
+    reserved: usize,
 }
 
 impl<T> RingSocketSender<T> {
@@ -200,7 +210,7 @@ impl<T> RingSocketSender<T> {
         }
 
         let base = self.send.base();
-        if base.occupied_len() >= base.capacity().get() - RING_SOCKET_RESERVED_CAPACITY {
+        if base.occupied_len() >= base.capacity().get().saturating_sub(self.reserved) {
             return Err(RingSocketSendError::Full(item));
         }
 

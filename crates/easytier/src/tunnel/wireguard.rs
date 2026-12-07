@@ -16,7 +16,6 @@ use crate::{
     tunnel::{TunnelUrl, build_url_from_socket_addr},
 };
 use anyhow::Context;
-use async_recursion::async_recursion;
 use async_trait::async_trait;
 use boringtun::{
     noise::{Tunn, TunnResult, errors::WireGuardError},
@@ -29,7 +28,9 @@ use easytier_core::tunnel::ring::create_ring_tunnel_pair;
 use easytier_core::tunnel::{IpVersion, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream};
 use easytier_core::{
     connectivity::transport::ConnectedUdpSession,
-    packet::{PEER_MANAGER_HEADER_SIZE, WG_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType},
+    packet::{
+        PEER_MANAGER_HEADER_SIZE, TAIL_RESERVED_SIZE, WG_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
+    },
     socket::udp::{
         UdpBindOptions, UdpSession, UdpSessionAcceptKind, UdpSessionListenRequest,
         UdpSessionProtocol, UdpSessionSocket,
@@ -37,11 +38,9 @@ use easytier_core::{
     tunnel::wrapper::TunnelWrapper,
 };
 use futures::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use rand::Rng;
-use tokio::{
-    sync::{Mutex, mpsc::unbounded_channel},
-    task::JoinSet,
-};
+use tokio::{sync::mpsc::unbounded_channel, task::JoinSet};
 
 use crate::utils::buf::FixedBufPool;
 use std::sync::LazyLock;
@@ -186,7 +185,7 @@ impl WgPeerData {
         tracing::trace!(?packet, "Sending packet to peer");
 
         let encapsulate_result = {
-            let mut peer = self.tunn.lock().await;
+            let mut peer = self.tunn.lock();
             peer.encapsulate(&packet, &mut send_buf)
         };
 
@@ -234,130 +233,142 @@ impl WgPeerData {
         self.access_time.store(Instant::now());
         let mut send_buf = WG_BUF_POOL.acquire();
         let data = recv_buf;
-        let decapsulate_result = {
-            let mut peer = self.tunn.lock().await;
-            peer.decapsulate(None, data, &mut send_buf)
+        enum DecapAction {
+            SendNetwork(Vec<Vec<u8>>),
+            DeliverTunnel(ZCPacket),
+            None,
+        }
+        let action = {
+            let mut peer = self.tunn.lock();
+            match peer.decapsulate(None, data, &mut send_buf) {
+                TunnResult::WriteToNetwork(packet) => {
+                    let mut outbound = vec![packet.to_vec()];
+                    loop {
+                        let mut next_buf = WG_BUF_POOL.acquire();
+                        match peer.decapsulate(None, &[], &mut next_buf) {
+                            TunnResult::WriteToNetwork(extra) => outbound.push(extra.to_vec()),
+                            _ => break,
+                        }
+                    }
+                    DecapAction::SendNetwork(outbound)
+                }
+                TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
+                    let payload = if self.internal_use {
+                        self.remove_ip_header(packet, packet[0] >> 4 == 4)
+                    } else {
+                        packet
+                    };
+                    let head = if self.internal_use {
+                        WG_TUNNEL_HEADER_SIZE
+                    } else {
+                        0
+                    };
+                    let mut b = BytesMut::with_capacity(head + payload.len() + TAIL_RESERVED_SIZE);
+                    b.resize(head, 0);
+                    b.extend_from_slice(payload);
+                    DecapAction::DeliverTunnel(ZCPacket::new_from_buf(b, ZCPacketType::WG))
+                }
+                other => {
+                    tracing::debug!(
+                        "Unexpected WireGuard state during decapsulation: {:?}",
+                        other
+                    );
+                    DecapAction::None
+                }
+            }
         };
 
-        tracing::debug!("Decapsulation result: {:?}", decapsulate_result);
-
-        match decapsulate_result {
-            TunnResult::WriteToNetwork(packet) => {
-                match self.session.send(packet).await {
-                    Ok(_) => {}
-                    Err(e) => {
+        match action {
+            DecapAction::SendNetwork(packets) => {
+                for packet in packets {
+                    if let Err(e) = self.session.send(&packet).await {
                         tracing::error!(
                             "Failed to send decapsulation-instructed packet to WireGuard endpoint: {:?}",
                             e
                         );
-                        return;
-                    }
-                };
-                let mut peer = self.tunn.lock().await;
-                loop {
-                    let mut send_buf = WG_BUF_POOL.acquire();
-                    match peer.decapsulate(None, &[], &mut send_buf) {
-                        TunnResult::WriteToNetwork(packet) => {
-                            match self.session.send(packet).await {
-                                Ok(_) => {}
-                                Err(e) => {
-                                    tracing::error!(
-                                        "Failed to send decapsulation-instructed packet to WireGuard endpoint: {:?}",
-                                        e
-                                    );
-                                    break;
-                                }
-                            };
-                        }
-                        _ => {
-                            break;
-                        }
+                        self.stopped
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
                     }
                 }
             }
-            TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
-                tracing::debug!(
-                    ?packet,
-                    "receive IP packet from peer: {} bytes",
-                    packet.len()
-                );
-                let mut b = BytesMut::new();
-                if self.internal_use {
-                    b.resize(WG_TUNNEL_HEADER_SIZE, 0);
-                    b.extend_from_slice(self.remove_ip_header(packet, packet[0] >> 4 == 4));
-                } else {
-                    b.extend_from_slice(packet);
-                };
-                let zc_packet = ZCPacket::new_from_buf(b, ZCPacketType::WG);
+            DecapAction::DeliverTunnel(zc_packet) => {
                 tracing::trace!(?zc_packet, "forward zc_packet to sink");
-                let ret = sink.send(zc_packet).await;
-                if ret.is_err() {
+                if let Err(ret) = sink.send(zc_packet).await {
                     tracing::error!("Failed to send packet to tunnel: {:?}", ret);
                 }
             }
-            _ => {
-                tracing::debug!(
-                    "Unexpected WireGuard state during decapsulation: {:?}",
-                    decapsulate_result
-                );
-            }
+            DecapAction::None => {}
         }
-    }
-
-    #[tracing::instrument]
-    #[async_recursion]
-    async fn handle_routine_tun_result<'a: 'async_recursion>(&self, result: TunnResult<'a>) -> () {
-        match result {
-            TunnResult::WriteToNetwork(packet) => {
-                tracing::debug!(
-                    "Sending routine packet of {} bytes to WireGuard endpoint",
-                    packet.len()
-                );
-                match self.session.send(packet).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to send routine packet to WireGuard endpoint: {:?}",
-                            e
-                        );
-                    }
-                };
-            }
-            TunnResult::Err(WireGuardError::ConnectionExpired) => {
-                tracing::warn!("Wireguard handshake has expired!");
-
-                let mut buf = WG_BUF_POOL.acquire();
-                let result = self
-                    .tunn
-                    .lock()
-                    .await
-                    .format_handshake_initiation(&mut buf[..], false);
-
-                self.handle_routine_tun_result(result).await
-            }
-            TunnResult::Err(e) => {
-                tracing::error!(
-                    "Failed to prepare routine packet for WireGuard endpoint: {:?}",
-                    e
-                );
-            }
-            TunnResult::Done => {
-                // Sleep for a bit
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            other => {
-                tracing::warn!("Unexpected WireGuard routine task state: {:?}", other);
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        };
     }
 
     /// WireGuard Routine task. Handles Handshake, keep-alive, etc.
     pub async fn routine_task(self) {
+        enum RoutineStep {
+            Send(Vec<u8>),
+            Sleep,
+        }
         loop {
-            let mut send_buf = WG_BUF_POOL.acquire();
-            let tun_result = { self.tunn.lock().await.update_timers(&mut send_buf) };
-            self.handle_routine_tun_result(tun_result).await;
+            if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let step = {
+                let mut send_buf = WG_BUF_POOL.acquire();
+                let mut peer = self.tunn.lock();
+                match peer.update_timers(&mut send_buf) {
+                    TunnResult::WriteToNetwork(packet) => RoutineStep::Send(packet.to_vec()),
+                    TunnResult::Err(WireGuardError::ConnectionExpired) => {
+                        tracing::warn!("Wireguard handshake has expired!");
+                        let mut hs_buf = WG_BUF_POOL.acquire();
+                        match peer.format_handshake_initiation(&mut hs_buf[..], false) {
+                            TunnResult::WriteToNetwork(packet) => {
+                                RoutineStep::Send(packet.to_vec())
+                            }
+                            TunnResult::Err(e) => {
+                                tracing::error!(
+                                    "Failed to format WireGuard handshake initiation: {:?}",
+                                    e
+                                );
+                                RoutineStep::Sleep
+                            }
+                            _ => RoutineStep::Sleep,
+                        }
+                    }
+                    TunnResult::Err(e) => {
+                        tracing::error!(
+                            "Failed to prepare routine packet for WireGuard endpoint: {:?}",
+                            e
+                        );
+                        RoutineStep::Sleep
+                    }
+                    TunnResult::Done => RoutineStep::Sleep,
+                    other => {
+                        tracing::warn!("Unexpected WireGuard routine task state: {:?}", other);
+                        RoutineStep::Sleep
+                    }
+                }
+            };
+
+            match step {
+                RoutineStep::Send(packet) => {
+                    tracing::debug!(
+                        "Sending routine packet of {} bytes to WireGuard endpoint",
+                        packet.len()
+                    );
+                    if let Err(e) = self.session.send(&packet).await {
+                        tracing::error!(
+                            "Failed to send routine packet to WireGuard endpoint: {:?}",
+                            e
+                        );
+                        self.stopped
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+                RoutineStep::Sleep => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
         }
     }
 
@@ -469,14 +480,13 @@ impl WgPeer {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    async fn create_handshake_init(&self) -> Vec<u8> {
+    fn create_handshake_init(&self) -> Vec<u8> {
         let mut dst = vec![0u8; 2048];
         let handshake_init = self
             .tunn
             .as_ref()
             .unwrap()
             .lock()
-            .await
             .format_handshake_initiation(&mut dst, false);
         assert!(matches!(handshake_init, TunnResult::WriteToNetwork(_)));
         let handshake_init = if let TunnResult::WriteToNetwork(sent) = handshake_init {
@@ -710,7 +720,7 @@ pub(crate) async fn upgrade_connected(
     let mut wg_peer = WgPeer::new(session_guard, session.clone(), config.clone(), addr);
 
     // do handshake here so we will return after receive first packet
-    let handshake = wg_peer.create_handshake_init().await;
+    let handshake = wg_peer.create_handshake_init();
     session.send(&handshake).await?;
     let mut buf = [0u8; WG_MAX_PACKET_SIZE];
     let n = match session.recv(&mut buf).await {

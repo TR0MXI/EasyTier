@@ -3,7 +3,11 @@ use std::{
     net::SocketAddr,
 };
 
-use easytier_core::socket::udp::{MAX_UDP_DATAGRAM_SIZE, UdpSocketRecvMeta};
+use bytes::BytesMut;
+use easytier_core::{
+    packet::TAIL_RESERVED_SIZE,
+    socket::udp::{MAX_UDP_DATAGRAM_SIZE, UdpSocketDatagram, UdpSocketRecvMeta},
+};
 use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use tokio::{io::Interest, net::UdpSocket, sync::Mutex};
 
@@ -126,6 +130,57 @@ impl SessionIo {
             }
         }
     }
+
+    pub(super) async fn recv_batch(
+        &self,
+        socket: &UdpSocket,
+        max_len: usize,
+        max_batch: usize,
+        out: &mut Vec<UdpSocketDatagram>,
+    ) -> io::Result<usize> {
+        if max_batch == 0 {
+            return Ok(0);
+        }
+        let mut recv = self.recv.lock().await;
+        loop {
+            let mut pushed = 0usize;
+            while pushed < max_batch {
+                let Some((segment, meta)) = recv.next_segment() else {
+                    break;
+                };
+                if segment.len() <= max_len {
+                    let mut payload = BytesMut::with_capacity(segment.len() + TAIL_RESERVED_SIZE);
+                    payload.extend_from_slice(segment);
+                    out.push(UdpSocketDatagram {
+                        payload,
+                        remote_addr: meta.addr,
+                        meta: UdpSocketRecvMeta {
+                            dst_ip: meta.dst_ip,
+                        },
+                    });
+                    pushed += 1;
+                }
+            }
+            if pushed > 0 {
+                return Ok(pushed);
+            }
+            let result = socket
+                .async_io(Interest::READABLE, || recv.fill(&self.state, socket))
+                .await;
+            match result {
+                #[cfg(windows)]
+                Err(e)
+                    if e.raw_os_error()
+                        == Some(windows::Win32::Networking::WinSock::WSAEMSGSIZE.0) =>
+                {
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
+        }
+    }
 }
 
 // Only classify errors for which retrying the entire submission is safe.
@@ -152,11 +207,11 @@ fn segmentation_rejected(error: &io::Error) -> bool {
 }
 
 // Darwin's recvmsg_x and FreeBSD's recvmmsg fill one slot per datagram.
-// A single slot can hold a full Linux GRO or Windows URO aggregate.
+// Linux/Windows slots can each hold a full GRO/URO aggregate or multiple peers via recvmmsg.
 const RECV_SLOTS: usize = if cfg!(any(target_vendor = "apple", target_os = "freebsd")) {
-    4
+    16
 } else {
-    1
+    4
 };
 const RECV_CAPACITY: usize = MAX_UDP_DATAGRAM_SIZE + 1;
 

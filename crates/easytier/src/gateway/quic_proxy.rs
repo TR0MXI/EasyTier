@@ -1,9 +1,11 @@
 use super::hedge::{ErrorCollection, HedgeExt};
 use crate::proto::peer_rpc::KcpConnData as QuicConnData;
 use crate::tunnel::quic::{
-    QUIC_VERSION_ETQ1, client_config, endpoint_config, etq1_client_config, server_config,
+    QUIC_VERSION_ETQ1, client_config, endpoint_config_with_max_udp_payload, etq1_client_config,
+    server_config,
 };
 use anyhow::{Context, Error, anyhow, ensure};
+use arc_swap::ArcSwapOption;
 use atomic_refcell::AtomicRefCell;
 use bytes::{BufMut, Bytes, BytesMut};
 use derive_more::{Constructor, Deref, DerefMut, From, Into};
@@ -331,7 +333,12 @@ impl NatDstQuicConnector {
                     ret
                 }
             })
-            .hedge(Duration::from_millis(200))
+            .hedge_with(Duration::from_millis(250), |err| {
+                !matches!(
+                    err.downcast_ref::<ConnectionError>(),
+                    Some(ConnectionError::VersionMismatch)
+                )
+            })
     }
 
     async fn connect(&self, dst_peer: PeerId) -> anyhow::Result<Connection> {
@@ -755,7 +762,7 @@ impl QuicProxy {
         };
 
         let mut endpoint = Endpoint::new_with_abstract_socket(
-            endpoint_config(),
+            endpoint_config_with_max_udp_payload(vec![QUIC_VERSION_ETQ1, 1], 1352),
             Some(server_config()),
             Arc::new(socket),
             default_runtime().unwrap(),
@@ -784,7 +791,7 @@ impl QuicProxy {
             self.source_connector = Some(NatDstQuicConnector {
                 endpoint: endpoint.clone(),
                 conn_map: Cache::builder()
-                    .max_capacity(u8::MAX.into()) // cf. quinn transport config (max_concurrent_bidi_streams)
+                    .max_capacity(2048)
                     .time_to_idle(Duration::from_secs(600)) // cf. quinn transport config (max_idle_timeout)
                     .build(),
                 legacy_version_peers: Arc::new(ExpiringSet::default()),
@@ -835,12 +842,16 @@ impl QuicProxy {
 
 pub struct QuicProxyService {
     state: Mutex<Option<QuicProxy>>,
+    input_tx: ArcSwapOption<Sender<QuicPacket>>,
+    source_connector: ArcSwapOption<NatDstQuicConnector>,
 }
 
 impl QuicProxyService {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(None),
+            input_tx: ArcSwapOption::empty(),
+            source_connector: ArcSwapOption::empty(),
         }
     }
 }
@@ -875,6 +886,9 @@ impl WrappedTransportEngine for QuicProxyService {
                 .await;
         }
 
+        self.input_tx.store(proxy.input_tx.clone());
+        self.source_connector
+            .store(proxy.source_connector.clone().map(Arc::new));
         *state = Some(proxy);
         Ok(())
     }
@@ -894,11 +908,10 @@ impl WrappedTransportEngine for QuicProxyService {
         from_peer_id: u32,
         payload: Bytes,
     ) -> anyhow::Result<()> {
-        let tx = {
-            let state = self.state.lock().await;
-            state.as_ref().and_then(|proxy| proxy.input_tx.clone())
-        }
-        .ok_or_else(|| anyhow!("QUIC endpoint is not active"))?;
+        let tx = self
+            .input_tx
+            .load_full()
+            .ok_or_else(|| anyhow!("QUIC endpoint is not active"))?;
         let role = match role {
             WrappedTransportRole::Source => QuicProxyRole::Src,
             WrappedTransportRole::Destination => QuicProxyRole::Dst,
@@ -915,13 +928,10 @@ impl WrappedTransportEngine for QuicProxyService {
         &self,
         request: WrappedTransportConnect,
     ) -> anyhow::Result<Box<dyn TcpProxyStream>> {
-        let connector = {
-            let state = self.state.lock().await;
-            state
-                .as_ref()
-                .and_then(|proxy| proxy.source_connector.clone())
-        }
-        .ok_or_else(|| anyhow!("QUIC source endpoint is not prepared"))?;
+        let connector = self
+            .source_connector
+            .load_full()
+            .ok_or_else(|| anyhow!("QUIC source endpoint is not prepared"))?;
         let stream = connector
             .connect_to_peer(request.dst_peer_id, request.src, request.dst)
             .await?;
@@ -930,6 +940,8 @@ impl WrappedTransportEngine for QuicProxyService {
 
     async fn stop(&self) {
         let mut state = self.state.lock().await;
+        self.input_tx.store(None);
+        self.source_connector.store(None);
         if let Some(active) = state.as_mut() {
             active.stop().await;
         }
@@ -944,7 +956,7 @@ mod tests {
     use quanta::Instant;
     use quinn::EndpointConfig;
 
-    use crate::tunnel::quic::{connect_with_etq1, endpoint_config_with_versions};
+    use crate::tunnel::quic::{connect_with_etq1, endpoint_config, endpoint_config_with_versions};
 
     /// Helper function: Create a pair of interconnected QuicSockets.
     /// Data sent by socket_a will enter socket_b's rx, and vice versa.

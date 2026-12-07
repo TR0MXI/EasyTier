@@ -11,7 +11,7 @@ pub(crate) enum DataPlaneRoutePolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DataPlaneTransportPreference {
     SmoltcpOnly,
-    PreferKcp,
+    PreferWrapped,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +19,7 @@ pub(super) enum DataPlaneTcpRoute {
     LocalEndpoint,
     LocalHost,
     Smoltcp,
+    Quic,
     Kcp,
     Direct,
 }
@@ -31,6 +32,8 @@ pub(super) struct DataPlaneTcpRouteInput {
     pub local_virtual_destination: bool,
     pub overlay_destination: bool,
     pub smoltcp_ready: bool,
+    pub quic_ready: bool,
+    pub quic_allowed: bool,
     pub kcp_ready: bool,
     pub kcp_allowed: bool,
 }
@@ -47,11 +50,13 @@ impl DataPlaneTcpRouteInput {
             return Ok(DataPlaneTcpRoute::LocalHost);
         }
         if self.overlay_destination {
-            if self.transport == DataPlaneTransportPreference::PreferKcp
-                && self.kcp_ready
-                && self.kcp_allowed
-            {
-                return Ok(DataPlaneTcpRoute::Kcp);
+            if self.transport == DataPlaneTransportPreference::PreferWrapped {
+                if self.quic_ready && self.quic_allowed {
+                    return Ok(DataPlaneTcpRoute::Quic);
+                }
+                if self.kcp_ready && self.kcp_allowed {
+                    return Ok(DataPlaneTcpRoute::Kcp);
+                }
             }
             return self
                 .smoltcp_ready
@@ -87,6 +92,8 @@ mod tests {
             local_virtual_destination: false,
             overlay_destination: true,
             smoltcp_ready: true,
+            quic_ready: false,
+            quic_allowed: false,
             kcp_ready: false,
             kcp_allowed: false,
         }
@@ -130,13 +137,27 @@ mod tests {
     #[test]
     fn gateway_preference_selects_allowed_ready_kcp() {
         let input = DataPlaneTcpRouteInput {
-            transport: DataPlaneTransportPreference::PreferKcp,
+            transport: DataPlaneTransportPreference::PreferWrapped,
             kcp_ready: true,
             kcp_allowed: true,
             ..overlay()
         };
 
         assert_eq!(input.select().unwrap(), DataPlaneTcpRoute::Kcp);
+    }
+
+    #[test]
+    fn gateway_preference_prefers_quic_over_kcp_when_both_ready() {
+        let input = DataPlaneTcpRouteInput {
+            transport: DataPlaneTransportPreference::PreferWrapped,
+            quic_ready: true,
+            quic_allowed: true,
+            kcp_ready: true,
+            kcp_allowed: true,
+            ..overlay()
+        };
+
+        assert_eq!(input.select().unwrap(), DataPlaneTcpRoute::Quic);
     }
 
     #[test]

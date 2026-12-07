@@ -94,8 +94,8 @@ async fn next_submission(submissions: &mut mpsc::UnboundedReceiver<Submission>) 
 async fn ready_prefix_respects_lengths_segment_and_byte_budgets() {
     for (limit, lengths, expected) in [
         (3, vec![8, 8, 4, 8, 9, 9, 9, 9], vec![3, 1, 3, 1]),
-        (64, vec![8; 9], vec![4, 4, 1]),
-        (64, vec![8192 - UDP_TUNNEL_HEADER_SIZE; 6], vec![4, 2]),
+        (64, vec![8; 20], vec![16, 4]),
+        (64, vec![8192 - UDP_TUNNEL_HEADER_SIZE; 10], vec![8, 2]),
         (1, vec![8; 3], vec![1, 1, 1]),
     ] {
         let (session, _shutdown, mut submissions) = session(limit);
@@ -324,8 +324,7 @@ async fn writable_burst_preserves_completions_across_backpressure_failure_and_cl
                 );
             } else {
                 socket.writable.add_permits(1);
-                assert_eq!(callbacks.recv().await.unwrap(), b"BCD");
-                assert_eq!(callbacks.recv().await.unwrap(), b"EX");
+                assert_eq!(callbacks.recv().await.unwrap(), b"BCDEX");
                 let results = rest
                     .await
                     .into_iter()

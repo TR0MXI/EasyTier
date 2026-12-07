@@ -121,6 +121,32 @@ impl AsyncWrite for RuntimeTcpSocket {
             RuntimeTcpSocketInner::FakeTcp(socket) => Pin::new(socket).poll_shutdown(cx),
         }
     }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.inner {
+            RuntimeTcpSocketInner::Tcp(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            RuntimeTcpSocketInner::Unix(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "faketcp")]
+            RuntimeTcpSocketInner::FakeTcp(socket) => {
+                Pin::new(socket).poll_write_vectored(cx, bufs)
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match &self.inner {
+            RuntimeTcpSocketInner::Tcp(stream) => stream.is_write_vectored(),
+            #[cfg(unix)]
+            RuntimeTcpSocketInner::Unix(stream) => stream.is_write_vectored(),
+            #[cfg(feature = "faketcp")]
+            RuntimeTcpSocketInner::FakeTcp(socket) => socket.is_write_vectored(),
+        }
+    }
 }
 
 impl VirtualTcpSocket for RuntimeTcpSocket {

@@ -67,7 +67,7 @@ impl ServerProtocolUpgrader<RuntimeTcpSocket> for WebSocketAdapter {
     }
 
     fn max_pending_tcp_upgrades(&self, scheme: &str) -> Option<NonZeroUsize> {
-        supports_scheme(scheme).then_some(NonZeroUsize::MIN)
+        supports_scheme(scheme).then(|| NonZeroUsize::new(16).expect("non-zero"))
     }
 
     async fn upgrade_tcp(

@@ -234,6 +234,25 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
             meta: UdpSocketRecvMeta { dst_ip },
         })
     }
+
+    async fn recv_datagrams(
+        &self,
+        max_len: usize,
+        max_batch: usize,
+        out: &mut Vec<UdpSocketDatagram>,
+    ) -> io::Result<usize> {
+        if let Some(session) = self.session_io()? {
+            return session
+                .recv_batch(&self.socket, max_len, max_batch, out)
+                .await;
+        }
+        if max_batch == 0 {
+            return Ok(0);
+        }
+        let datagram = self.recv_datagram(max_len).await?;
+        out.push(datagram);
+        Ok(1)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

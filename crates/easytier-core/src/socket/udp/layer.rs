@@ -508,84 +508,88 @@ pub(super) struct EasyTierUdpDispatcher<S> {
 
 impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
     pub(super) async fn run<R: UdpSessionStunResponder<S>>(self, stun_responder: Arc<R>) {
+        const RECV_BATCH_LIMIT: usize = 16;
+        let mut batch = Vec::with_capacity(RECV_BATCH_LIMIT);
         loop {
-            let datagram = match self
+            batch.clear();
+            if let Err(err) = self
                 .socket
-                .recv_datagram(MAX_UDP_SESSION_DATAGRAM_SIZE)
+                .recv_datagrams(MAX_UDP_SESSION_DATAGRAM_SIZE, RECV_BATCH_LIMIT, &mut batch)
                 .await
             {
-                Ok(datagram) => datagram,
-                Err(err) => {
-                    tracing::debug!(?err, "udp session recv loop stopped");
-                    let _ = self.shutdown.send(true);
-                    self.pending_connects.clear();
-                    self.hole_punch_observers.clear();
-                    close_all_udp_sessions(&self.sessions);
-                    close_all_udp_sessions(&self.classified_sessions);
-                    self.has_classified_sessions.store(false, Ordering::Relaxed);
-                    break;
-                }
-            };
-            let payload = datagram.payload;
-            let remote_addr = datagram.remote_addr;
-            let recv_meta = datagram.meta;
-            // 无活跃 QUIC/WG 分类会话时直接跳过分类表分片哈希查询。
-            if self.has_classified_sessions.load(Ordering::Acquire) {
-                let quic_key = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
-                if let Some(entry) = self.classified_sessions.get(&quic_key) {
-                    dispatch_to_registered_session(
-                        &self.classified_sessions,
-                        entry,
-                        UdpSessionDatagram::new(payload, recv_meta),
-                        UdpSessionEnqueuePolicy::Reliable,
-                    );
-                    continue;
-                }
+                tracing::debug!(?err, "udp session recv loop stopped");
+                let _ = self.shutdown.send(true);
+                self.pending_connects.clear();
+                self.hole_punch_observers.clear();
+                close_all_udp_sessions(&self.sessions);
+                close_all_udp_sessions(&self.classified_sessions);
+                self.has_classified_sessions.store(false, Ordering::Relaxed);
+                break;
             }
-            match classify_udp_datagram(payload) {
-                UdpDatagramClassification::Stun(datagram_payload) => {
-                    #[cfg(test)]
-                    let control_payload = datagram_payload.clone();
-                    spawn_stun_control_handler(
-                        self.socket.clone(),
-                        stun_responder.clone(),
-                        self.control_permits.clone(),
-                        datagram_payload,
-                        remote_addr,
-                    );
-                    #[cfg(test)]
-                    dispatch_control_packet(
-                        &self.control,
-                        UdpSessionLayerControl::Stun {
+            for datagram in batch.drain(..) {
+                let payload = datagram.payload;
+                let remote_addr = datagram.remote_addr;
+                let recv_meta = datagram.meta;
+                // 无活跃 QUIC/WG 分类会话时直接跳过分类表分片哈希查询。
+                if self.has_classified_sessions.load(Ordering::Acquire) {
+                    let quic_key =
+                        ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
+                    if let Some(entry) = self.classified_sessions.get(&quic_key) {
+                        dispatch_to_registered_session(
+                            &self.classified_sessions,
+                            entry,
+                            UdpSessionDatagram::new(payload, recv_meta),
+                            UdpSessionEnqueuePolicy::Reliable,
+                        );
+                        continue;
+                    }
+                }
+                match classify_udp_datagram(payload) {
+                    UdpDatagramClassification::Stun(datagram_payload) => {
+                        #[cfg(test)]
+                        let control_payload = datagram_payload.clone();
+                        spawn_stun_control_handler(
+                            self.socket.clone(),
+                            stun_responder.clone(),
+                            self.control_permits.clone(),
+                            datagram_payload,
                             remote_addr,
-                            datagram: control_payload,
-                        },
-                    );
-                }
-                UdpDatagramClassification::SessionPacket {
-                    kind,
-                    datagram: datagram_payload,
-                } => {
-                    self.dispatch_session_udp_datagram(
-                        remote_addr,
+                        );
+                        #[cfg(test)]
+                        dispatch_control_packet(
+                            &self.control,
+                            UdpSessionLayerControl::Stun {
+                                remote_addr,
+                                datagram: control_payload,
+                            },
+                        );
+                    }
+                    UdpDatagramClassification::SessionPacket {
                         kind,
-                        UdpSessionDatagram::new(datagram_payload, recv_meta),
-                    );
-                }
-                UdpDatagramClassification::EasyTier {
-                    kind,
-                    conn_id,
-                    packet,
-                } => {
-                    let unconsumed = self.dispatch(remote_addr, kind, conn_id, packet, recv_meta);
-                    if let Some(packet) = unconsumed {
-                        let datagram = BytesMut::from(packet.into_bytes());
-                        let fallback = classify_session_udp_datagram(&datagram);
+                        datagram: datagram_payload,
+                    } => {
                         self.dispatch_session_udp_datagram(
                             remote_addr,
-                            fallback,
-                            UdpSessionDatagram::new(datagram, recv_meta),
+                            kind,
+                            UdpSessionDatagram::new(datagram_payload, recv_meta),
                         );
+                    }
+                    UdpDatagramClassification::EasyTier {
+                        kind,
+                        conn_id,
+                        packet,
+                    } => {
+                        let unconsumed =
+                            self.dispatch(remote_addr, kind, conn_id, packet, recv_meta);
+                        if let Some(packet) = unconsumed {
+                            let datagram = BytesMut::from(packet.into_bytes());
+                            let fallback = classify_session_udp_datagram(&datagram);
+                            self.dispatch_session_udp_datagram(
+                                remote_addr,
+                                fallback,
+                                UdpSessionDatagram::new(datagram, recv_meta),
+                            );
+                        }
                     }
                 }
             }

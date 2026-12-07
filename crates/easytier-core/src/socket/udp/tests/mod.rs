@@ -155,10 +155,8 @@ async fn drain_session_payloads(mut rings: UdpSessionRingParts) -> usize {
 
 #[tokio::test]
 async fn lossy_udp_session_enqueue_preserves_reserved_capacity() {
-    const RING_RESERVED_CAPACITY: usize = 4;
-
     let rings = create_udp_session_rings();
-    for _ in 0..UDP_SESSION_QUEUE_CAPACITY {
+    for _ in 0..UDP_SESSION_RX_QUEUE_CAPACITY {
         assert!(dispatch_payload_to_session(
             &rings.session_recv_tx,
             BytesMut::from("lossy"),
@@ -167,18 +165,18 @@ async fn lossy_udp_session_enqueue_preserves_reserved_capacity() {
     }
     assert_eq!(
         drain_session_payloads(rings).await,
-        UDP_SESSION_QUEUE_CAPACITY - RING_RESERVED_CAPACITY
+        UDP_SESSION_RX_QUEUE_CAPACITY - UDP_SESSION_RX_RESERVED_CAPACITY
     );
 
     let rings = create_udp_session_rings();
-    for _ in 0..UDP_SESSION_QUEUE_CAPACITY {
+    for _ in 0..UDP_SESSION_RX_QUEUE_CAPACITY {
         assert!(dispatch_payload_to_session(
             &rings.session_recv_tx,
             BytesMut::from("lossy"),
             UdpSessionEnqueuePolicy::Lossy,
         ));
     }
-    for _ in 0..RING_RESERVED_CAPACITY {
+    for _ in 0..UDP_SESSION_RX_RESERVED_CAPACITY {
         assert!(dispatch_payload_to_session(
             &rings.session_recv_tx,
             BytesMut::from("reliable"),
@@ -187,7 +185,7 @@ async fn lossy_udp_session_enqueue_preserves_reserved_capacity() {
     }
     assert_eq!(
         drain_session_payloads(rings).await,
-        UDP_SESSION_QUEUE_CAPACITY
+        UDP_SESSION_RX_QUEUE_CAPACITY
     );
 }
 
@@ -195,7 +193,6 @@ async fn lossy_udp_session_enqueue_preserves_reserved_capacity() {
 async fn fec_udp_frames_preserve_control_queue_capacity() {
     use crate::packet::{FEC_REPAIR_KIND, FEC_SOURCE_KIND, PacketType, ZCPacket};
 
-    const RESERVED_CAPACITY: usize = 4;
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let conn_id = 17;
     let key = UdpSessionKey::new(peer_addr, conn_id);
@@ -216,7 +213,7 @@ async fn fec_udp_frames_preserve_control_queue_capacity() {
         let sessions = DashMap::new();
         let mut rings = create_udp_session_rings();
         sessions.insert(key, udp_session_registry_entry(&rings));
-        for _ in 0..UDP_SESSION_QUEUE_CAPACITY {
+        for _ in 0..UDP_SESSION_RX_QUEUE_CAPACITY {
             assert!(
                 dispatch_data_packet(
                     &sessions,
@@ -230,7 +227,7 @@ async fn fec_udp_frames_preserve_control_queue_capacity() {
         }
         let mut control = ZCPacket::new_with_payload(b"ping");
         control.fill_peer_manager_hdr(1, 2, PacketType::Ping as u8);
-        for _ in 0..RESERVED_CAPACITY {
+        for _ in 0..UDP_SESSION_RX_RESERVED_CAPACITY {
             assert!(
                 dispatch_data_packet(
                     &sessions,
@@ -245,7 +242,7 @@ async fn fec_udp_frames_preserve_control_queue_capacity() {
 
         let mut data_count = 0;
         let mut control_count = 0;
-        for _ in 0..UDP_SESSION_QUEUE_CAPACITY {
+        for _ in 0..UDP_SESSION_RX_QUEUE_CAPACITY {
             let received =
                 tokio::time::timeout(Duration::from_secs(1), rings.session_recv_rx.next())
                     .await
@@ -259,8 +256,11 @@ async fn fec_udp_frames_preserve_control_queue_capacity() {
                 control_count += 1;
             }
         }
-        assert_eq!(data_count, UDP_SESSION_QUEUE_CAPACITY - RESERVED_CAPACITY);
-        assert_eq!(control_count, RESERVED_CAPACITY);
+        assert_eq!(
+            data_count,
+            UDP_SESSION_RX_QUEUE_CAPACITY - UDP_SESSION_RX_RESERVED_CAPACITY
+        );
+        assert_eq!(control_count, UDP_SESSION_RX_RESERVED_CAPACITY);
     }
 }
 

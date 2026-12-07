@@ -1,7 +1,6 @@
 use super::FromUrl;
 use crate::tunnel::common::bind;
 use crate::{proto::common::TunnelInfo, socket::tcp::RuntimeTcpSocket};
-use anyhow::Context as _;
 use bytes::BytesMut;
 use cidr::IpCidr;
 use easytier_core::{
@@ -181,7 +180,9 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 }
 
-fn get_insecure_tls_client_config() -> rustls::ClientConfig {
+const MAX_WS_PAYLOAD_LEN: usize = 64 * 1024;
+
+static INSECURE_TLS_CLIENT_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
     // Library callers may not have initialized a process-wide provider.
     // Use the same explicit backend for TLS and signature verification.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -193,19 +194,26 @@ fn get_insecure_tls_client_config() -> rustls::ClientConfig {
         .with_no_client_auth();
     config.enable_sni = true;
     config.enable_early_data = false;
-    config
-}
+    Arc::new(config)
+});
 
-fn get_insecure_tls_cert<'a>() -> (
-    Vec<rustls::pki_types::CertificateDer<'a>>,
-    rustls::pki_types::PrivateKeyDer<'a>,
-) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert_der = cert.cert.der().clone();
-    let private_key = cert.signing_key.serialize_der();
-    let private_key = rustls::pki_types::PrivatePkcs8KeyDer::from(private_key);
-    (vec![cert_der], private_key.into())
-}
+static INSECURE_TLS_SERVER_CONFIG: LazyLock<Result<Arc<rustls::ServerConfig>, String>> =
+    LazyLock::new(|| {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+            .map_err(|e| format!("Failed to generate self-signed TLS cert: {e}"))?;
+        let cert_der = cert.cert.der().clone();
+        let private_key =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to select TLS protocol versions: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], private_key.into())
+        .map_err(|e| format!("Failed to create server config: {e}"))?;
+        Ok(Arc::new(config))
+    });
 
 pub(crate) async fn upgrade_accepted<S>(
     stream: S,
@@ -217,23 +225,17 @@ where
     let peer_addr = stream.peer_addr()?;
     let mut remote_url = socket_url(local_url.scheme(), peer_addr);
     let stream = if is_wss(&local_url)? {
-        let (certificates, private_key) = get_insecure_tls_cert();
-        // Do not rely on another tunnel initializing the global provider.
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .with_context(|| "Failed to select TLS protocol versions")?
-        .with_no_client_auth()
-        .with_single_cert(certificates, private_key)
-        .with_context(|| "Failed to create server config")?;
-        Either::Left(TlsAcceptor::from(Arc::new(config)).accept(stream).await?)
+        let config = INSECURE_TLS_SERVER_CONFIG
+            .as_ref()
+            .map_err(|e| TunnelError::InternalError(e.clone()))?
+            .clone();
+        Either::Left(TlsAcceptor::from(config).accept(stream).await?)
     } else {
         Either::Right(stream)
     };
 
     let (request, stream) = ServerBuilder::new()
-        .limits(Limits::unlimited())
+        .limits(Limits::default().max_payload_len(Some(MAX_WS_PAYLOAD_LEN)))
         .max_headers(128)
         .accept(stream)
         .await
@@ -389,9 +391,10 @@ where
     };
 
     let client = ClientBuilder::from_uri(http::Uri::try_from(remote_url.to_string()).unwrap())
+        .limits(Limits::default().max_payload_len(Some(MAX_WS_PAYLOAD_LEN)))
         .max_headers(128);
     let stream: MaybeTlsStream<S> = if is_wss {
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(get_insecure_tls_client_config()));
+        let tls = tokio_rustls::TlsConnector::from(INSECURE_TLS_CLIENT_CONFIG.clone());
         let sni = remote_url.domain().unwrap_or("localhost").to_owned();
         let server_name = rustls::pki_types::ServerName::try_from(sni)
             .map_err(|_| TunnelError::InvalidProtocol("Invalid SNI".to_owned()))?;

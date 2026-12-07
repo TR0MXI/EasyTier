@@ -130,7 +130,7 @@ impl DataPlaneTcpConnectOptions {
     ) -> Self {
         Self {
             policy: DataPlaneRoutePolicy::OverlayOrDirect,
-            transport: DataPlaneTransportPreference::PreferKcp,
+            transport: DataPlaneTransportPreference::PreferWrapped,
             purpose,
             source_hint: Some(source_hint),
             deadline: DataPlaneDeadline::from_timeout(timeout),
@@ -597,9 +597,36 @@ where
             !peers.is_empty()
         };
 
-        let prefer_kcp = options.transport == DataPlaneTransportPreference::PreferKcp;
+        let prefer_wrapped = options.transport == DataPlaneTransportPreference::PreferWrapped;
         let transport_proxy = self.transport_proxy.as_ref().and_then(Weak::upgrade);
-        let kcp_ready = if prefer_kcp && overlay_destination {
+        let quic_ready = if prefer_wrapped && overlay_destination {
+            match &transport_proxy {
+                Some(proxy) => {
+                    options
+                        .deadline
+                        .run(async {
+                            Ok::<_, DataPlaneError>(
+                                proxy.source_connect_ready(WrappedTransportKind::Quic).await,
+                            )
+                        })
+                        .await?
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        let quic_allowed = if prefer_wrapped && quic_ready {
+            options
+                .deadline
+                .run(async {
+                    Ok::<_, DataPlaneError>(packet_io.check_allow_quic_to_dst(&dst_addr.ip()).await)
+                })
+                .await?
+        } else {
+            false
+        };
+        let kcp_ready = if prefer_wrapped && overlay_destination && !(quic_ready && quic_allowed) {
             match &transport_proxy {
                 Some(proxy) => {
                     options
@@ -616,7 +643,7 @@ where
         } else {
             false
         };
-        let kcp_allowed = if prefer_kcp && kcp_ready {
+        let kcp_allowed = if prefer_wrapped && kcp_ready {
             options
                 .deadline
                 .run(async {
@@ -634,6 +661,8 @@ where
             local_virtual_destination,
             overlay_destination,
             smoltcp_ready: self.net.lock().await.is_some(),
+            quic_ready,
+            quic_allowed,
             kcp_ready,
             kcp_allowed,
         })
@@ -712,15 +741,16 @@ where
         ))
     }
 
-    async fn connect_kcp_tcp(
+    async fn connect_wrapped_tcp(
         &self,
+        kind: WrappedTransportKind,
         dst_addr: SocketAddr,
         options: DataPlaneTcpConnectOptions,
     ) -> DataPlaneResult<DataPlaneTcpStream> {
         let source_addr = options.source_hint.ok_or_else(|| {
             DataPlaneError::new(
                 DataPlaneErrorKind::PathNotReady,
-                "KCP gateway route requires a logical source address",
+                format!("{kind:?} gateway route requires a logical source address"),
             )
         })?;
         let transport_proxy = self
@@ -730,13 +760,13 @@ where
             .ok_or_else(|| {
                 DataPlaneError::new(
                     DataPlaneErrorKind::PathNotReady,
-                    "KCP source transport is not ready",
+                    format!("{kind:?} source transport is not ready"),
                 )
             })?;
         let stream = self
             .runtime_guard
             .while_open(options.deadline.run(transport_proxy.connect_source(
-                WrappedTransportKind::Kcp,
+                kind,
                 source_addr,
                 dst_addr,
             )))
@@ -797,7 +827,14 @@ where
                 )
                 .await
             }
-            DataPlaneTcpRoute::Kcp => self.connect_kcp_tcp(dst_addr, options).await,
+            DataPlaneTcpRoute::Quic => {
+                self.connect_wrapped_tcp(WrappedTransportKind::Quic, dst_addr, options)
+                    .await
+            }
+            DataPlaneTcpRoute::Kcp => {
+                self.connect_wrapped_tcp(WrappedTransportKind::Kcp, dst_addr, options)
+                    .await
+            }
             DataPlaneTcpRoute::Direct => self.connect_host_tcp(dst_addr, options).await,
         }
     }

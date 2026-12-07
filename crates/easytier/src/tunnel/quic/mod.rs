@@ -17,9 +17,9 @@ use easytier_core::{
     },
 };
 use quinn::{
-    AsyncUdpSocket, ClientConfig, Connecting, Connection, ConnectionError, Endpoint,
-    EndpointConfig, Incoming, ServerConfig, TransportConfig, congestion::BbrConfig,
-    default_runtime,
+    AckFrequencyConfig, AsyncUdpSocket, ClientConfig, Connecting, Connection, ConnectionError,
+    Endpoint, EndpointConfig, Incoming, MtuDiscoveryConfig, ServerConfig, TransportConfig,
+    congestion::BbrConfig, default_runtime,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -363,15 +363,23 @@ mod crypto {
 /// [`client_config`] on `VersionMismatch` (see [`connect_with_etq1`]).
 pub const QUIC_VERSION_ETQ1: u32 = 0x45545131;
 
+pub const QUIC_TUNNEL_MAX_UDP_PAYLOAD: u16 = 1452;
+
 pub fn transport_config() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
 
     config
-        .max_concurrent_bidi_streams(u8::MAX.into())
+        .max_concurrent_bidi_streams(2048u32.into())
         .max_concurrent_uni_streams(0u8.into())
+        .stream_receive_window((4 * 1024 * 1024u32).into())
+        .receive_window((16 * 1024 * 1024u32).into())
+        .send_window(16 * 1024 * 1024)
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .initial_mtu(1200)
         .min_mtu(1200)
+        .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
+        .packet_threshold(4)
+        .ack_frequency_config(Some(AckFrequencyConfig::default()))
         .enable_segmentation_offload(true)
         .congestion_controller_factory(Arc::new(BbrConfig::default()));
 
@@ -398,11 +406,20 @@ pub fn etq1_client_config() -> ClientConfig {
     config
 }
 
-pub(crate) fn endpoint_config_with_versions(versions: Vec<u32>) -> EndpointConfig {
+pub(crate) fn endpoint_config_with_max_udp_payload(
+    versions: Vec<u32>,
+    max_udp_payload_size: u16,
+) -> EndpointConfig {
     let mut config = EndpointConfig::default();
-    config.max_udp_payload_size(1200).unwrap();
+    config
+        .max_udp_payload_size(max_udp_payload_size.max(1200))
+        .expect("max_udp_payload_size >= 1200 is valid");
     config.supported_versions(versions);
     config
+}
+
+pub(crate) fn endpoint_config_with_versions(versions: Vec<u32>) -> EndpointConfig {
+    endpoint_config_with_max_udp_payload(versions, QUIC_TUNNEL_MAX_UDP_PAYLOAD)
 }
 
 /// Endpoint config accepting both [`QUIC_VERSION_ETQ1`] and legacy version
@@ -524,7 +541,7 @@ async fn finish_quic_session_tunnel(
         resolved_remote_addr: Some(remote_url.into()),
     };
     Ok(Box::new(TunnelWrapper::new(
-        FramedReader::new_with_associate_data(read, 2000, Some(Box::new(connection.clone()))),
+        FramedReader::new_with_associate_data(read, 4500, Some(Box::new(connection.clone()))),
         FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
         Some(info),
     )))
