@@ -172,6 +172,10 @@ impl PeerCenterPeerManagerTrait for PeerMapWithPeerRpcManager {
     async fn list_routes(&self) -> Vec<CoreRoute> {
         self.peer_map.list_route_infos().await
     }
+
+    fn local_direct_cost(&self, dst: PeerId) -> Option<i32> {
+        self.peer_map.local_direct_cost(dst)
+    }
 }
 
 #[derive(Clone, Debug, Default)]

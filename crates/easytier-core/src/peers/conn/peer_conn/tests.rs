@@ -329,7 +329,7 @@ async fn connection_origin_determines_hole_punch_and_ping_policy() {
         (PeerConnectionOrigin::Direct, false, 32),
         (PeerConnectionOrigin::Listener, false, 32),
         (PeerConnectionOrigin::TcpHolePunch, true, 1),
-        (PeerConnectionOrigin::UdpHolePunch, true, 32),
+        (PeerConnectionOrigin::UdpHolePunch, true, 12),
         (PeerConnectionOrigin::Attached, false, 32),
     ] {
         // 使用环形传输时，同样由接纳策略决定如何处理拥塞。

@@ -39,6 +39,7 @@ use super::{
     peer_conn_liveness::{FEATURE as LIVENESS_ECHO_FEATURE, PeerConnLiveness},
     peer_conn_ping::PeerConnPinger,
     peer_session::{NegotiatedPeerSession, PeerSession, PeerSessionAction},
+    selection::{LinkQuality, LinkQualitySnapshot},
 };
 use crate::{
     config::PeerConnectionOrigin,
@@ -178,7 +179,9 @@ pub struct PeerConn {
     ctrl_resp_sender: broadcast::Sender<ZCPacket>,
 
     latency_stats: Arc<WindowLatency>,
+    link_quality: Arc<LinkQuality>,
     pub(super) fast_ping: Arc<AtomicBool>,
+    pub(super) data_active: Arc<AtomicBool>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
     liveness: PeerConnLiveness,
@@ -296,7 +299,9 @@ impl PeerConn {
             ctrl_resp_sender: ctrl_sender,
 
             latency_stats: Arc::new(WindowLatency::new(15)),
+            link_quality: Arc::new(LinkQuality::new()),
             fast_ping: Arc::new(AtomicBool::new(false)),
+            data_active: Arc::new(AtomicBool::new(false)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             liveness,
@@ -357,12 +362,19 @@ impl PeerConn {
         match self.origin {
             // TCP 打洞连接需要较频繁地发送保活流量。
             PeerConnectionOrigin::TcpHolePunch => Duration::from_secs(1),
+            // UDP 打洞连接需保活 CGNAT / 移动网常见 15–30s 映射超时，封顶 12s。
+            PeerConnectionOrigin::UdpHolePunch => Duration::from_secs(12),
             PeerConnectionOrigin::Manual
             | PeerConnectionOrigin::Direct
             | PeerConnectionOrigin::Listener
-            | PeerConnectionOrigin::UdpHolePunch
             | PeerConnectionOrigin::Attached => Duration::from_secs(32),
         }
+    }
+
+    #[inline]
+    pub(crate) fn link_quality_snapshot(&self) -> LinkQualitySnapshot {
+        self.link_quality
+            .snapshot(self.sink.queue_pressure_permille())
     }
 
     pub fn is_closed(&self) -> bool {
@@ -442,6 +454,7 @@ impl PeerConn {
             sink: self.sink.clone(),
             ctrl_sender: self.ctrl_resp_sender.clone(),
             latency_stats: self.latency_stats.clone(),
+            link_quality: self.link_quality.clone(),
             loss_rate_stats: self.loss_rate_stats.clone(),
             throughput_stats: self.throughput.clone(),
             traffic: self.context.traffic.clone(),
@@ -449,6 +462,7 @@ impl PeerConn {
             liveness: self.liveness.clone(),
             max_interval: self.max_ping_interval(),
             fast_ping: self.fast_ping.clone(),
+            data_active: self.data_active.clone(),
         };
 
         let close_event_notifier = self.close_event_notifier.clone();
@@ -479,29 +493,49 @@ impl PeerConn {
         self.send_queue_full = Some(counter);
     }
 
+    #[cfg(test)]
     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
-        // 普通队列拥塞时不能阻塞共享分派器，溢出时丢弃当前条目及其包含的整个 RPC 批次。
-        let result = if is_heartbeat(&msg) {
-            self.sink.send(msg).await
-        } else {
-            let result = self.sink.try_send(msg);
-            if result.is_ok() && self.sink.should_yield_after_send() {
-                // 让写入任务先运行，避免生产者在下一轮连续丢包。此处不等待容量，也不重试已丢弃的条目。
-                tokio::task::yield_now().await;
+        match self.try_send_msg_or_return(msg).await? {
+            None => Ok(()),
+            Some(_) => Err(Error::Tunnel(TunnelError::Shutdown)),
+        }
+    }
+
+    /// 尝试发送消息；若底层通道已关闭则归还原始包以便调用方零丢包回退到兄弟连接或中继。
+    pub(crate) async fn try_send_msg_or_return(
+        &self,
+        msg: ZCPacket,
+    ) -> Result<Option<ZCPacket>, Error> {
+        use crate::tunnel::mpsc::TrySendOutcome;
+
+        if is_heartbeat(&msg) {
+            if let Err(error) = self.sink.send(msg).await {
+                if !matches!(error, TunnelError::BufferFull) {
+                    self.close_event_notifier.notify_close();
+                }
+                return Err(error.into());
             }
-            result
-        };
-        if let Err(error) = result {
-            if matches!(error, TunnelError::BufferFull) {
+            return Ok(None);
+        }
+
+        match self.sink.try_send_or_return(msg) {
+            TrySendOutcome::Sent => {
+                if self.sink.should_yield_after_send() {
+                    tokio::task::yield_now().await;
+                }
+                Ok(None)
+            }
+            TrySendOutcome::BufferFull(_) => {
                 if let Some(counter) = &self.send_queue_full {
                     counter.inc();
                 }
-            } else {
-                self.close_event_notifier.notify_close();
+                Err(TunnelError::BufferFull.into())
             }
-            return Err(error.into());
+            TrySendOutcome::Shutdown(returned) => {
+                self.close_event_notifier.notify_close();
+                Ok(Some(returned))
+            }
         }
-        Ok(())
     }
 
     pub fn get_peer_id(&self) -> PeerId {
@@ -557,6 +591,7 @@ impl PeerConn {
     #[cfg(test)]
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
         self.latency_stats.record_latency(latency_us);
+        self.link_quality.record_rtt_sample(latency_us, latency_us);
     }
 
     pub fn get_stats(&self) -> PeerConnStats {

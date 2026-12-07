@@ -82,11 +82,13 @@ impl FlowBindings {
     }
 
     #[inline]
-    pub fn active_conn(&self, bucket: usize) -> Option<PeerConnId> {
+    pub fn active_conn(&self, bucket: usize) -> Option<(PeerConnId, Instant)> {
         let buckets = self.buckets.get()?;
         let guard = buckets[bucket].load();
         let binding = guard.as_deref()?;
-        binding.renew(Instant::now()).then_some(binding.conn_id)
+        binding
+            .renew(Instant::now())
+            .then_some((binding.conn_id, binding.created))
     }
 
     pub fn bind(&self, bucket: usize, conn_id: PeerConnId, now: Instant) {

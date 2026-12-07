@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use petgraph::{
     Directed,
     graph::{Graph, NodeIndex},
+    visit::EdgeRef,
 };
 use prefix_trie::PrefixMap;
 use rapidhash::fast::RandomState as RapidRandomState;
@@ -300,7 +301,14 @@ impl OspfRouteTable {
             return (graph, NodeIndex::end());
         }
 
-        for (&src_peer_id, src_node_idx) in &peer_id_to_node_index {
+        // 按 PeerId 确定性排序建图，消除随机哈希遍历顺序导致的等开销路由抖动。
+        let mut sorted_peers: Vec<(PeerId, NodeIndex)> = peer_id_to_node_index
+            .iter()
+            .map(|(&peer_id, &node_idx)| (peer_id, node_idx))
+            .collect();
+        sorted_peers.sort_unstable_by_key(|(peer_id, _)| *peer_id);
+
+        for (src_peer_id, src_node_idx) in sorted_peers {
             if src_peer_id != my_peer_id && snapshot.suppressed_peer_ids.contains(&src_peer_id) {
                 continue;
             }
@@ -316,12 +324,12 @@ impl OspfRouteTable {
                     continue;
                 };
 
-                let mut cost = cost_calc.calculate_cost(src_peer_id, dst_peer_id) as u64;
+                let mut cost = cost_calc.calculate_cost(src_peer_id, dst_peer_id).max(1) as u64;
                 if peer_avoid_relay_data {
                     cost += AVOID_RELAY_COST;
                 }
 
-                graph.add_edge(*src_node_idx, *dst_node_idx, cost);
+                graph.add_edge(src_node_idx, *dst_node_idx, cost);
             }
         }
 
@@ -404,15 +412,54 @@ impl OspfRouteTable {
         graph: &PeerGraph,
         start_node: NodeIndex,
         version: Version,
+        prev_map: Option<&NextHopMap>,
     ) -> NextHopMap {
-        Self::compute_next_hop_map_with_cost(
+        let mut map = Self::compute_next_hop_map_with_cost(
             graph,
             start_node,
             version,
             "least-cost",
             |e| *e.weight(),
             |cost| cost,
-        )
+        );
+
+        // 1-hop 直连 vs 多跳中继迟滞：避免微小延迟抖动把稳定直连频繁切到多跳中继。
+        if let Some(prev_map) = prev_map {
+            let mut direct_edges =
+                HashMap::with_capacity_and_hasher(16, RapidRandomState::default());
+            for edge in graph.edges(start_node) {
+                if let Some(&dst_peer_id) = graph.node_weight(edge.target()) {
+                    let weight = *edge.weight();
+                    if weight < AVOID_RELAY_COST {
+                        direct_edges.insert(dst_peer_id, weight as i32);
+                    }
+                }
+            }
+
+            for (&dst_peer_id, entry) in &mut map {
+                if entry.path_len <= 1 {
+                    continue;
+                }
+                let Some(prev) = prev_map.get(&dst_peer_id) else {
+                    continue;
+                };
+                if prev.path_len != 1 || prev.next_hop_peer_id != dst_peer_id {
+                    continue;
+                }
+                let Some(&direct_lat) = direct_edges.get(&dst_peer_id) else {
+                    continue;
+                };
+                let margin = (direct_lat / 4).max(20);
+                if entry.path_latency.saturating_add(margin) >= direct_lat {
+                    *entry = OspfNextHopInfo {
+                        next_hop_peer_id: dst_peer_id,
+                        path_latency: direct_lat,
+                        path_len: 1,
+                    };
+                }
+            }
+        }
+        map
     }
 
     fn build_full_data(
@@ -440,7 +487,14 @@ impl OspfRouteTable {
         let mut cidr_peer_id_map = PrefixMap::new();
         let mut cidr_v6_peer_id_map = PrefixMap::new();
 
-        for (&peer_id, new_next_hop) in &next_hop_map {
+        // 按 PeerId 确定性遍历，同跳数代理 CIDR/IP 按 (path_len, path_latency, peer_id) 稳定决胜。
+        let mut sorted_next_hops: Vec<(PeerId, &OspfNextHopInfo)> = next_hop_map
+            .iter()
+            .map(|(&peer_id, info)| (peer_id, info))
+            .collect();
+        sorted_next_hops.sort_unstable_by_key(|(peer_id, _)| *peer_id);
+
+        for (peer_id, new_next_hop) in sorted_next_hops {
             if suppressed_peer_ids.contains(&peer_id) {
                 continue;
             }
@@ -464,7 +518,13 @@ impl OspfRouteTable {
                 } else {
                     next_hop_map.get(&old_peer.peer_id)
                 };
-                old_next_hop.is_none_or(|old| new_next_hop.path_len < old.path_len)
+                old_next_hop.is_none_or(|old| {
+                    (
+                        new_next_hop.path_len,
+                        new_next_hop.path_latency,
+                        peer_id_and_version.peer_id,
+                    ) < (old.path_len, old.path_latency, old_peer.peer_id)
+                })
             };
 
             let upsert_ip = |map: &mut HashMap<Ipv4Addr, PeerIdVersion, RapidRandomState>,
@@ -628,10 +688,15 @@ impl OspfRouteTable {
             return;
         };
 
+        let prev_cost_data = cost_table.data.load();
         let least_hop_map =
             Self::compute_next_hop_map_least_hop(&graph, start_node, snapshot.version);
-        let least_cost_map =
-            Self::compute_next_hop_map_least_cost(&graph, start_node, snapshot.version);
+        let least_cost_map = Self::compute_next_hop_map_least_cost(
+            &graph,
+            start_node,
+            snapshot.version,
+            Some(&prev_cost_data.next_hop_map),
+        );
 
         let full_data = Self::build_full_data(
             my_peer_id,
@@ -674,7 +739,13 @@ impl OspfRouteTable {
         let next_hop_map = if matches!(policy, NextHopPolicy::LeastHop) {
             Self::compute_next_hop_map_least_hop(&graph, start_node, snapshot.version)
         } else {
-            Self::compute_next_hop_map_least_cost(&graph, start_node, snapshot.version)
+            let prev = self.data.load();
+            Self::compute_next_hop_map_least_cost(
+                &graph,
+                start_node,
+                snapshot.version,
+                Some(&prev.next_hop_map),
+            )
         };
 
         let full_data =

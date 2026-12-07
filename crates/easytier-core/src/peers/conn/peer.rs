@@ -16,7 +16,11 @@ use tokio::{select, sync::mpsc};
 
 use tracing::Instrument;
 
-use super::{peer_conn::PeerConn, peer_flow::FlowBindings};
+use super::{
+    peer_conn::PeerConn,
+    peer_flow::FlowBindings,
+    selection::{conn_selection_key, should_migrate_flow, should_switch_default},
+};
 use crate::config::PeerConnId;
 use crate::foundation::time::Instant;
 use crate::peers::{PacketRecvChan, recv_queue::PeerReceiveQueue, util::shrink_dashmap};
@@ -32,19 +36,17 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<RapidDashMap<PeerConnId, ArcPeerConn>>;
 
-fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
-    let latency = conn.get_stats().latency_us;
-    (
-        if latency > 0 {
-            0
-        } else if conn.is_hole_punched() {
-            // 打洞连接取得 RTT 样本前，优先使用普通连接。
-            2
-        } else {
-            1
-        },
-        latency,
-    )
+const FLOW_MIGRATION_COOLDOWN: Duration = Duration::from_secs(20);
+
+fn select_best_conn(conns: &ConnMap) -> Option<ArcPeerConn> {
+    conns
+        .iter()
+        .filter(|entry| !entry.value().is_closed())
+        .min_by_key(|entry| {
+            let conn = entry.value();
+            conn_selection_key(conn.link_quality_snapshot(), conn.is_hole_punched())
+        })
+        .map(|entry| entry.value().clone())
 }
 
 pub struct Peer {
@@ -164,17 +166,38 @@ impl Peer {
 
         let conns_copy = conns.clone();
         let default_conn_copy = default_conn.clone();
+        let default_conn_update_lock_copy = default_conn_update_lock.clone();
         let data_active_copy = data_active.clone();
         let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
-                crate::foundation::time::sleep(Duration::from_secs(5)).await;
-                if conns_copy.len() > 1 {
-                    default_conn_copy.store(None);
-                }
+                crate::foundation::time::sleep(Duration::from_secs(2)).await;
                 let active = data_active_copy.swap(false, Ordering::Relaxed);
-                let fast_ping = conns_copy.len() > 1 && active;
+                let conn_len = conns_copy.len();
+                let fast_ping = conn_len > 1 && active;
                 for conn in conns_copy.iter() {
                     conn.fast_ping.store(fast_ping, Ordering::Relaxed);
+                    conn.data_active.store(active, Ordering::Relaxed);
+                }
+                if conn_len > 1 {
+                    let _guard = default_conn_update_lock_copy.lock();
+                    let best = select_best_conn(&conns_copy);
+                    let current = default_conn_copy.load_full();
+                    match (current, best) {
+                        (Some(cur), Some(cand))
+                            if !cur.is_closed()
+                                && !Arc::ptr_eq(&cur, &cand)
+                                && should_switch_default(
+                                    (cur.link_quality_snapshot(), cur.is_hole_punched()),
+                                    (cand.link_quality_snapshot(), cand.is_hole_punched()),
+                                ) =>
+                        {
+                            default_conn_copy.store(Some(cand));
+                        }
+                        (cur, Some(cand)) if cur.as_ref().is_none_or(|c| c.is_closed()) => {
+                            default_conn_copy.store(Some(cand));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }));
@@ -246,7 +269,12 @@ impl Peer {
             .insert(conn.get_conn_id(), Arc::new(conn))
             .is_none()
         {
-            self.conn_count.fetch_add(1, Ordering::Release);
+            let new_count = self.conn_count.fetch_add(1, Ordering::Release) + 1;
+            if new_count > 1 && self.data_active.load(Ordering::Relaxed) {
+                for entry in self.conns.iter() {
+                    entry.value().fast_ping.store(true, Ordering::Relaxed);
+                }
+            }
         }
 
         let close_event_sender = self.close_event_sender.clone();
@@ -271,18 +299,13 @@ impl Peer {
     fn select_conn_locked(&self, _guard: &MutexGuard<'_, ()>) -> Option<ArcPeerConn> {
         if let Some(conn) = self.default_conn.load_full()
             && !conn.is_closed()
+            && conn.link_quality_snapshot().is_healthy()
         {
             return Some(conn);
         }
 
-        // 启动或恢复时允许使用尚无测量值的路径，不能因其 RTT 初值为零而优先于已测量的路径。
-        let selected = self
-            .conns
-            .iter()
-            .filter(|conn| !conn.is_closed())
-            .min_by_key(|conn| conn_selection_key(conn.value()))
-            .map(|conn| conn.value().clone());
-
+        // 启动或恢复时允许使用尚无测量值的路径，同时将出现连续 Ping 丢失的连接立即降级。
+        let selected = select_best_conn(&self.conns);
         if let Some(conn) = selected.as_ref() {
             self.default_conn.store(Some(conn.clone()));
         }
@@ -291,26 +314,51 @@ impl Peer {
 
     fn select_flow_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
         let bucket = self.flow_bindings.bucket(key);
-        let active_conn = || {
-            let id = self.flow_bindings.active_conn(bucket)?;
+        let active_conn = || -> Option<(ArcPeerConn, Instant)> {
+            let (id, bound_at) = self.flow_bindings.active_conn(bucket)?;
             let cached_default = self.default_conn.load();
             if let Some(conn) = cached_default.as_ref()
                 && conn.get_conn_id() == id
                 && !conn.is_closed()
             {
-                return Some(conn.clone());
+                return Some((conn.clone(), bound_at));
             }
             drop(cached_default);
             let conn = self.conns.get(&id)?;
-            (!conn.is_closed()).then(|| conn.value().clone())
+            (!conn.is_closed()).then(|| (conn.value().clone(), bound_at))
         };
-        if let Some(conn) = active_conn() {
+        if let Some((conn, bound_at)) = active_conn() {
+            let bound_snap = conn.link_quality_snapshot();
+            // 健康且未严重劣化时走无锁快路径，直接保持流粘性。
+            if bound_snap.is_healthy() && bound_snap.short_loss_bps < 1_000 {
+                return Some(conn);
+            }
+            let cooldown_elapsed = bound_at.elapsed() >= FLOW_MIGRATION_COOLDOWN;
+            if let Some(best) = self.default_conn.load_full().filter(|c| !c.is_closed())
+                && !Arc::ptr_eq(&conn, &best)
+                && should_migrate_flow(bound_snap, best.link_quality_snapshot(), cooldown_elapsed)
+            {
+                self.flow_bindings
+                    .bind(bucket, best.get_conn_id(), Instant::now());
+                return Some(best);
+            }
+            if !bound_snap.is_healthy() {
+                let guard = self.default_conn_update_lock.lock();
+                if let Some(best) = self.select_conn_locked(&guard)
+                    && !Arc::ptr_eq(&conn, &best)
+                    && best.link_quality_snapshot().is_healthy()
+                {
+                    self.flow_bindings
+                        .bind(bucket, best.get_conn_id(), Instant::now());
+                    return Some(best);
+                }
+            }
             return Some(conn);
         }
 
         // 等待选择连接期间，其他发送方可能已绑定同一桶。
         let guard = self.default_conn_update_lock.lock();
-        if let Some(conn) = active_conn() {
+        if let Some((conn, _)) = active_conn() {
             return Some(conn);
         }
         let conn = self.select_conn_locked(&guard)?;
@@ -326,6 +374,34 @@ impl Peer {
         }
     }
 
+    async fn send_on_conn_with_failover(
+        &self,
+        conn: ArcPeerConn,
+        msg: ZCPacket,
+    ) -> Result<Option<ZCPacket>, Error> {
+        let Some(returned) = conn.try_send_msg_or_return(msg).await? else {
+            return Ok(None);
+        };
+        // 命中的连接刚刚关闭：清空缓存并原地尝试一条健康兄弟连接，失败再归还数据包以触发中继回退。
+        let fallback = {
+            let guard = self.default_conn_update_lock.lock();
+            if self
+                .default_conn
+                .load()
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &conn))
+            {
+                self.default_conn.store(None);
+            }
+            self.select_conn_locked(&guard)
+                .filter(|cand| !Arc::ptr_eq(cand, &conn))
+        };
+        let Some(next_conn) = fallback else {
+            return Ok(Some(returned));
+        };
+        next_conn.try_send_msg_or_return(returned).await
+    }
+
     /// 仅在找不到可用连接时返回尚未发送的数据包。
     pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
         if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some()
@@ -339,24 +415,32 @@ impl Peer {
             let Some(conn) = self.select_flow_conn(key) else {
                 return Ok(Some(msg));
             };
-            conn.send_msg(msg).await?;
-            return Ok(None);
+            return self.send_on_conn_with_failover(conn, msg).await;
         }
         let default_conn = self.default_conn.load();
         if let Some(conn) = default_conn.as_ref()
             && !conn.is_closed()
+            && conn.link_quality_snapshot().is_healthy()
         {
-            conn.send_msg(msg).await?;
-            return Ok(None);
+            let conn = conn.clone();
+            drop(default_conn);
+            return self.send_on_conn_with_failover(conn, msg).await;
         }
         drop(default_conn);
 
         let Some(conn) = self.select_conn() else {
             return Ok(Some(msg));
         };
-        conn.send_msg(msg).await?;
+        self.send_on_conn_with_failover(conn, msg).await
+    }
 
-        Ok(None)
+    /// 返回当前该对端所有存活连接中最低的有效延迟（毫秒，计入丢包与连续超时惩罚）。
+    pub(crate) fn best_effective_latency_ms(&self) -> Option<i32> {
+        self.conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed())
+            .filter_map(|entry| entry.value().link_quality_snapshot().effective_latency_ms())
+            .min()
     }
 
     pub(super) fn close_receive_queue(&self) {
@@ -715,9 +799,20 @@ mod tests {
                 Arc::new(PeerSessionStore::new()),
                 origin,
             );
-            assert!(conn_selection_key(&regular) < conn_selection_key(&hole_punched));
+            assert!(
+                conn_selection_key(regular.link_quality_snapshot(), regular.is_hole_punched())
+                    < conn_selection_key(
+                        hole_punched.link_quality_snapshot(),
+                        hole_punched.is_hole_punched()
+                    )
+            );
             hole_punched.record_latency_for_test(1_000);
-            assert!(conn_selection_key(&hole_punched) < conn_selection_key(&regular));
+            assert!(
+                conn_selection_key(
+                    hole_punched.link_quality_snapshot(),
+                    hole_punched.is_hole_punched()
+                ) < conn_selection_key(regular.link_quality_snapshot(), regular.is_hole_punched())
+            );
         }
     }
 

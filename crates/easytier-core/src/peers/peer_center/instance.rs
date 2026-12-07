@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -45,6 +45,11 @@ pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
     fn get_rpc_mgr(&self) -> Weak<PeerRpcManager>;
     /// 列出当前路由。
     async fn list_routes(&self) -> Vec<CoreRoute>;
+    /// 返回本机直连至指定对端的实时有效延迟（毫秒），供本地路由表绕过全局快照滞后。
+    fn local_direct_cost(&self, _dst: PeerId) -> Option<i32> {
+        None
+    }
+
     /// 返回用于选举中心节点的最小非公共服务器 PeerId；默认回退到 `list_routes`。
     async fn min_non_public_peer_id(&self) -> Option<PeerId> {
         let peers = self.list_routes().await;
@@ -282,16 +287,36 @@ impl PeerCenterInstance {
     }
 
     async fn init_report_peers_job(&self) {
+        fn latency_shifted_significantly(
+            prev: &BTreeMap<PeerId, i32>,
+            curr: &BTreeMap<PeerId, i32>,
+        ) -> bool {
+            if prev.len() != curr.len() {
+                return true;
+            }
+            for (peer_id, &curr_ms) in curr {
+                let Some(&prev_ms) = prev.get(peer_id) else {
+                    return true;
+                };
+                let delta = curr_ms.abs_diff(prev_ms);
+                let threshold = (prev_ms.unsigned_abs() / 4).max(20);
+                if delta >= threshold {
+                    return true;
+                }
+            }
+            false
+        }
+
         struct Ctx {
             peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
-            last_report_peers: Mutex<BTreeSet<PeerId>>,
+            last_report_peers: Mutex<BTreeMap<PeerId, i32>>,
 
             last_center_peer: AtomicCell<PeerId>,
             last_report_time: AtomicCell<Instant>,
         }
         let ctx = Arc::new(Ctx {
             peer_mgr: self.peer_mgr.clone(),
-            last_report_peers: Mutex::new(BTreeSet::new()),
+            last_report_peers: Mutex::new(BTreeMap::new()),
             last_center_peer: AtomicCell::new(PeerId::default()),
             last_report_time: AtomicCell::new(Instant::now()),
         });
@@ -300,14 +325,20 @@ impl PeerCenterInstance {
             .init_periodic_job(ctx, |client, ctx| async move {
                 let my_node_id = ctx.my_peer_id;
                 let peers = ctx.job_ctx.peer_mgr.list_peers().await;
-                let peer_list = peers.direct_peers.keys().copied().collect();
+                let peer_latencies: BTreeMap<PeerId, i32> = peers
+                    .direct_peers
+                    .iter()
+                    .map(|(&peer_id, info)| (peer_id, info.latency_ms))
+                    .collect();
                 let job_ctx = &ctx.job_ctx;
 
-                // 中心节点变化、距上次报告超过 60 秒或节点集合发生变化时才报告。
-                if ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
+                // 中心节点变化、距上次报告超过 60 秒、邻居集合变化或任意直连有效延迟显著变化时报告。
+                let prev = job_ctx.last_report_peers.lock().await;
+                let unchanged = ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
                     && job_ctx.last_report_time.load().elapsed().as_secs() < 60
-                    && *job_ctx.last_report_peers.lock().await == peer_list
-                {
+                    && !latency_shifted_significantly(&prev, &peer_latencies);
+                drop(prev);
+                if unchanged {
                     return Ok(5000);
                 }
 
@@ -323,7 +354,7 @@ impl PeerCenterInstance {
 
                 if ret.is_ok() {
                     ctx.job_ctx.last_center_peer.store(ctx.center_peer.load());
-                    *ctx.job_ctx.last_report_peers.lock().await = peer_list;
+                    *ctx.job_ctx.last_report_peers.lock().await = peer_latencies;
                     ctx.job_ctx.last_report_time.store(Instant::now());
                 } else {
                     tracing::error!("report peers to center server got error result: {:?}", ret);
@@ -337,6 +368,8 @@ impl PeerCenterInstance {
     /// 取得根据全局拓扑计算的链路代价。
     pub fn get_cost_calculator(&self) -> RouteCostCalculator {
         struct RouteCostCalculatorImpl {
+            my_peer_id: PeerId,
+            peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
             global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
 
             global_peer_map_snapshot: Arc<GlobalPeerMap>,
@@ -347,6 +380,11 @@ impl PeerCenterInstance {
 
         impl RouteCostCalculatorImpl {
             fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
+                if src == self.my_peer_id
+                    && let Some(local_cost) = self.peer_mgr.local_direct_cost(dst)
+                {
+                    return Some(local_cost);
+                }
                 self.global_peer_map_snapshot
                     .map
                     .get(&src)
@@ -358,9 +396,9 @@ impl PeerCenterInstance {
         impl RouteCostCalculatorInterface for RouteCostCalculatorImpl {
             fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
                 if let Some(cost) = self.directed_cost(src, dst) {
-                    return cost;
+                    return cost.max(1);
                 }
-                self.directed_cost(dst, src).unwrap_or(500)
+                self.directed_cost(dst, src).unwrap_or(500).max(1)
             }
 
             fn begin_update(&mut self) {
@@ -378,6 +416,8 @@ impl PeerCenterInstance {
         }
 
         Box::new(RouteCostCalculatorImpl {
+            my_peer_id: self.peer_mgr.my_peer_id(),
+            peer_mgr: self.peer_mgr.clone(),
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_snapshot: Arc::new(GlobalPeerMap::default()),
             last_update_time: AtomicCell::new(

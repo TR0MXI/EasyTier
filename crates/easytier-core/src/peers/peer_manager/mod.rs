@@ -770,6 +770,14 @@ impl PeerCenterPeerManagerTrait for PeerManagerCore {
     async fn min_non_public_peer_id(&self) -> Option<PeerId> {
         self.get_route().min_non_public_peer_id()
     }
+
+    fn local_direct_cost(&self, dst: PeerId) -> Option<i32> {
+        self.peers.local_direct_cost(dst).or_else(|| {
+            self.foreign_network_client
+                .get_peer_map()
+                .local_direct_cost(dst)
+        })
+    }
 }
 
 struct PeerManagerRouteInterface {

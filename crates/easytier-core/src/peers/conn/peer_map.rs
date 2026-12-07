@@ -475,6 +475,12 @@ impl PeerMap {
     pub fn my_peer_id(&self) -> PeerId {
         self.my_peer_id
     }
+
+    /// 返回到本地直连对端的实时有效延迟（毫秒，计入丢包与连续超时惩罚）。
+    pub(crate) fn local_direct_cost(&self, dst: PeerId) -> Option<i32> {
+        self.get_peer_by_id(dst)
+            .and_then(|peer| peer.best_effective_latency_ms())
+    }
 }
 
 impl Drop for PeerMap {
@@ -487,7 +493,7 @@ impl Drop for PeerMap {
     }
 }
 
-/// 将多个节点表中的直连对端合并为节点中心报告，每个对端保留最低的已观测延迟。
+/// 将多个节点表中的直连对端合并为节点中心报告，每个对端保留最低的有效延迟（折算丢包与连续超时惩罚，兼容原版 `latency_ms`）。
 pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForGlobalMap {
     let mut peers = BTreeSet::new();
     for peer_map in peer_maps {
@@ -496,28 +502,35 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
 
     let mut ret = PeerInfoForGlobalMap::default();
     for peer in peers {
-        let mut conns = None;
+        let mut effective_ms = None;
         for peer_map in peer_maps {
-            if let Some(found) = peer_map.list_peer_conns(peer).await {
-                conns = Some(found);
-                break;
+            if let Some(cost_ms) = peer_map.local_direct_cost(peer) {
+                effective_ms = Some(effective_ms.map_or(cost_ms, |cur: i32| cur.min(cost_ms)));
             }
         }
-        let Some(min_lat) = min_measured_latency_us(
-            conns
-                .into_iter()
-                .flatten()
-                .map(|conn| conn.stats.as_ref().unwrap().latency_us),
-        ) else {
-            continue;
+        let latency_ms = if let Some(cost_ms) = effective_ms {
+            cost_ms
+        } else {
+            let mut conns = None;
+            for peer_map in peer_maps {
+                if let Some(found) = peer_map.list_peer_conns(peer).await {
+                    conns = Some(found);
+                    break;
+                }
+            }
+            let Some(min_lat) = min_measured_latency_us(
+                conns
+                    .into_iter()
+                    .flatten()
+                    .map(|conn| conn.stats.as_ref().unwrap().latency_us),
+            ) else {
+                continue;
+            };
+            std::cmp::max(1, (min_lat as u32 / 1000) as i32)
         };
 
-        ret.direct_peers.insert(
-            peer,
-            DirectConnectedPeerInfo {
-                latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
-            },
-        );
+        ret.direct_peers
+            .insert(peer, DirectConnectedPeerInfo { latency_ms });
     }
     ret
 }
