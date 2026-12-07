@@ -103,7 +103,8 @@ impl TestInstance {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub async fn run(&mut self) -> anyhow::Result<()> {
-        self.core.start().await
+        self.core.start().await?;
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
