@@ -215,6 +215,16 @@ async fn write_disabled_loop<F: TunnelFilter + 'static>(
     }
 }
 
+async fn feed_and_flush(
+    sink: &mut Pin<Box<dyn ZCPacketSink>>,
+    frames: &mut Vec<ZCPacket>,
+) -> Result<(), TunnelError> {
+    for frame in frames.drain(..) {
+        sink.feed(frame).await?;
+    }
+    sink.flush().await
+}
+
 async fn writer<F: TunnelFilter + 'static>(
     mut receiver: MpscTunnelReceiver,
     sender_ref: MpscTunnelSender,
@@ -226,6 +236,8 @@ async fn writer<F: TunnelFilter + 'static>(
     let mut tx = Tx::new(super::MAX_SYMBOL_SIZE);
     let mut timeout_sleep = Box::pin(sleep(Duration::ZERO));
     let mut batch_packets: Vec<ZCPacket> = Vec::with_capacity(ACTIVE_BATCH_LIMIT);
+    let mut ctrl_frames: Vec<ZCPacket> = Vec::with_capacity(4);
+    let mut outbound: Vec<ZCPacket> = Vec::with_capacity(ACTIVE_BATCH_LIMIT + 4);
     let result: Result<(), TunnelError> = async {
         loop {
             if fec.closed() {
@@ -242,37 +254,32 @@ async fn writer<F: TunnelFilter + 'static>(
                 .await;
             }
             let now = Instant::now();
-            fec.expire(now);
             tx.expire(now);
-            let policy = fec.evaluate_tx_policy(now, sender_ref.queue_pressure_permille());
+            let (policy, feedback, rx_deadline) =
+                fec.prepare_writer_tick(now, sender_ref.queue_pressure_permille());
 
             // 优先发射到期的方案 B 单向反馈帧与到期修复帧，批量提交到底层 UDP sink。
-            let mut ctrl_frames = Vec::new();
-            let mut repair_bytes = Vec::new();
-            if let Some(feedback) = fec.take_feedback_packet(now) {
+            ctrl_frames.clear();
+            let mut ctrl_repairs = 0u64;
+            let mut ctrl_repair_bytes = 0u64;
+            if let Some(feedback) = feedback {
                 ctrl_frames.push(feedback);
             }
             if tx.repairs_due(now, policy) {
                 for repair in tx.take_repairs(now, policy) {
-                    repair_bytes.push(repair.tunnel_payload().len() as u64);
+                    ctrl_repairs += 1;
+                    ctrl_repair_bytes += repair.tunnel_payload().len() as u64;
                     ctrl_frames.push(repair);
                 }
             }
             if !ctrl_frames.is_empty() {
-                let flush_ctrl = async {
-                    for frame in ctrl_frames {
-                        sink.feed(frame).await?;
-                    }
-                    sink.flush().await
-                };
+                let flush_ctrl = feed_and_flush(&mut sink, &mut ctrl_frames);
                 run_write_with_maintenance(flush_ctrl, &mut timeout_sleep, &fec, Some(&mut tx))
                     .await?;
-                for bytes in repair_bytes {
-                    fec.record_tx_repair(bytes);
-                }
+                fec.record_tx_batch(0, 0, ctrl_repairs, ctrl_repair_bytes);
             }
 
-            let next_deadline = tx.deadline().into_iter().chain(fec.deadline()).min();
+            let next_deadline = tx.deadline().into_iter().chain(rx_deadline).min();
             let first = tokio::select! {
                 biased;
                 _ = deadline(next_deadline) => continue,
@@ -300,13 +307,15 @@ async fn writer<F: TunnelFilter + 'static>(
             }
 
             let now = Instant::now();
-            let policy: TxPolicy =
-                fec.evaluate_tx_policy(now, sender_ref.queue_pressure_permille());
+            let (policy, feedback): (TxPolicy, Option<ZCPacket>) =
+                fec.evaluate_and_take_feedback(now, sender_ref.queue_pressure_permille());
 
             // 按顺序编码批次：纯 Plain 或编码 Source，并在中途按比例交错插入修复帧后统一 flush。
-            let mut outbound: Vec<ZCPacket> = Vec::with_capacity(batch_packets.len() + 2);
-            let mut source_records: Vec<(u64, u64)> = Vec::new();
-            let mut repair_records: Vec<u64> = Vec::new();
+            outbound.clear();
+            let mut batch_sources = 0u64;
+            let mut batch_source_bytes = 0u64;
+            let mut batch_repairs = 0u64;
+            let mut batch_repair_bytes = 0u64;
 
             for raw in batch_packets.drain(..) {
                 let Some(packet) = filter.before_send(raw) else {
@@ -316,12 +325,14 @@ async fn writer<F: TunnelFilter + 'static>(
                     if let Some((id, frame)) = tx.prepare(&packet) {
                         let bytes = frame.tunnel_payload().len() as u64;
                         // 立即提交至滑动编码窗口，使同一批次内的交错修复帧能够覆盖已入批的源帧。
-                        tx.accepted(id, packet.tunnel_payload(), now);
-                        source_records.push((bytes, tx.next_source_id()));
+                        tx.accepted(id, packet.tunnel_payload(), now, policy.repair_ratio_bps);
+                        batch_sources += 1;
+                        batch_source_bytes += bytes;
                         outbound.push(frame);
                         if tx.repairs_due(now, policy) {
                             for repair in tx.take_repairs(now, policy) {
-                                repair_records.push(repair.tunnel_payload().len() as u64);
+                                batch_repairs += 1;
+                                batch_repair_bytes += repair.tunnel_payload().len() as u64;
                                 outbound.push(repair);
                             }
                         }
@@ -333,25 +344,25 @@ async fn writer<F: TunnelFilter + 'static>(
                 }
             }
 
-            if let Some(feedback) = fec.take_feedback_packet(now) {
+            if let Some(feedback) = feedback {
                 outbound.push(feedback);
             }
 
             if !outbound.is_empty() {
-                let flush_out = async {
-                    for frame in outbound {
-                        sink.feed(frame).await?;
-                    }
-                    sink.flush().await
-                };
+                // flush 之前先发布 next_source_id，防止低延迟环回/局域网对端在 flush 尚未返回前
+                // 收到首批源帧并回发 FeedbackFrame 时被误判为窗口外伪造包。
+                if batch_sources > 0 {
+                    fec.publish_next_source_id(tx.next_source_id());
+                }
+                let flush_out = feed_and_flush(&mut sink, &mut outbound);
                 run_write_with_maintenance(flush_out, &mut timeout_sleep, &fec, Some(&mut tx))
                     .await?;
-                for (bytes, next_id) in source_records {
-                    fec.record_tx_source(bytes, next_id);
-                }
-                for bytes in repair_records {
-                    fec.record_tx_repair(bytes);
-                }
+                fec.record_tx_batch(
+                    batch_sources,
+                    batch_source_bytes,
+                    batch_repairs,
+                    batch_repair_bytes,
+                );
             }
         }
     }
@@ -393,35 +404,49 @@ impl<S: Stream<Item = StreamItem>> Stream for ReceiveFrames<S> {
     type Item = Result<Option<ZCPacket>, TunnelError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
+        let mut this = self.project();
         let fec = &this.guard.0;
-        let phase = fec.phase();
-        if phase == super::Phase::Closed {
-            return Poll::Ready(None);
-        }
-        if phase != super::Phase::Disabled {
-            fec.reader_wake.register(cx.waker());
-            if fec.closed() {
+        loop {
+            let phase = fec.phase();
+            if phase == super::Phase::Closed {
                 return Poll::Ready(None);
             }
             // 无待取出的恢复/早到包时跳过互斥锁，消除 RX 热路径每包加锁开销。
-            if fec.has_pending_rx()
+            if phase != super::Phase::Disabled
+                && fec.has_pending_rx()
                 && let Some(packet) = fec.take_received(Instant::now())
             {
                 return Poll::Ready(Some(Ok(Some(packet))));
             }
-        }
-        let Some(item) = futures::ready!(this.input.poll_next(cx)) else {
-            fec.close();
-            return Poll::Ready(None);
-        };
-        Poll::Ready(Some(item.map(|packet| {
-            if wire::classify(&packet) == wire::FrameKind::Plain {
-                Some(packet)
-            } else {
-                fec.receive(packet, Instant::now())
+            match this.input.as_mut().poll_next(cx) {
+                Poll::Ready(Some(item)) => {
+                    return Poll::Ready(Some(item.map(|packet| {
+                        let kind = wire::classify(&packet);
+                        if kind == wire::FrameKind::Plain {
+                            Some(packet)
+                        } else {
+                            fec.receive_classified(kind, packet, Instant::now())
+                        }
+                    })));
+                }
+                Poll::Ready(None) => {
+                    fec.close();
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    // 仅在底层流挂起（冷路径）时登记 reader_wake 并二次检查关闭/待取队列，
+                    // 既覆盖 Disabled 阶段的关闭唤醒，又消除热路径每包 AtomicWaker 开销。
+                    fec.reader_wake.register(cx.waker());
+                    if fec.closed() {
+                        return Poll::Ready(None);
+                    }
+                    if fec.phase() != super::Phase::Disabled && fec.has_pending_rx() {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
             }
-        })))
+        }
     }
 }
 
@@ -513,5 +538,102 @@ mod tests {
         after.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
         assert!(matches!(tx_a.try_send(after), Err(TunnelError::Shutdown)));
         io_b.close();
+    }
+
+    #[tokio::test]
+    async fn disabled_fec_close_wakes_parked_receive_stream() {
+        let (a, _b) = create_ring_tunnel_pair();
+        let fec = Arc::new(PeerConnFec::new(&Flags::default(), None));
+        fec.set_remote_features(&[]);
+        let mut io = PeerConnFecIo::new(a, PassThroughFilter, fec.clone());
+        let mut rx = io.get_stream();
+
+        let reader = tokio::spawn(async move { rx.next().await });
+        tokio::task::yield_now().await;
+        io.close();
+
+        let result = timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("closing Disabled FEC must wake parked reader")
+            .unwrap();
+        assert!(result.is_none());
+    }
+
+    struct DropEmptyPayload;
+    impl TunnelFilter for DropEmptyPayload {
+        type FilterOutput = ();
+        fn filter_output(&self) {}
+
+        fn after_received(&self, item: StreamItem) -> Option<StreamItem> {
+            item.map(|packet| (!packet.payload().is_empty()).then_some(packet))
+                .transpose()
+        }
+    }
+
+    #[tokio::test]
+    async fn fec_and_filter_drops_share_one_poll_budget() {
+        use futures::stream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reads = AtomicUsize::new(0);
+        let fec = Arc::new(PeerConnFec::new(&Flags::default(), None));
+        let input = stream::iter((0..65).map(|index| {
+            let mut packet = ZCPacket::new_with_payload(if index == 64 { &[42] } else { &[] });
+            packet.fill_peer_manager_hdr(1, 2, if index % 2 == 1 { 0xc1 } else { 1 });
+            Ok(packet)
+        }))
+        .inspect(|_| {
+            reads.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let mut output =
+            std::pin::pin!(super::receive_stream(input, fec.clone(), DropEmptyPayload));
+        assert!(futures::poll!(output.next()).is_pending());
+        assert_eq!(reads.load(Ordering::Relaxed), 64);
+        assert_eq!(fec.stats().invalid_packets, 32);
+        assert_eq!(output.next().await.unwrap().unwrap().payload(), &[42]);
+        assert!(output.next().await.is_none());
+        assert!(fec.closed());
+    }
+
+    #[tokio::test]
+    #[ignore = "release performance baseline"]
+    async fn bench_udp_fec_disabled_tx_rx() {
+        let (a, b) = create_ring_tunnel_pair();
+        let fec_a = Arc::new(PeerConnFec::new(&Flags::default(), None));
+        let fec_b = Arc::new(PeerConnFec::new(&Flags::default(), None));
+        fec_a.set_remote_features(&[]);
+        fec_b.set_remote_features(&[]);
+        let mut io_a = PeerConnFecIo::new(a, PassThroughFilter, fec_a);
+        let mut io_b = PeerConnFecIo::new(b, PassThroughFilter, fec_b);
+        let tx = io_a.get_sink();
+        let mut rx = io_b.get_stream();
+
+        let mut template = ZCPacket::new_with_payload(&[0x55u8; 64]);
+        template.fill_peer_manager_hdr(1, 2, 1);
+        let batch = 16usize;
+        let rounds = 640usize;
+        let total = (batch * rounds) as u128;
+
+        for sample in 0..10 {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                for _ in 0..batch {
+                    tx.send(template.clone()).await.unwrap();
+                }
+                for _ in 0..batch {
+                    let pkt = rx.next().await.unwrap().unwrap();
+                    std::hint::black_box(pkt.payload_len());
+                }
+            }
+            if sample > 0 {
+                println!(
+                    "udp_fec_disabled_tx_rx_ns {}",
+                    start.elapsed().as_nanos() / total
+                );
+            }
+        }
+        let _ = io_a.get_stream();
+        let _ = io_b.get_sink();
     }
 }

@@ -322,14 +322,23 @@ impl RouteSessionManager {
                     session.update_initiator_flag(false);
                 }
 
-                cur_dst_peer_id_to_initiate = new_initiator_dst;
-                // 更新新会话的发起方标志。
-                let Ok(session) = self.get_or_start_session(new_initiator_dst.unwrap()) else {
-                    tracing::warn!("get_or_start_session failed");
-                    continue;
-                };
-                session.update_initiator_flag(true);
-                self.sync_now("update_initiator_flag");
+                // 更新新会话的发起方标志；创建失败时保持休眠间隔避免首轮 0ms 忙等空转。
+                if let Some(next_peer_id) = new_initiator_dst {
+                    match self.get_or_start_session(next_peer_id) {
+                        Ok(session) => {
+                            cur_dst_peer_id_to_initiate = Some(next_peer_id);
+                            session.update_initiator_flag(true);
+                            self.sync_now("update_initiator_flag");
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, next_peer_id, "get_or_start_session failed");
+                            next_sleep_ms = 1000;
+                            continue;
+                        }
+                    }
+                } else {
+                    cur_dst_peer_id_to_initiate = None;
+                }
             }
 
             // 清理两端都不再担任发起方的会话。

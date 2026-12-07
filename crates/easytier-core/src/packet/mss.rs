@@ -163,15 +163,7 @@ fn find_ipv6_tcp_offset(packet: &[u8]) -> Option<usize> {
                 next_header = packet[offset];
                 offset = offset.checked_add(8)?;
             }
-            // Authentication Header (51)
-            51 => {
-                if offset + 2 > packet.len() {
-                    return None;
-                }
-                next_header = packet[offset];
-                let hdr_len = (usize::from(packet[offset + 1]) + 2) * 4;
-                offset = offset.checked_add(hdr_len)?;
-            }
+            // Authentication Header (51) 受 ICV 完整性保护，严禁修改其后的 TCP 选项或校验和。
             _ => return None,
         }
         if offset > packet.len() {
@@ -342,6 +334,29 @@ mod tests {
         pkt[IPV4_MIN_HEADER_LEN + 20] = 8;
         pkt[IPV4_MIN_HEADER_LEN + 21] = 0;
         assert!(!clamp_tcp_mss_in_place(&mut pkt, 1336));
+    }
+
+    #[test]
+    fn skips_ipv6_authentication_header_to_preserve_icv() {
+        let tcp_len = TCP_MIN_HEADER_LEN + 4;
+        let ah_len = 12; // (1 + 2) * 4
+        let total = IPV6_HEADER_LEN + ah_len + tcp_len;
+        let mut pkt = vec![0u8; total];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((ah_len + tcp_len) as u16).to_be_bytes());
+        pkt[6] = 51; // IPsec AH
+        pkt[IPV6_HEADER_LEN] = IPPROTO_TCP;
+        pkt[IPV6_HEADER_LEN + 1] = 1;
+        let tcp_off = IPV6_HEADER_LEN + ah_len;
+        pkt[tcp_off + 12] = ((tcp_len / 4) as u8) << 4;
+        pkt[tcp_off + 13] = TCP_FLAG_SYN;
+        pkt[tcp_off + 20] = TCP_OPT_MSS;
+        pkt[tcp_off + 21] = TCP_OPT_MSS_LEN;
+        pkt[tcp_off + 22..tcp_off + 24].copy_from_slice(&1440u16.to_be_bytes());
+        let before = pkt.clone();
+
+        assert!(!clamp_tcp_mss_in_place(&mut pkt, 1336));
+        assert_eq!(pkt, before);
     }
 
     #[test]

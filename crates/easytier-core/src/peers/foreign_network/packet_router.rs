@@ -183,11 +183,7 @@ impl ForeignNetworkPacketRouter {
                     }
                 }
 
-                let policy = if hdr.is_latency_first() && hdr.forward_counter <= 2 {
-                    NextHopPolicy::LeastCost
-                } else {
-                    NextHopPolicy::LeastHop
-                };
+                let policy = crate::peers::peer_manager::forwarded_next_hop_policy(Some(hdr));
                 let gateway_peer_id = peer_map.get_gateway_peer_id(to_peer_id, policy.clone());
 
                 match gateway_peer_id {

@@ -41,7 +41,6 @@ impl<E: Display> Display for ErrorCollection<E> {
 impl<E: fmt::Debug + Display> std::error::Error for ErrorCollection<E> {}
 
 pub(super) trait HedgeExt: Iterator + Sized {
-    #[allow(dead_code)]
     async fn hedge<T, E>(self, delay: Duration) -> Result<T, ErrorCollection<E>>
     where
         Self::Item: Future<Output = Result<T, E>>,

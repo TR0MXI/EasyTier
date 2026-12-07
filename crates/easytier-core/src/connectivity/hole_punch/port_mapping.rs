@@ -185,7 +185,7 @@ pub(crate) async fn start_udp_port_mapping(
         return Ok(None);
     }
 
-    let mapping = discover_udp_port_mapping(platform.as_ref(), local_listener).await?;
+    let mapping = discover_udp_port_mapping(platform.clone(), local_listener).await?;
     let backend = mapping.backend();
     let gateway_external_port = mapping.gateway_external_port();
     tracing::info!(
@@ -215,63 +215,130 @@ pub(crate) async fn start_udp_port_mapping(
     })))
 }
 
+fn log_attempt_error(
+    backend: UdpPortMappingBackend,
+    error: &UdpPortMappingAttemptError,
+    local_listener: &url::Url,
+) {
+    let phase = match error.phase() {
+        UdpPortMappingAttemptPhase::Discovery => "gateway discovery failed",
+        UdpPortMappingAttemptPhase::Establishment => "udp port mapping failed",
+    };
+    tracing::debug!(
+        backend = backend.name(),
+        err = ?error.source(),
+        %local_listener,
+        "{phase}"
+    );
+}
+
+type PortMappingAttemptFuture = Pin<
+    Box<
+        dyn Future<Output = Result<Box<dyn ActiveUdpPortMapping>, UdpPortMappingAttemptError>>
+            + Send
+            + 'static,
+    >,
+>;
+
+fn spawn_cleanup_losing_mapping(
+    losing_backend: UdpPortMappingBackend,
+    local_listener: url::Url,
+    losing_fut: PortMappingAttemptFuture,
+) {
+    tokio::spawn(async move {
+        if let Ok(mapping) = losing_fut.await
+            && let Err(err) = mapping.remove().await
+        {
+            tracing::debug!(
+                backend = losing_backend.name(),
+                %local_listener,
+                ?err,
+                "failed to remove losing udp port mapping"
+            );
+        }
+    });
+}
+
 async fn discover_udp_port_mapping(
-    platform: &dyn UdpPortMappingPlatform,
+    platform: Arc<dyn UdpPortMappingPlatform>,
     local_listener: &url::Url,
 ) -> anyhow::Result<Box<dyn ActiveUdpPortMapping>> {
-    let igd_fut = platform.establish_udp_port_mapping(UdpPortMappingBackend::Igd, local_listener);
-    let nat_pmp_fut =
-        platform.establish_udp_port_mapping(UdpPortMappingBackend::NatPmp, local_listener);
-    tokio::pin!(igd_fut);
-    tokio::pin!(nat_pmp_fut);
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let igd_started = Arc::new(AtomicBool::new(false));
+    let mut igd_fut: Option<PortMappingAttemptFuture> = Some(Box::pin({
+        let platform = platform.clone();
+        let listener = local_listener.clone();
+        let started = igd_started.clone();
+        async move {
+            started.store(true, Ordering::Relaxed);
+            platform
+                .establish_udp_port_mapping(UdpPortMappingBackend::Igd, &listener)
+                .await
+        }
+    }));
+
+    let nat_pmp_started = Arc::new(AtomicBool::new(false));
+    let mut nat_pmp_fut: Option<PortMappingAttemptFuture> = Some(Box::pin({
+        let platform = platform.clone();
+        let listener = local_listener.clone();
+        let started = nat_pmp_started.clone();
+        async move {
+            started.store(true, Ordering::Relaxed);
+            platform
+                .establish_udp_port_mapping(UdpPortMappingBackend::NatPmp, &listener)
+                .await
+        }
+    }));
 
     let mut igd_error: Option<UdpPortMappingAttemptError> = None;
     let mut nat_pmp_error: Option<UdpPortMappingAttemptError> = None;
 
-    loop {
+    while igd_fut.is_some() || nat_pmp_fut.is_some() {
         tokio::select! {
             biased;
-            res = &mut igd_fut, if igd_error.is_none() => {
+            res = async { igd_fut.as_mut().expect("guarded by is_some").await }, if igd_fut.is_some() => {
+                igd_fut = None;
                 match res {
-                    Ok(mapping) => return Ok(mapping),
-                    Err(error) => {
-                        match error.phase() {
-                            UdpPortMappingAttemptPhase::Discovery => tracing::debug!(
-                                igd_err = ?error.source(),
-                                %local_listener,
-                                "igd gateway discovery failed"
-                            ),
-                            UdpPortMappingAttemptPhase::Establishment => tracing::debug!(
-                                igd_err = ?error.source(),
-                                %local_listener,
-                                "igd udp port mapping failed"
-                            ),
+                    Ok(mapping) => {
+                        if let Some(losing) = nat_pmp_fut.take()
+                            && nat_pmp_started.load(Ordering::Relaxed)
+                        {
+                            spawn_cleanup_losing_mapping(
+                                UdpPortMappingBackend::NatPmp,
+                                local_listener.clone(),
+                                losing,
+                            );
                         }
+                        return Ok(mapping);
+                    }
+                    Err(error) => {
+                        log_attempt_error(UdpPortMappingBackend::Igd, &error, local_listener);
                         igd_error = Some(error);
                     }
                 }
             }
-            res = &mut nat_pmp_fut, if nat_pmp_error.is_none() => {
+            res = async { nat_pmp_fut.as_mut().expect("guarded by is_some").await }, if nat_pmp_fut.is_some() => {
+                nat_pmp_fut = None;
                 match res {
-                    Ok(mapping) => return Ok(mapping),
-                    Err(error) => {
-                        match error.phase() {
-                            UdpPortMappingAttemptPhase::Discovery => tracing::debug!(
-                                nat_pmp_err = ?error.source(),
-                                %local_listener,
-                                "nat-pmp gateway discovery failed"
-                            ),
-                            UdpPortMappingAttemptPhase::Establishment => tracing::debug!(
-                                nat_pmp_err = ?error.source(),
-                                %local_listener,
-                                "nat-pmp udp port mapping failed"
-                            ),
+                    Ok(mapping) => {
+                        if let Some(losing) = igd_fut.take()
+                            && igd_started.load(Ordering::Relaxed)
+                        {
+                            spawn_cleanup_losing_mapping(
+                                UdpPortMappingBackend::Igd,
+                                local_listener.clone(),
+                                losing,
+                            );
                         }
+                        return Ok(mapping);
+                    }
+                    Err(error) => {
+                        log_attempt_error(UdpPortMappingBackend::NatPmp, &error, local_listener);
                         nat_pmp_error = Some(error);
                     }
                 }
             }
-            else => break,
         }
     }
 
@@ -414,6 +481,7 @@ mod tests {
     struct MockPlatform {
         attempts: Mutex<Vec<UdpPortMappingBackend>>,
         igd_phase: Option<UdpPortMappingAttemptPhase>,
+        yield_before_complete: bool,
         removals: Arc<AtomicUsize>,
     }
 
@@ -425,6 +493,9 @@ mod tests {
             _local_listener: &url::Url,
         ) -> Result<Box<dyn ActiveUdpPortMapping>, UdpPortMappingAttemptError> {
             self.attempts.lock().unwrap().push(backend);
+            if self.yield_before_complete {
+                tokio::task::yield_now().await;
+            }
             if backend == UdpPortMappingBackend::Igd
                 && let Some(phase) = self.igd_phase
             {
@@ -469,6 +540,7 @@ mod tests {
         let platform = Arc::new(MockPlatform {
             attempts: Mutex::new(Vec::new()),
             igd_phase: Some(UdpPortMappingAttemptPhase::Discovery),
+            yield_before_complete: false,
             removals: removals.clone(),
         });
 
@@ -480,10 +552,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(
-            *platform.attempts.lock().unwrap(),
-            vec![UdpPortMappingBackend::Igd, UdpPortMappingBackend::NatPmp]
-        );
+        let attempts = platform.attempts.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.contains(&UdpPortMappingBackend::Igd));
+        assert!(attempts.contains(&UdpPortMappingBackend::NatPmp));
 
         drop(lease);
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -494,5 +566,44 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(removals.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn removes_losing_mapping_when_both_backends_succeed() {
+        let removals = Arc::new(AtomicUsize::new(0));
+        let platform = Arc::new(MockPlatform {
+            attempts: Mutex::new(Vec::new()),
+            igd_phase: None,
+            yield_before_complete: true,
+            removals: removals.clone(),
+        });
+
+        let lease = start_udp_port_mapping(
+            platform.clone(),
+            Arc::new(()),
+            &"udp://0.0.0.0:11010".parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while removals.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(removals.load(Ordering::SeqCst), 1);
+
+        drop(lease);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while removals.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(removals.load(Ordering::SeqCst), 2);
     }
 }

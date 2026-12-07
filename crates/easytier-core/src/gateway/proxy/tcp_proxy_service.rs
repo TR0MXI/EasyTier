@@ -439,7 +439,6 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             timeout(Duration::from_secs(10), src_stream.shutdown()),
             timeout(Duration::from_secs(10), dst_stream.shutdown()),
         );
-        entry.set_state(TcpNatEntryState::ClosingDst);
         tracing::info!(
             nat_entry = ?entry,
             src_ret = ?src_ret,

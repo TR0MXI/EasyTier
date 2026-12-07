@@ -26,7 +26,7 @@ pub use session::{
     UdpHolePunchObserver, UdpHolePunchObserverRegistry, UdpSession, UdpSessionConnectError,
     UdpSessionConnectRequest, UdpSessionConnector, UdpSessionDirectIo, UdpSessionKind,
     UdpSessionLayerControl, UdpSessionListenRequest, UdpSessionListener, UdpSessionProtocol,
-    UdpSessionRecvMeta, UdpSessionSendBurst, UdpSessionSocket,
+    UdpSessionSendBurst, UdpSessionSendPoller, UdpSessionSocket,
 };
 pub(crate) use session::{
     UdpSessionCleanup, UdpSessionCodec, UdpSessionDatagram, UdpSessionOutbound,

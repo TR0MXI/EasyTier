@@ -198,7 +198,7 @@ fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
 }
 
 #[derive(Debug, Clone)]
-struct StunClient<S> {
+pub(super) struct StunClient<S> {
     stun_server: SocketAddr,
     resp_timeout: Duration,
     req_repeat: u32,
@@ -280,7 +280,7 @@ where
     }
 
     #[tracing::instrument(ret, level = Level::TRACE, skip(self))]
-    async fn bind_request(
+    pub(super) async fn bind_request(
         self,
         change_ip: bool,
         change_port: bool,
@@ -350,7 +350,7 @@ where
     }
 }
 
-struct StunClientBuilder<S>
+pub(super) struct StunClientBuilder<S>
 where
     S: VirtualUdpSocket,
 {
@@ -363,7 +363,7 @@ impl<S> StunClientBuilder<S>
 where
     S: VirtualUdpSocket,
 {
-    fn new(socket: Arc<S>) -> Self {
+    pub(super) fn new(socket: Arc<S>) -> Self {
         let (stun_packet_sender, _) = broadcast::channel(1024);
         let mut tasks = JoinSet::new();
         let listener_socket = socket.clone();
@@ -391,7 +391,7 @@ where
         }
     }
 
-    fn new_stun_client(&self, stun_server: SocketAddr) -> StunClient<S> {
+    pub(super) fn new_stun_client(&self, stun_server: SocketAddr) -> StunClient<S> {
         StunClient::new(
             stun_server,
             self.socket.clone(),
@@ -399,7 +399,7 @@ where
         )
     }
 
-    async fn stop(&mut self) {
+    pub(super) async fn stop(&mut self) {
         self.tasks.shutdown().await;
     }
 }
@@ -692,7 +692,7 @@ where
             stun_servers.push(addr);
         }
 
-        let client_builder = StunClientBuilder::new(socket.clone());
+        let mut client_builder = StunClientBuilder::new(socket.clone());
         let mut tasks = JoinSet::new();
         for stun_server in stun_servers {
             tasks.spawn(
@@ -725,11 +725,12 @@ where
                 // 两台不同服务器已返回不同映射地址，确认属于 Symmetric NAT；立即取消剩余
                 // CHANGE-REQUEST，避免等待 3s 超时导致 extra_bind_test 期间端口漂移。
                 if servers_seen.len() >= 2 && mapped_addrs.len() >= 2 {
-                    tasks.abort_all();
                     break;
                 }
             }
         }
+        tasks.shutdown().await;
+        client_builder.stop().await;
         Ok(StunNatTypeDetectResult::new(
             StunTransport::Udp,
             socket.local_addr()?,
@@ -863,7 +864,7 @@ where
     }
 
     #[tracing::instrument(ret, level = Level::TRACE, skip(self))]
-    async fn bind_request(self) -> anyhow::Result<BindRequestResponse> {
+    pub(super) async fn bind_request(self) -> anyhow::Result<BindRequestResponse> {
         let mut stream = self.connect().await?;
         let local_addr = stream.local_addr()?;
         let stun_host = self.stun_server;

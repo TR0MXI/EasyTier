@@ -287,6 +287,16 @@ impl PeerCenterInstance {
     }
 
     async fn init_report_peers_job(&self) {
+        const LATENCY_SHIFT_RATIO_DIVISOR: u32 = 4;
+        const LATENCY_SHIFT_MIN_DELTA_MS: u32 = 20;
+
+        fn latency_delta_significant(prev_ms: i32, curr_ms: i32) -> bool {
+            let delta = curr_ms.abs_diff(prev_ms);
+            let threshold = (prev_ms.unsigned_abs() / LATENCY_SHIFT_RATIO_DIVISOR)
+                .max(LATENCY_SHIFT_MIN_DELTA_MS);
+            delta >= threshold
+        }
+
         fn latency_shifted_significantly(
             prev: &BTreeMap<PeerId, i32>,
             curr: &BTreeMap<PeerId, i32>,
@@ -298,9 +308,7 @@ impl PeerCenterInstance {
                 let Some(&prev_ms) = prev.get(peer_id) else {
                     return true;
                 };
-                let delta = curr_ms.abs_diff(prev_ms);
-                let threshold = (prev_ms.unsigned_abs() / 4).max(20);
-                if delta >= threshold {
+                if latency_delta_significant(prev_ms, curr_ms) {
                     return true;
                 }
             }
@@ -373,6 +381,7 @@ impl PeerCenterInstance {
             global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
 
             global_peer_map_snapshot: Arc<GlobalPeerMap>,
+            cached_local_costs: parking_lot::Mutex<BTreeMap<PeerId, Option<i32>>>,
 
             last_update_time: AtomicCell<Instant>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
@@ -380,16 +389,37 @@ impl PeerCenterInstance {
 
         impl RouteCostCalculatorImpl {
             fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
-                if src == self.my_peer_id
-                    && let Some(local_cost) = self.peer_mgr.local_direct_cost(dst)
-                {
-                    return Some(local_cost);
+                if src == self.my_peer_id {
+                    let local_cost = self.peer_mgr.local_direct_cost(dst);
+                    self.cached_local_costs.lock().insert(dst, local_cost);
+                    if let Some(cost) = local_cost {
+                        return Some(cost);
+                    }
                 }
                 self.global_peer_map_snapshot
                     .map
                     .get(&src)
                     .and_then(|src_peer_info| src_peer_info.direct_peers.get(&dst))
                     .map(|info| info.latency_ms)
+            }
+
+            fn local_direct_costs_shifted(&self) -> bool {
+                let cached = self.cached_local_costs.lock();
+                for (&dst, &prev_cost) in cached.iter() {
+                    let curr_cost = self.peer_mgr.local_direct_cost(dst);
+                    match (prev_cost, curr_cost) {
+                        (None, None) => {}
+                        (Some(prev_ms), Some(curr_ms)) => {
+                            let delta = curr_ms.abs_diff(prev_ms);
+                            let threshold = (prev_ms.unsigned_abs() / 4).max(20);
+                            if delta >= threshold {
+                                return true;
+                            }
+                        }
+                        _ => return true,
+                    }
+                }
+                false
             }
         }
 
@@ -403,6 +433,7 @@ impl PeerCenterInstance {
 
             fn begin_update(&mut self) {
                 self.global_peer_map_snapshot = self.global_peer_map.load_full();
+                self.cached_local_costs.lock().clear();
             }
 
             fn end_update(&mut self) {
@@ -412,6 +443,7 @@ impl PeerCenterInstance {
 
             fn need_update(&self) -> bool {
                 self.last_update_time.load() < self.global_peer_map_update_time.load()
+                    || self.local_direct_costs_shifted()
             }
         }
 
@@ -420,6 +452,7 @@ impl PeerCenterInstance {
             peer_mgr: self.peer_mgr.clone(),
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_snapshot: Arc::new(GlobalPeerMap::default()),
+            cached_local_costs: parking_lot::Mutex::new(BTreeMap::new()),
             last_update_time: AtomicCell::new(
                 self.global_peer_map_update_time.load() - Duration::from_secs(1),
             ),

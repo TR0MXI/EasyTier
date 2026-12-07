@@ -207,6 +207,7 @@ where
 
     pub(crate) fn on_network_change(&self) {
         self.server.clear_port_mapping_cooldown();
+        self.client.clear_blacklist();
     }
 }
 

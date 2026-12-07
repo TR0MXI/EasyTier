@@ -38,29 +38,14 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
-use crate::packet::{
-    PacketType, ZCPacket,
-    traffic::{TrafficKind, traffic_kind},
-};
+use crate::packet::{ZCPacket, traffic::is_control_zc_packet};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
 
 use crate::config::{PeerConnId, PeerConnectionOrigin, PeerId};
 
 const CONTROL_RECV_CAPACITY: usize = 64;
-
-fn is_ingress_control_packet(packet: &ZCPacket) -> bool {
-    let Some(header) = packet.peer_manager_header() else {
-        return false;
-    };
-    if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
-        return !header.is_encrypted()
-            && packet
-                .foreign_network_inner_packet_type()
-                .is_some_and(|kind| traffic_kind(kind) == TrafficKind::Control);
-    }
-    traffic_kind(header.packet_type) == TrafficKind::Control
-}
+const MAX_CONTROL_BURST: u8 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PeerPacketIngress {
@@ -133,7 +118,7 @@ pub(crate) enum TrySendPacketResult {
 impl PacketRecvChan {
     #[inline]
     fn target(&self, packet: &ZCPacket) -> &mpsc::Sender<PeerPacketEnvelope> {
-        if is_ingress_control_packet(packet) {
+        if is_control_zc_packet(packet) {
             &self.control
         } else {
             &self.data
@@ -167,10 +152,13 @@ impl PacketRecvChan {
     }
 }
 
-/// 节点处理队列的接收端，优先消费控制面报文。
+/// 节点处理队列的接收端，优先消费控制面报文并在持续控制风暴下保证数据面不被饿死。
 pub(crate) struct PacketRecvChanReceiver {
     control: mpsc::Receiver<PeerPacketEnvelope>,
     data: mpsc::Receiver<PeerPacketEnvelope>,
+    control_burst: u8,
+    control_closed: bool,
+    data_closed: bool,
 }
 
 impl PacketRecvChanReceiver {
@@ -207,6 +195,9 @@ pub(crate) fn packet_recv_chan_with_capacity(
         PacketRecvChanReceiver {
             control: control_rx,
             data: data_rx,
+            control_burst: 0,
+            control_closed: false,
+            data_closed: false,
         },
     )
 }
@@ -232,29 +223,87 @@ async fn send_to_queue<T>(sender: &mpsc::Sender<T>, item: T) -> Result<(), SendE
 }
 
 pub(crate) async fn recv_packet_envelope_from_chan(
-    packet_recv_chan_receiver: &mut PacketRecvChanReceiver,
+    rx: &mut PacketRecvChanReceiver,
 ) -> Result<PeerPacketEnvelope, anyhow::Error> {
-    match packet_recv_chan_receiver.control.try_recv() {
-        Ok(packet) => return Ok(packet),
-        Err(TryRecvError::Empty) => {}
-        Err(TryRecvError::Disconnected) => {
-            return Err(anyhow::anyhow!("recv_packet_from_chan failed"));
+    loop {
+        // 控制风暴下每连续消费 MAX_CONTROL_BURST 个控制包即让出一次数据面，防止中继/转发读循环饿死。
+        if rx.control_burst >= MAX_CONTROL_BURST && !rx.data_closed {
+            match rx.data.try_recv() {
+                Ok(packet) => {
+                    rx.control_burst = 0;
+                    return Ok(packet);
+                }
+                Err(TryRecvError::Empty) => {
+                    rx.control_burst = 0;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    rx.data_closed = true;
+                    rx.control_burst = 0;
+                }
+            }
         }
-    }
-    match packet_recv_chan_receiver.data.try_recv() {
-        Ok(packet) => return Ok(packet),
-        Err(TryRecvError::Empty) => {}
-        Err(TryRecvError::Disconnected) => {
-            return Err(anyhow::anyhow!("recv_packet_from_chan failed"));
+
+        if !rx.control_closed {
+            match rx.control.try_recv() {
+                Ok(packet) => {
+                    rx.control_burst = rx.control_burst.saturating_add(1);
+                    return Ok(packet);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    rx.control_closed = true;
+                }
+            }
         }
-    }
-    tokio::select! {
-        biased;
-        packet = packet_recv_chan_receiver.control.recv() => {
-            packet.ok_or_else(|| anyhow::anyhow!("recv_packet_from_chan failed"))
+
+        if !rx.data_closed {
+            match rx.data.try_recv() {
+                Ok(packet) => {
+                    rx.control_burst = 0;
+                    return Ok(packet);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    rx.data_closed = true;
+                }
+            }
         }
-        packet = packet_recv_chan_receiver.data.recv() => {
-            packet.ok_or_else(|| anyhow::anyhow!("recv_packet_from_chan failed"))
+
+        match (rx.control_closed, rx.data_closed) {
+            (true, true) => return Err(anyhow::anyhow!("recv_packet_from_chan failed")),
+            (true, false) => {
+                if let Some(packet) = rx.data.recv().await {
+                    rx.control_burst = 0;
+                    return Ok(packet);
+                }
+                rx.data_closed = true;
+            }
+            (false, true) => {
+                if let Some(packet) = rx.control.recv().await {
+                    rx.control_burst = rx.control_burst.saturating_add(1);
+                    return Ok(packet);
+                }
+                rx.control_closed = true;
+            }
+            (false, false) => {
+                tokio::select! {
+                    biased;
+                    packet = rx.control.recv() => match packet {
+                        Some(packet) => {
+                            rx.control_burst = rx.control_burst.saturating_add(1);
+                            return Ok(packet);
+                        }
+                        None => rx.control_closed = true,
+                    },
+                    packet = rx.data.recv() => match packet {
+                        Some(packet) => {
+                            rx.control_burst = 0;
+                            return Ok(packet);
+                        }
+                        None => rx.data_closed = true,
+                    },
+                }
+            }
         }
     }
 }
@@ -353,3 +402,50 @@ pub(crate) type BoxPeerPacketFilter = Box<dyn PeerPacketFilter + Send + Sync>;
 /// 可跨任务共享的网卡包过滤器对象。
 #[cfg(test)]
 pub(crate) type BoxNicPacketFilter = Box<dyn NicPacketFilter + Send + Sync>;
+
+#[cfg(test)]
+mod chan_tests {
+    use super::*;
+    use crate::packet::PacketType;
+
+    fn make_pkt(kind: PacketType, payload: &[u8]) -> ZCPacket {
+        let mut pkt = ZCPacket::new_with_payload(payload);
+        pkt.fill_peer_manager_hdr(1, 2, kind as u8);
+        pkt
+    }
+
+    #[tokio::test]
+    async fn packet_recv_chan_drains_buffered_data_after_senders_drop() {
+        let (tx, mut rx) = packet_recv_chan_with_capacity(8);
+        tx.send(make_pkt(PacketType::Data, b"d1")).await.unwrap();
+        tx.send(make_pkt(PacketType::Data, b"d2")).await.unwrap();
+        drop(tx);
+
+        let p1 = recv_packet_from_chan(&mut rx).await.unwrap();
+        let p2 = recv_packet_from_chan(&mut rx).await.unwrap();
+        assert_eq!(p1.payload(), b"d1");
+        assert_eq!(p2.payload(), b"d2");
+        assert!(recv_packet_from_chan(&mut rx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn packet_recv_chan_prevents_data_starvation_under_control_burst() {
+        let (tx, mut rx) = packet_recv_chan_with_capacity(64);
+        for i in 0..32u8 {
+            tx.send(make_pkt(PacketType::RpcReq, &[i])).await.unwrap();
+        }
+        tx.send(make_pkt(PacketType::Data, b"data-item"))
+            .await
+            .unwrap();
+
+        let mut saw_data_at = None;
+        for idx in 0..33 {
+            let pkt = recv_packet_from_chan(&mut rx).await.unwrap();
+            if pkt.payload() == b"data-item" {
+                saw_data_at = Some(idx);
+                break;
+            }
+        }
+        assert_eq!(saw_data_at, Some(usize::from(MAX_CONTROL_BURST)));
+    }
+}

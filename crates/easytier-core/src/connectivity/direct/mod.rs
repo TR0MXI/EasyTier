@@ -241,7 +241,7 @@ where
     }
 
     /// 清除直连监听器与对端黑名单，用于网络变更后立即重试直连。
-    pub fn clear_blacklists(&self) {
+    pub(crate) fn clear_blacklists(&self) {
         self.data.listener_blacklist.clear();
         self.data.peer_blacklist.clear();
     }
@@ -402,8 +402,7 @@ where
                 .is_some_and(|listener| listener.scheme() == current_scheme)
             {
                 let listener = available_listeners.pop().expect("listener should exist");
-                if matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err())
-                {
+                if is_domain_listener(&listener) {
                     domain_listeners.push(listener);
                     continue;
                 }
@@ -495,8 +494,7 @@ where
             tracing::error!(?listener, "failed to resolve direct listener");
             return;
         };
-        let is_domain_listener =
-            matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err());
+        let rewrite_domain_to_ip = should_rewrite_domain_to_ip(listener);
         let is_udp = protocol_uses_udp(listener.scheme());
         let local_listeners = self.running_listeners.local_listener_urls();
         let port_has_local_listener = |port: u16| {
@@ -538,7 +536,7 @@ where
                     if (!socket_addr.ip().is_loopback() || self.options.testing)
                         && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
                 {
-                    if is_domain_listener {
+                    if rewrite_domain_to_ip {
                         let mut url = listener.clone();
                         if url.set_ip_host(IpAddr::V4(*socket_addr.ip())).is_ok() {
                             push_unique(candidates, url);
@@ -582,7 +580,7 @@ where
                     if (!socket_addr.ip().is_loopback() || self.options.testing)
                         && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
                 {
-                    if is_domain_listener {
+                    if rewrite_domain_to_ip {
                         let mut url = listener.clone();
                         if url.set_ip_host(IpAddr::V6(*socket_addr.ip())).is_ok() {
                             push_unique(candidates, url);
@@ -622,9 +620,9 @@ where
     async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
         let (peer_id, conn_id) = if url.scheme() == "udp" {
-            match url.host() {
-                Some(Host::Ipv6(_)) => self.connect_public_ipv6(dst_peer_id, &url).await?,
-                Some(Host::Ipv4(ip)) if is_public_ipv4(ip) => {
+            match literal_ip_host(&url) {
+                Some(IpAddr::V6(_)) => self.connect_public_ipv6(dst_peer_id, &url).await?,
+                Some(IpAddr::V4(ip)) if is_public_ipv4(ip) => {
                     match self.connect_public_ipv4(dst_peer_id, &url).await {
                         Ok(result) => result,
                         Err(error) => {
@@ -709,6 +707,42 @@ where
         .await?
     }
 
+    async fn connect_udp_with_punch(
+        &self,
+        dst_peer_id: PeerId,
+        socket: Arc<<H as VirtualUdpSocketFactory>::Socket>,
+        remote_addr: SocketAddr,
+        connector_addrs: Vec<SocketAddr>,
+        preferred_src_ipv6: Option<Ipv6Addr>,
+        url: &Url,
+    ) -> anyhow::Result<transport::ConnectedUdpSession> {
+        if connector_addrs.is_empty() {
+            return udp::connect_with_socket(self.host.clone(), socket, remote_addr).await;
+        }
+        // 并发触发远端反向打洞与本地 UDP 会话握手，避免串行等待额外 RPC RTT。
+        let punch_fut = self.remote_send_udp_hole_punch_packet(
+            dst_peer_id,
+            connector_addrs,
+            preferred_src_ipv6,
+            url,
+        );
+        let connect_fut = udp::connect_with_socket(self.host.clone(), socket, remote_addr);
+        tokio::pin!(punch_fut);
+        tokio::pin!(connect_fut);
+        let mut punch_done = false;
+        loop {
+            tokio::select! {
+                res = &mut connect_fut => return res,
+                res = &mut punch_fut, if !punch_done => {
+                    if let Err(error) = res {
+                        tracing::debug!(?error, dst_peer_id, %url, "reverse UDP punch request failed");
+                    }
+                    punch_done = true;
+                }
+            }
+        }
+    }
+
     async fn connect_public_ipv4(
         &self,
         dst_peer_id: PeerId,
@@ -726,7 +760,7 @@ where
                                 .clone()
                                 .with_ip_version(IpVersion::V4),
                         )
-                        .with_local_addr(Some("0.0.0.0:0".parse().unwrap())),
+                        .with_local_addr(Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))),
                 )
                 .await?;
             let connector_addr = self
@@ -734,25 +768,16 @@ where
                 .get_udp_port_mapping_with_socket(socket.clone())
                 .await?;
             let remote_addr = resolve_literal_url(url, IpVersion::V4)?;
-            // 并发触发远端反向打洞与本地 UDP 会话握手，避免串行等待额外 RPC RTT。
-            let punch_fut = self.remote_send_udp_hole_punch_packet(
-                dst_peer_id,
-                vec![connector_addr],
-                None,
-                url,
-            );
-            let connect_fut = udp::connect_with_socket(self.host.clone(), socket, remote_addr);
-            tokio::pin!(punch_fut);
-            tokio::pin!(connect_fut);
-            let mut punch_done = false;
-            let connected = loop {
-                tokio::select! {
-                    res = &mut connect_fut => break res?,
-                    _ = &mut punch_fut, if !punch_done => {
-                        punch_done = true;
-                    }
-                }
-            };
+            let connected = self
+                .connect_udp_with_punch(
+                    dst_peer_id,
+                    socket,
+                    remote_addr,
+                    vec![connector_addr],
+                    None,
+                    url,
+                )
+                .await?;
             let tunnel = self
                 .protocol
                 .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
@@ -786,32 +811,20 @@ where
             } else {
                 Vec::new()
             };
-            let preferred_src = match url.host() {
-                Some(Host::Ipv6(ip)) => Some(ip),
+            let preferred_src = match literal_ip_host(url) {
+                Some(IpAddr::V6(ip)) => Some(ip),
                 _ => None,
             };
-            let connected = if connector_addrs.is_empty() {
-                udp::connect_with_socket(self.host.clone(), socket, remote_addr).await?
-            } else {
-                let punch_fut = self.remote_send_udp_hole_punch_packet(
+            let connected = self
+                .connect_udp_with_punch(
                     dst_peer_id,
+                    socket,
+                    remote_addr,
                     connector_addrs,
                     preferred_src,
                     url,
-                );
-                let connect_fut = udp::connect_with_socket(self.host.clone(), socket, remote_addr);
-                tokio::pin!(punch_fut);
-                tokio::pin!(connect_fut);
-                let mut punch_done = false;
-                loop {
-                    tokio::select! {
-                        res = &mut connect_fut => break res?,
-                        _ = &mut punch_fut, if !punch_done => {
-                            punch_done = true;
-                        }
-                    }
-                }
-            };
+                )
+                .await?;
             let tunnel = self
                 .protocol
                 .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
@@ -1142,14 +1155,32 @@ async fn resolve_mapped_listener_addrs(
     .await
 }
 
+fn literal_ip_host(url: &Url) -> Option<IpAddr> {
+    // 对于 tcp/udp 等非特殊协议，url crate 会把 IPv4 字面量解析为 Host::Domain。
+    match url.host()? {
+        Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
+        Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
+        Host::Domain(host) => host.parse::<IpAddr>().ok(),
+    }
+}
+
+fn is_domain_listener(listener: &Url) -> bool {
+    listener.host().is_some() && literal_ip_host(listener).is_none()
+}
+
+fn should_rewrite_domain_to_ip(listener: &Url) -> bool {
+    // 保留 ws/wss 域名，避免改写为 IP 字面量后破坏 TLS SNI 证书校验与 HTTP Host 头。
+    is_domain_listener(listener) && !matches!(listener.scheme(), "ws" | "wss")
+}
+
 fn resolve_literal_url(url: &Url, ip_version: IpVersion) -> anyhow::Result<SocketAddr> {
     let port =
         mapped_listener_port(url).ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
-    match (url.host(), ip_version) {
-        (Some(Host::Ipv4(ip)), IpVersion::V4 | IpVersion::Both) => {
+    match (literal_ip_host(url), ip_version) {
+        (Some(IpAddr::V4(ip)), IpVersion::V4 | IpVersion::Both) => {
             Ok(SocketAddr::new(IpAddr::V4(ip), port))
         }
-        (Some(Host::Ipv6(ip)), IpVersion::V6 | IpVersion::Both) => {
+        (Some(IpAddr::V6(ip)), IpVersion::V6 | IpVersion::Both) => {
             Ok(SocketAddr::new(IpAddr::V6(ip), port))
         }
         _ => anyhow::bail!("URL host does not match {ip_version:?}: {url}"),
@@ -1157,10 +1188,7 @@ fn resolve_literal_url(url: &Url, ip_version: IpVersion) -> anyhow::Result<Socke
 }
 
 fn is_interface_candidate(url: &Url, interface_ipv4s: &HashSet<Ipv4Addr>) -> bool {
-    // 对于 tcp 等非特殊协议，URL 解析器可能把 IPv4 字面量表示为域名。
-    url.host_str()
-        .and_then(|host| host.parse::<Ipv4Addr>().ok())
-        .is_some_and(|ip| interface_ipv4s.contains(&ip))
+    matches!(literal_ip_host(url), Some(IpAddr::V4(ip)) if interface_ipv4s.contains(&ip))
 }
 
 fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
@@ -1175,6 +1203,8 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_link_local()
         && !ip.is_broadcast()
         && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_documentation()
 }
 
 #[cfg(test)]
@@ -1280,10 +1310,52 @@ mod tests {
     }
 
     #[test]
-    fn is_public_ipv4_excludes_cgnat_range() {
+    fn is_public_ipv4_excludes_cgnat_multicast_and_documentation() {
         assert!(!is_public_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
         assert!(!is_public_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_public_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_public_ipv4(Ipv4Addr::new(198, 51, 100, 2)));
         assert!(is_public_ipv4(Ipv4Addr::new(100, 63, 255, 254)));
         assert!(is_public_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(is_public_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+
+    #[test]
+    fn literal_ip_host_and_resolve_literal_url_handle_non_special_udp_scheme() {
+        let v4_url: Url = "udp://1.1.1.1:11010".parse().unwrap();
+        assert_eq!(
+            literal_ip_host(&v4_url),
+            Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+        );
+        assert_eq!(
+            resolve_literal_url(&v4_url, IpVersion::V4).unwrap(),
+            SocketAddr::from(([1, 1, 1, 1], 11010))
+        );
+        assert!(!is_domain_listener(&v4_url));
+
+        let v6_url: Url = "udp://[2001:4860:4860::8888]:11010".parse().unwrap();
+        assert_eq!(
+            resolve_literal_url(&v6_url, IpVersion::V6).unwrap(),
+            SocketAddr::new("2001:4860:4860::8888".parse().unwrap(), 11010)
+        );
+    }
+
+    #[test]
+    fn ws_and_wss_domain_listeners_are_not_rewritten_to_ip_literals() {
+        assert!(!should_rewrite_domain_to_ip(
+            &"wss://peer.example:11012".parse().unwrap()
+        ));
+        assert!(!should_rewrite_domain_to_ip(
+            &"ws://peer.example:11011".parse().unwrap()
+        ));
+        assert!(should_rewrite_domain_to_ip(
+            &"tcp://peer.example:11010".parse().unwrap()
+        ));
+        assert!(should_rewrite_domain_to_ip(
+            &"udp://peer.example:11010".parse().unwrap()
+        ));
+        assert!(!should_rewrite_domain_to_ip(
+            &"tcp://1.1.1.1:11010".parse().unwrap()
+        ));
     }
 }

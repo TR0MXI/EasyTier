@@ -277,7 +277,7 @@ where
     async fn remote_send_hole_punch_packet_predictable(
         signaling: Arc<S>,
         dst_peer_id: PeerId,
-        base_port_for_easy_sym: Option<u16>,
+        base_port_for_easy_sym: u16,
         my_nat_info: UdpNatType,
         remote_mapped_addr: SocketAddr,
         public_ips: Vec<Ipv4Addr>,
@@ -290,7 +290,7 @@ where
             listener_mapped_addr: remote_mapped_addr,
             public_ips,
             transaction_id: tid,
-            base_port_num: base_port_for_easy_sym.unwrap() as u32,
+            base_port_num: base_port_for_easy_sym as u32,
             max_port_num: EASY_SYM_PREDICTABLE_MAX_PORT_NUM,
             is_incremental: inc,
         };
@@ -335,9 +335,7 @@ where
     ) -> anyhow::Result<Option<UdpPunchSocket>> {
         let mut ret_socket = None;
         let mut finish_time: Option<Instant> = None;
-        'wait: while finish_time.is_none()
-            || finish_time.as_ref().unwrap().elapsed().as_millis() < 1000
-        {
+        'wait: while finish_time.is_none_or(|t| t.elapsed().as_millis() < 1000) {
             udp_array.send_with_all(packet, remote_mapped_addr).await?;
 
             let mut next_socket = udp_array
@@ -426,7 +424,9 @@ where
         let port_index = *last_port_idx as u32;
         let base_port_for_easy_sym = self.get_base_port_for_easy_sym(my_nat_info).await;
 
-        if self.punch_predictably.load(Ordering::Relaxed) && base_port_for_easy_sym.is_some() {
+        if self.punch_predictably.load(Ordering::Relaxed)
+            && let Some(base_port) = base_port_for_easy_sym
+        {
             // 每次预测阶段在测得 base_port 后绑定全新小批套接字，避免多轮重试时旧 NAT 映射端口偏离预测窗口。
             let predictable_array = Arc::new(UdpSocketArray::new_with_context(
                 UDP_ARRAY_SIZE_FOR_EASY_SYM_PREDICTABLE,
@@ -445,7 +445,7 @@ where
                 Self::remote_send_hole_punch_packet_predictable(
                     signaling,
                     dst_peer_id,
-                    base_port_for_easy_sym,
+                    base_port,
                     my_nat_info,
                     remote_mapped_addr,
                     public_ips.clone(),

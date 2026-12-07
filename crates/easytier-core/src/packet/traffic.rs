@@ -1,6 +1,6 @@
 //! 按包类型区分控制流量、中继数据和普通数据。
 
-use super::PacketType;
+use super::{PacketType, ZCPacket};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrafficKind {
@@ -27,6 +27,20 @@ pub(crate) fn is_relay_data_packet_type(packet_type: u8) -> bool {
     // 中继握手属于控制面。建立会话后，仍按原包类型执行数据面的阻断策略。
     traffic_kind(packet_type) == TrafficKind::Data
         || packet_type == PacketType::ForeignNetworkPacket as u8
+}
+
+/// 判断节点包是否属于控制面（对未加密外部网络封装包向下透视内层包类型）。
+pub(crate) fn is_control_zc_packet(packet: &ZCPacket) -> bool {
+    let Some(header) = packet.peer_manager_header() else {
+        return false;
+    };
+    if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
+        return !header.is_encrypted()
+            && packet
+                .foreign_network_inner_packet_type()
+                .is_some_and(|kind| traffic_kind(kind) == TrafficKind::Control);
+    }
+    traffic_kind(header.packet_type) == TrafficKind::Control
 }
 
 #[cfg(test)]

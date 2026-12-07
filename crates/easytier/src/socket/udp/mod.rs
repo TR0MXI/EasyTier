@@ -29,7 +29,7 @@ use tokio::{io::Interest, net::UdpSocket};
 use crate::host_runtime::{NativeHostRuntime, native_host_runtime};
 use crate::{
     common::netns::NetNS,
-    tunnel::common::{BindDev, bind},
+    tunnel::common::{BindDev, bind, configure_udp_buffers},
 };
 
 use super::udp_src;
@@ -288,7 +288,7 @@ pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Resul
     let bind_addr = options
         .local_addr
         .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
-    Ok(bind::<UdpSocket>()
+    let socket = bind::<UdpSocket>()
         .addr(bind_addr)
         .dev(factory.bind_device_for(options))
         .net_ns(NetNS::from_socket_context(&options.context))
@@ -300,7 +300,21 @@ pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Resul
         .maybe_socket_mark(options.context.socket_mark)
         .need_protect(options.need_protect)
         .call()
-        .await?)
+        .await?;
+    match options.purpose {
+        UdpSocketPurpose::DirectConnect
+        | UdpSocketPurpose::PortBoundListener
+        | UdpSocketPurpose::ProxyNat
+        | UdpSocketPurpose::Socks5
+        | UdpSocketPurpose::PortForward => {
+            configure_udp_buffers(&socket2::SockRef::from(&socket));
+        }
+        UdpSocketPurpose::HolePunchControl
+        | UdpSocketPurpose::HolePunchCandidate
+        | UdpSocketPurpose::StunProbe
+        | UdpSocketPurpose::PortLease => {}
+    }
+    Ok(socket)
 }
 
 #[async_trait]

@@ -145,7 +145,7 @@ impl PeerPacketIo {
     }
 
     pub(crate) fn effective_overlay_mtu(&self) -> u16 {
-        crate::packet::mss::effective_overlay_mtu(&self.settings.flags(), true)
+        self.settings.effective_overlay_mtu()
     }
 
     #[cfg(feature = "proxy-packet")]

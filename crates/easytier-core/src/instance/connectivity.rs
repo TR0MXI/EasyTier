@@ -357,23 +357,26 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
     }
 
     fn start_network_change_watcher(&self) {
-        let Some(stun) = self.stun.clone() else {
+        if self.stun.is_none()
+            && self.direct.is_none()
+            && self.manual.is_none()
+            && self.udp_hole_punch.is_none()
+        {
             return;
-        };
+        }
         let mut slot = self.network_watcher.lock();
         if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return;
         }
         let host = self.host.clone();
         let context = self.watcher_context.clone();
+        let stun = self.stun.clone();
         let direct = self.direct.as_ref().map(Arc::downgrade);
         let manual = self.manual.as_ref().map(Arc::downgrade);
         let udp_hole_punch = self.udp_hole_punch.as_ref().map(Arc::downgrade);
 
         slot.replace(AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut last_fingerprint: Option<(Vec<Ipv4Addr>, Vec<Ipv6Addr>)> = None;
-            loop {
-                crate::foundation::time::sleep(NETWORK_CHANGE_POLL_INTERVAL).await;
+            let collect_fingerprint = || async {
                 let addrs = host.collect_ip_addrs(&context).await;
                 let mut v4s: Vec<Ipv4Addr> = addrs
                     .interface_ipv4s
@@ -389,16 +392,23 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
                     .collect();
                 v6s.sort_unstable();
                 v6s.dedup();
-                let fingerprint = (v4s, v6s);
-                if let Some(prev) = &last_fingerprint
-                    && prev != &fingerprint
-                {
+                (v4s, v6s)
+            };
+
+            // 启动时立即采集初始基线，确保首个轮询周期内即可感知网络切换。
+            let mut last_fingerprint = collect_fingerprint().await;
+            loop {
+                crate::foundation::time::sleep(NETWORK_CHANGE_POLL_INTERVAL).await;
+                let fingerprint = collect_fingerprint().await;
+                if last_fingerprint != fingerprint {
                     tracing::info!(
-                        ?prev,
+                        prev = ?last_fingerprint,
                         ?fingerprint,
                         "local interface addresses changed; triggering connectivity recovery"
                     );
-                    stun.update_stun_info();
+                    if let Some(stun) = &stun {
+                        stun.update_stun_info();
+                    }
                     if let Some(direct) = direct.as_ref().and_then(std::sync::Weak::upgrade) {
                         direct.clear_blacklists();
                     }
@@ -409,8 +419,8 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
                     {
                         udp_hp.on_network_change();
                     }
+                    last_fingerprint = fingerprint;
                 }
-                last_fingerprint = Some(fingerprint);
             }
         })));
     }

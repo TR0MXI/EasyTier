@@ -508,36 +508,14 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
                 effective_ms = Some(effective_ms.map_or(cost_ms, |cur: i32| cur.min(cost_ms)));
             }
         }
-        let latency_ms = if let Some(cost_ms) = effective_ms {
-            cost_ms
-        } else {
-            let mut conns = None;
-            for peer_map in peer_maps {
-                if let Some(found) = peer_map.list_peer_conns(peer).await {
-                    conns = Some(found);
-                    break;
-                }
-            }
-            let Some(min_lat) = min_measured_latency_us(
-                conns
-                    .into_iter()
-                    .flatten()
-                    .map(|conn| conn.stats.as_ref().unwrap().latency_us),
-            ) else {
-                continue;
-            };
-            std::cmp::max(1, (min_lat as u32 / 1000) as i32)
+        let Some(latency_ms) = effective_ms else {
+            continue;
         };
 
         ret.direct_peers
             .insert(peer, DirectConnectedPeerInfo { latency_ms });
     }
     ret
-}
-
-/// 在已有样本的连接中取最低延迟。新连接完成首次探测前 `latency_us` 为零，若上报将被视为 1 毫秒并可能干扰延迟优先选路。只有获得首个样本才将该节点加入报告。
-fn min_measured_latency_us(latencies_us: impl IntoIterator<Item = u64>) -> Option<u64> {
-    latencies_us.into_iter().filter(|lat| *lat > 0).min()
 }
 
 #[cfg(test)]
@@ -685,19 +663,18 @@ mod tests {
     }
 
     #[test]
-    fn unmeasured_connections_are_not_reported_as_fastest() {
-        assert_eq!(min_measured_latency_us([0, 306_000]), Some(306_000));
-        assert_eq!(min_measured_latency_us([306_000, 0, 93_000]), Some(93_000));
-    }
+    fn unmeasured_and_sub_millisecond_link_quality_snapshots_report_expected_latency() {
+        use crate::peers::conn::selection::LinkQualitySnapshot;
 
-    #[test]
-    fn peer_without_measured_connection_is_skipped() {
-        assert_eq!(min_measured_latency_us([0, 0]), None);
-        assert_eq!(min_measured_latency_us([]), None);
-    }
+        let unmeasured = LinkQualitySnapshot::default();
+        assert_eq!(unmeasured.effective_latency_ms(), None);
 
-    #[test]
-    fn sub_millisecond_lan_latency_is_still_reported() {
-        assert_eq!(min_measured_latency_us([400]), Some(400));
+        let sub_ms = LinkQualitySnapshot {
+            srtt_us: 400,
+            rttvar_us: 50,
+            min_rtt_us: 400,
+            ..Default::default()
+        };
+        assert_eq!(sub_ms.effective_latency_ms(), Some(1));
     }
 }

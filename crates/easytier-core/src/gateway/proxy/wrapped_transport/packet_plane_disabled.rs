@@ -42,11 +42,13 @@ impl WrappedTransportPacketPlane {
         _transport: WrappedTransportKind,
         directions: WrappedTransportDirections,
         my_peer_id: u32,
+        overlay_mtu: u16,
         datagrams: tokio::sync::mpsc::Sender<WrappedTransportDatagram>,
     ) -> WrappedTransportEngineStart {
         WrappedTransportEngineStart {
             directions,
             my_peer_id,
+            overlay_mtu,
             datagrams,
         }
     }

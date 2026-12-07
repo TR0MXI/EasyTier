@@ -227,6 +227,7 @@ where
         prefer_port_mapping: bool,
     ) -> Option<SelectedUdpPunchListener<R::Socket>> {
         let mut force_new_listener = force_new_listener;
+        let mut attempted_create = false;
 
         loop {
             let effective_prefer_port_mapping =
@@ -249,7 +250,7 @@ where
             );
 
             let mut created_listener = false;
-            if should_create {
+            if should_create && !attempted_create {
                 // 单飞化监听器创建，避免并发打洞请求同时创建多个冗余监听器。
                 let _create_guard = self.create_lock.lock().await;
                 let effective_prefer_port_mapping =
@@ -266,6 +267,7 @@ where
                     )
                 };
                 if recheck_create {
+                    attempted_create = true;
                     tracing::warn!(
                         max_listeners = MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
                         "creating udp hole punching listener"
@@ -318,12 +320,14 @@ where
                     max_listeners = MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
                     "no available udp hole punching listener with mapped address"
                 );
-                if should_retry_public_listener_selection(
-                    force_new_listener,
-                    listener_count,
-                    effective_prefer_port_mapping,
-                    has_port_mapping_listener,
-                ) {
+                if !attempted_create
+                    && should_retry_public_listener_selection(
+                        force_new_listener,
+                        listener_count,
+                        effective_prefer_port_mapping,
+                        has_port_mapping_listener,
+                    )
+                {
                     force_new_listener = true;
                     continue;
                 }

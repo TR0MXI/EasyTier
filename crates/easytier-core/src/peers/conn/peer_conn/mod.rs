@@ -176,12 +176,12 @@ pub struct PeerConn {
 
     close_event_notifier: Arc<PeerConnCloseNotify>,
 
-    ctrl_resp_sender: broadcast::Sender<ZCPacket>,
+    ctrl_resp_sender: broadcast::Sender<(ZCPacket, crate::foundation::time::Instant)>,
 
     latency_stats: Arc<WindowLatency>,
     link_quality: Arc<LinkQuality>,
-    pub(super) fast_ping: Arc<AtomicBool>,
-    pub(super) data_active: Arc<AtomicBool>,
+    fast_ping: Arc<AtomicBool>,
+    data_active: Arc<AtomicBool>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
     liveness: PeerConnLiveness,
@@ -482,6 +482,15 @@ impl PeerConn {
             }
             .instrument(tracing::info_span!("peer_conn_pingpong", ?conn_id)),
         );
+    }
+
+    pub(super) fn set_ping_activity(&self, fast_ping: bool, data_active: bool) {
+        self.fast_ping.store(fast_ping, Ordering::Relaxed);
+        self.data_active.store(data_active, Ordering::Relaxed);
+    }
+
+    pub(super) fn enable_fast_ping(&self) {
+        self.fast_ping.store(true, Ordering::Relaxed);
     }
 
     pub(super) fn set_network_queue_slots(

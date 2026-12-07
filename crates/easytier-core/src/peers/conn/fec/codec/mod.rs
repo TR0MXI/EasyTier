@@ -367,7 +367,7 @@ impl Decoder {
                 row.pivot()
                     .expect("stored FEC equation rows always have a pivot")
             })
-            .unwrap_err();
+            .expect_err("pivot was eliminated from all existing rows");
         self.rows.insert(index, row);
         Ok(())
     }

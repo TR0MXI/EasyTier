@@ -22,6 +22,12 @@ impl PeerSettings {
         self.snapshot().flags.clone()
     }
 
+    pub(crate) fn effective_overlay_mtu(&self) -> u16 {
+        self.config.with_snapshot(|snapshot| {
+            crate::packet::mss::effective_overlay_mtu(&snapshot.peer.flags, true)
+        })
+    }
+
     pub(crate) fn packet_policy(&self) -> PeerPacketPolicy {
         self.config
             .with_snapshot(|snapshot| PeerPacketPolicy::from_flags(&snapshot.peer.flags))

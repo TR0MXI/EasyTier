@@ -203,6 +203,12 @@ pub struct RingSocketSender<T> {
 }
 
 impl<T> RingSocketSender<T> {
+    /// 返回发送环当前是否未关闭且至少存在一个空闲槽位。
+    #[inline]
+    pub fn has_vacant_slot(&self) -> bool {
+        !self.send.is_closed() && self.send.base().vacant_len() > 0
+    }
+
     /// 尝试立即入队，队满时返回原元素。
     pub fn try_send(&mut self, item: T) -> Result<(), RingSocketSendError<T>> {
         if self.send.is_closed() {

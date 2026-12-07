@@ -113,6 +113,12 @@ impl SessionIo {
                     ));
                 }
             }
+            self.fill_next(socket, &mut recv).await?;
+        }
+    }
+
+    async fn fill_next(&self, socket: &UdpSocket, recv: &mut ReceiveBuffer) -> io::Result<()> {
+        loop {
             let result = socket
                 .async_io(Interest::READABLE, || recv.fill(&self.state, socket))
                 .await;
@@ -126,7 +132,7 @@ impl SessionIo {
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
-                Ok(()) => {}
+                Ok(()) => return Ok(()),
             }
         }
     }
@@ -164,21 +170,7 @@ impl SessionIo {
             if pushed > 0 {
                 return Ok(pushed);
             }
-            let result = socket
-                .async_io(Interest::READABLE, || recv.fill(&self.state, socket))
-                .await;
-            match result {
-                #[cfg(windows)]
-                Err(e)
-                    if e.raw_os_error()
-                        == Some(windows::Win32::Networking::WinSock::WSAEMSGSIZE.0) =>
-                {
-                    continue;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-                Ok(()) => {}
-            }
+            self.fill_next(socket, &mut recv).await?;
         }
     }
 }

@@ -407,6 +407,7 @@ impl WrappedTransportPacketPlane {
         transport: WrappedTransportKind,
         directions: WrappedTransportDirections,
         my_peer_id: u32,
+        overlay_mtu: u16,
         datagrams: tokio::sync::mpsc::Sender<WrappedTransportDatagram>,
     ) -> WrappedTransportEngineStart {
         let destination_ingress = match transport {
@@ -416,6 +417,7 @@ impl WrappedTransportPacketPlane {
         WrappedTransportEngineStart {
             directions,
             my_peer_id,
+            overlay_mtu,
             datagrams,
             destination_ingress,
         }

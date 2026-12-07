@@ -21,7 +21,12 @@ impl BackOff {
     }
 
     pub fn rollback(&mut self) {
-        self.current_idx = self.current_idx.saturating_sub(1);
+        let next_idx = self.current_idx.saturating_sub(1);
+        if next_idx == 0 && self.backoffs_ms.first() == Some(&0) && self.backoffs_ms.len() > 1 {
+            self.current_idx = self.current_idx.min(1);
+        } else {
+            self.current_idx = next_idx;
+        }
     }
 
     pub async fn sleep_for_next_backoff(&mut self) {
@@ -76,6 +81,20 @@ mod tests {
         assert_eq!(backoff.next_backoff(), 20);
         backoff.rollback();
         assert_eq!(backoff.next_backoff(), 10);
+    }
+
+    #[test]
+    fn backoff_rollback_does_not_reenter_zero_delay_slot() {
+        let mut backoff = BackOff::new(vec![0, 1000, 2000]);
+
+        assert_eq!(backoff.next_backoff(), 0);
+        backoff.rollback();
+        assert_eq!(backoff.next_backoff(), 1000);
+        backoff.rollback();
+        assert_eq!(backoff.next_backoff(), 1000);
+        assert_eq!(backoff.next_backoff(), 2000);
+        backoff.rollback();
+        assert_eq!(backoff.next_backoff(), 1000);
     }
 
     #[test]

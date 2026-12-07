@@ -1,11 +1,13 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
-use crate::foundation::time::Instant;
 use anyhow::Error;
-use dashmap::DashMap;
+use easytier_utils::collections::ExpiringSet;
 use tokio::{
     sync::{Mutex, OwnedMutexGuard, TryLockError},
     task::JoinHandle,
@@ -42,41 +44,7 @@ impl UdpSymPunchLock {
     }
 }
 
-struct UdpHolePunchBlacklist {
-    items: DashMap<PeerId, Instant>,
-}
-
-impl UdpHolePunchBlacklist {
-    fn new() -> Self {
-        Self {
-            items: DashMap::new(),
-        }
-    }
-
-    fn contains(&self, peer_id: PeerId) -> bool {
-        let Some(insert_time) = self.items.get(&peer_id) else {
-            return false;
-        };
-        let expired = insert_time.elapsed().as_secs() >= BLACKLIST_TIMEOUT_SEC;
-        drop(insert_time);
-
-        if expired {
-            self.items.remove(&peer_id);
-            false
-        } else {
-            true
-        }
-    }
-
-    fn insert(&self, peer_id: PeerId) {
-        self.items.insert(peer_id, Instant::now());
-    }
-
-    fn cleanup(&self) {
-        self.items
-            .retain(|_, insert_time| insert_time.elapsed().as_secs() < BLACKLIST_TIMEOUT_SEC);
-    }
-}
+const UDP_HOLE_PUNCH_BLACKLIST_TTL: Duration = Duration::from_secs(BLACKLIST_TIMEOUT_SEC);
 
 struct UdpHolePunchConnectorParts<P, S, T, R>
 where
@@ -94,7 +62,7 @@ where
     try_cone_before_sym: AtomicBool,
 }
 
-pub struct UdpHolePunchConnectorData<P, S, T, R>
+struct UdpHolePunchConnectorData<P, S, T, R>
 where
     P: UdpHolePunchPeerSource + 'static,
     S: UdpHolePunchSignaling + 'static,
@@ -107,10 +75,10 @@ where
     runtime: Arc<R>,
     stun: Arc<dyn StunInfoProvider>,
     sym_punch_lock: UdpSymPunchLock,
-    blacklist: UdpHolePunchBlacklist,
+    blacklist: ExpiringSet<PeerId>,
     try_cone_before_sym: Arc<AtomicBool>,
-    pub sym_to_cone_client: UdpSymToConePunchClient<R, S>,
-    pub both_easy_sym_client: UdpBothEasySymPunchClient<R, S>,
+    sym_to_cone_client: UdpSymToConePunchClient<R, S>,
+    both_easy_sym_client: UdpBothEasySymPunchClient<R, S>,
 }
 
 impl<P, S, T, R> UdpHolePunchConnectorData<P, S, T, R>
@@ -128,7 +96,7 @@ where
             runtime: parts.runtime.clone(),
             stun: parts.stun.clone(),
             sym_punch_lock: parts.sym_punch_lock.clone(),
-            blacklist: UdpHolePunchBlacklist::new(),
+            blacklist: ExpiringSet::default(),
             try_cone_before_sym: Arc::new(AtomicBool::new(
                 parts.try_cone_before_sym.load(Ordering::Relaxed),
             )),
@@ -146,7 +114,7 @@ where
     }
 
     fn should_skip_blacklisted(&self, peer_id: PeerId) -> bool {
-        if self.blacklist.contains(peer_id) {
+        if self.blacklist.contains(&peer_id) {
             tracing::debug!(
                 dst_peer_id = peer_id,
                 "peer is blacklisted, skipping hole punching"
@@ -166,7 +134,8 @@ where
             Ok(ret) => Ok(ret),
             Err(UdpHolePunchClientError::Signaling(err)) => {
                 if should_blacklist_signal_error(&err) {
-                    self.blacklist.insert(dst_peer_id);
+                    self.blacklist
+                        .insert(dst_peer_id, UDP_HOLE_PUNCH_BLACKLIST_TTL);
                 }
                 Err(err.into())
             }
@@ -416,7 +385,7 @@ where
         let candidates = data.peer_source.candidates().await;
         let peers_to_connect =
             collect_udp_punch_tasks(my_peer_id, my_nat_type, policy, candidates, |peer_id| {
-                data.blacklist.contains(peer_id)
+                data.blacklist.contains(&peer_id)
             });
         for task in &peers_to_connect {
             tracing::info!(
@@ -466,6 +435,7 @@ where
     T: UdpHolePunchTransportSink + 'static,
     R: UdpHolePunchRuntime,
 {
+    data: Arc<UdpHolePunchConnectorData<P, S, T, R>>,
     client: PeerTaskManager<UdpHolePunchPeerTaskLauncher<P, S, T, R>>,
 }
 
@@ -497,9 +467,10 @@ where
         let data = UdpHolePunchConnectorData::new(parts);
         Self {
             client: PeerTaskManager::new_with_external_signal(
-                UdpHolePunchPeerTaskLauncher(data),
+                UdpHolePunchPeerTaskLauncher(data.clone()),
                 external_signal,
             ),
+            data,
         }
     }
 
@@ -509,6 +480,10 @@ where
 
     pub async fn stop(&self) {
         self.client.stop().await;
+    }
+
+    pub(crate) fn clear_blacklist(&self) {
+        self.data.blacklist.clear();
     }
 }
 

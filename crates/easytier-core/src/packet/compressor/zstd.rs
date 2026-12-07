@@ -50,7 +50,7 @@ pub(super) fn compress_to_scratch(
         SCRATCH.with_borrow_mut(|scratch| {
             scratch.clear();
             if scratch.capacity() < bound {
-                scratch.reserve(bound - scratch.capacity());
+                scratch.reserve(bound);
             }
             ctx.compress_to_buffer(data, scratch).with_context(|| {
                 format!(
@@ -86,26 +86,40 @@ pub(super) fn with_scratch<R>(f: impl FnOnce(&[u8]) -> R) -> R {
 }
 
 #[cfg(feature = "zstd")]
-struct UninitWriteBuf<'a>(&'a mut [MaybeUninit<u8>]);
+struct UninitWriteBuf<'a> {
+    buf: &'a mut [MaybeUninit<u8>],
+    filled: usize,
+}
 
 #[cfg(feature = "zstd")]
-// SAFETY: UninitWriteBuf wraps a uniquely borrowed MaybeUninit<u8> slice of length `capacity()`;
-// zstd only writes into `[as_mut_ptr(), as_mut_ptr() + capacity())` and never reads uninitialized
-// bytes through `as_slice()`, which returns an empty slice.
+impl<'a> UninitWriteBuf<'a> {
+    fn new(buf: &'a mut [MaybeUninit<u8>]) -> Self {
+        Self { buf, filled: 0 }
+    }
+}
+
+#[cfg(feature = "zstd")]
+// SAFETY: `UninitWriteBuf` wraps a uniquely borrowed `MaybeUninit<u8>` slice of length
+// `capacity()`. `filled` is only updated by `filled_until(n)` after the caller initializes
+// `[0..n)`, so `as_slice()` only exposes initialized bytes `[0..filled)`.
 unsafe impl zstd::zstd_safe::WriteBuf for UninitWriteBuf<'_> {
     fn as_slice(&self) -> &[u8] {
-        &[]
+        // SAFETY: `filled <= self.buf.len()` and `filled_until` guarantees `[0..filled)` is initialized.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.filled) }
     }
 
     fn capacity(&self) -> usize {
-        self.0.len()
+        self.buf.len()
     }
 
     fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.0.as_mut_ptr().cast::<u8>()
+        self.buf.as_mut_ptr().cast::<u8>()
     }
 
-    unsafe fn filled_until(&mut self, _n: usize) {}
+    unsafe fn filled_until(&mut self, n: usize) {
+        debug_assert!(n <= self.buf.len());
+        self.filled = n.min(self.buf.len());
+    }
 }
 
 #[cfg(feature = "zstd")]
@@ -123,7 +137,7 @@ pub(super) fn decompress_into_uninit(
         expected_len
     );
     DCTX.with_borrow_mut(|dctx| {
-        let mut target = UninitWriteBuf(&mut out[..expected_len]);
+        let mut target = UninitWriteBuf::new(&mut out[..expected_len]);
         dctx.decompress_to_buffer(data, &mut target)
             .with_context(|| {
                 format!(
@@ -134,26 +148,13 @@ pub(super) fn decompress_into_uninit(
     })
 }
 
-#[cfg(not(feature = "zstd"))]
-pub(super) fn decompress_into_uninit(
-    _data: &[u8],
-    compress_algo: CompressorAlgo,
-    _expected_len: usize,
-    _out: &mut [std::mem::MaybeUninit<u8>],
-) -> anyhow::Result<usize> {
-    unavailable(compress_algo)
-}
-
 #[cfg(feature = "zstd")]
 pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
     DCTX.with_borrow_mut(|dctx| {
         let limit = super::decompressed_size_limit(data.len());
 
-        // 优先从 Zstd 帧头读取精确解压长度，一次分配完成，避免多轮试探扩容。
-        if let Ok(Some(frame_size)) = zstd::zstd_safe::get_frame_content_size(data) {
-            let expected = usize::try_from(frame_size).map_err(|_| {
-                anyhow::anyhow!("Zstd frame content size {frame_size} overflows usize")
-            })?;
+        // 优先遍历所有 Zstd 帧头读取精确解压总长度（兼容多帧拼接输入），一次分配完成。
+        if let Some(expected) = bulk::Decompressor::upper_bound(data) {
             super::ensure_declared_decompressed_len(data.len(), expected)?;
             return dctx.decompress(data, expected).with_context(|| {
                 format!(

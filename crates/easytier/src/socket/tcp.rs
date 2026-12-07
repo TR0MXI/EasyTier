@@ -49,6 +49,12 @@ impl RuntimeTcpSocket {
         }
     }
 
+    pub(crate) fn from_configured_tcp(stream: TcpStream) -> Self {
+        Self {
+            inner: RuntimeTcpSocketInner::Tcp(stream),
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn from_unix(stream: UnixStream) -> Self {
         Self {
@@ -230,7 +236,7 @@ impl VirtualTcpListener for RuntimeTcpListener {
         } else {
             configure_tunnel_tcp_socket(&sock_ref);
         }
-        Ok((RuntimeTcpSocket::new(stream), addr))
+        Ok((RuntimeTcpSocket::from_configured_tcp(stream), addr))
     }
 }
 
@@ -353,7 +359,11 @@ pub(crate) async fn connect_tcp(
     let socket = create_tcp_socket(remote_addr, &bind_options).await?;
     let stream = socket.connect(remote_addr).await?;
     prepare_connected_tcp_socket(&stream, purpose)?;
-    Ok(RuntimeTcpSocket::new(stream))
+    let wrapped = match purpose {
+        TcpSocketPurpose::StunProbe => RuntimeTcpSocket::new(stream),
+        _ => RuntimeTcpSocket::from_configured_tcp(stream),
+    };
+    Ok(wrapped)
 }
 
 fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -> io::Result<()> {

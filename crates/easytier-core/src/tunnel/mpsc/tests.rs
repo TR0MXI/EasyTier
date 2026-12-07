@@ -234,3 +234,36 @@ fn try_send_or_return_hands_back_packet_on_full_and_closed() {
         _ => panic!("expected Shutdown"),
     }
 }
+
+#[test]
+fn queue_pressure_shares_network_slots_across_clones_and_reflects_exhaustion() {
+    let (mut sender_a, _rx_a) = MpscTunnelReceiver::channel(true);
+    let cloned_observer = sender_a.clone();
+    let (mut sender_b, _rx_b) = MpscTunnelReceiver::channel(true);
+
+    let shared = Arc::new(AtomicSlotPool::new(40));
+    sender_a.set_network_slots(shared.clone());
+    sender_b.set_network_slots(shared);
+
+    // Clone created before `set_network_slots` must observe the attached shared pool.
+    for _ in 0..20 {
+        sender_a.try_send(data_packet(b"a")).unwrap();
+    }
+    let expected = (20 * 1000) / (ORDINARY_QUEUE_CAPACITY + 40);
+    assert_eq!(cloned_observer.queue_pressure_permille(), expected as u16);
+
+    // Exhaust the shared pool from sender_b and fill sender_a's base slots:
+    // sender_a is now completely blocked and must report 1000 permille.
+    for _ in 0..(ORDINARY_QUEUE_CAPACITY + 40) {
+        sender_b.try_send(data_packet(b"b")).unwrap();
+    }
+    for _ in 20..ORDINARY_QUEUE_CAPACITY {
+        sender_a.try_send(data_packet(b"a")).unwrap();
+    }
+    assert!(matches!(
+        sender_a.try_send(data_packet(b"full")),
+        Err(TunnelError::BufferFull)
+    ));
+    assert_eq!(sender_a.queue_pressure_permille(), 1000);
+    assert_eq!(cloned_observer.queue_pressure_permille(), 1000);
+}

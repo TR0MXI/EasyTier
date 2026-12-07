@@ -9,7 +9,7 @@ use super::{
     ZCPacket, data_packet_payload_len, send_peer_packet_to_chan,
 };
 use crate::{
-    foundation::token_bucket::ArcByteLimiter,
+    foundation::{time::Instant, token_bucket::ArcByteLimiter},
     peers::context::PeerTraffic,
     tunnel::{StreamItem, filter::BudgetedFilterStream},
 };
@@ -20,7 +20,7 @@ pub(super) struct PacketDispatch {
     pub(super) ingress: PeerPacketIngress,
     pub(super) network_name: String,
     pub(super) traffic: Arc<PeerTraffic>,
-    pub(super) control: broadcast::Sender<ZCPacket>,
+    pub(super) control: broadcast::Sender<(ZCPacket, Instant)>,
     pub(super) sink: MpscTunnelSender,
 }
 
@@ -52,12 +52,19 @@ impl PacketDispatch {
             // 使用非阻塞 try_send 回复 Pong，避免出站拥塞或半开锁死整条连接的 RX 循环。
             match self.sink.try_send(packet) {
                 Ok(()) => self.traffic.record_control_tx(&self.network_name, len),
+                Err(TunnelError::Shutdown) => {
+                    tracing::debug!("peer conn sink shut down while replying pong");
+                    return Err(End::Stop);
+                }
                 Err(error) => tracing::debug!(?error, "peer conn drop pong on congested sink"),
             }
         } else if header.packet_type == PacketType::Pong as u8 {
             self.traffic.record_control_rx(&self.network_name, len);
-            if let Err(error) = self.control.send(packet) {
-                tracing::error!(?error, "peer conn send ctrl resp error");
+            if let Err(error) = self.control.send((packet, Instant::now())) {
+                tracing::debug!(
+                    ?error,
+                    "peer conn drop pong with no active pinger subscriber"
+                );
             }
         } else {
             match &self.direct_data {

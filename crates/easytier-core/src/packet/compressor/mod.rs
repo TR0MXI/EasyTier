@@ -3,11 +3,14 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+#[cfg(feature = "zstd")]
 use bytes::BytesMut;
 use zerocopy::{FromBytes as _, IntoBytes as _};
 
+#[cfg(feature = "zstd")]
+use super::TAIL_RESERVED_SIZE;
 use super::{
-    COMPRESSOR_TAIL_SIZE, CompressorAlgo, CompressorTail, TAIL_RESERVED_SIZE, ZCPacket,
+    COMPRESSOR_TAIL_SIZE, CompressorAlgo, CompressorTail, ZCPacket,
     flow::{FlowKey, parse_flow_key},
 };
 
@@ -255,34 +258,44 @@ impl DefaultCompressor {
         let payload_offset = zc_packet.payload_offset();
 
         if matches!(algo, CompressorAlgo::ZstdDefault) {
-            let mut out =
-                BytesMut::with_capacity(payload_offset + expected_len + TAIL_RESERVED_SIZE);
-            out.extend_from_slice(&zc_packet.mut_inner()[..payload_offset]);
-            let actual_len = zstd::decompress_into_uninit(
-                &zc_packet.payload()[..text_len],
-                algo,
-                expected_len,
-                &mut out.spare_capacity_mut()[..expected_len],
-            )?;
-            if actual_len != expected_len {
-                anyhow::bail!(
-                    "Decompressed length mismatch: decompressed len {} != pm header len {}",
-                    actual_len,
-                    expected_len
-                );
+            if !zstd::AVAILABLE {
+                return Err(super::CompressionUnavailableError(algo).into());
             }
-            // SAFETY: `zstd::decompress_into_uninit` succeeded and initialized exactly
-            // `actual_len` (== `expected_len`) bytes starting at `out.len()` (`payload_offset`),
-            // which fits within the pre-allocated capacity.
-            unsafe {
-                out.set_len(payload_offset + actual_len);
+            #[cfg(feature = "zstd")]
+            {
+                ensure_declared_decompressed_len(text_len, expected_len)?;
+                let alloc_cap = payload_offset
+                    .checked_add(expected_len)
+                    .and_then(|n| n.checked_add(TAIL_RESERVED_SIZE))
+                    .ok_or_else(|| anyhow::anyhow!("Decompressed packet size overflow"))?;
+                let mut out = BytesMut::with_capacity(alloc_cap);
+                out.extend_from_slice(&zc_packet.mut_inner()[..payload_offset]);
+                let actual_len = zstd::decompress_into_uninit(
+                    &zc_packet.payload()[..text_len],
+                    algo,
+                    expected_len,
+                    &mut out.spare_capacity_mut()[..expected_len],
+                )?;
+                if actual_len != expected_len {
+                    anyhow::bail!(
+                        "Decompressed length mismatch: decompressed len {} != pm header len {}",
+                        actual_len,
+                        expected_len
+                    );
+                }
+                // SAFETY: `zstd::decompress_into_uninit` succeeded and initialized exactly
+                // `actual_len` (== `expected_len`) bytes starting at `out.len()` (`payload_offset`),
+                // which fits within the pre-allocated capacity.
+                unsafe {
+                    out.set_len(payload_offset + actual_len);
+                }
+                *zc_packet.mut_inner() = out;
+                zc_packet
+                    .mut_peer_manager_header()
+                    .expect("peer manager header verified on entry")
+                    .set_compressed(false);
+                return Ok(());
             }
-            *zc_packet.mut_inner() = out;
-            zc_packet
-                .mut_peer_manager_header()
-                .expect("peer manager header verified on entry")
-                .set_compressed(false);
-            return Ok(());
         }
 
         let buf = decompress_payload(&zc_packet.payload()[..text_len], algo, Some(expected_len))?;
@@ -525,6 +538,7 @@ pub mod tests {
             (4096, 4097, false),
             (65536, 65536, true),
             (65537, 65537, false),
+            (4096, u32::MAX, false),
         ] {
             let payload = vec![b'a'; size];
             let mut packet = ZCPacket::new_with_payload(&payload);
@@ -545,6 +559,56 @@ pub mod tests {
                 assert!(packet.peer_manager_header().unwrap().is_compressed());
             }
         }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_thread_local_scratch_grows_across_increasing_packet_sizes() {
+        // 专有线程确保从空 SCRATCH 起步，验证 0 < cap < bound <= 2*cap 时不会因 reserve 参数不足报错。
+        std::thread::spawn(|| {
+            let compressor = DefaultCompressor::new();
+            let mut prev = 0x1234_5678u32;
+            for size in [120usize, 300, 520, 900, 1400, 2800] {
+                let mut payload = Vec::with_capacity(size);
+                for _ in 0..size {
+                    prev = prev.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    payload.push((prev >> 24) as u8);
+                }
+                let mut packet = ZCPacket::new_with_payload(&payload);
+                packet.fill_peer_manager_hdr(1, 2, crate::packet::PacketType::Data as u8);
+                compressor
+                    .compress(&mut packet, CompressorAlgo::ZstdDefault)
+                    .unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "zstd")]
+    #[tokio::test]
+    async fn zstd_decompress_raw_supports_concatenated_multi_frame_input() {
+        let compressor = DefaultCompressor::new();
+        let part1 = vec![b'a'; 1024];
+        let part2 = vec![b'b'; 2048];
+        let mut combined = compressor
+            .compress_raw(&part1, CompressorAlgo::ZstdDefault)
+            .await
+            .unwrap();
+        combined.extend_from_slice(
+            &compressor
+                .compress_raw(&part2, CompressorAlgo::ZstdDefault)
+                .await
+                .unwrap(),
+        );
+
+        let decompressed = compressor
+            .decompress_raw(&combined, CompressorAlgo::ZstdDefault)
+            .await
+            .unwrap();
+        let mut expected = part1;
+        expected.extend_from_slice(&part2);
+        assert_eq!(decompressed, expected);
     }
 
     #[cfg(feature = "lzo")]

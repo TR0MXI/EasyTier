@@ -33,10 +33,11 @@ use super::{
 };
 
 // 延长租期并提前续租，减少稳定运行时的 RPC，同时保留应对提供方暂时故障的时间。
-static PUBLIC_IPV6_LEASE_TTL: Duration = Duration::from_secs(120);
-static PUBLIC_IPV6_RENEW_INTERVAL: Duration = Duration::from_secs(40);
+const PUBLIC_IPV6_LEASE_TTL: Duration = Duration::from_secs(120);
+const PUBLIC_IPV6_RENEW_INTERVAL: Duration = Duration::from_secs(40);
 const MIN_TRUSTED_WIRE_LEASE_TTL: Duration = Duration::from_secs(10);
-const MAX_TRUSTED_WIRE_LEASE_TTL: Duration = Duration::from_secs(240);
+// 线上传回的租期上限不得超过本地固定租期（120s），避免正向时钟偏移导致客户端晚于服务端过期才续租。
+const MAX_TRUSTED_WIRE_LEASE_TTL: Duration = PUBLIC_IPV6_LEASE_TTL;
 
 fn client_lease_ttl_from_wire(
     reply_valid_until: Option<SystemTime>,

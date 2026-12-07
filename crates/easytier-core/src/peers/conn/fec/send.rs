@@ -10,6 +10,8 @@ use super::{adaptive::TxPolicy, codec, wire};
 const BATCH_SIZE: usize = 10;
 const BATCH_DELAY: Duration = Duration::from_millis(20);
 const SOURCE_LIFETIME: Duration = Duration::from_millis(250);
+const RATIO_BPS_SCALE: u32 = 10_000;
+const MAX_REPAIRS_PER_TAKE: usize = 5;
 
 struct Source {
     id: u64,
@@ -24,12 +26,12 @@ pub(super) struct Tx {
     next_repair: u32,
     exhausted: bool,
     batch_sources: usize,
-    batch_repairs: usize,
+    repair_credit_bps: u32,
     batch_started: Option<Instant>,
 }
 
 impl Tx {
-    pub fn new(max_symbol_len: usize) -> Self {
+    pub(super) fn new(max_symbol_len: usize) -> Self {
         Self {
             max_symbol_len: max_symbol_len.min(u16::MAX as usize + 2),
             sources: VecDeque::with_capacity(codec::WINDOW),
@@ -37,13 +39,13 @@ impl Tx {
             next_repair: 0,
             exhausted: false,
             batch_sources: 0,
-            batch_repairs: 0,
+            repair_credit_bps: 0,
             batch_started: None,
         }
     }
 
     /// 准备源帧时保留编号和修复额度，底层发送端接受该帧后再提交。
-    pub fn prepare(&self, packet: &ZCPacket) -> Option<(u64, ZCPacket)> {
+    pub(super) fn prepare(&self, packet: &ZCPacket) -> Option<(u64, ZCPacket)> {
         packet.peer_manager_header()?;
         let peer = packet.tunnel_payload();
         if self.exhausted
@@ -59,7 +61,7 @@ impl Tx {
         ))
     }
 
-    pub fn accepted(&mut self, id: u64, peer: &[u8], now: Instant) {
+    pub(super) fn accepted(&mut self, id: u64, peer: &[u8], now: Instant, repair_ratio_bps: u16) {
         debug_assert_eq!(id, self.next_source);
         debug_assert!(self.batch_sources < BATCH_SIZE);
         self.expire(now);
@@ -80,62 +82,54 @@ impl Tx {
         });
         self.next_source = id + 1;
         self.batch_sources += 1;
+        self.repair_credit_bps = self
+            .repair_credit_bps
+            .saturating_add(u32::from(repair_ratio_bps));
         self.batch_started.get_or_insert(now);
     }
 
     #[inline]
-    pub fn next_source_id(&self) -> u64 {
+    pub(super) fn next_source_id(&self) -> u64 {
         self.next_source
     }
 
-    fn desired_repairs(batch_sources: usize, policy: TxPolicy, finished: bool) -> usize {
-        if batch_sources == 0 || policy.repair_ratio_bps == 0 {
-            return 0;
-        }
-        let ratio = usize::from(policy.repair_ratio_bps);
-        let scaled = batch_sources.saturating_mul(ratio);
-        let count = if finished {
-            if policy.tail_repair {
-                scaled.div_ceil(10_000).max(1)
-            } else {
-                scaled / 10_000
-            }
-        } else {
-            // 批次中途按比例交错发出修复帧，避免所有 repair 背靠背发出被单次微突发一并抹除。
-            scaled / 10_000
-        };
-        count.min(batch_sources.min(5))
-    }
-
-    pub fn repairs_due(&self, now: Instant, policy: TxPolicy) -> bool {
+    pub(super) fn repairs_due(&self, now: Instant, policy: TxPolicy) -> bool {
         if self.batch_sources == 0 {
             return false;
         }
-        let finished = self.batch_sources == BATCH_SIZE
-            || self
-                .batch_started
-                .is_some_and(|start| start + BATCH_DELAY <= now);
-        if finished {
+        let batch_full = self.batch_sources >= BATCH_SIZE;
+        let timed_out = self
+            .batch_started
+            .is_some_and(|start| start + BATCH_DELAY <= now);
+        if batch_full || timed_out {
             return true;
         }
-        Self::desired_repairs(self.batch_sources, policy, false) > self.batch_repairs
+        policy.repair_ratio_bps > 0 && self.repair_credit_bps >= RATIO_BPS_SCALE
     }
 
-    pub fn take_repairs(&mut self, now: Instant, policy: TxPolicy) -> Vec<ZCPacket> {
+    pub(super) fn take_repairs(&mut self, now: Instant, policy: TxPolicy) -> Vec<ZCPacket> {
         self.expire(now);
         if !self.repairs_due(now, policy) {
             return Vec::new();
         }
-        let finished = self.batch_sources == BATCH_SIZE
-            || self
-                .batch_started
-                .is_some_and(|start| start + BATCH_DELAY <= now);
-        let total = Self::desired_repairs(self.batch_sources, policy, finished);
-        let count = total.saturating_sub(self.batch_repairs);
-        self.batch_repairs = self.batch_repairs.max(total);
-        if finished {
+        let batch_full = self.batch_sources >= BATCH_SIZE;
+        let timed_out = self
+            .batch_started
+            .is_some_and(|start| start + BATCH_DELAY <= now);
+        let count = if policy.repair_ratio_bps == 0 {
+            self.repair_credit_bps = 0;
+            0
+        } else {
+            let mut due = (self.repair_credit_bps / RATIO_BPS_SCALE) as usize;
+            self.repair_credit_bps %= RATIO_BPS_SCALE;
+            if timed_out && policy.tail_repair && self.repair_credit_bps > 0 {
+                due += 1;
+                self.repair_credit_bps = 0;
+            }
+            due.min(self.batch_sources.min(MAX_REPAIRS_PER_TAKE))
+        };
+        if batch_full || timed_out {
             self.batch_sources = 0;
-            self.batch_repairs = 0;
             self.batch_started = None;
         }
         if count == 0 {
@@ -148,7 +142,7 @@ impl Tx {
             self.exhausted = true;
             self.sources.clear();
             self.batch_sources = 0;
-            self.batch_repairs = 0;
+            self.repair_credit_bps = 0;
             self.batch_started = None;
             return Vec::new();
         };
@@ -178,7 +172,7 @@ impl Tx {
         repairs
     }
 
-    pub fn deadline(&self) -> Option<Instant> {
+    pub(super) fn deadline(&self) -> Option<Instant> {
         self.batch_started
             .map(|start| start + BATCH_DELAY)
             .into_iter()
@@ -190,13 +184,13 @@ impl Tx {
             .min()
     }
 
-    pub fn expiry_deadline(&self) -> Option<Instant> {
+    pub(super) fn expiry_deadline(&self) -> Option<Instant> {
         self.sources
             .front()
             .map(|source| source.accepted_at + SOURCE_LIFETIME)
     }
 
-    pub fn expire(&mut self, now: Instant) {
+    pub(super) fn expire(&mut self, now: Instant) {
         while self
             .sources
             .front()
@@ -207,7 +201,7 @@ impl Tx {
     }
 
     #[cfg(test)]
-    pub fn cached_bytes(&self) -> usize {
+    pub(super) fn cached_bytes(&self) -> usize {
         self.sources
             .iter()
             .map(|source| source.symbol.capacity())
@@ -229,7 +223,7 @@ mod tests {
     fn accept(tx: &mut Tx, value: u8, now: Instant) {
         let packet = source(value);
         let (id, _) = tx.prepare(&packet).unwrap();
-        tx.accepted(id, packet.tunnel_payload(), now);
+        tx.accepted(id, packet.tunnel_payload(), now, 2_000);
     }
 
     fn policy_20() -> TxPolicy {
@@ -253,7 +247,7 @@ mod tests {
         );
         assert_eq!(tx.deadline(), None);
         assert_eq!(tx.prepare(&packet).unwrap().0, id);
-        tx.accepted(id, packet.tunnel_payload(), now);
+        tx.accepted(id, packet.tunnel_payload(), now, policy.repair_ratio_bps);
         accept(&mut tx, 2, now + Duration::from_millis(19));
         assert_eq!(tx.deadline(), Some(now + BATCH_DELAY));
         assert!(
@@ -324,7 +318,12 @@ mod tests {
         for id in 0..BATCH_SIZE {
             let at = now + Duration::from_millis(id as u64);
             let packet = source(id as u8);
-            tx.accepted(id as u64, packet.tunnel_payload(), at);
+            tx.accepted(
+                id as u64,
+                packet.tunnel_payload(),
+                at,
+                policy.repair_ratio_bps,
+            );
             if id != 0 {
                 rx.source(id as u64, packet.tunnel_payload(), at);
             }
@@ -433,5 +432,41 @@ mod tests {
         control.mut_peer_manager_header().unwrap().packet_type = PacketType::Ping as u8;
         assert!(tx.prepare(&control).is_none());
         assert_eq!(tx.prepare(&source(2)).unwrap().0, 0);
+    }
+
+    #[test]
+    fn fractional_credit_delivers_exact_5_and_15_percent_ratios_without_zero_repair_cliff() {
+        // 5%（500 bps）且关闭 tail_repair（拥塞限幅场景）必须在连续 20 个源包内准确产出 1 个修复帧。
+        let policy_5 = TxPolicy {
+            encode_sources: true,
+            repair_ratio_bps: 500,
+            tail_repair: false,
+        };
+        let mut tx = Tx::new(1400);
+        let now = Instant::now();
+        let mut emitted = 0;
+        for id in 0..20 {
+            let pkt = source(id);
+            let (seq, _) = tx.prepare(&pkt).unwrap();
+            tx.accepted(seq, pkt.tunnel_payload(), now, policy_5.repair_ratio_bps);
+            emitted += tx.take_repairs(now, policy_5).len();
+        }
+        assert_eq!(emitted, 1);
+
+        // 15%（1500 bps）在连续 20 个源包内准确产出 3 个修复帧。
+        let policy_15 = TxPolicy {
+            encode_sources: true,
+            repair_ratio_bps: 1_500,
+            tail_repair: true,
+        };
+        let mut tx15 = Tx::new(1400);
+        let mut emitted15 = 0;
+        for id in 0..20 {
+            let pkt = source(id);
+            let (seq, _) = tx15.prepare(&pkt).unwrap();
+            tx15.accepted(seq, pkt.tunnel_payload(), now, policy_15.repair_ratio_bps);
+            emitted15 += tx15.take_repairs(now, policy_15).len();
+        }
+        assert_eq!(emitted15, 3);
     }
 }

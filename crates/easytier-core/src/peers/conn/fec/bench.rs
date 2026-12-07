@@ -167,7 +167,7 @@ fn sliding(case: &str, seed: u64, input: &[Input]) -> Outcome {
         if next < input.len() && input[next].at_ms == at {
             let start = WallInstant::now();
             let (id, frame) = tx.prepare(&input[next].packet).unwrap();
-            tx.accepted(id, input[next].packet.tunnel_payload(), now);
+            tx.accepted(id, input[next].packet.tunnel_payload(), now, 2_000);
             out.encode_wall_ns += start.elapsed().as_nanos();
             assert_eq!(id as usize, next);
             let missing = lost(case, seed, false, next, at);
@@ -341,7 +341,7 @@ fn compare_block_and_sliding_recovery() {
     let report = json!({
         "contract": {
             "input": "600 payloads at 1ms: sustained/burst 1200B, mixed alternates 80/1200B, mixed_batches alternates ten1200B then ten80B; sparse 120 payloads of 200B at 50ms; complete peer packets add 16B",
-            "schedule": "sources immediate; RLC emits one repair per five sources with ceil(new_sources/5) total at ten sources or20ms; RS repairs independent blocks at ten sources or20ms with the same total count; RLC uses production Tx W20 age100ms",
+            "schedule": "sources immediate; RLC emits one repair per five sources with ceil(new_sources/5) total at ten sources or20ms; RS repairs independent blocks at ten sources or20ms with the same total count; RLC uses production Tx W20 age250ms",
             "network": "zero propagation/serialization delay; deterministic 10% frame loss, or 8ms outage per100ms; source IDs and repair ordinals share loss masks; no queue/congestion model",
             "delivery": "all scheduled input is denominator; inclusive deadlines from scheduled source time; final after300ms drain; every recovered peer packet verified byte-for-byte",
             "wire": "modeled bytes from the independent FEC header through coding payload, excludes UDP tunnel header, IP/UDP/Ethernet and encryption; source adds9B to complete peer, repair adds14B to symbol (symbol includes2B length); RS assigned same envelope, not a deployed RS wire protocol",

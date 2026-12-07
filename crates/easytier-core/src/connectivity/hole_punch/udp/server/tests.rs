@@ -93,12 +93,14 @@ impl UdpPunchAcceptor for MockAcceptor {
 
 struct MockRuntime {
     listeners: StdMutex<VecDeque<UdpPunchListener<MockSocket>>>,
+    create_calls: AtomicUsize,
 }
 
 impl MockRuntime {
     fn new(listeners: Vec<UdpPunchListener<MockSocket>>) -> Self {
         Self {
             listeners: StdMutex::new(listeners.into()),
+            create_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -128,6 +130,7 @@ impl UdpHolePunchRuntime for MockRuntime {
     }
 
     async fn create_listener(&self) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
         self.listeners
             .lock()
             .unwrap()
@@ -266,6 +269,16 @@ async fn select_listener_creates_and_finds_listener() {
         SocketAddr::from(([127, 0, 0, 1], 10000))
     );
     assert!(common.find_listener(&selected.mapped_addr).await.is_some());
+}
+
+#[tokio::test]
+async fn select_listener_does_not_retry_failed_create_back_to_back() {
+    let runtime = Arc::new(MockRuntime::new(Vec::new()));
+    let sink = Arc::new(MockSink::default());
+    let common = UdpHolePunchServerCommon::new(runtime.clone(), mock_stun(), sink);
+
+    assert!(common.select_listener(false, true).await.is_none());
+    assert_eq!(runtime.create_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

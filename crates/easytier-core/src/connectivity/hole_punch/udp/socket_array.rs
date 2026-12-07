@@ -172,15 +172,24 @@ where
         tid: u32,
         max_wait: Duration,
     ) -> Option<PunchedUdpSocket<R::Socket>> {
-        let notified = self.hit_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if let Some(hit) = self.try_fetch_punched_socket(tid) {
-            return Some(hit);
-        }
-        tokio::select! {
-            _ = notified => self.try_fetch_punched_socket(tid),
-            _ = crate::foundation::time::sleep(max_wait) => self.try_fetch_punched_socket(tid),
+        let deadline = crate::foundation::time::Instant::now() + max_wait;
+        loop {
+            let notified = self.hit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(hit) = self.try_fetch_punched_socket(tid) {
+                return Some(hit);
+            }
+            tokio::select! {
+                _ = notified => {
+                    if let Some(hit) = self.try_fetch_punched_socket(tid) {
+                        return Some(hit);
+                    }
+                }
+                _ = crate::foundation::time::sleep_until(deadline) => {
+                    return self.try_fetch_punched_socket(tid);
+                }
+            }
         }
     }
 

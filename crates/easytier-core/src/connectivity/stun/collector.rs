@@ -335,8 +335,9 @@ where
                     .as_ref()
                     .map(StunNatTypeDetectResult::nat_type)
                     .unwrap_or(NatType::Unknown);
-                if nat_type == NatType::Symmetric {
-                    let old_result = result.as_mut().unwrap();
+                if let Ok(old_result) = result.as_mut()
+                    && old_result.nat_type() == NatType::Symmetric
+                {
                     tracing::debug!(?old_result, "start get extra bind result");
                     for server in old_result.collect_available_stun_server() {
                         let extra = detector.get_extra_bind_result(0, server).await;
@@ -364,7 +365,11 @@ where
                     continue;
                 }
                 tokio::select! {
-                    _ = redetect_rx.changed() => {}
+                    res = redetect_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -405,7 +410,11 @@ where
                     continue;
                 }
                 tokio::select! {
-                    _ = redetect_rx.changed() => {}
+                    res = redetect_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -440,26 +449,31 @@ where
                     )
                     .await;
                 }
-                if let Some(ip) = ip {
+                let sleep_sec = if let Some(ip) = ip {
                     consecutive_failures = 0;
                     *public_ipv6.write() = Some(ip);
+                    360
                 } else {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if consecutive_failures >= 2 {
                         *public_ipv6.write() = None;
+                        60
+                    } else if public_ipv6.read().is_some() {
+                        // 首次失败但仍保留旧 IPv6 时缩短重试间隔，避免切换至纯 IPv4 网络后残留 6 分钟。
+                        15
+                    } else {
+                        60
                     }
-                }
-
-                let sleep_sec = if public_ipv6.read().is_none() {
-                    60
-                } else {
-                    360
                 };
                 if redetect_rx.has_changed().unwrap_or(false) {
                     continue;
                 }
                 tokio::select! {
-                    _ = redetect_rx.changed() => {}
+                    res = redetect_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -668,6 +682,7 @@ where
     S: VirtualUdpSocket + 'static,
 {
     const STUN_HEDGE_STAGGER: Duration = Duration::from_millis(250);
+    const STUN_HEDGE_MAX_IN_FLIGHT: usize = 2;
 
     if servers.is_empty() {
         return None;
@@ -682,63 +697,35 @@ where
         };
     }
 
-    // 错峰对冲前两台服务器；单服慢响应时 250ms 后立即并发第二服，避免串行等待 3s 超时。
-    let mut iter = servers.iter().copied();
-    let mut tasks = JoinSet::new();
-    let spawn_probe = |tasks: &mut JoinSet<(SocketAddr, anyhow::Result<Option<SocketAddr>>)>,
-                       server: SocketAddr| {
-        let socket = socket.clone();
-        tasks.spawn(async move {
-            let res = udp_bind_request(socket, server)
-                .await
-                .map(|resp| resp.mapped_socket_addr);
-            (server, res)
-        });
-    };
-
-    if let Some(first) = iter.next() {
-        spawn_probe(&mut tasks, first);
-    }
-    let mut next_server = iter.next();
-    while !tasks.is_empty() || next_server.is_some() {
-        if let Some(server) = next_server {
-            tokio::select! {
-                res = tasks.join_next(), if !tasks.is_empty() => {
-                    match res {
-                        Some(Ok((_, Ok(Some(addr))))) => {
-                            tasks.abort_all();
-                            return Some(addr);
-                        }
-                        Some(Ok((failed_server, Err(error)))) => {
-                            tracing::warn!(server = ?failed_server, ?error, "stun bind request failed");
-                            spawn_probe(&mut tasks, server);
-                            next_server = iter.next();
-                        }
-                        _ => {
-                            spawn_probe(&mut tasks, server);
-                            next_server = iter.next();
-                        }
-                    }
-                }
-                _ = crate::foundation::time::sleep(STUN_HEDGE_STAGGER) => {
-                    spawn_probe(&mut tasks, server);
-                    next_server = iter.next();
+    // 所有并发 STUN 探测共享单个 StunClientBuilder（单一 recv_from 读循环），
+    // 防止多个 recv_from 任务互相抢包并确保返回前彻底停止后台读任务，避免与后续 UdpSessionLayer 竞态。
+    let mut builder = super::client::StunClientBuilder::new(socket);
+    let result = crate::connectivity::resolve::race_staggered(
+        servers.iter().copied(),
+        STUN_HEDGE_STAGGER,
+        Some(STUN_HEDGE_MAX_IN_FLIGHT),
+        |server| {
+            let client = builder.new_stun_client(server);
+            async move {
+                match client.bind_request(false, false).await {
+                    Ok(resp) => match resp.mapped_socket_addr {
+                        Some(addr) => Ok(addr),
+                        None => Err((
+                            server,
+                            anyhow::anyhow!("stun response missing mapped address"),
+                        )),
+                    },
+                    Err(error) => Err((server, error)),
                 }
             }
-        } else if let Some(res) = tasks.join_next().await {
-            match res {
-                Ok((_, Ok(Some(addr)))) => {
-                    tasks.abort_all();
-                    return Some(addr);
-                }
-                Ok((failed_server, Err(error))) => {
-                    tracing::warn!(server = ?failed_server, ?error, "stun bind request failed");
-                }
-                _ => {}
-            }
-        }
-    }
-    None
+        },
+        |(failed_server, error)| {
+            tracing::warn!(server = ?failed_server, ?error, "stun bind request failed");
+        },
+    )
+    .await;
+    builder.stop().await;
+    result.ok()
 }
 
 fn sampled_servers(servers: &[String]) -> Vec<String> {

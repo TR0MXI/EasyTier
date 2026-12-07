@@ -402,23 +402,12 @@ async fn manual_endpoint_resolution_rejects_cycles() {
     assert!(error.to_string().contains("cycle detected"));
 }
 
-#[tokio::test]
-async fn external_byte_stream_does_not_require_address_records() {
-    let resolver = StaticDnsResolver {
-        ips: Vec::new(),
-        queries: Mutex::new(Vec::new()),
-    };
-    let versions = resolve_reconnect_ip_versions(
-        &"ring://local".parse().unwrap(),
-        Duration::from_secs(1),
-        SocketContext::default(),
-        &resolver,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(versions, [IpVersion::Both]);
-    assert!(resolver.queries.lock().is_empty());
+#[test]
+fn external_byte_stream_does_not_require_address_records() {
+    assert_eq!(
+        super::ManualTransport::from_url(&"ring://local".parse().unwrap()).unwrap(),
+        super::ManualTransport::ByteStream
+    );
 }
 
 #[test]

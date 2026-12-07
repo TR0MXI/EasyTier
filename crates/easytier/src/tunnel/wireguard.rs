@@ -243,12 +243,10 @@ impl WgPeerData {
             match peer.decapsulate(None, data, &mut send_buf) {
                 TunnResult::WriteToNetwork(packet) => {
                     let mut outbound = vec![packet.to_vec()];
-                    loop {
-                        let mut next_buf = WG_BUF_POOL.acquire();
-                        match peer.decapsulate(None, &[], &mut next_buf) {
-                            TunnResult::WriteToNetwork(extra) => outbound.push(extra.to_vec()),
-                            _ => break,
-                        }
+                    while let TunnResult::WriteToNetwork(extra) =
+                        peer.decapsulate(None, &[], &mut send_buf)
+                    {
+                        outbound.push(extra.to_vec());
                     }
                     DecapAction::SendNetwork(outbound)
                 }
@@ -319,8 +317,7 @@ impl WgPeerData {
                     TunnResult::WriteToNetwork(packet) => RoutineStep::Send(packet.to_vec()),
                     TunnResult::Err(WireGuardError::ConnectionExpired) => {
                         tracing::warn!("Wireguard handshake has expired!");
-                        let mut hs_buf = WG_BUF_POOL.acquire();
-                        match peer.format_handshake_initiation(&mut hs_buf[..], false) {
+                        match peer.format_handshake_initiation(&mut send_buf[..], false) {
                             TunnResult::WriteToNetwork(packet) => {
                                 RoutineStep::Send(packet.to_vec())
                             }

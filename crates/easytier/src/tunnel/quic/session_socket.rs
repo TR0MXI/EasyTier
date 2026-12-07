@@ -9,7 +9,7 @@ use std::{
 use bytes::Bytes;
 use easytier_core::{
     connectivity::transport::ConnectedUdpSession,
-    socket::udp::{UdpSession, UdpSessionDirectIo},
+    socket::udp::{UdpSession, UdpSessionDirectIo, UdpSessionSendPoller},
 };
 use quinn::{
     AsyncUdpSocket, UdpPoller,
@@ -37,7 +37,7 @@ impl QuicUdpSessionSocket {
     pub(crate) fn new(connected: ConnectedUdpSession) -> io::Result<Self> {
         let (session, session_guard) = connected.into_parts();
         Ok(Self {
-            io: Arc::new(session.into_direct_io()),
+            io: Arc::new(session.into_direct_io()?),
             _session_guard: session_guard,
         })
     }
@@ -47,7 +47,7 @@ impl QuicUdpSessionSocket {
         T: Send + Sync + 'static,
     {
         Ok(Self {
-            io: Arc::new(session.into_direct_io()),
+            io: Arc::new(session.into_direct_io()?),
             _session_guard: Box::new(session_guard),
         })
     }
@@ -58,7 +58,7 @@ impl QuicUdpSessionSocket {
 }
 
 struct QuicUdpSessionPoller {
-    io: Arc<UdpSessionDirectIo>,
+    poller: UdpSessionSendPoller,
 }
 
 impl fmt::Debug for QuicUdpSessionPoller {
@@ -70,15 +70,15 @@ impl fmt::Debug for QuicUdpSessionPoller {
 }
 
 impl UdpPoller for QuicUdpSessionPoller {
-    fn poll_writable(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io.poll_send_ready(context)
+    fn poll_writable(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poller.poll_ready(context)
     }
 }
 
 impl AsyncUdpSocket for QuicUdpSessionSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(QuicUdpSessionPoller {
-            io: self.io.clone(),
+            poller: self.io.send_poller(),
         })
     }
 

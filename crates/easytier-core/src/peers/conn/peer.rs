@@ -71,7 +71,7 @@ pub struct Peer {
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     peer_public_key: Arc<RwLock<Option<Vec<u8>>>>,
     #[allow(dead_code)]
-    default_conn_clear_task: AbortOnDropHandle<()>,
+    link_monitor_task: AbortOnDropHandle<()>,
 }
 
 impl Peer {
@@ -109,10 +109,9 @@ impl Peer {
                 loop {
                     select! {
                         ret = close_event_receiver.recv() => {
-                            if ret.is_none() {
+                            let Some(ret) = ret else {
                                 break;
-                            }
-                            let ret = ret.unwrap();
+                            };
                             tracing::warn!(
                                 ?peer_node_id,
                                 ?ret,
@@ -168,15 +167,14 @@ impl Peer {
         let default_conn_copy = default_conn.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
         let data_active_copy = data_active.clone();
-        let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let link_monitor_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(2)).await;
                 let active = data_active_copy.swap(false, Ordering::Relaxed);
                 let conn_len = conns_copy.len();
                 let fast_ping = conn_len > 1 && active;
                 for conn in conns_copy.iter() {
-                    conn.fast_ping.store(fast_ping, Ordering::Relaxed);
-                    conn.data_active.store(active, Ordering::Relaxed);
+                    conn.set_ping_activity(fast_ping, active);
                 }
                 if conn_len > 1 {
                     let _guard = default_conn_update_lock_copy.lock();
@@ -220,7 +218,7 @@ impl Peer {
             data_active,
             peer_identity_type,
             peer_public_key,
-            default_conn_clear_task,
+            link_monitor_task,
         }
     }
 
@@ -272,7 +270,7 @@ impl Peer {
             let new_count = self.conn_count.fetch_add(1, Ordering::Release) + 1;
             if new_count > 1 && self.data_active.load(Ordering::Relaxed) {
                 for entry in self.conns.iter() {
-                    entry.value().fast_ping.store(true, Ordering::Relaxed);
+                    entry.value().enable_fast_ping();
                 }
             }
         }
@@ -329,8 +327,11 @@ impl Peer {
         };
         if let Some((conn, bound_at)) = active_conn() {
             let bound_snap = conn.link_quality_snapshot();
-            // 健康且未严重劣化时走无锁快路径，直接保持流粘性。
-            if bound_snap.is_healthy() && bound_snap.short_loss_bps < 1_000 {
+            // 健康、无严重丢包且有效延迟 <= 100ms（数学上不可能触发 severe_bloat）时走无锁快路径。
+            if bound_snap.is_healthy()
+                && bound_snap.short_loss_bps < 1_000
+                && bound_snap.effective_cost_us() <= 100_000
+            {
                 return Some(conn);
             }
             let cooldown_elapsed = bound_at.elapsed() >= FLOW_MIGRATION_COOLDOWN;
@@ -454,7 +455,7 @@ impl Peer {
         if !has_key {
             return Err(Error::NotFound);
         }
-        self.close_event_sender.send(*conn_id).await.unwrap();
+        let _ = self.close_event_sender.send(*conn_id).await;
         Ok(())
     }
 

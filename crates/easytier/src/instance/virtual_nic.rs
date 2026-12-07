@@ -64,7 +64,8 @@ impl TunStream {
     pub fn with_mtu(device: Arc<AsyncDevice>, has_packet_info: bool, mtu: u32) -> Self {
         let offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
         let prefix_len = if has_packet_info { offset - 4 } else { offset };
-        let read_size = TUN_READ_SIZE.max(mtu as usize + 64);
+        let bounded_mtu = usize::from(u16::try_from(mtu).unwrap_or(u16::MAX));
+        let read_size = TUN_READ_SIZE.max(bounded_mtu + 64);
         let required = prefix_len + read_size + TAIL_RESERVED_SIZE;
         let block_size = TUN_BLOCK_SIZE.max(required.next_power_of_two());
         Self {
@@ -966,16 +967,9 @@ pub struct NicCtx {
 impl NicCtx {
     fn virtual_nic_config(global_ctx: &ArcGlobalCtx) -> VirtualNicConfig {
         let flags = global_ctx.get_flags();
-        let mut mtu = flags.mtu;
-        if flags.enable_encryption {
-            mtu -= easytier_core::packet::StandardAeadTail::SIZE as u32;
-        }
-        if flags.enable_udp_fec {
-            mtu = mtu
-                .checked_sub(easytier_core::packet::FEC_MAX_OVERHEAD as u32)
-                .expect("UDP FEC MTU was validated when normalizing the instance config");
-        }
-
+        let mtu = u32::from(easytier_core::packet::mss::effective_overlay_mtu(
+            &flags, false,
+        ));
         let dev_name = flags.dev_name;
 
         VirtualNicConfig::new(dev_name, mtu, global_ctx.net_ns.clone())

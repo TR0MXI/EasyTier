@@ -264,10 +264,13 @@ where
     } else {
         IpVersion::V4
     });
-    let requested_url: url::Url = format!("tcp://{remote_mapped_addr}").parse().unwrap();
+    let requested_url: url::Url = format!("tcp://{remote_mapped_addr}")
+        .parse()
+        .expect("socket addr forms a valid tcp URL");
 
     let start = crate::foundation::time::Instant::now();
     let mut attempts = 0_u32;
+    let mut last_error: Option<anyhow::Error> = None;
     while start.elapsed() < Duration::from_secs(10) && attempts < max_attempts {
         attempts = attempts.wrapping_add(1);
         let bind = TcpBindOptions::default()
@@ -278,43 +281,63 @@ where
             .with_only_v6(true);
         let options =
             TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr)).with_bind(bind);
-        if let Ok(Ok(socket)) =
-            crate::foundation::time::timeout(Duration::from_millis(1500), host.connect_tcp(options))
-                .await
+        match crate::foundation::time::timeout(
+            Duration::from_millis(1500),
+            host.connect_tcp(options),
+        )
+        .await
         {
-            let admission_result = transport_sink
-                .add_connected_transport(socket, requested_url.clone(), admission)
-                .await;
-            match admission_result {
-                Ok(()) => {}
-                Err(TcpHolePunchTransportError::Upgrade(error)) => return Err(error),
-                Err(TcpHolePunchTransportError::Admission(error)) => {
-                    tracing::error!(
-                        ?remote_mapped_addr,
-                        local_port,
-                        attempts,
-                        ?error,
-                        "tcp hole punch server connected and added client tunnel failed"
-                    );
-                    continue;
+            Ok(Ok(socket)) => {
+                let admission_result = transport_sink
+                    .add_connected_transport(socket, requested_url.clone(), admission)
+                    .await;
+                match admission_result {
+                    Ok(()) => {}
+                    Err(TcpHolePunchTransportError::Upgrade(error)) => return Err(error),
+                    Err(TcpHolePunchTransportError::Admission(error)) => {
+                        tracing::error!(
+                            ?remote_mapped_addr,
+                            local_port,
+                            attempts,
+                            ?error,
+                            "tcp hole punch server connected and added client tunnel failed"
+                        );
+                        last_error = Some(error);
+                        continue;
+                    }
                 }
-            }
 
-            tracing::info!(
-                ?remote_mapped_addr,
-                local_port,
-                attempts,
-                ?admission,
-                "tcp hole punch server connected and added tunnel"
-            );
-            return Ok(());
+                tracing::info!(
+                    ?remote_mapped_addr,
+                    local_port,
+                    attempts,
+                    ?admission,
+                    "tcp hole punch server connected and added tunnel"
+                );
+                return Ok(());
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    ?remote_mapped_addr,
+                    local_port,
+                    attempts,
+                    ?error,
+                    "tcp hole punch server connect attempt failed"
+                );
+                last_error = Some(error);
+            }
+            Err(_) => {
+                tracing::trace!(
+                    ?remote_mapped_addr,
+                    local_port,
+                    attempts,
+                    "tcp hole punch server connect attempt timed out"
+                );
+            }
         }
-        tracing::trace!(
-            ?remote_mapped_addr,
-            local_port,
-            attempts,
-            "tcp hole punch server connect attempt failed"
-        );
+        if attempts >= max_attempts {
+            break;
+        }
         let sleep_ms = rand::rng().random_range(10..100);
         crate::foundation::time::sleep(Duration::from_millis(sleep_ms)).await;
     }
@@ -326,9 +349,7 @@ where
         "tcp hole punch server connect loop timeout"
     );
 
-    Err(anyhow::anyhow!(
-        "tcp hole punch server connect loop timeout"
-    ))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("tcp hole punch server connect loop timeout")))
 }
 
 pub async fn accept_connections<L, ConnectedSocket>(
@@ -347,7 +368,7 @@ where
             Ok((socket, _)) => {
                 let local_url = format!("tcp://0.0.0.0:{}", listener.local_addr()?.port())
                     .parse()
-                    .unwrap();
+                    .expect("local port forms a valid tcp URL");
                 if let Err(error) = transport_sink
                     .add_accepted_transport(socket, local_url)
                     .await
@@ -383,6 +404,14 @@ fn fallback_listener_options(
         .with_reuse_port(true)
         .with_only_v6(true);
     TcpListenOptions::hole_punch(bind_addr).with_bind(bind)
+}
+
+fn is_addr_in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AddrInUse)
+    })
 }
 
 fn handle_rpc_result<T>(
@@ -670,43 +699,74 @@ where
                 local_addr = ?listener.local_addr()?,
                 "tcp hole punch initiator prebound fallback listener"
             );
-            let accept_fut = accept_connections(listener, self.transport_sink.clone(), dst_peer_id);
-            tokio::pin!(accept_fut);
-            let connected_or_accepted = tokio::select! {
-                res = connect_fut => {
-                    if res.is_ok() {
-                        tracing::info!(
-                            dst_peer_id,
-                            local_port,
-                            ?remote_mapped_addr,
-                            "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
-                        );
-                        true
-                    } else {
-                        false
-                    }
+            let retry_without_prebound = {
+                let accept_fut =
+                    accept_connections(listener, self.transport_sink.clone(), dst_peer_id);
+                tokio::pin!(accept_fut);
+                enum PreboundOutcome {
+                    Done,
+                    WaitAccept,
+                    RetryWithoutPrebound,
                 }
-                res = &mut accept_fut => {
-                    res?;
-                    tracing::info!(
-                        dst_peer_id,
-                        "tcp hole punch initiator accepted and added server tunnel"
-                    );
-                    true
+                let outcome = tokio::select! {
+                    res = connect_fut => match res {
+                        Ok(()) => {
+                            tracing::info!(
+                                dst_peer_id,
+                                local_port,
+                                ?remote_mapped_addr,
+                                "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
+                            );
+                            PreboundOutcome::Done
+                        }
+                        Err(err) if is_addr_in_use(&err) => {
+                            tracing::debug!(
+                                dst_peer_id,
+                                local_port,
+                                ?err,
+                                "prebound listener blocked simultaneous connect with AddrInUse; retrying after release"
+                            );
+                            PreboundOutcome::RetryWithoutPrebound
+                        }
+                        Err(_) => PreboundOutcome::WaitAccept,
+                    },
+                    res = &mut accept_fut => {
+                        res?;
+                        PreboundOutcome::Done
+                    }
+                };
+                match outcome {
+                    PreboundOutcome::Done => return Ok(()),
+                    PreboundOutcome::WaitAccept => {
+                        crate::foundation::time::timeout(Duration::from_secs(10), accept_fut)
+                            .await??;
+                        return Ok(());
+                    }
+                    PreboundOutcome::RetryWithoutPrebound => true,
                 }
             };
-            if connected_or_accepted {
+            if retry_without_prebound
+                && try_connect_to_remote(
+                    self.host.clone(),
+                    self.transport_sink.clone(),
+                    remote_mapped_addr,
+                    local_port,
+                    self.socket_context.clone(),
+                    TcpHolePunchAdmission::Server,
+                    1,
+                )
+                .await
+                .is_ok()
+            {
+                tracing::info!(
+                    dst_peer_id,
+                    local_port,
+                    ?remote_mapped_addr,
+                    "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
+                );
                 return Ok(());
             }
-            crate::foundation::time::timeout(Duration::from_secs(10), accept_fut).await??;
-            tracing::info!(
-                dst_peer_id,
-                "tcp hole punch initiator accepted and added server tunnel"
-            );
-            return Ok(());
-        }
-
-        if connect_fut.await.is_ok() {
+        } else if connect_fut.await.is_ok() {
             tracing::info!(
                 dst_peer_id,
                 local_port,

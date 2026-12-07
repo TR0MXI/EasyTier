@@ -366,6 +366,14 @@ pub const QUIC_VERSION_ETQ1: u32 = 0x45545131;
 pub const QUIC_TUNNEL_MAX_UDP_PAYLOAD: u16 = 1452;
 
 pub fn transport_config() -> Arc<TransportConfig> {
+    transport_config_with_max_mtu(QUIC_TUNNEL_MAX_UDP_PAYLOAD)
+}
+
+pub(crate) fn transport_config_with_max_mtu(max_udp_payload_size: u16) -> Arc<TransportConfig> {
+    let max_mtu = max_udp_payload_size.max(1200);
+    let mut mtu_discovery = MtuDiscoveryConfig::default();
+    mtu_discovery.upper_bound(max_mtu);
+
     let mut config = TransportConfig::default();
 
     config
@@ -377,7 +385,7 @@ pub fn transport_config() -> Arc<TransportConfig> {
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .initial_mtu(1200)
         .min_mtu(1200)
-        .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
+        .mtu_discovery_config(Some(mtu_discovery))
         .packet_threshold(4)
         .ack_frequency_config(Some(AckFrequencyConfig::default()))
         .enable_segmentation_offload(true)
@@ -387,21 +395,33 @@ pub fn transport_config() -> Arc<TransportConfig> {
 }
 
 pub fn server_config() -> ServerConfig {
+    server_config_with_max_mtu(QUIC_TUNNEL_MAX_UDP_PAYLOAD)
+}
+
+pub(crate) fn server_config_with_max_mtu(max_udp_payload_size: u16) -> ServerConfig {
     let mut config = ServerConfig::with_crypto(Arc::new(crypto::CryptoConfig));
-    config.transport_config(transport_config());
+    config.transport_config(transport_config_with_max_mtu(max_udp_payload_size));
     config
 }
 
 pub fn client_config() -> ClientConfig {
+    client_config_with_max_mtu(QUIC_TUNNEL_MAX_UDP_PAYLOAD)
+}
+
+pub(crate) fn client_config_with_max_mtu(max_udp_payload_size: u16) -> ClientConfig {
     let mut config = ClientConfig::new(Arc::new(crypto::CryptoConfig));
-    config.transport_config(transport_config());
+    config.transport_config(transport_config_with_max_mtu(max_udp_payload_size));
     config
 }
 
 /// Client config negotiating [`QUIC_VERSION_ETQ1`], the first choice of
 /// dialers that support the fallback (see [`connect_with_etq1`]).
 pub fn etq1_client_config() -> ClientConfig {
-    let mut config = client_config();
+    etq1_client_config_with_max_mtu(QUIC_TUNNEL_MAX_UDP_PAYLOAD)
+}
+
+pub(crate) fn etq1_client_config_with_max_mtu(max_udp_payload_size: u16) -> ClientConfig {
+    let mut config = client_config_with_max_mtu(max_udp_payload_size);
     config.version(QUIC_VERSION_ETQ1);
     config
 }

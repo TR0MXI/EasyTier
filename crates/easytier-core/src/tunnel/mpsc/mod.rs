@@ -6,7 +6,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -24,7 +24,7 @@ use crate::{
     foundation::time::{Instant, Sleep, sleep, timeout},
     packet::{
         PacketType, ZCPacket,
-        traffic::{TrafficKind, traffic_kind},
+        traffic::{TrafficKind, is_control_zc_packet, traffic_kind},
     },
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
@@ -126,20 +126,7 @@ pub(crate) fn is_heartbeat(packet: &ZCPacket) -> bool {
 }
 
 fn is_control_plane(packet: &ZCPacket) -> bool {
-    let Some(header) = packet.peer_manager_header() else {
-        return false;
-    };
-    if header.packet_type == PacketType::Ping as u8 || header.packet_type == PacketType::Pong as u8
-    {
-        return false;
-    }
-    if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
-        return !header.is_encrypted()
-            && packet
-                .foreign_network_inner_packet_type()
-                .is_some_and(|kind| traffic_kind(kind) == TrafficKind::Control);
-    }
-    traffic_kind(header.packet_type) == TrafficKind::Control
+    !is_heartbeat(packet) && is_control_zc_packet(packet)
 }
 
 fn can_expire(packet: &ZCPacket) -> bool {
@@ -163,13 +150,19 @@ pub struct MpscTunnelSender {
     heartbeat: Option<Sender<QueuedPacket>>,
     base_slots: Option<Arc<AtomicSlotPool>>,
     borrow_slots: Option<Arc<AtomicSlotPool>>,
-    network_slots: Option<Arc<AtomicSlotPool>>,
+    network_slots: Option<Arc<OnceLock<Arc<AtomicSlotPool>>>>,
     max_queue_delay_us: Option<Arc<AtomicU32>>,
 }
 
 impl MpscTunnelSender {
     pub(crate) fn set_network_slots(&mut self, slots: Arc<AtomicSlotPool>) {
-        self.network_slots = Some(slots);
+        if let Some(cell) = &self.network_slots {
+            let _ = cell.set(slots);
+        } else {
+            let cell = OnceLock::new();
+            let _ = cell.set(slots);
+            self.network_slots = Some(Arc::new(cell));
+        }
     }
 
     pub(crate) fn set_max_queue_delay_us(&self, delay: u32) {
@@ -184,16 +177,21 @@ impl MpscTunnelSender {
             return 0;
         };
         let used_base = ORDINARY_QUEUE_CAPACITY.saturating_sub(base_slots.available_permits());
-        let used_borrow = self
+        let (used_borrow, borrow_avail) = self
             .borrow_slots
             .as_ref()
-            .map(|pool| MAX_CONN_BORROW_SLOTS.saturating_sub(pool.available_permits()))
+            .map(|pool| {
+                let avail = pool.available_permits();
+                (MAX_CONN_BORROW_SLOTS.saturating_sub(avail), avail)
+            })
+            .unwrap_or((0, 0));
+        let extra_headroom = self
+            .network_slots
+            .as_ref()
+            .and_then(|cell| cell.get())
+            .map(|pool| borrow_avail.min(pool.available_permits()))
             .unwrap_or(0);
-        let cap = if self.network_slots.is_some() {
-            ORDINARY_QUEUE_CAPACITY + MAX_CONN_BORROW_SLOTS
-        } else {
-            ORDINARY_QUEUE_CAPACITY
-        };
+        let cap = ORDINARY_QUEUE_CAPACITY + used_borrow + extra_headroom;
         if cap == 0 {
             return 0;
         }
@@ -237,7 +235,7 @@ impl MpscTunnelSender {
                 .map(|_base| SlotGrant::Single { _base })
                 .or_else(|| {
                     let conn_cap = self.borrow_slots.as_ref()?.try_acquire()?;
-                    let network = self.network_slots.as_ref()?.try_acquire()?;
+                    let network = self.network_slots.as_ref()?.get()?.try_acquire()?;
                     Some(SlotGrant::Borrowed {
                         _conn_cap: conn_cap,
                         _network: network,
@@ -352,7 +350,7 @@ impl MpscTunnelReceiver {
                     .then(|| Arc::new(AtomicSlotPool::new(ORDINARY_QUEUE_CAPACITY))),
                 borrow_slots: connection
                     .then(|| Arc::new(AtomicSlotPool::new(MAX_CONN_BORROW_SLOTS))),
-                network_slots: None,
+                network_slots: connection.then(|| Arc::new(OnceLock::new())),
                 max_queue_delay_us: max_queue_delay_us.clone(),
             },
             Self {
@@ -387,6 +385,8 @@ impl MpscTunnelReceiver {
                     tracing::trace!(?sojourn, limit_us, "dropping congested peer data packet");
                     return None;
                 }
+            } else {
+                self.aqm.reset();
             }
         }
 

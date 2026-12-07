@@ -1,8 +1,8 @@
 use super::hedge::{ErrorCollection, HedgeExt};
 use crate::proto::peer_rpc::KcpConnData as QuicConnData;
 use crate::tunnel::quic::{
-    QUIC_VERSION_ETQ1, client_config, endpoint_config_with_max_udp_payload, etq1_client_config,
-    server_config,
+    QUIC_VERSION_ETQ1, client_config_with_max_mtu, endpoint_config_with_max_udp_payload,
+    etq1_client_config_with_max_mtu, server_config_with_max_mtu,
 };
 use anyhow::{Context, Error, anyhow, ensure};
 use arc_swap::ArcSwapOption;
@@ -126,7 +126,7 @@ impl UdpPoller for QuicSocketPoller {
 }
 
 #[derive(Debug)]
-pub struct QuicSocket {
+struct QuicSocket {
     addr: SocketAddr,
     rx: AtomicRefCell<Receiver<QuicPacket>>,
     tx: Sender<QuicPacket<QuicSegments>>,
@@ -173,16 +173,17 @@ impl AsyncUdpSocket for QuicSocket {
         }
 
         let mut rx = self.rx.borrow_mut();
+        let limit = bufs.len().min(meta.len());
         let mut count = 0;
 
-        for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()) {
+        while count < limit {
             match rx.poll_recv(cx) {
                 Poll::Ready(Some(packet)) => {
                     let len = packet.payload.len();
-                    if len > buf.len() {
+                    if len > bufs[count].len() {
                         warn!(
                             "buffer too small for packet: {:?} < {:?}, dropped",
-                            buf.len(),
+                            bufs[count].len(),
                             len,
                         );
                         continue;
@@ -191,8 +192,8 @@ impl AsyncUdpSocket for QuicSocket {
                         "{:?} received {:?} bytes from {:?}",
                         self.addr, len, packet.addr
                     );
-                    buf[0..len].copy_from_slice(&packet.payload);
-                    *meta = RecvMeta {
+                    bufs[count][0..len].copy_from_slice(&packet.payload);
+                    meta[count] = RecvMeta {
                         addr: packet.addr,
                         len,
                         stride: len,
@@ -286,13 +287,14 @@ impl From<(SendStream, RecvStream)> for QuicStream {
 const LEGACY_VERSION_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
-pub struct NatDstQuicConnector {
-    pub(crate) endpoint: Endpoint,
-    pub(crate) conn_map: Cache<PeerId, Connection>,
+struct NatDstQuicConnector {
+    endpoint: Endpoint,
+    conn_map: Cache<PeerId, Connection>,
     /// Peers that recently rejected `QUIC_VERSION_ETQ1` via version
     /// negotiation and are dialed with legacy version 1 until the entry
     /// expires.
-    pub(crate) legacy_version_peers: Arc<ExpiringSet<PeerId>>,
+    legacy_version_peers: Arc<ExpiringSet<PeerId>>,
+    max_udp_payload_size: u16,
 }
 
 impl NatDstQuicConnector {
@@ -303,15 +305,16 @@ impl NatDstQuicConnector {
     ) -> impl Future<Output = Result<Connection, ErrorCollection<anyhow::Error>>> + '_ {
         let endpoint = self.endpoint.clone();
         let legacy_version_peers = self.legacy_version_peers.clone();
+        let max_udp_payload_size = self.max_udp_payload_size;
         (0..5)
             .map(move |_| {
                 let endpoint = endpoint.clone();
                 let legacy_version_peers = legacy_version_peers.clone();
                 async move {
                     let config = if version == QUIC_VERSION_ETQ1 {
-                        etq1_client_config()
+                        etq1_client_config_with_max_mtu(max_udp_payload_size)
                     } else {
-                        client_config()
+                        client_config_with_max_mtu(max_udp_payload_size)
                     };
                     let ret = endpoint
                         .connect_with(
@@ -506,7 +509,7 @@ impl QuicPacketSender {
                     .await
                     .is_err()
                 {
-                    break;
+                    return;
                 }
             }
         }
@@ -711,7 +714,7 @@ impl QuicStreamReceiver {
     }
 }
 
-pub struct QuicProxy {
+struct QuicProxy {
     endpoint: Option<Endpoint>,
     input_tx: Option<Arc<Sender<QuicPacket>>>,
 
@@ -724,7 +727,7 @@ pub struct QuicProxy {
 }
 
 impl QuicProxy {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             endpoint: None,
             input_tx: None,
@@ -736,20 +739,22 @@ impl QuicProxy {
         }
     }
 
-    pub async fn prepare(
+    async fn prepare(
         &mut self,
         my_peer_id: u32,
+        overlay_mtu: u16,
         src: bool,
         destination_ingress: Option<WrappedTransportDestinationIngress>,
         datagrams: Sender<WrappedTransportDatagram>,
-    ) {
+    ) -> anyhow::Result<()> {
         trace!("quic proxy starting");
 
         if self.endpoint.is_some() {
             error!("quic proxy already running");
-            return;
+            return Ok(());
         }
 
+        let max_udp_payload_size = overlay_mtu.max(1200);
         let (in_tx, in_rx) = channel(1024);
         let in_tx = Arc::new(in_tx);
         self.input_tx = Some(in_tx.clone());
@@ -761,17 +766,19 @@ impl QuicProxy {
             tx: out_tx,
         };
 
+        let runtime = default_runtime()
+            .ok_or_else(|| anyhow!("no async runtime available for QUIC proxy"))?;
         let mut endpoint = Endpoint::new_with_abstract_socket(
-            endpoint_config_with_max_udp_payload(vec![QUIC_VERSION_ETQ1, 1], 1352),
-            Some(server_config()),
+            endpoint_config_with_max_udp_payload(vec![QUIC_VERSION_ETQ1, 1], max_udp_payload_size),
+            Some(server_config_with_max_mtu(max_udp_payload_size)),
             Arc::new(socket),
-            default_runtime().unwrap(),
+            runtime,
         )
-        .unwrap(); // TODO: maybe a different transport config
+        .context("failed to create QUIC proxy endpoint")?;
         // Default stays on legacy version 1; ETQ1 is negotiated per attempt in
         // NatDstQuicConnector so that peers which only speak version 1 keep
         // working.
-        endpoint.set_default_client_config(client_config());
+        endpoint.set_default_client_config(client_config_with_max_mtu(max_udp_payload_size));
         self.endpoint = Some(endpoint.clone());
 
         self.tasks.spawn(
@@ -785,7 +792,7 @@ impl QuicProxy {
         if src {
             if self.source_connector.is_some() {
                 error!("quic proxy src already running");
-                return;
+                return Ok(());
             }
 
             self.source_connector = Some(NatDstQuicConnector {
@@ -795,16 +802,18 @@ impl QuicProxy {
                     .time_to_idle(Duration::from_secs(600)) // cf. quinn transport config (max_idle_timeout)
                     .build(),
                 legacy_version_peers: Arc::new(ExpiringSet::default()),
+                max_udp_payload_size,
             });
         }
 
         if let Some(destination_ingress) = destination_ingress {
             if self.destination_ingress.is_some() {
                 error!("quic proxy dst already running");
-                return;
+                return Ok(());
             }
             self.destination_ingress = Some(destination_ingress);
         }
+        Ok(())
     }
 
     async fn activate(&mut self) -> anyhow::Result<()> {
@@ -879,11 +888,12 @@ impl WrappedTransportEngine for QuicProxyService {
             proxy
                 .prepare(
                     options.my_peer_id,
+                    options.overlay_mtu,
                     directions.source,
                     destination_ingress,
                     options.datagrams,
                 )
-                .await;
+                .await?;
         }
 
         self.input_tx.store(proxy.input_tx.clone());
@@ -956,7 +966,10 @@ mod tests {
     use quanta::Instant;
     use quinn::EndpointConfig;
 
-    use crate::tunnel::quic::{connect_with_etq1, endpoint_config, endpoint_config_with_versions};
+    use crate::tunnel::quic::{
+        client_config, connect_with_etq1, endpoint_config, endpoint_config_with_versions,
+        etq1_client_config, server_config,
+    };
 
     /// Helper function: Create a pair of interconnected QuicSockets.
     /// Data sent by socket_a will enter socket_b's rx, and vice versa.
@@ -1675,5 +1688,64 @@ mod tests {
         let _ = timeout(Duration::from_secs(2), receiver_task).await;
         let _ = timeout(Duration::from_secs(2), router).await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_socket_poll_recv_registers_waker_after_dropping_oversized_packet() {
+        let (in_tx, in_rx) = channel(8);
+        let (out_tx, _out_rx) = channel(8);
+        let socket = Arc::new(QuicSocket {
+            addr: SocketAddr::from(([10, 0, 0, 1], 0)),
+            rx: AtomicRefCell::new(in_rx),
+            tx: out_tx,
+        });
+        let peer_addr = SocketAddr::from(([10, 0, 0, 2], 1234));
+
+        // Enqueue an oversized packet that exceeds the single 64-byte receive buffer.
+        in_tx
+            .send(QuicPacket::new(
+                peer_addr,
+                BytesMut::from(&[0xaa; 128][..]),
+                None,
+            ))
+            .await
+            .unwrap();
+
+        let socket_clone = socket.clone();
+        let recv_task = tokio::spawn(async move {
+            std::future::poll_fn(|cx| {
+                let mut storage = [0u8; 64];
+                let mut bufs = [IoSliceMut::new(&mut storage)];
+                let mut metas = [RecvMeta::default()];
+                match socket_clone.poll_recv(cx, &mut bufs, &mut metas) {
+                    Poll::Ready(Ok(count)) => Poll::Ready(Ok((count, metas[0].len, storage))),
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        });
+
+        // Give poll_recv a chance to drop the oversized packet and park on Pending.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Now send a valid packet; if the waker was registered, recv_task must wake and receive it.
+        in_tx
+            .send(QuicPacket::new(
+                peer_addr,
+                BytesMut::from(&b"hello"[..]),
+                None,
+            ))
+            .await
+            .unwrap();
+
+        let (count, len, storage) = timeout(Duration::from_secs(1), recv_task)
+            .await
+            .expect("poll_recv must wake after dropping an oversized packet")
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(len, 5);
+        assert_eq!(&storage[..5], b"hello");
     }
 }

@@ -37,6 +37,42 @@ const QUEUE_RTT_MULTIPLIER: u32 = 2;
 const MIN_QUEUE_DELAY_US: u32 = 50_000;
 const ACTIVE_SINGLE_CONN_MAX_PING_INTERVAL: Duration = Duration::from_secs(6);
 const RECENT_PROBE_RING_SIZE: usize = 3;
+const SHORT_LOSS_WINDOW_SIZE: usize = 20;
+
+/// 固定长度 20 样本短窗丢包统计（启动阶段分母下限为 20，避免首包偶发丢失即报告 100% 丢包）。
+struct ShortLossWindow {
+    ring: [bool; SHORT_LOSS_WINDOW_SIZE],
+    cursor: usize,
+    losses: u32,
+}
+
+impl Default for ShortLossWindow {
+    fn default() -> Self {
+        Self {
+            ring: [false; SHORT_LOSS_WINDOW_SIZE],
+            cursor: 0,
+            losses: 0,
+        }
+    }
+}
+
+impl ShortLossWindow {
+    fn record(&mut self, lost: bool) {
+        let prev = self.ring[self.cursor];
+        if prev {
+            self.losses = self.losses.saturating_sub(1);
+        }
+        self.ring[self.cursor] = lost;
+        if lost {
+            self.losses = self.losses.saturating_add(1);
+        }
+        self.cursor = (self.cursor + 1) % SHORT_LOSS_WINDOW_SIZE;
+    }
+
+    fn loss_bps(&self) -> u32 {
+        (self.losses * 10_000) / (SHORT_LOSS_WINDOW_SIZE as u32)
+    }
+}
 
 #[derive(Default)]
 struct QueueDelayEstimate {
@@ -45,11 +81,11 @@ struct QueueDelayEstimate {
 }
 
 impl QueueDelayEstimate {
-    fn record_with_jitter(&mut self, now: Instant, rtt_us: u32, rttvar_us: u32) -> (u32, u32) {
+    fn record_baseline(&mut self, now: Instant, rtt_us: u32) -> u32 {
         while self
             .samples
             .front()
-            .is_some_and(|(time, _)| now.duration_since(*time) >= QUEUE_RTT_WINDOW)
+            .is_some_and(|(time, _)| now.saturating_duration_since(*time) >= QUEUE_RTT_WINDOW)
         {
             self.samples.pop_front();
         }
@@ -68,16 +104,21 @@ impl QueueDelayEstimate {
             _ => minimum_us,
         };
         self.baseline_us = Some(baseline_us);
-        let max_delay_us = baseline_us
+        baseline_us
+    }
+
+    fn max_queue_delay_us(&self, rttvar_us: u32) -> u32 {
+        let baseline_us = self.baseline_us.unwrap_or(0);
+        baseline_us
             .saturating_mul(QUEUE_RTT_MULTIPLIER)
             .saturating_add(rttvar_us.saturating_mul(4))
-            .max(MIN_QUEUE_DELAY_US);
-        (max_delay_us, baseline_us)
+            .max(MIN_QUEUE_DELAY_US)
     }
 
     #[cfg(test)]
     fn record(&mut self, now: Instant, rtt_us: u32) -> u32 {
-        self.record_with_jitter(now, rtt_us, 0).0
+        self.record_baseline(now, rtt_us);
+        self.max_queue_delay_us(0)
     }
 }
 
@@ -237,7 +278,7 @@ pub struct PeerConnPinger {
     pub(super) my_peer_id: PeerId,
     pub(super) peer_id: PeerId,
     pub(super) sink: MpscTunnelSender,
-    pub(super) ctrl_sender: broadcast::Sender<ZCPacket>,
+    pub(super) ctrl_sender: broadcast::Sender<(ZCPacket, Instant)>,
     pub(super) latency_stats: Arc<WindowLatency>,
     pub(super) link_quality: Arc<LinkQuality>,
     pub(super) loss_rate_stats: Arc<AtomicU32>,
@@ -276,9 +317,58 @@ impl PeerConnPinger {
         Duration::from_micros(timeout_us).clamp(Duration::from_secs(2), Duration::from_secs(4))
     }
 
+    fn parse_pong_seq(packet: &ZCPacket) -> Option<u32> {
+        let payload = packet.payload();
+        let seq_buf: [u8; 4] = payload.get(0..4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(seq_buf))
+    }
+
+    fn record_measured_rtt(
+        &self,
+        rtt_us: u32,
+        now: Instant,
+        queue_delay_estimate: &mut QueueDelayEstimate,
+    ) {
+        self.latency_stats.record_latency(rtt_us);
+        let baseline_min_us = queue_delay_estimate.record_baseline(now, rtt_us);
+        let rttvar_us = self.link_quality.record_rtt_sample(rtt_us, baseline_min_us);
+        let max_delay_us = queue_delay_estimate.max_queue_delay_us(rttvar_us);
+        self.sink.set_max_queue_delay_us(max_delay_us);
+    }
+
+    /// 在发出新一轮探测前排空等待期间到达的迟到 Pong，按其真实到达时间戳补记 RTT，
+    /// 防止缓冲中的旧 Pong 在下一轮被误判为跨休眠期的数秒级 RTT 级联膨胀。
+    fn drain_stale_pongs(
+        &self,
+        receiver: &mut broadcast::Receiver<(ZCPacket, Instant)>,
+        recent_probes: &mut VecDeque<(u32, Instant)>,
+        queue_delay_estimate: &mut QueueDelayEstimate,
+    ) {
+        loop {
+            match receiver.try_recv() {
+                Ok((p, received_at)) => {
+                    if let Some(resp_seq) = Self::parse_pong_seq(&p)
+                        && let Some(pos) = recent_probes.iter().position(|(s, _)| *s == resp_seq)
+                    {
+                        let (_, sent_at) = recent_probes.remove(pos).expect("valid index");
+                        let rtt_us = received_at
+                            .saturating_duration_since(sent_at)
+                            .as_micros()
+                            .min(u128::from(u32::MAX)) as u32;
+                        self.record_measured_rtt(rtt_us, received_at, queue_delay_estimate);
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => break,
+            }
+        }
+    }
+
     async fn do_pingpong_once(
         &self,
-        receiver: &mut broadcast::Receiver<ZCPacket>,
+        receiver: &mut broadcast::Receiver<(ZCPacket, Instant)>,
         recent_probes: &mut VecDeque<(u32, Instant)>,
         seq: u32,
         liveness_token: Option<u8>,
@@ -298,22 +388,22 @@ impl PeerConnPinger {
         let wait_for_pong = async {
             loop {
                 match receiver.recv().await {
-                    Ok(p) => {
-                        let payload = p.payload();
-                        let Some(seq_bytes) = payload.get(0..4) else {
+                    Ok((p, received_at)) => {
+                        let Some(resp_seq) = Self::parse_pong_seq(&p) else {
                             tracing::debug!("pingpong recv short packet, continue");
                             continue;
                         };
-                        let Ok(seq_buf) = seq_bytes.try_into() else {
-                            continue;
-                        };
-                        let resp_seq = u32::from_le_bytes(seq_buf);
                         if resp_seq == seq {
-                            return Ok(PingResponse::Pong(now.elapsed().as_micros()));
+                            recent_probes.retain(|(s, _)| *s != seq);
+                            return Ok(PingResponse::Pong(
+                                received_at.saturating_duration_since(now).as_micros(),
+                            ));
                         }
                         if let Some(pos) = recent_probes.iter().position(|(s, _)| *s == resp_seq) {
                             let (_, sent_at) = recent_probes.remove(pos).expect("valid index");
-                            return Ok(PingResponse::LatePong(sent_at.elapsed().as_micros()));
+                            return Ok(PingResponse::LatePong(
+                                received_at.saturating_duration_since(sent_at).as_micros(),
+                            ));
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -353,7 +443,7 @@ impl PeerConnPinger {
 
         // 精度为 1%（UI/CLI 展示用长窗）与 20 样本短窗（万分比，供实时选路与自适应 FEC）。
         let loss_rate_stats_1 = WindowLatency::new(100);
-        let short_loss_stats = WindowLatency::new(20);
+        let mut short_loss_stats = ShortLossWindow::default();
         // 连续丢失五次探测响应时断开连接。
         let loss_counter = Arc::new(AtomicU32::new(0));
         let mut controller = PingIntervalController::new(
@@ -371,6 +461,7 @@ impl PeerConnPinger {
             controller
                 .wait_next_ping(&self.fast_ping, &self.data_active, self.max_interval)
                 .await;
+            self.drain_stale_pongs(&mut receiver, &mut recent_probes, &mut queue_delay_estimate);
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
                 req_seq,
@@ -389,15 +480,7 @@ impl PeerConnPinger {
                 match response {
                     PingResponse::Pong(lat) | PingResponse::LatePong(lat) => {
                         let rtt_us = (*lat).min(u128::from(u32::MAX)) as u32;
-                        self.latency_stats.record_latency(rtt_us);
-                        let (max_delay_us, baseline_min_us) = queue_delay_estimate
-                            .record_with_jitter(
-                                Instant::now(),
-                                rtt_us,
-                                self.link_quality.rttvar_us(),
-                            );
-                        self.link_quality.record_rtt_sample(rtt_us, baseline_min_us);
-                        self.sink.set_max_queue_delay_us(max_delay_us);
+                        self.record_measured_rtt(rtt_us, Instant::now(), &mut queue_delay_estimate);
                     }
                     PingResponse::LivenessEcho => {}
                 }
@@ -405,16 +488,16 @@ impl PeerConnPinger {
                     self.liveness.finish_probe(token);
                 }
                 loss_rate_stats_1.record_latency(0);
-                short_loss_stats.record_latency(0);
+                short_loss_stats.record(false);
                 loss_counter.store(0, Ordering::Relaxed);
             } else {
                 loss_rate_stats_1.record_latency(1);
-                short_loss_stats.record_latency(10_000);
+                short_loss_stats.record(true);
                 loss_counter.fetch_add(1, Ordering::Relaxed);
             }
 
             let consec_losses = loss_counter.load(Ordering::Relaxed);
-            let short_loss_bps: u32 = short_loss_stats.get_latency_us();
+            let short_loss_bps = short_loss_stats.loss_bps();
             self.link_quality
                 .record_loss_state(consec_losses, short_loss_bps);
 
@@ -531,7 +614,7 @@ mod tests {
         let reply = tokio::spawn(async move {
             while let Some(Ok(packet)) = stream.next().await {
                 if packet.peer_manager_header().unwrap().packet_type == PacketType::Ping as u8 {
-                    ctrl_sender.send(packet).unwrap();
+                    ctrl_sender.send((packet, Instant::now())).unwrap();
                     return;
                 }
             }
@@ -696,5 +779,93 @@ mod tests {
             result.is_err(),
             "matching business-packet echoes did not keep the connection alive"
         );
+    }
+
+    #[test]
+    fn short_loss_window_avoids_100_percent_spike_on_single_initial_drop() {
+        let mut window = ShortLossWindow::default();
+        window.record(true);
+        // 1/20 = 5% (500 bps), never 100% (10_000 bps).
+        assert_eq!(window.loss_bps(), 500);
+        window.record(true);
+        assert_eq!(window.loss_bps(), 1_000);
+        for _ in 0..SHORT_LOSS_WINDOW_SIZE {
+            window.record(false);
+        }
+        assert_eq!(window.loss_bps(), 0);
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_pong_is_ignored_and_drain_uses_arrival_timestamp() {
+        let (local_transport, remote_transport) = create_ring_tunnel_pair();
+        let local_tunnel = MpscTunnel::new(local_transport, None);
+        let (mut remote_stream, _remote_sink) = remote_transport.split();
+        let _drain_remote =
+            tokio::spawn(async move { while remote_stream.next().await.is_some() {} });
+
+        let (ctrl_sender, mut receiver) = broadcast::channel(16);
+        let pinger = PeerConnPinger {
+            my_peer_id: 1,
+            peer_id: 2,
+            sink: local_tunnel.get_sink(),
+            ctrl_sender: ctrl_sender.clone(),
+            latency_stats: Arc::new(WindowLatency::new(15)),
+            link_quality: Arc::new(LinkQuality::new()),
+            loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            throughput_stats: Arc::new(Throughput::new()),
+            traffic: TestPeerConfig::default().build().traffic,
+            network_name: "test".to_owned(),
+            liveness: PeerConnLiveness::new(),
+            max_interval: Duration::from_secs(32),
+            fast_ping: Arc::default(),
+            data_active: Arc::default(),
+        };
+
+        let mut recent_probes = VecDeque::with_capacity(RECENT_PROBE_RING_SIZE);
+        let mut qde = QueueDelayEstimate::default();
+
+        // 1) Normal probe seq=10 matched and removed from recent_probes.
+        let t0 = Instant::now();
+        let mut pong10 = ZCPacket::new_with_payload(&10u32.to_le_bytes());
+        pong10.fill_peer_manager_hdr(2, 1, PacketType::Pong as u8);
+        ctrl_sender
+            .send((pong10.clone(), t0 + Duration::from_millis(25)))
+            .unwrap();
+        let resp = pinger
+            .do_pingpong_once(&mut receiver, &mut recent_probes, 10, None)
+            .await
+            .unwrap();
+        assert!(matches!(resp, PingResponse::Pong(25_000)));
+        assert!(recent_probes.is_empty());
+
+        // 2) Duplicate Pong(10) arriving during probe seq=11 must not satisfy seq=11.
+        let t1 = Instant::now();
+        ctrl_sender
+            .send((pong10, t1 + Duration::from_millis(5)))
+            .unwrap();
+        let mut pong11 = ZCPacket::new_with_payload(&11u32.to_le_bytes());
+        pong11.fill_peer_manager_hdr(2, 1, PacketType::Pong as u8);
+        ctrl_sender
+            .send((pong11, t1 + Duration::from_millis(30)))
+            .unwrap();
+        let resp = pinger
+            .do_pingpong_once(&mut receiver, &mut recent_probes, 11, None)
+            .await
+            .unwrap();
+        assert!(matches!(resp, PingResponse::Pong(30_000)));
+
+        // 3) Buffered Pong arriving during long sleep uses its arrival timestamp, not elapsed sleep.
+        let sent_at = Instant::now();
+        recent_probes.push_back((12, sent_at));
+        let mut pong12 = ZCPacket::new_with_payload(&12u32.to_le_bytes());
+        pong12.fill_peer_manager_hdr(2, 1, PacketType::Pong as u8);
+        ctrl_sender
+            .send((pong12, sent_at + Duration::from_millis(18)))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        pinger.drain_stale_pongs(&mut receiver, &mut recent_probes, &mut qde);
+        assert!(recent_probes.is_empty());
+        assert_eq!(pinger.link_quality.srtt_us(), 18_000);
     }
 }

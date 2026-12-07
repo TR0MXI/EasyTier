@@ -1,6 +1,7 @@
 use std::{collections::VecDeque, io, net::SocketAddr, sync::Arc};
 
 use futures::StreamExt;
+use tokio::sync::Notify;
 
 use super::{SendCompletion, UdpSessionClose, UdpSessionCodec, UdpSessionOutbound};
 use crate::socket::{ring::RingSocketReceiver, udp::VirtualUdpSocket};
@@ -19,6 +20,7 @@ fn complete(completion: Option<SendCompletion>, result: io::Result<()>) {
 pub struct UdpSessionSendBurst<'a> {
     current: &'a mut UdpSessionOutbound,
     outgoing: &'a mut RingSocketReceiver<UdpSessionOutbound>,
+    send_ready_notify: &'a Notify,
     close: &'a UdpSessionClose,
     packets_left: usize,
 }
@@ -48,6 +50,7 @@ impl UdpSessionSendBurst<'_> {
             if self.packets_left > 0
                 && let Some(next) = self.outgoing.try_recv_if(|p| p.segment_size.is_none())
             {
+                self.send_ready_notify.notify_waiters();
                 complete(self.current.completion.take(), Ok(()));
                 *self.current = next;
             } else {
@@ -131,11 +134,13 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
     peer_addr: SocketAddr,
     codec: UdpSessionCodec,
     mut outgoing: RingSocketReceiver<UdpSessionOutbound>,
+    send_ready_notify: Arc<Notify>,
     close: UdpSessionClose,
 ) {
     let mut allow_gso = socket.max_gso_segments() > 1;
     let mut batch = SendBatch::default();
     while let Some(item) = outgoing.next().await {
+        send_ready_notify.notify_waiters();
         let Ok(mut packet) = item else {
             close.close();
             break;
@@ -171,21 +176,27 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
             1
         };
         let take_next = |outgoing: &mut RingSocketReceiver<UdpSessionOutbound>, budget: usize| {
-            outgoing.try_recv_if(|next| {
+            let next = outgoing.try_recv_if(|next| {
                 next.segment_size.is_none()
                     && !next.bytes.is_empty()
                     && next.bytes.len() <= stride.min(budget)
-            })
+            });
+            if next.is_some() {
+                send_ready_notify.notify_waiters();
+            }
+            next
         };
 
         if limit > 1
-            && let Some(second) = take_next(&mut outgoing, MAX_BATCH_BYTES - stride)
+            && let Some(second) = take_next(&mut outgoing, MAX_BATCH_BYTES.saturating_sub(stride))
         {
             batch.push(packet);
             batch.push(second);
             while batch.completions.len() < limit && batch.bytes.len() % stride == 0 {
-                let Some(next) = take_next(&mut outgoing, MAX_BATCH_BYTES - batch.bytes.len())
-                else {
+                let Some(next) = take_next(
+                    &mut outgoing,
+                    MAX_BATCH_BYTES.saturating_sub(batch.bytes.len()),
+                ) else {
                     break;
                 };
                 batch.push(next);
@@ -204,6 +215,7 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
                     let mut burst = UdpSessionSendBurst {
                         current: &mut packet,
                         outgoing: &mut outgoing,
+                        send_ready_notify: &send_ready_notify,
                         close: &close,
                         packets_left: MAX_BATCH_PACKETS,
                     };
@@ -213,6 +225,7 @@ pub(super) async fn forward_udp_session_to_socket<S: VirtualUdpSocket>(
                     let mut burst = UdpSessionSendBurst {
                         current: &mut packet,
                         outgoing: &mut outgoing,
+                        send_ready_notify: &send_ready_notify,
                         close: &close,
                         packets_left: MAX_BATCH_PACKETS,
                     };
@@ -255,14 +268,13 @@ async fn send_segmented_identity<S: VirtualUdpSocket>(
         if *close.close.borrow() {
             return Err(super::udp_session_closed_error());
         }
-        let max_gso_bytes = socket
+        let max_segments = socket
             .max_gso_segments()
             .min(MAX_BATCH_PACKETS)
-            .saturating_mul(stride)
-            .min(MAX_BATCH_BYTES);
-        let segmented = *allow_gso && remaining.len() > stride && max_gso_bytes > stride;
+            .min(MAX_BATCH_BYTES / stride);
+        let segmented = *allow_gso && remaining.len() > stride && max_segments > 1;
         let chunk = if segmented {
-            &remaining[..remaining.len().min(max_gso_bytes)]
+            &remaining[..remaining.len().min(max_segments * stride)]
         } else {
             &remaining[..stride.min(remaining.len())]
         };
@@ -291,5 +303,112 @@ fn check_datagram_sent(sent: usize, len: usize) -> io::Result<()> {
         Ok(())
     } else {
         Err(invalid_send_count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use parking_lot::Mutex as StdMutex;
+    use tokio::sync::watch;
+
+    use super::*;
+
+    struct RecordingSocket {
+        max_segments: usize,
+        reject_gso: bool,
+        calls: StdMutex<Vec<(usize, Option<usize>)>>,
+    }
+
+    impl VirtualUdpSocket for RecordingSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 1000)))
+        }
+
+        fn prepare_session(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn max_gso_segments(&self) -> usize {
+            self.max_segments
+        }
+
+        async fn send_to(&self, _: &[u8], _: SocketAddr) -> io::Result<usize> {
+            unreachable!()
+        }
+
+        async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            unreachable!()
+        }
+
+        async fn send_session_datagram(
+            &self,
+            data: &[u8],
+            _addr: SocketAddr,
+            segment_size: Option<usize>,
+        ) -> io::Result<usize> {
+            self.calls.lock().push((data.len(), segment_size));
+            if self.reject_gso && segment_size.is_some() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "gso disabled"));
+            }
+            Ok(data.len())
+        }
+    }
+
+    #[tokio::test]
+    async fn send_segmented_identity_preserves_whole_segments_across_byte_cap() {
+        let socket = RecordingSocket {
+            max_segments: 16,
+            reject_gso: false,
+            calls: StdMutex::new(Vec::new()),
+        };
+        let (close_tx, _close_rx) = watch::channel(false);
+        let close = UdpSessionClose::signal_only(close_tx);
+        let mut allow_gso = true;
+        // stride = 5000 does not divide MAX_BATCH_BYTES (65536): 65536 / 5000 = 13 segments (65000 B).
+        let payload = vec![0x42u8; 16 * 5000];
+        send_segmented_identity(
+            &socket,
+            SocketAddr::from(([127, 0, 0, 1], 2000)),
+            &payload,
+            5000,
+            &mut allow_gso,
+            &close,
+        )
+        .await
+        .unwrap();
+
+        let calls = socket.calls.lock().clone();
+        assert_eq!(calls, vec![(13 * 5000, Some(5000)), (3 * 5000, Some(5000))]);
+        assert!(allow_gso);
+    }
+
+    #[tokio::test]
+    async fn send_segmented_identity_falls_back_on_runtime_gso_unsupported() {
+        let socket = RecordingSocket {
+            max_segments: 16,
+            reject_gso: true,
+            calls: StdMutex::new(Vec::new()),
+        };
+        let (close_tx, _close_rx) = watch::channel(false);
+        let close = UdpSessionClose::signal_only(close_tx);
+        let mut allow_gso = true;
+        let payload = vec![0x11u8; 3 * 1200];
+        send_segmented_identity(
+            &socket,
+            SocketAddr::from(([127, 0, 0, 1], 2000)),
+            &payload,
+            1200,
+            &mut allow_gso,
+            &close,
+        )
+        .await
+        .unwrap();
+
+        let calls = socket.calls.lock().clone();
+        assert_eq!(
+            calls,
+            vec![(3600, Some(1200)), (1200, None), (1200, None), (1200, None),]
+        );
+        assert!(!allow_gso);
     }
 }

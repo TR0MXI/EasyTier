@@ -1,7 +1,6 @@
 use anyhow::Context as _;
 use easytier_discovery::{HttpRequest, SrvEndpoint};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::task::JoinSet;
 use url::Url;
 
 use super::super::{ManualEndpointResolver, interleave_happy_eyeballs, validate_manual_url};
@@ -117,70 +116,34 @@ impl<H: VirtualTcpSocketFactory> CoreManualEndpointResolver<H> {
             return self.resolve_http_addr(url, candidates[0]).await;
         }
 
-        let mut iter = candidates.into_iter();
-        let mut tasks = JoinSet::new();
-        let mut last_error = None;
-
-        let spawn_addr = |tasks: &mut JoinSet<anyhow::Result<Url>>, addr: SocketAddr| {
-            let host = self.host.clone();
-            let http_tcp_bind = config.http_tcp_bind.clone();
-            let user_agent = config.user_agent.clone();
-            let network_name = config.network_name.clone();
-            let url = url.clone();
-            tasks.spawn(async move {
-                resolve_http_single_addr(host, http_tcp_bind, user_agent, network_name, &url, addr)
+        crate::connectivity::resolve::race_staggered(
+            candidates,
+            HTTP_DISCOVERY_HAPPY_EYEBALLS_STAGGER,
+            None,
+            |addr| {
+                let host = self.host.clone();
+                let http_tcp_bind = config.http_tcp_bind.clone();
+                let user_agent = config.user_agent.clone();
+                let network_name = config.network_name.clone();
+                let url = url.clone();
+                async move {
+                    resolve_http_single_addr(
+                        host,
+                        http_tcp_bind,
+                        user_agent,
+                        network_name,
+                        &url,
+                        addr,
+                    )
                     .await
-            });
-        };
-
-        if let Some(first) = iter.next() {
-            spawn_addr(&mut tasks, first);
-        }
-        let mut next_addr = iter.next();
-        while !tasks.is_empty() || next_addr.is_some() {
-            if let Some(addr) = next_addr {
-                tokio::select! {
-                    result = tasks.join_next(), if !tasks.is_empty() => {
-                        match result {
-                            Some(Ok(Ok(resolved))) => {
-                                tasks.abort_all();
-                                return Ok(resolved);
-                            }
-                            Some(Ok(Err(err))) => {
-                                last_error = Some(err);
-                                spawn_addr(&mut tasks, addr);
-                                next_addr = iter.next();
-                            }
-                            Some(Err(join_err)) => {
-                                last_error = Some(anyhow::anyhow!("HTTP discovery task failed: {join_err}"));
-                                spawn_addr(&mut tasks, addr);
-                                next_addr = iter.next();
-                            }
-                            None => {
-                                spawn_addr(&mut tasks, addr);
-                                next_addr = iter.next();
-                            }
-                        }
-                    }
-                    _ = crate::foundation::time::sleep(HTTP_DISCOVERY_HAPPY_EYEBALLS_STAGGER) => {
-                        spawn_addr(&mut tasks, addr);
-                        next_addr = iter.next();
-                    }
                 }
-            } else if let Some(result) = tasks.join_next().await {
-                match result {
-                    Ok(Ok(resolved)) => {
-                        tasks.abort_all();
-                        return Ok(resolved);
-                    }
-                    Ok(Err(err)) => last_error = Some(err),
-                    Err(join_err) => {
-                        last_error = Some(anyhow::anyhow!("HTTP discovery task failed: {join_err}"))
-                    }
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no HTTP discovery address candidates")))
+            },
+            |_| {},
+        )
+        .await
+        .map_err(|last| {
+            last.unwrap_or_else(|| anyhow::anyhow!("no HTTP discovery address candidates"))
+        })
     }
 
     async fn resolve_http_addr(&self, url: &Url, addr: SocketAddr) -> anyhow::Result<Url> {

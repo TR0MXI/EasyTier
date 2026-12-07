@@ -281,44 +281,6 @@ pub(super) fn connect_ring_tunnel(
     Ok(registry.connect(remote_id)?.into_tunnel())
 }
 
-#[cfg(test)]
-pub(super) async fn resolve_reconnect_ip_versions(
-    url: &Url,
-    connect_timeout: Duration,
-    context: crate::socket::SocketContext,
-    dns: &dyn crate::host::dns::DnsResolver,
-) -> anyhow::Result<Vec<IpVersion>> {
-    if matches!(
-        ManualTransport::from_url(url),
-        Ok(ManualTransport::ByteStream)
-    ) {
-        return Ok(vec![IpVersion::Both]);
-    }
-
-    let addrs = with_timeout_budget(
-        "resolve",
-        Instant::now(),
-        connect_timeout,
-        crate::connectivity::resolve_url_addrs(
-            url,
-            manual_default_port(url),
-            context.with_ip_version(IpVersion::Both),
-            dns,
-        ),
-    )
-    .await?;
-    tracing::debug!(?addrs, %url, "manual preflight resolve done");
-
-    let mut ip_versions = Vec::new();
-    if addrs.iter().any(SocketAddr::is_ipv4) {
-        ip_versions.push(IpVersion::V4);
-    }
-    if addrs.iter().any(SocketAddr::is_ipv6) {
-        ip_versions.push(IpVersion::V6);
-    }
-    Ok(ip_versions)
-}
-
 async fn reconnect<H, P>(data: Arc<ManualConnectorData<H, P>>, url: Url) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
@@ -344,14 +306,14 @@ where
     let remaining = connect_timeout.saturating_sub(discovery_start.elapsed());
     let uses_external_tunnel = dialer.host.supports_external_tunnel(endpoint.url.scheme());
     if endpoint.url.scheme() == "ring" || uses_external_tunnel {
-        return reconnect_target(&data, &url, &endpoint, None, IpVersion::Both, remaining)
+        return reconnect_target(&data, &url, &endpoint, None, remaining)
             .await
             .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error));
     }
 
     let transport = ManualTransport::from_url(&endpoint.url)?;
     if transport == ManualTransport::ByteStream {
-        return reconnect_target(&data, &url, &endpoint, None, IpVersion::Both, remaining)
+        return reconnect_target(&data, &url, &endpoint, None, remaining)
             .await
             .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error));
     }
@@ -389,97 +351,43 @@ where
     if candidates.len() == 1 {
         let addr = candidates[0];
         let ip_version = addr_ip_version(addr);
-        return reconnect_target(
-            &data,
-            &url,
-            &endpoint,
-            Some(addr),
-            ip_version,
-            dial_remaining,
-        )
-        .await
-        .inspect_err(|error| emit_connect_error(&data, &url, ip_version, error));
+        return reconnect_target(&data, &url, &endpoint, Some(addr), dial_remaining)
+            .await
+            .inspect_err(|error| emit_connect_error(&data, &url, ip_version, error));
     }
 
-    // RFC 8305 Happy Eyeballs：交错错峰发起 V6/V4 拨号，首个成功即取消其余候选。
-    let mut candidates_iter = candidates.into_iter();
-    let mut tasks: JoinSet<(IpVersion, anyhow::Result<()>)> = JoinSet::new();
-    let mut last_error = anyhow::anyhow!("cannot get IP from URL");
-
-    let spawn_next = |tasks: &mut JoinSet<(IpVersion, anyhow::Result<()>)>, addr: SocketAddr| {
-        let task_data = data.clone();
-        let task_url = url.clone();
-        let task_endpoint = endpoint.clone();
-        let ip_version = addr_ip_version(addr);
-        tasks.spawn(async move {
-            let res = reconnect_target(
-                &task_data,
-                &task_url,
-                &task_endpoint,
-                Some(addr),
-                ip_version,
-                dial_remaining,
-            )
-            .await;
-            (ip_version, res)
-        });
-    };
-
-    if let Some(first) = candidates_iter.next() {
-        spawn_next(&mut tasks, first);
-    }
-
-    let mut next_candidate = candidates_iter.next();
-    while !tasks.is_empty() || next_candidate.is_some() {
-        if let Some(addr) = next_candidate {
-            tokio::select! {
-                result = tasks.join_next(), if !tasks.is_empty() => {
-                    match result {
-                        Some(Ok((_, Ok(())))) => {
-                            tasks.abort_all();
-                            return Ok(());
-                        }
-                        Some(Ok((ip_version, Err(error)))) => {
-                            emit_connect_error(&data, &url, ip_version, &error);
-                            last_error = error;
-                            // 当前候选立即失败时，不再等待 250ms，马上启动下一个候选。
-                            spawn_next(&mut tasks, addr);
-                            next_candidate = candidates_iter.next();
-                        }
-                        Some(Err(join_err)) => {
-                            last_error = anyhow::anyhow!("reconnect task panicked: {join_err}");
-                            spawn_next(&mut tasks, addr);
-                            next_candidate = candidates_iter.next();
-                        }
-                        None => {
-                            spawn_next(&mut tasks, addr);
-                            next_candidate = candidates_iter.next();
-                        }
-                    }
-                }
-                _ = crate::foundation::time::sleep(HAPPY_EYEBALLS_STAGGER) => {
-                    spawn_next(&mut tasks, addr);
-                    next_candidate = candidates_iter.next();
-                }
+    // RFC 8305 Happy Eyeballs：共享总截止时间交错并发拨号，首个成功即取消其余候选。
+    let dial_deadline = Instant::now() + dial_remaining;
+    match crate::connectivity::resolve::race_staggered(
+        candidates,
+        HAPPY_EYEBALLS_STAGGER,
+        None,
+        |addr| {
+            let task_data = data.clone();
+            let task_url = url.clone();
+            let task_endpoint = endpoint.clone();
+            let ip_version = addr_ip_version(addr);
+            let candidate_budget = dial_deadline.saturating_duration_since(Instant::now());
+            async move {
+                reconnect_target(
+                    &task_data,
+                    &task_url,
+                    &task_endpoint,
+                    Some(addr),
+                    candidate_budget,
+                )
+                .await
+                .map_err(|error| (ip_version, error))
             }
-        } else if let Some(result) = tasks.join_next().await {
-            match result {
-                Ok((_, Ok(()))) => {
-                    tasks.abort_all();
-                    return Ok(());
-                }
-                Ok((ip_version, Err(error))) => {
-                    emit_connect_error(&data, &url, ip_version, &error);
-                    last_error = error;
-                }
-                Err(join_err) => {
-                    last_error = anyhow::anyhow!("reconnect task panicked: {join_err}");
-                }
-            }
-        }
+        },
+        |(ip_version, error)| emit_connect_error(&data, &url, *ip_version, error),
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(Some((_, error))) => Err(error),
+        Err(None) => Err(anyhow::anyhow!("cannot get IP from URL")),
     }
-
-    Err(last_error)
 }
 
 fn addr_ip_version(addr: SocketAddr) -> IpVersion {
@@ -495,7 +403,6 @@ async fn reconnect_target<H, P>(
     requested_url: &Url,
     endpoint: &ResolvedManualEndpoint,
     remote_addr: Option<SocketAddr>,
-    _ip_version: IpVersion,
     connect_timeout: Duration,
 ) -> anyhow::Result<()>
 where

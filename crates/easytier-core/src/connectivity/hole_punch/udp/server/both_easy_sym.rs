@@ -65,9 +65,19 @@ where
         let Ok(mut locked_task) = self.task.try_lock() else {
             return busy_resp;
         };
-        if locked_task.is_some() && !locked_task.as_ref().unwrap().is_finished() {
+        if locked_task.as_ref().is_some_and(|task| !task.is_finished()) {
             return busy_resp;
         }
+
+        let dst_port = u16::try_from(request.dst_port_num)
+            .ok()
+            .filter(|&port| port > 0)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "send_punch_packet_both_easy_sym invalid dst port: {}",
+                    request.dst_port_num
+                )
+            })?;
 
         let cur_mapped_addr = self
             .common
@@ -77,7 +87,6 @@ where
             .with_context(|| "failed to get udp port mapping")?;
 
         const MAX_BOTH_EASY_SYM_SOCKETS: usize = 64;
-        tracing::info!("send_punch_packet_hard_sym start");
         let socket_count = (request.udp_socket_count as usize).clamp(1, MAX_BOTH_EASY_SYM_SOCKETS);
         let transaction_id = request.transaction_id;
 
@@ -101,10 +110,7 @@ where
                 if let Err(e) = udp_array
                     .send_with_all(
                         &punch_packet,
-                        SocketAddr::V4(SocketAddrV4::new(
-                            request.public_ip,
-                            request.dst_port_num as u16,
-                        )),
+                        SocketAddr::V4(SocketAddrV4::new(request.public_ip, dst_port)),
                     )
                     .await
                 {

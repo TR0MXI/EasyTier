@@ -34,7 +34,6 @@ const STATE_TOUCH_INTERVAL_MS: u64 = 1_000;
 
 pub struct RelayPeerState {
     pub(crate) last_active_ms: AtomicTimestampMs,
-    pub failure_count: u32,
     pub next_retry_at: Option<Instant>,
 }
 
@@ -42,7 +41,6 @@ impl RelayPeerState {
     fn new(now_ms: u64) -> Self {
         Self {
             last_active_ms: AtomicTimestampMs::new(now_ms),
-            failure_count: 0,
             next_retry_at: None,
         }
     }
@@ -486,7 +484,6 @@ impl RelayPeerMap {
             .states
             .entry(dst_peer_id)
             .or_insert_with(|| RelayPeerState::new(now_ms));
-        entry.failure_count = 0;
         entry.next_retry_at = None;
     }
 
@@ -496,7 +493,6 @@ impl RelayPeerMap {
             .states
             .entry(dst_peer_id)
             .or_insert_with(|| RelayPeerState::new(now_ms));
-        entry.failure_count = entry.failure_count.saturating_add(1);
         entry.next_retry_at = Some(Instant::now() + backoff);
     }
 
@@ -555,28 +551,19 @@ impl RelayPeerMap {
             NextHopPolicy::LeastHop
         };
 
-        // 双方同时等待中继握手确认时，按节点标识确定角色，由标识较小的一端发起。
-        if self.pending_handshakes.contains_key(&remote_peer_id) {
-            // 远端标识更小时，本地取消待确认的发起请求，切换为回应方。
-            if remote_peer_id < self.my_peer_id {
-                tracing::debug!(
-                    ?remote_peer_id,
-                    my_peer_id = ?self.my_peer_id,
-                    "bidirectional handshake race: yielding initiator role to smaller peer_id"
-                );
-                // 移除本地待确认的握手。
-                self.pending_handshakes.remove(&remote_peer_id);
-            } else {
-                // 本地标识较小，继续担任发起方并忽略对端此次请求。
-                tracing::debug!(
-                    ?remote_peer_id,
-                    my_peer_id = ?self.my_peer_id,
-                    "bidirectional handshake race: keeping initiator role due to smaller peer_id"
-                );
-                return Err(Error::RouteError(Some(
-                    "bidirectional handshake race: we are initiator".to_string(),
-                )));
-            }
+        // 双方同时等待中继握手确认时，本地标识更小的一端继续担任发起方，直接忽略对端请求。
+        // 若远端标识更小，须先完成 Noise 解密与静态公钥校验并建立会话后再撤销本地待确认发起，
+        // 避免伪造/损坏的 Msg1 提前打断合法握手或让发起方早于会话落库被唤醒。
+        let should_yield_initiator = self.pending_handshakes.contains_key(&remote_peer_id);
+        if should_yield_initiator && remote_peer_id >= self.my_peer_id {
+            tracing::debug!(
+                ?remote_peer_id,
+                my_peer_id = ?self.my_peer_id,
+                "bidirectional handshake race: keeping initiator role due to smaller peer_id"
+            );
+            return Err(Error::RouteError(Some(
+                "bidirectional handshake race: we are initiator".to_string(),
+            )));
         }
 
         let (local_private_key, _local_public_key) = self.get_local_keypair()?;
@@ -627,6 +614,15 @@ impl RelayPeerMap {
                 remote_static_key,
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
+
+        if should_yield_initiator {
+            tracing::debug!(
+                ?remote_peer_id,
+                my_peer_id = ?self.my_peer_id,
+                "bidirectional handshake race: yielding initiator role to smaller peer_id"
+            );
+            self.pending_handshakes.remove(&remote_peer_id);
+        }
         let msg2_pb = RelayNoiseMsg2Pb {
             action: PeerConnSessionActionPb::from(upsert.action) as i32,
             b_session_generation: upsert.session_generation,

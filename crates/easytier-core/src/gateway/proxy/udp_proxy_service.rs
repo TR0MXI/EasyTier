@@ -189,26 +189,55 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyResponseSink for Udp
             }
         };
 
-        // 多分片响应采用全入队或全丢弃，避免残缺分片白白消耗 WAN 带宽。
-        if packets.len() > 1 && self.response_tx.capacity() < packets.len() {
-            tracing::debug!(
-                ?entry_id,
-                fragments = packets.len(),
-                available = self.response_tx.capacity(),
-                "dropping fragmented udp proxy response on saturated channel"
-            );
+        // 多分片响应原子预留全部槽位，采用全入队或全丢弃，避免并发竞态导致残缺分片消耗 WAN 带宽。
+        let mut valid_packets = Vec::with_capacity(packets.len());
+        for packet in packets {
+            if packet.peer_manager_header().is_some() {
+                valid_packets.push(packet);
+            }
+        }
+        if valid_packets.is_empty() {
             return;
         }
 
-        for mut packet in packets {
-            let Some(hdr) = packet.mut_peer_manager_header() else {
-                continue;
-            };
-            let dst_peer_id: crate::config::PeerId = hdr.to_peer_id.into();
-            tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response queued");
-            if let Err(err) = self.response_tx.try_send(packet) {
-                tracing::error!(?err, ?dst_peer_id, "queue udp proxy response failed");
+        if valid_packets.len() > 1 {
+            let mut permits = Vec::with_capacity(valid_packets.len());
+            for _ in 0..valid_packets.len() {
+                match self.response_tx.try_reserve() {
+                    Ok(permit) => permits.push(permit),
+                    Err(_) => {
+                        tracing::debug!(
+                            ?entry_id,
+                            fragments = valid_packets.len(),
+                            reserved = permits.len(),
+                            "dropping fragmented udp proxy response on saturated channel"
+                        );
+                        return;
+                    }
+                }
             }
+            for (permit, packet) in permits.into_iter().zip(valid_packets) {
+                if let Some(hdr) = packet.peer_manager_header() {
+                    let dst_peer_id: crate::config::PeerId = hdr.to_peer_id.into();
+                    tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response queued");
+                }
+                permit.send(packet);
+            }
+            return;
+        }
+
+        let packet = valid_packets
+            .into_iter()
+            .next()
+            .expect("single packet verified non-empty");
+        let dst_peer_id: crate::config::PeerId = packet
+            .peer_manager_header()
+            .expect("header verified before queue")
+            .to_peer_id
+            .into();
+        tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response queued");
+        if let Err(err) = self.response_tx.try_send(packet) {
+            tracing::error!(?err, ?dst_peer_id, "queue udp proxy response failed");
         }
     }
 }

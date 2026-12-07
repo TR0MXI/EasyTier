@@ -21,7 +21,6 @@ use crate::{
         local_delivery::{LocalPacket, LocalPacketDelivery},
         recv_packet_envelope_from_chan,
         relay_peer_map::RelayPeerMap,
-        route::NextHopPolicy,
         traffic_metrics::TrafficMetricRecorder,
     },
 };
@@ -478,14 +477,7 @@ async fn try_handle_foreign_network_packet(
         });
 
         // 将外部网络管理器生成的包转发给其他节点。
-        let policy = if packet
-            .peer_manager_header()
-            .is_some_and(|hdr| hdr.is_latency_first() && hdr.forward_counter <= 2)
-        {
-            NextHopPolicy::LeastCost
-        } else {
-            NextHopPolicy::LeastHop
-        };
+        let policy = super::forwarded_next_hop_policy(packet.peer_manager_header());
         if let Err(e) = peer_map.send_msg(packet, to_peer_id, policy).await {
             tracing::debug!(
                 ?e,

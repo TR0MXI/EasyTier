@@ -334,7 +334,10 @@ impl WsTunnelListener {
             crate::tunnel::common::configure_tunnel_tcp_socket(&socket2::SockRef::from(&stream));
             match timeout(
                 SERVER_HANDSHAKE_TIMEOUT,
-                upgrade_accepted(RuntimeTcpSocket::new(stream), self.addr.clone()),
+                upgrade_accepted(
+                    RuntimeTcpSocket::from_configured_tcp(stream),
+                    self.addr.clone(),
+                ),
             )
             .await
             {
@@ -390,7 +393,9 @@ where
         ),
     };
 
-    let client = ClientBuilder::from_uri(http::Uri::try_from(remote_url.to_string()).unwrap())
+    let uri = http::Uri::try_from(remote_url.to_string())
+        .map_err(|err| TunnelError::InvalidAddr(err.to_string()))?;
+    let client = ClientBuilder::from_uri(uri)
         .limits(Limits::default().max_payload_len(Some(MAX_WS_PAYLOAD_LEN)))
         .max_headers(128);
     let stream: MaybeTlsStream<S> = if is_wss {

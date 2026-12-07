@@ -170,7 +170,7 @@ pub(super) fn parse_feedback(packet: &ZCPacket) -> Option<FeedbackFrame> {
     let rx_acked_id = u64::from_le_bytes(data[0..8].try_into().ok()?);
     let raw_loss_bps = u16::from_le_bytes(data[10..12].try_into().ok()?);
     let unrecoverable_bps = u16::from_le_bytes(data[12..14].try_into().ok()?);
-    if raw_loss_bps > 10_000 || unrecoverable_bps > 10_000 {
+    if raw_loss_bps > 10_000 || unrecoverable_bps > raw_loss_bps || data[15] == 0 {
         return None;
     }
     Some(FeedbackFrame {
@@ -378,6 +378,68 @@ mod tests {
             control.mut_peer_manager_header().unwrap().packet_type = kind as u8;
             assert!(parse_source(&wrap_source(0, &control), 1400).is_none());
             assert!(restore_peer(control.tunnel_payload()).is_none());
+        }
+    }
+
+    #[test]
+    fn feedback_frame_roundtrips_and_rejects_malformed_variants() {
+        let frame = FeedbackFrame {
+            rx_acked_id: 123_456,
+            raw_loss_bps: 1_500,
+            unrecoverable_bps: 400,
+            max_burst: 3,
+            window_packets: 20,
+        };
+        let packet = wrap_feedback(frame);
+        assert_eq!(classify(&packet), FrameKind::Feedback);
+        assert_eq!(parse_feedback(&packet), Some(frame));
+
+        // 错误长度
+        let short = ZCPacket::new_from_buf(
+            BytesMut::from(&packet.tunnel_payload()[..FEEDBACK_FRAME_SIZE - 1]),
+            ZCPacketType::DummyTunnel,
+        );
+        assert!(parse_feedback(&short).is_none());
+
+        // 非零保留字节
+        let mut bad_reserved = packet.tunnel_payload().to_vec();
+        bad_reserved[9] = 1;
+        assert!(
+            parse_feedback(&ZCPacket::new_from_buf(
+                BytesMut::from(bad_reserved.as_slice()),
+                ZCPacketType::DummyTunnel,
+            ))
+            .is_none()
+        );
+
+        // unrecoverable_bps > raw_loss_bps 必须拒绝
+        let impossible = wrap_feedback(FeedbackFrame {
+            rx_acked_id: 1,
+            raw_loss_bps: 200,
+            unrecoverable_bps: 500,
+            max_burst: 1,
+            window_packets: 10,
+        });
+        assert!(parse_feedback(&impossible).is_none());
+
+        // window_packets == 0 必须拒绝
+        let zero_window = wrap_feedback(FeedbackFrame {
+            rx_acked_id: 1,
+            raw_loss_bps: 0,
+            unrecoverable_bps: 0,
+            max_burst: 0,
+            window_packets: 0,
+        });
+        assert!(parse_feedback(&zero_window).is_none());
+
+        // 0xc1..=0xff 必须判为 Invalid
+        for kind in [FEEDBACK + 1, 0xff] {
+            let mut raw = packet.tunnel_payload().to_vec();
+            raw[KIND_OFFSET] = kind;
+            let pkt =
+                ZCPacket::new_from_buf(BytesMut::from(raw.as_slice()), ZCPacketType::DummyTunnel);
+            assert_eq!(classify(&pkt), FrameKind::Invalid);
+            assert!(parse_feedback(&pkt).is_none());
         }
     }
 }

@@ -122,7 +122,7 @@ impl Add for HopLatencyCost {
 pub(super) struct OspfNextHopInfo {
     pub next_hop_peer_id: PeerId,
     pub path_latency: i32,
-    pub path_len: usize, // 路径包含起点和终点。
+    pub path_len: usize, // 路径跳数（1 表示 1-hop 直连）。
 }
 
 type NextHopMap = HashMap<PeerId, OspfNextHopInfo, RapidRandomState>;
@@ -424,15 +424,17 @@ impl OspfRouteTable {
         );
 
         // 1-hop 直连 vs 多跳中继迟滞：避免微小延迟抖动把稳定直连频繁切到多跳中继。
+        const DIRECT_HYSTERESIS_RATIO_DIVISOR: i32 = 4;
+        const DIRECT_HYSTERESIS_MIN_MARGIN_MS: i32 = 20;
         if let Some(prev_map) = prev_map {
             let mut direct_edges =
                 HashMap::with_capacity_and_hasher(16, RapidRandomState::default());
             for edge in graph.edges(start_node) {
                 if let Some(&dst_peer_id) = graph.node_weight(edge.target()) {
-                    let weight = *edge.weight();
-                    if weight < AVOID_RELAY_COST {
-                        direct_edges.insert(dst_peer_id, weight as i32);
-                    }
+                    // 本地开启 avoid_relay_data 时起点出边统一带有 AVOID_RELAY_COST 偏移，
+                    // 取模还原真实直连延迟，与 `entry.path_latency` 保持同一量纲。
+                    let direct_lat = (*edge.weight() % AVOID_RELAY_COST) as i32;
+                    direct_edges.insert(dst_peer_id, direct_lat);
                 }
             }
 
@@ -449,7 +451,8 @@ impl OspfRouteTable {
                 let Some(&direct_lat) = direct_edges.get(&dst_peer_id) else {
                     continue;
                 };
-                let margin = (direct_lat / 4).max(20);
+                let margin = (direct_lat / DIRECT_HYSTERESIS_RATIO_DIVISOR)
+                    .max(DIRECT_HYSTERESIS_MIN_MARGIN_MS);
                 if entry.path_latency.saturating_add(margin) >= direct_lat {
                     *entry = OspfNextHopInfo {
                         next_hop_peer_id: dst_peer_id,

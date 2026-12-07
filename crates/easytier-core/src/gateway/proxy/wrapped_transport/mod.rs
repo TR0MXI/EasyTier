@@ -352,6 +352,7 @@ impl WrappedTransportProxyModule {
             transport,
             directions,
             self.packets.my_peer_id(),
+            self.packets.effective_overlay_mtu(),
             datagrams,
         );
         engine.prepare(options).await?;

@@ -772,11 +772,25 @@ impl PeerCenterPeerManagerTrait for PeerManagerCore {
     }
 
     fn local_direct_cost(&self, dst: PeerId) -> Option<i32> {
-        self.peers.local_direct_cost(dst).or_else(|| {
-            self.foreign_network_client
-                .get_peer_map()
-                .local_direct_cost(dst)
-        })
+        let local = self.peers.local_direct_cost(dst);
+        let foreign = self
+            .foreign_network_client
+            .get_peer_map()
+            .local_direct_cost(dst);
+        match (local, foreign) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+pub(crate) fn forwarded_next_hop_policy(
+    header: Option<&crate::packet::PeerManagerHeader>,
+) -> NextHopPolicy {
+    if header.is_some_and(|hdr| hdr.is_latency_first() && hdr.forward_counter <= 2) {
+        NextHopPolicy::LeastCost
+    } else {
+        NextHopPolicy::LeastHop
     }
 }
 

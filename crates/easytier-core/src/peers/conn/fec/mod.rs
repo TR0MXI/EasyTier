@@ -37,7 +37,7 @@ use crate::{
 pub(crate) use io::PeerConnFecIo;
 
 pub(crate) const FEATURE: &str = "udp-fec-v1";
-pub(crate) const AUTO_FEATURE: &str = "udp-fec-auto-v1";
+const AUTO_FEATURE: &str = "udp-fec-auto-v1";
 const ENABLED_FEATURE: &str = "udp-fec-enabled";
 const KCP_FEATURE: &str = "udp-fec-kcp";
 const QUIC_FEATURE: &str = "udp-fec-quic";
@@ -51,7 +51,7 @@ const PHASE_MASK: u8 = 0b111;
 const FLAG_ENCODE_KCP: u8 = 0b1000;
 const FLAG_ENCODE_QUIC: u8 = 0b1_0000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Phase {
     Waiting = 0,
@@ -135,8 +135,6 @@ struct State {
     phase: Phase,
     rx: Option<Rx>,
     adaptive: AdaptiveController,
-    encode_kcp: bool,
-    encode_quic: bool,
     stats: PeerConnFecStats,
 }
 
@@ -217,8 +215,6 @@ impl PeerConnFec {
                 // 所有 UDP 连接都可协商 FEC；未激活或处于 AutoStandby 时不分配解码器和交付窗口。
                 rx: None,
                 adaptive: AdaptiveController::new_waiting(),
-                encode_kcp: flags.enable_udp_fec_kcp,
-                encode_quic: flags.enable_udp_fec_quic,
                 stats: PeerConnFecStats::default(),
             }),
             phase_flags: AtomicU8::new(initial_flags),
@@ -253,35 +249,38 @@ impl PeerConnFec {
             .iter()
             .chain(features)
             .any(|feature| feature == ENABLED_FEATURE);
-        state
+        let phase = state
             .adaptive
             .configure(supports_v1, supports_auto, requested);
-        if supports_v1 && requested {
-            state.phase = Phase::Active;
-            state.rx.get_or_insert_with(Rx::new);
-            state.encode_kcp |= features.iter().any(|feature| feature == KCP_FEATURE);
-            state.encode_quic |= features.iter().any(|feature| feature == QUIC_FEATURE);
-            state.stats.active = true;
-            if state.rx.as_ref().is_some_and(|rx| !rx.early.is_empty()) {
-                self.has_pending_rx.store(true, Ordering::Release);
+        state.phase = phase;
+        let cur_bits = self.phase_flags.load(Ordering::Relaxed);
+        let encode_kcp = (cur_bits & FLAG_ENCODE_KCP != 0)
+            || features.iter().any(|feature| feature == KCP_FEATURE);
+        let encode_quic = (cur_bits & FLAG_ENCODE_QUIC != 0)
+            || features.iter().any(|feature| feature == QUIC_FEATURE);
+        match phase {
+            Phase::Active => {
+                state.rx.get_or_insert_with(Rx::new);
+                state.stats.active = true;
+                if state.rx.as_ref().is_some_and(|rx| !rx.early.is_empty()) {
+                    self.has_pending_rx.store(true, Ordering::Release);
+                }
             }
-        } else if supports_v1 && supports_auto {
-            state.phase = Phase::Auto;
-            state.encode_kcp |= features.iter().any(|feature| feature == KCP_FEATURE);
-            state.encode_quic |= features.iter().any(|feature| feature == QUIC_FEATURE);
-            // AutoStandby 初始不分配 Rx 解码器，仅在收到早到或首个 Source/Repair 帧时懒初始化。
-            if state.rx.as_ref().is_some_and(|rx| !rx.early.is_empty()) {
-                self.has_pending_rx.store(true, Ordering::Release);
-            } else {
+            Phase::Auto => {
+                // AutoStandby 初始不分配 Rx 解码器，仅在收到早到或首个 Source/Repair 帧时懒初始化。
+                if state.rx.as_ref().is_some_and(|rx| !rx.early.is_empty()) {
+                    self.has_pending_rx.store(true, Ordering::Release);
+                } else {
+                    state.rx = None;
+                }
+                state.stats.active = false;
+            }
+            Phase::Disabled | Phase::Waiting | Phase::Closed => {
                 state.rx = None;
+                self.has_pending_rx.store(false, Ordering::Release);
             }
-            state.stats.active = false;
-        } else {
-            state.phase = Phase::Disabled;
-            state.rx = None;
-            self.has_pending_rx.store(false, Ordering::Release);
         }
-        let bits = Self::encode_phase_flags(state.phase, state.encode_kcp, state.encode_quic);
+        let bits = Self::encode_phase_flags(state.phase, encode_kcp, encode_quic);
         self.phase_flags.store(bits, Ordering::Release);
         drop(state);
         self.writer_wake.notify_one();
@@ -298,29 +297,37 @@ impl PeerConnFec {
     }
 
     #[inline]
-    fn record_tx_source(&self, bytes: u64, next_source_id: u64) {
+    fn publish_next_source_id(&self, next_source_id: u64) {
         self.tx_stats
             .next_source_id
             .store(next_source_id, Ordering::Release);
-        self.tx_stats.tx_sources.fetch_add(1, Ordering::Relaxed);
-        self.tx_stats
-            .tx_source_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-        if let Some(metrics) = &self.metrics {
-            metrics.tx_sources.inc();
-            metrics.tx_source_bytes.add(bytes);
-        }
     }
 
     #[inline]
-    fn record_tx_repair(&self, bytes: u64) {
-        self.tx_stats.tx_repairs.fetch_add(1, Ordering::Relaxed);
-        self.tx_stats
-            .tx_repair_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-        if let Some(metrics) = &self.metrics {
-            metrics.tx_repairs.inc();
-            metrics.tx_repair_bytes.add(bytes);
+    fn record_tx_batch(&self, sources: u64, source_bytes: u64, repairs: u64, repair_bytes: u64) {
+        if sources > 0 {
+            self.tx_stats
+                .tx_sources
+                .fetch_add(sources, Ordering::Relaxed);
+            self.tx_stats
+                .tx_source_bytes
+                .fetch_add(source_bytes, Ordering::Relaxed);
+            if let Some(metrics) = &self.metrics {
+                metrics.tx_sources.add(sources);
+                metrics.tx_source_bytes.add(source_bytes);
+            }
+        }
+        if repairs > 0 {
+            self.tx_stats
+                .tx_repairs
+                .fetch_add(repairs, Ordering::Relaxed);
+            self.tx_stats
+                .tx_repair_bytes
+                .fetch_add(repair_bytes, Ordering::Relaxed);
+            if let Some(metrics) = &self.metrics {
+                metrics.tx_repairs.add(repairs);
+                metrics.tx_repair_bytes.add(repair_bytes);
+            }
         }
     }
 
@@ -361,27 +368,68 @@ impl PeerConnFec {
         }
     }
 
-    /// 评估当前时刻的发送侧自适应 FEC 策略（融合单向丢包反馈、Ping 丢包与拥塞信号）。
-    fn evaluate_tx_policy(&self, now: Instant, queue_pressure_permille: u16) -> TxPolicy {
+    /// 在单次加锁内执行接收端过期清理、发送策略评估与单向反馈帧提取，降低热路径互斥锁频次。
+    fn prepare_writer_tick(
+        &self,
+        now: Instant,
+        queue_pressure_permille: u16,
+    ) -> (TxPolicy, Option<ZCPacket>, Option<Instant>) {
         let link = self.link_quality.snapshot(queue_pressure_permille);
         let mut state = self.state.lock();
+        if let Some(rx) = state.rx.as_mut() {
+            rx.decoder.expire(now);
+            while rx
+                .early
+                .front()
+                .is_some_and(|(at, _)| *at + codec::RECOVERY_LIFETIME <= now)
+            {
+                rx.early.pop_front();
+            }
+            if rx.early.is_empty() && !rx.decoder.has_recovered() {
+                self.has_pending_rx.store(false, Ordering::Release);
+            }
+        }
         if !matches!(state.phase, Phase::Active | Phase::Auto) {
-            return TxPolicy::default();
+            return (TxPolicy::default(), None, state.rx_deadline());
         }
         let policy = state.adaptive.evaluate(now, link);
         state.stats.active = state.adaptive.is_actively_encoding();
-        policy
+        let feedback = if state.adaptive.supports_feedback() {
+            state
+                .rx
+                .as_mut()
+                .and_then(|rx| rx.loss_tracker.poll_feedback(now))
+                .map(wire::wrap_feedback)
+        } else {
+            None
+        };
+        let deadline = state.rx_deadline();
+        (policy, feedback, deadline)
     }
 
-    /// 取出待发送的 16 字节方案 B 单向丢包反馈帧（仅对支持 `"udp-fec-auto-v1"` 的对端生效）。
-    fn take_feedback_packet(&self, now: Instant) -> Option<ZCPacket> {
+    /// 评估发送策略并按需提取待发送的单向反馈帧。
+    fn evaluate_and_take_feedback(
+        &self,
+        now: Instant,
+        queue_pressure_permille: u16,
+    ) -> (TxPolicy, Option<ZCPacket>) {
+        let link = self.link_quality.snapshot(queue_pressure_permille);
         let mut state = self.state.lock();
-        if !state.adaptive.supports_feedback() {
-            return None;
+        if !matches!(state.phase, Phase::Active | Phase::Auto) {
+            return (TxPolicy::default(), None);
         }
-        let rx = state.rx.as_mut()?;
-        let frame = rx.loss_tracker.poll_feedback(now)?;
-        Some(wire::wrap_feedback(frame))
+        let policy = state.adaptive.evaluate(now, link);
+        state.stats.active = state.adaptive.is_actively_encoding();
+        let feedback = if state.adaptive.supports_feedback() {
+            state
+                .rx
+                .as_mut()
+                .and_then(|rx| rx.loss_tracker.poll_feedback(now))
+                .map(wire::wrap_feedback)
+        } else {
+            None
+        };
+        (policy, feedback)
     }
 
     #[inline]
@@ -428,8 +476,18 @@ impl PeerConnFec {
         }
     }
 
+    #[cfg(test)]
     fn receive(&self, packet: ZCPacket, now: Instant) -> Option<ZCPacket> {
         let kind = wire::classify(&packet);
+        self.receive_classified(kind, packet, now)
+    }
+
+    fn receive_classified(
+        &self,
+        kind: wire::FrameKind,
+        packet: ZCPacket,
+        now: Instant,
+    ) -> Option<ZCPacket> {
         if kind == wire::FrameKind::Invalid {
             self.state.lock().stats.invalid_packets += 1;
             return None;
@@ -459,7 +517,7 @@ impl PeerConnFec {
             Phase::Active | Phase::Auto => {
                 // Auto 模式下直到收到首个 Source/Repair 帧才懒分配解码器，零丢包时占 0 内存。
                 state.rx.get_or_insert_with(Rx::new);
-                let out = Self::decode(&mut state, self.metrics.as_ref(), packet, now);
+                let out = Self::decode(&mut state, self.metrics.as_ref(), kind, packet, now);
                 if state
                     .rx
                     .as_ref()
@@ -502,12 +560,13 @@ impl PeerConnFec {
     fn decode(
         state: &mut State,
         metrics: Option<&PeerConnFecMetrics>,
+        kind: wire::FrameKind,
         packet: ZCPacket,
         now: Instant,
     ) -> Option<ZCPacket> {
         let rx = state.rx.as_mut()?;
         rx.decoder.expire(now);
-        if wire::classify(&packet) == wire::FrameKind::Source {
+        if kind == wire::FrameKind::Source {
             let Some((id, peer)) = wire::parse_source(&packet, MAX_SYMBOL_SIZE) else {
                 state.stats.invalid_packets += 1;
                 return None;
@@ -551,10 +610,11 @@ impl PeerConnFec {
             self.has_pending_rx.store(false, Ordering::Release);
             return None;
         }
-        loop {
+        let mut wake_writer = false;
+        let out = loop {
             let Some(rx) = state.rx.as_mut() else {
                 self.has_pending_rx.store(false, Ordering::Release);
-                return None;
+                break None;
             };
             rx.decoder.expire(now);
             while let Some((id, peer, _)) = rx.decoder.take_recovered() {
@@ -569,25 +629,38 @@ impl PeerConnFec {
                         metrics.recovered.inc();
                     }
                     self.has_pending_rx.store(more, Ordering::Release);
+                    drop(state);
                     return Some(packet);
                 }
             }
             let Some((at, packet)) = rx.early.pop_front() else {
                 self.has_pending_rx.store(false, Ordering::Release);
-                return None;
+                break None;
             };
             if at + codec::RECOVERY_LIFETIME <= now {
                 continue;
             }
-            // 帧到达时，写入端已有的截止时间已覆盖其等待期。
-            if let Some(packet) = Self::decode(&mut state, self.metrics.as_ref(), packet, at) {
+            let kind = wire::classify(&packet);
+            // 帧到达时，写入端已有的截止时间已覆盖其等待期；但早到源包可能首次使单向反馈就绪。
+            if let Some(packet) = Self::decode(&mut state, self.metrics.as_ref(), kind, packet, at)
+            {
                 let more = state
                     .rx
                     .as_ref()
                     .is_some_and(|rx| rx.decoder.has_recovered() || !rx.early.is_empty());
                 self.has_pending_rx.store(more, Ordering::Release);
-                return Some(packet);
+                wake_writer = state.adaptive.supports_feedback()
+                    && state
+                        .rx
+                        .as_ref()
+                        .is_some_and(|rx| rx.loss_tracker.feedback_ready(now));
+                break Some(packet);
             }
+        };
+        drop(state);
+        if wake_writer {
+            self.writer_wake.notify_one();
         }
+        out
     }
 }

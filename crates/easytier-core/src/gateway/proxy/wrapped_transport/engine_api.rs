@@ -18,6 +18,8 @@ pub struct WrappedTransportEngineStart {
     pub directions: WrappedTransportDirections,
     /// 本地节点标识。
     pub my_peer_id: u32,
+    /// 覆盖网有效 MTU（已扣除加密与 FEC 预留开销）。
+    pub overlay_mtu: u16,
     /// 承载封装协议数据报的接口。
     pub datagrams: tokio::sync::mpsc::Sender<WrappedTransportDatagram>,
     /// 向目标侧交付入站连接的接口。

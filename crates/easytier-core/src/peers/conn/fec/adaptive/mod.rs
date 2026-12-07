@@ -1,20 +1,21 @@
 //! 方案 B 自适应 UDP FEC：接收端 O(1) 单向丢包跟踪与发送端拥塞感知状态机。
 
+mod rx_tracker;
+
+pub(super) use rx_tracker::RxLossTracker;
+
 use crate::{
     foundation::time::{Duration, Instant},
     peers::conn::selection::LinkQualitySnapshot,
 };
 
-use super::wire::FeedbackFrame;
-
-const BITMAP_WORDS: usize = 4;
-const BITMAP_BITS: u64 = (BITMAP_WORDS * 64) as u64;
-const FEEDBACK_REGULAR_INTERVAL: Duration = Duration::from_millis(300);
-const FEEDBACK_URGENT_INTERVAL: Duration = Duration::from_millis(100);
+use super::{Phase, wire::FeedbackFrame};
 
 const PROBE_DURATION: Duration = Duration::from_secs(2);
+const ASYMMETRIC_PROBE_COOLDOWN: Duration = Duration::from_secs(15);
 const HOLD_DOWN_DURATION: Duration = Duration::from_secs(20);
 const FEEDBACK_STALE_DURATION: Duration = Duration::from_secs(5);
+const RATIO_DECAY_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_ACK_LOOKBACK: u64 = 2048;
 
 const DEFAULT_FORCED_RATIO_BPS: u16 = 2_000; // 20%
@@ -29,193 +30,6 @@ const DIR_CLEAR_LOSS_BPS: u16 = 30; // 0.3%
 const CONGESTION_RTT_INFLATION_US: u32 = 40_000;
 const CONGESTION_QUEUE_PERMILLE: u16 = 600;
 
-/// 接收端定长 O(1) 单向丢包与突发长度追踪器（零堆分配）。
-#[derive(Default)]
-pub(super) struct RxLossTracker {
-    seen: [u64; BITMAP_WORDS],
-    highest_id: Option<u64>,
-    window_base: u64,
-    window_received: u32,
-    window_recovered: u32,
-    last_feedback_at: Option<Instant>,
-    dirty: bool,
-    urgent: bool,
-}
-
-impl RxLossTracker {
-    pub(super) fn record_source(&mut self, id: u64) {
-        self.dirty = true;
-        match self.highest_id {
-            None => {
-                self.highest_id = Some(id);
-                // 发送端源包编号始终从 0 开始，首包丢失也能纳入初始窗口统计。
-                self.window_base = if id < BITMAP_BITS { 0 } else { id };
-                if id > 0 && id < BITMAP_BITS {
-                    self.urgent = true;
-                }
-                self.seen = [0; BITMAP_WORDS];
-                self.set_bit(id);
-                self.window_received = 1;
-                self.window_recovered = 0;
-            }
-            Some(highest) if id > highest => {
-                let advance = id - highest;
-                if advance > 1 {
-                    self.urgent = true;
-                }
-                if advance >= BITMAP_BITS {
-                    self.seen = [0; BITMAP_WORDS];
-                    self.window_base = id;
-                    self.window_received = 1;
-                    self.window_recovered = 0;
-                } else {
-                    for clear_id in (highest + 1)..=id {
-                        self.clear_bit(clear_id);
-                    }
-                    let min_valid = id.saturating_sub(BITMAP_BITS - 1);
-                    if self.window_base < min_valid {
-                        self.window_base = min_valid;
-                    }
-                    self.window_received = self.window_received.saturating_add(1);
-                }
-                self.set_bit(id);
-                self.highest_id = Some(id);
-            }
-            Some(highest) => {
-                if id + BITMAP_BITS > highest && !self.get_bit(id) {
-                    self.set_bit(id);
-                    if id >= self.window_base {
-                        self.window_received = self.window_received.saturating_add(1);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn record_recovered(&mut self, id: u64) {
-        if let Some(highest) = self.highest_id
-            && id >= self.window_base
-            && id <= highest
-        {
-            self.window_recovered = self.window_recovered.saturating_add(1);
-            self.dirty = true;
-        }
-    }
-
-    /// 按节拍生成单向丢包反馈帧；无新源帧到达时返回 `None`（空闲零开销）。
-    pub(super) fn poll_feedback(&mut self, now: Instant) -> Option<FeedbackFrame> {
-        if !self.dirty {
-            return None;
-        }
-        let highest = self.highest_id?;
-        let (total, missing, max_burst) = self.scan_window(highest);
-        if total == 0 {
-            return None;
-        }
-        let unrecoverable = missing.saturating_sub(self.window_recovered);
-        let urgent = max_burst >= 2 || unrecoverable > 0;
-        let min_interval = if urgent {
-            FEEDBACK_URGENT_INTERVAL
-        } else {
-            FEEDBACK_REGULAR_INTERVAL
-        };
-        if let Some(last) = self.last_feedback_at
-            && now.saturating_duration_since(last) < min_interval
-        {
-            return None;
-        }
-
-        let raw_loss_bps = ((u64::from(missing) * 10_000) / u64::from(total)).min(10_000) as u16;
-        let unrecoverable_bps =
-            ((u64::from(unrecoverable) * 10_000) / u64::from(total)).min(10_000) as u16;
-
-        // 推进统计基线，使下一次反馈仅反映最新窗口的实时单向丢包。
-        self.window_base = highest.saturating_add(1);
-        self.window_received = 0;
-        self.window_recovered = 0;
-        self.last_feedback_at = Some(now);
-        self.dirty = false;
-        self.urgent = false;
-
-        Some(FeedbackFrame {
-            rx_acked_id: highest,
-            raw_loss_bps,
-            unrecoverable_bps,
-            max_burst,
-            window_packets: total.min(u32::from(u8::MAX)) as u8,
-        })
-    }
-
-    pub(super) fn feedback_ready(&self, now: Instant) -> bool {
-        if !self.dirty || self.highest_id.is_none() {
-            return false;
-        }
-        let Some(last) = self.last_feedback_at else {
-            return true;
-        };
-        let min_interval = if self.urgent {
-            FEEDBACK_URGENT_INTERVAL
-        } else {
-            FEEDBACK_REGULAR_INTERVAL
-        };
-        now.saturating_duration_since(last) >= min_interval
-    }
-
-    pub(super) fn next_feedback_deadline(&self) -> Option<Instant> {
-        if !self.dirty {
-            return None;
-        }
-        let base = self.last_feedback_at?;
-        let interval = if self.urgent {
-            FEEDBACK_URGENT_INTERVAL
-        } else {
-            FEEDBACK_REGULAR_INTERVAL
-        };
-        Some(base + interval)
-    }
-
-    fn scan_window(&self, highest: u64) -> (u32, u32, u8) {
-        if highest < self.window_base {
-            return (0, 0, 0);
-        }
-        let span = (highest - self.window_base + 1).min(BITMAP_BITS);
-        let start = highest + 1 - span;
-        let mut missing = 0u32;
-        let mut cur_burst = 0u8;
-        let mut max_burst = 0u8;
-        for id in start..=highest {
-            if self.get_bit(id) {
-                cur_burst = 0;
-            } else {
-                missing += 1;
-                cur_burst = cur_burst.saturating_add(1);
-                if cur_burst > max_burst {
-                    max_burst = cur_burst;
-                }
-            }
-        }
-        (span as u32, missing, max_burst)
-    }
-
-    #[inline]
-    fn set_bit(&mut self, id: u64) {
-        let idx = (id % BITMAP_BITS) as usize;
-        self.seen[idx / 64] |= 1u64 << (idx % 64);
-    }
-
-    #[inline]
-    fn clear_bit(&mut self, id: u64) {
-        let idx = (id % BITMAP_BITS) as usize;
-        self.seen[idx / 64] &= !(1u64 << (idx % 64));
-    }
-
-    #[inline]
-    fn get_bit(&self, id: u64) -> bool {
-        let idx = (id % BITMAP_BITS) as usize;
-        (self.seen[idx / 64] & (1u64 << (idx % 64))) != 0
-    }
-}
-
 /// 发送端当前生效的 FEC 编码策略。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct TxPolicy {
@@ -229,10 +43,19 @@ pub(super) struct TxPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AdaptiveMode {
     Disabled,
-    ForcedActive,
-    AutoStandby,
-    AutoProbing { started_at: Instant },
-    AutoActive { last_loss_at: Instant },
+    ForcedActive {
+        ratio_bps: u16,
+    },
+    AutoStandby {
+        suppress_probe_until: Option<Instant>,
+    },
+    AutoProbing {
+        started_at: Instant,
+    },
+    AutoActive {
+        last_loss_at: Instant,
+        ratio_bps: u16,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -246,7 +69,7 @@ pub(super) struct AdaptiveController {
     mode: AdaptiveMode,
     supports_feedback: bool,
     last_report: Option<DirectionalReport>,
-    current_ratio_bps: u16,
+    last_decay_at: Option<Instant>,
 }
 
 impl AdaptiveController {
@@ -255,25 +78,36 @@ impl AdaptiveController {
             mode: AdaptiveMode::Disabled,
             supports_feedback: false,
             last_report: None,
-            current_ratio_bps: 0,
+            last_decay_at: None,
         }
     }
 
-    pub(super) fn configure(&mut self, supports_v1: bool, supports_auto: bool, forced: bool) {
+    /// 根据本端与对端能力协商自适应状态，并返回对应的连接 FEC 阶段。
+    pub(super) fn configure(
+        &mut self,
+        supports_v1: bool,
+        supports_auto: bool,
+        forced: bool,
+    ) -> Phase {
         self.supports_feedback = supports_v1 && supports_auto;
         self.last_report = None;
+        self.last_decay_at = None;
         if !supports_v1 {
             self.mode = AdaptiveMode::Disabled;
-            self.current_ratio_bps = 0;
+            Phase::Disabled
         } else if forced {
-            self.mode = AdaptiveMode::ForcedActive;
-            self.current_ratio_bps = DEFAULT_FORCED_RATIO_BPS;
+            self.mode = AdaptiveMode::ForcedActive {
+                ratio_bps: DEFAULT_FORCED_RATIO_BPS,
+            };
+            Phase::Active
         } else if supports_auto {
-            self.mode = AdaptiveMode::AutoStandby;
-            self.current_ratio_bps = 0;
+            self.mode = AdaptiveMode::AutoStandby {
+                suppress_probe_until: None,
+            };
+            Phase::Auto
         } else {
             self.mode = AdaptiveMode::Disabled;
-            self.current_ratio_bps = 0;
+            Phase::Disabled
         }
     }
 
@@ -289,13 +123,13 @@ impl AdaptiveController {
     pub(super) fn is_actively_encoding(&self) -> bool {
         matches!(
             self.mode,
-            AdaptiveMode::ForcedActive
+            AdaptiveMode::ForcedActive { .. }
                 | AdaptiveMode::AutoProbing { .. }
                 | AdaptiveMode::AutoActive { .. }
         )
     }
 
-    /// 校验并吸收对端发回的 16 字节单向丢包反馈，拒绝窗口外的伪造包。
+    /// 校验并吸收对端发回的 16 字节单向丢包反馈，拒绝窗口外与乱序/重放的伪造包。
     pub(super) fn on_feedback(
         &mut self,
         frame: FeedbackFrame,
@@ -308,6 +142,14 @@ impl AdaptiveController {
         let latest_sent = next_source_id - 1;
         if frame.rx_acked_id > latest_sent
             || latest_sent.saturating_sub(frame.rx_acked_id) > MAX_ACK_LOOKBACK
+        {
+            return false;
+        }
+        // `RxLossTracker::poll_feedback` 每次回报后单调推进 `window_base = highest + 1`，
+        // 拒绝 `rx_acked_id <= prev` 可防止乱序或重放的高丢包反馈覆盖最新健康状态。
+        if self
+            .last_report
+            .is_some_and(|prev| frame.rx_acked_id <= prev.frame.rx_acked_id)
         {
             return false;
         }
@@ -329,82 +171,100 @@ impl AdaptiveController {
 
         match self.mode {
             AdaptiveMode::Disabled => TxPolicy::default(),
-            AdaptiveMode::ForcedActive => {
+            AdaptiveMode::ForcedActive { ratio_bps } => {
                 let target = if let Some(rep) = fresh_report {
                     compute_directional_ratio(rep.frame, congestion, true)
                 } else if ping_loss_detected {
-                    compute_ping_ratio(link, congestion, true)
+                    let baseline =
+                        compute_ping_ratio(link, congestion, true).max(DEFAULT_FORCED_RATIO_BPS);
+                    if congestion {
+                        baseline.min(CONGESTION_CAPPED_RATIO_BPS)
+                    } else {
+                        baseline
+                    }
                 } else {
                     // 强制模式无单向反馈前保持基线 20%，保证首包丢包即可恢复。
                     DEFAULT_FORCED_RATIO_BPS
                 };
-                self.current_ratio_bps = smooth_ratio(self.current_ratio_bps, target);
+                let mut next_ratio = self.smooth_ratio(ratio_bps, target, now);
                 if congestion {
-                    self.current_ratio_bps =
-                        self.current_ratio_bps.min(CONGESTION_CAPPED_RATIO_BPS);
+                    next_ratio = next_ratio.min(CONGESTION_CAPPED_RATIO_BPS);
                 }
+                self.mode = AdaptiveMode::ForcedActive {
+                    ratio_bps: next_ratio,
+                };
                 TxPolicy {
                     encode_sources: true,
-                    repair_ratio_bps: self.current_ratio_bps,
+                    repair_ratio_bps: next_ratio,
                     tail_repair: true,
                 }
             }
-            AdaptiveMode::AutoStandby => {
-                if ping_loss_detected {
+            AdaptiveMode::AutoStandby {
+                mut suppress_probe_until,
+            } => {
+                if !ping_loss_detected {
+                    suppress_probe_until = None;
+                }
+                let cooled_down = suppress_probe_until.is_none_or(|until| now >= until);
+                if ping_loss_detected && cooled_down {
                     self.mode = AdaptiveMode::AutoProbing { started_at: now };
-                    self.current_ratio_bps = if congestion {
-                        MIN_ACTIVE_RATIO_BPS
-                    } else {
-                        PROBE_RATIO_BPS
-                    };
+                    self.last_decay_at = None;
                     TxPolicy {
                         encode_sources: true,
-                        repair_ratio_bps: self.current_ratio_bps,
+                        repair_ratio_bps: probe_ratio(congestion),
                         tail_repair: !congestion,
                     }
                 } else {
-                    self.current_ratio_bps = 0;
+                    self.mode = AdaptiveMode::AutoStandby {
+                        suppress_probe_until,
+                    };
                     TxPolicy::default()
                 }
             }
             AdaptiveMode::AutoProbing { started_at } => {
-                if let Some(rep) = fresh_report {
+                let probe_report = fresh_report.filter(|rep| rep.received_at >= started_at);
+                if let Some(rep) = probe_report {
                     if rep.frame.raw_loss_bps >= DIR_TRIGGER_LOSS_BPS
                         || rep.frame.unrecoverable_bps > 0
                     {
-                        self.mode = AdaptiveMode::AutoActive { last_loss_at: now };
                         let target = compute_directional_ratio(rep.frame, congestion, false);
-                        self.current_ratio_bps = target;
+                        self.mode = AdaptiveMode::AutoActive {
+                            last_loss_at: now,
+                            ratio_bps: target,
+                        };
+                        self.last_decay_at = Some(now);
                         return TxPolicy {
                             encode_sources: true,
-                            repair_ratio_bps: self.current_ratio_bps,
+                            repair_ratio_bps: target,
                             tail_repair: !congestion,
                         };
                     }
-                    // 单向确认零丢包（如非对称链路的健康方向），试探期满后立即退回 Plain 省流。
+                    // 单向确认零丢包（如非对称链路的健康方向），试探期满后退回 Plain 并进入冷却避免立即重探。
                     if now.saturating_duration_since(started_at) >= PROBE_DURATION {
-                        self.mode = AdaptiveMode::AutoStandby;
-                        self.current_ratio_bps = 0;
+                        self.mode = AdaptiveMode::AutoStandby {
+                            suppress_probe_until: ping_loss_detected
+                                .then_some(now + ASYMMETRIC_PROBE_COOLDOWN),
+                        };
                         return TxPolicy::default();
                     }
                 } else if now.saturating_duration_since(started_at) >= PROBE_DURATION
                     && !ping_loss_detected
                 {
-                    self.mode = AdaptiveMode::AutoStandby;
-                    self.current_ratio_bps = 0;
+                    self.mode = AdaptiveMode::AutoStandby {
+                        suppress_probe_until: None,
+                    };
                     return TxPolicy::default();
                 }
                 TxPolicy {
                     encode_sources: true,
-                    repair_ratio_bps: if congestion {
-                        MIN_ACTIVE_RATIO_BPS
-                    } else {
-                        PROBE_RATIO_BPS
-                    },
+                    repair_ratio_bps: probe_ratio(congestion),
                     tail_repair: !congestion,
                 }
             }
-            AdaptiveMode::AutoActive { last_loss_at } => {
+            AdaptiveMode::AutoActive {
+                last_loss_at,
+                ratio_bps,
+            } => {
                 let mut updated_last_loss = last_loss_at;
                 let target = if let Some(rep) = fresh_report {
                     if rep.frame.raw_loss_bps >= DIR_CLEAR_LOSS_BPS
@@ -421,30 +281,66 @@ impl AdaptiveController {
                 };
 
                 let quiet_for = now.saturating_duration_since(updated_last_loss);
-                let dir_clean = fresh_report.is_none_or(|rep| {
-                    rep.frame.raw_loss_bps < DIR_CLEAR_LOSS_BPS && rep.frame.unrecoverable_bps == 0
-                });
-                if dir_clean && !ping_loss_detected && quiet_for >= HOLD_DOWN_DURATION {
-                    self.mode = AdaptiveMode::AutoStandby;
-                    self.current_ratio_bps = 0;
+                // 存在新鲜单向反馈时以单向确认作为权威退出依据（允许非对称链路健康方向退回 Plain）；
+                // 无单向反馈时才要求双向 Ping 也无丢包。
+                let can_exit = if let Some(rep) = fresh_report {
+                    rep.frame.raw_loss_bps < DIR_CLEAR_LOSS_BPS
+                        && rep.frame.unrecoverable_bps == 0
+                        && quiet_for >= HOLD_DOWN_DURATION
+                } else {
+                    !ping_loss_detected && quiet_for >= HOLD_DOWN_DURATION
+                };
+                if can_exit {
+                    self.mode = AdaptiveMode::AutoStandby {
+                        suppress_probe_until: ping_loss_detected
+                            .then_some(now + ASYMMETRIC_PROBE_COOLDOWN),
+                    };
+                    self.last_decay_at = None;
                     return TxPolicy::default();
                 }
 
+                let mut next_ratio = self.smooth_ratio(ratio_bps, target, now);
+                if congestion {
+                    next_ratio = next_ratio.min(CONGESTION_CAPPED_RATIO_BPS);
+                }
                 self.mode = AdaptiveMode::AutoActive {
                     last_loss_at: updated_last_loss,
+                    ratio_bps: next_ratio,
                 };
-                self.current_ratio_bps = smooth_ratio(self.current_ratio_bps, target);
-                if congestion {
-                    self.current_ratio_bps =
-                        self.current_ratio_bps.min(CONGESTION_CAPPED_RATIO_BPS);
-                }
                 TxPolicy {
                     encode_sources: true,
-                    repair_ratio_bps: self.current_ratio_bps,
-                    tail_repair: !congestion && self.current_ratio_bps >= MIN_ACTIVE_RATIO_BPS,
+                    repair_ratio_bps: next_ratio,
+                    tail_repair: !congestion && next_ratio >= MIN_ACTIVE_RATIO_BPS,
                 }
             }
         }
+    }
+
+    fn smooth_ratio(&mut self, current: u16, target: u16, now: Instant) -> u16 {
+        if current == 0 || target >= current {
+            // 丢包上升时立即拉升，不做慢爬坡。
+            self.last_decay_at = Some(now);
+            target
+        } else if self
+            .last_decay_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= RATIO_DECAY_INTERVAL)
+        {
+            // 按时间节拍平滑回落（每 300ms 向目标收敛 25%），防止高频 evaluate 在毫秒内塌缩冗余。
+            self.last_decay_at = Some(now);
+            let diff = current - target;
+            current - diff.div_ceil(4)
+        } else {
+            current
+        }
+    }
+}
+
+#[inline]
+fn probe_ratio(congestion: bool) -> u16 {
+    if congestion {
+        MIN_ACTIVE_RATIO_BPS
+    } else {
+        PROBE_RATIO_BPS
     }
 }
 
@@ -475,7 +371,7 @@ fn compute_directional_ratio(frame: FeedbackFrame, congestion: bool, forced: boo
     } else {
         MAX_ACTIVE_RATIO_BPS
     };
-    (desired as u16).clamp(MIN_ACTIVE_RATIO_BPS, max_cap)
+    desired.clamp(u32::from(MIN_ACTIVE_RATIO_BPS), u32::from(max_cap)) as u16
 }
 
 fn compute_ping_ratio(link: LinkQualitySnapshot, congestion: bool, forced: bool) -> u16 {
@@ -496,18 +392,7 @@ fn compute_ping_ratio(link: LinkQualitySnapshot, congestion: bool, forced: bool)
     } else {
         MAX_ACTIVE_RATIO_BPS
     };
-    (desired as u16).clamp(MIN_ACTIVE_RATIO_BPS, max_cap)
-}
-
-fn smooth_ratio(current: u16, target: u16) -> u16 {
-    if current == 0 || target >= current {
-        // 丢包上升时立即拉升，不做慢爬坡。
-        target
-    } else {
-        // 链路转好时平滑回落（每次向目标收敛 25%），避免临界点剧烈震荡。
-        let diff = current - target;
-        current - diff.div_ceil(4)
-    }
+    desired.clamp(u32::from(MIN_ACTIVE_RATIO_BPS), u32::from(max_cap)) as u16
 }
 
 #[cfg(test)]
@@ -526,29 +411,9 @@ mod tests {
     }
 
     #[test]
-    fn rx_loss_tracker_measures_gaps_bursts_and_recovery() {
-        let mut tracker = RxLossTracker::default();
-        let t0 = Instant::now();
-        // 发送 0..10，丢掉 3、4、5（3 连丢突发）并恢复其中 1 个。
-        for id in [0, 1, 2, 6, 7, 8, 9] {
-            tracker.record_source(id);
-        }
-        tracker.record_recovered(3);
-
-        let fb = tracker.poll_feedback(t0).expect("first feedback emitted");
-        assert_eq!(fb.rx_acked_id, 9);
-        assert_eq!(fb.window_packets, 10);
-        assert_eq!(fb.raw_loss_bps, 3_000);
-        assert_eq!(fb.unrecoverable_bps, 2_000);
-        assert_eq!(fb.max_burst, 3);
-        // 空闲无新包时不再重复生成反馈。
-        assert!(tracker.poll_feedback(t0 + Duration::from_secs(1)).is_none());
-    }
-
-    #[test]
     fn auto_mode_stays_plain_when_clean_and_activates_directionally_on_loss() {
         let mut ctrl = AdaptiveController::new_waiting();
-        ctrl.configure(true, true, false);
+        assert_eq!(ctrl.configure(true, true, false), Phase::Auto);
         let t0 = Instant::now();
 
         // 0% 丢包保持纯 Plain（零编码、零冗余）。
@@ -594,13 +459,13 @@ mod tests {
         ));
         let policy = ctrl.evaluate(t_clean, clean_link());
         assert!(!policy.encode_sources);
-        assert_eq!(ctrl.mode(), AdaptiveMode::AutoStandby);
+        assert!(matches!(ctrl.mode(), AdaptiveMode::AutoStandby { .. }));
     }
 
     #[test]
-    fn asymmetric_clean_direction_exits_probe_back_to_plain() {
+    fn asymmetric_clean_direction_exits_probe_with_cooldown_and_exits_active() {
         let mut ctrl = AdaptiveController::new_waiting();
-        ctrl.configure(true, true, false);
+        assert_eq!(ctrl.configure(true, true, false), Phase::Auto);
         let t0 = Instant::now();
 
         let mut ping_loss = clean_link();
@@ -608,7 +473,7 @@ mod tests {
         let _ = ctrl.evaluate(t0, ping_loss);
         assert!(matches!(ctrl.mode(), AdaptiveMode::AutoProbing { .. }));
 
-        // 对端确认本方向单向 0% 丢包，2s 试探结束后立即回到 AutoStandby。
+        // 对端确认本方向单向 0% 丢包，2s 试探结束后回到 AutoStandby 并抑制立即重探。
         let t1 = t0 + PROBE_DURATION;
         assert!(ctrl.on_feedback(
             FeedbackFrame {
@@ -623,13 +488,51 @@ mod tests {
         ));
         let policy = ctrl.evaluate(t1, ping_loss);
         assert!(!policy.encode_sources);
-        assert_eq!(ctrl.mode(), AdaptiveMode::AutoStandby);
+        assert!(matches!(ctrl.mode(), AdaptiveMode::AutoStandby { .. }));
+
+        // 冷却期内持续存在反向 Ping 丢包也不会振荡回 AutoProbing。
+        let still_standby = ctrl.evaluate(t1 + Duration::from_secs(5), ping_loss);
+        assert!(!still_standby.encode_sources);
+        assert!(matches!(ctrl.mode(), AdaptiveMode::AutoStandby { .. }));
+
+        // 冷却期结束后可再次试探，并验证 AutoActive 在反向 Ping 持续丢包时也能凭单向零丢包退出。
+        let t2 = t1 + ASYMMETRIC_PROBE_COOLDOWN;
+        assert!(ctrl.evaluate(t2, ping_loss).encode_sources);
+        assert!(ctrl.on_feedback(
+            FeedbackFrame {
+                rx_acked_id: 20,
+                raw_loss_bps: 1_000,
+                unrecoverable_bps: 0,
+                max_burst: 1,
+                window_packets: 10,
+            },
+            25,
+            t2 + Duration::from_millis(100),
+        ));
+        let _ = ctrl.evaluate(t2 + Duration::from_millis(100), ping_loss);
+        assert!(matches!(ctrl.mode(), AdaptiveMode::AutoActive { .. }));
+
+        let t3 = t2 + Duration::from_millis(100) + HOLD_DOWN_DURATION;
+        assert!(ctrl.on_feedback(
+            FeedbackFrame {
+                rx_acked_id: 40,
+                raw_loss_bps: 0,
+                unrecoverable_bps: 0,
+                max_burst: 0,
+                window_packets: 20,
+            },
+            45,
+            t3,
+        ));
+        let exit_policy = ctrl.evaluate(t3, ping_loss);
+        assert!(!exit_policy.encode_sources);
+        assert!(matches!(ctrl.mode(), AdaptiveMode::AutoStandby { .. }));
     }
 
     #[test]
-    fn congestion_caps_redundancy_and_spoofed_ack_is_rejected() {
+    fn congestion_caps_redundancy_and_spoofed_or_replayed_ack_is_rejected() {
         let mut ctrl = AdaptiveController::new_waiting();
-        ctrl.configure(true, true, true);
+        assert_eq!(ctrl.configure(true, true, true), Phase::Active);
         let t0 = Instant::now();
 
         // 窗口外伪造 rx_acked_id 必须拒绝。
@@ -657,6 +560,30 @@ mod tests {
             20,
             t0,
         ));
+        // 相同或更旧 rx_acked_id 的重放/乱序反馈必须拒绝。
+        assert!(!ctrl.on_feedback(
+            FeedbackFrame {
+                rx_acked_id: 19,
+                raw_loss_bps: 0,
+                unrecoverable_bps: 0,
+                max_burst: 0,
+                window_packets: 20,
+            },
+            25,
+            t0 + Duration::from_millis(100),
+        ));
+        assert!(!ctrl.on_feedback(
+            FeedbackFrame {
+                rx_acked_id: 10,
+                raw_loss_bps: 5_000,
+                unrecoverable_bps: 5_000,
+                max_burst: 5,
+                window_packets: 20,
+            },
+            25,
+            t0 + Duration::from_millis(200),
+        ));
+
         let congested = LinkQualitySnapshot {
             srtt_us: 100_000,
             rttvar_us: 15_000,
@@ -667,5 +594,33 @@ mod tests {
         };
         let policy = ctrl.evaluate(t0, congested);
         assert!(policy.repair_ratio_bps <= CONGESTION_CAPPED_RATIO_BPS);
+    }
+
+    #[test]
+    fn forced_mode_does_not_drop_below_baseline_on_ping_loss_and_decay_is_time_paced() {
+        let mut ctrl = AdaptiveController::new_waiting();
+        assert_eq!(ctrl.configure(true, false, true), Phase::Active);
+        let t0 = Instant::now();
+
+        let mut mild_ping_loss = clean_link();
+        mild_ping_loss.short_loss_bps = 300; // 3% -> ping formula alone would be 720 bps < 2000 bps
+        let policy = ctrl.evaluate(t0, mild_ping_loss);
+        assert_eq!(policy.repair_ratio_bps, DEFAULT_FORCED_RATIO_BPS);
+
+        // 高频调用 evaluate 不应在数毫秒内将冗余塌缩到目标值。
+        let mut high_loss = clean_link();
+        high_loss.short_loss_bps = 3_000;
+        let peak = ctrl.evaluate(t0 + Duration::from_millis(10), high_loss);
+        assert!(peak.repair_ratio_bps >= 4_000);
+
+        let after_5ms = ctrl.evaluate(t0 + Duration::from_millis(15), clean_link());
+        assert_eq!(after_5ms.repair_ratio_bps, peak.repair_ratio_bps);
+
+        let after_decay = ctrl.evaluate(
+            t0 + Duration::from_millis(10) + RATIO_DECAY_INTERVAL,
+            clean_link(),
+        );
+        assert!(after_decay.repair_ratio_bps < peak.repair_ratio_bps);
+        assert!(after_decay.repair_ratio_bps > DEFAULT_FORCED_RATIO_BPS);
     }
 }

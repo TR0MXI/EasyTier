@@ -30,24 +30,28 @@ impl LinkQuality {
         Self::default()
     }
 
-    /// 按 RFC 6298 更新平滑 RTT 与抖动估计，并同步更新近期最小 RTT 基准。
-    pub(crate) fn record_rtt_sample(&self, rtt_us: u32, baseline_min_us: u32) {
+    /// 按 RFC 6298 更新平滑 RTT 与抖动估计，并同步更新近期最小 RTT 基准；返回最新 `rttvar_us`。
+    pub(crate) fn record_rtt_sample(&self, rtt_us: u32, baseline_min_us: u32) -> u32 {
         let rtt_us = rtt_us.max(1);
         let prev_srtt = self.srtt_us.load(Ordering::Relaxed);
         let (next_srtt, next_rttvar) = if prev_srtt == 0 {
             (rtt_us, (rtt_us / 2).max(1))
         } else {
             let prev_var = self.rttvar_us.load(Ordering::Relaxed);
-            let diff = prev_srtt.abs_diff(rtt_us);
-            let next_var = (prev_var.saturating_mul(3).saturating_add(diff)) / 4;
-            let next_srtt = (prev_srtt.saturating_mul(7).saturating_add(rtt_us)) / 8;
+            let diff = u64::from(prev_srtt.abs_diff(rtt_us));
+            let next_var = ((u64::from(prev_var) * 3 + diff) / 4).min(u64::from(u32::MAX)) as u32;
+            let next_srtt = ((u64::from(prev_srtt) * 7 + u64::from(rtt_us)) / 8)
+                .min(u64::from(u32::MAX)) as u32;
             (next_srtt.max(1), next_var)
         };
-        self.srtt_us.store(next_srtt, Ordering::Relaxed);
+        // 先写入辅助字段，再以 Release 发布 `srtt_us`，与 `snapshot()` 的 Acquire 形成同步，
+        // 避免并发读取者在首次测量时看到 `srtt_us > 0` 而 `rttvar_us`/`min_rtt_us` 仍为 0。
         self.rttvar_us.store(next_rttvar, Ordering::Relaxed);
         if baseline_min_us > 0 {
             self.min_rtt_us.store(baseline_min_us, Ordering::Relaxed);
         }
+        self.srtt_us.store(next_srtt, Ordering::Release);
+        next_rttvar
     }
 
     pub(crate) fn record_loss_state(&self, consecutive_losses: u32, short_loss_bps: u32) {
@@ -59,8 +63,9 @@ impl LinkQuality {
 
     #[inline]
     pub(crate) fn snapshot(&self, queue_pressure_permille: u16) -> LinkQualitySnapshot {
+        let srtt_us = self.srtt_us.load(Ordering::Acquire);
         LinkQualitySnapshot {
-            srtt_us: self.srtt_us.load(Ordering::Relaxed),
+            srtt_us,
             rttvar_us: self.rttvar_us.load(Ordering::Relaxed),
             min_rtt_us: self.min_rtt_us.load(Ordering::Relaxed),
             consecutive_ping_losses: self.consecutive_ping_losses.load(Ordering::Relaxed),
@@ -160,6 +165,9 @@ pub(crate) fn should_switch_default(
     if cur.is_healthy() && !cand.is_healthy() {
         return false;
     }
+    if !cur.is_healthy() && !cand.is_healthy() {
+        return conn_selection_key(cand, cand_punched) < conn_selection_key(cur, cur_punched);
+    }
     if !cur.is_measured() && cand.is_measured() {
         return true;
     }
@@ -256,5 +264,13 @@ mod tests {
         let clean = snap(20, 2, 0, 0);
         assert!(!should_migrate_flow(degraded, clean, false));
         assert!(should_migrate_flow(degraded, clean, true));
+    }
+
+    #[test]
+    fn unhealthy_default_switches_to_less_degraded_candidate() {
+        let dying = snap(20, 1, 2_000, 4);
+        let single_miss = snap(25, 2, 500, 1);
+        assert!(should_switch_default((dying, false), (single_miss, false)));
+        assert!(!should_switch_default((single_miss, false), (dying, false)));
     }
 }

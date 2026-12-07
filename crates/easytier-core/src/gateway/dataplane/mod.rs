@@ -598,60 +598,61 @@ where
         };
 
         let prefer_wrapped = options.transport == DataPlaneTransportPreference::PreferWrapped;
-        let transport_proxy = self.transport_proxy.as_ref().and_then(Weak::upgrade);
-        let quic_ready = if prefer_wrapped && overlay_destination {
-            match &transport_proxy {
-                Some(proxy) => {
-                    options
-                        .deadline
-                        .run(async {
-                            Ok::<_, DataPlaneError>(
-                                proxy.source_connect_ready(WrappedTransportKind::Quic).await,
-                            )
-                        })
-                        .await?
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
-        let quic_allowed = if prefer_wrapped && quic_ready {
-            options
+        let check_wrapped = prefer_wrapped && overlay_destination && !local_virtual_destination;
+        let transport_proxy = check_wrapped
+            .then(|| self.transport_proxy.as_ref().and_then(Weak::upgrade))
+            .flatten();
+        let (quic_ready, quic_allowed) = if let Some(proxy) = &transport_proxy {
+            let ready = options
                 .deadline
                 .run(async {
-                    Ok::<_, DataPlaneError>(packet_io.check_allow_quic_to_dst(&dst_addr.ip()).await)
+                    Ok::<_, DataPlaneError>(
+                        proxy.source_connect_ready(WrappedTransportKind::Quic).await,
+                    )
                 })
-                .await?
+                .await?;
+            let allowed = if ready {
+                options
+                    .deadline
+                    .run(async {
+                        Ok::<_, DataPlaneError>(
+                            packet_io.check_allow_quic_to_dst(&dst_addr.ip()).await,
+                        )
+                    })
+                    .await?
+            } else {
+                false
+            };
+            (ready, allowed)
         } else {
-            false
+            (false, false)
         };
-        let kcp_ready = if prefer_wrapped && overlay_destination && !(quic_ready && quic_allowed) {
-            match &transport_proxy {
-                Some(proxy) => {
-                    options
-                        .deadline
-                        .run(async {
-                            Ok::<_, DataPlaneError>(
-                                proxy.source_connect_ready(WrappedTransportKind::Kcp).await,
-                            )
-                        })
-                        .await?
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
-        let kcp_allowed = if prefer_wrapped && kcp_ready {
-            options
+        let (kcp_ready, kcp_allowed) = if let Some(proxy) = &transport_proxy
+            && !(quic_ready && quic_allowed)
+        {
+            let ready = options
                 .deadline
                 .run(async {
-                    Ok::<_, DataPlaneError>(packet_io.check_allow_kcp_to_dst(&dst_addr.ip()).await)
+                    Ok::<_, DataPlaneError>(
+                        proxy.source_connect_ready(WrappedTransportKind::Kcp).await,
+                    )
                 })
-                .await?
+                .await?;
+            let allowed = if ready {
+                options
+                    .deadline
+                    .run(async {
+                        Ok::<_, DataPlaneError>(
+                            packet_io.check_allow_kcp_to_dst(&dst_addr.ip()).await,
+                        )
+                    })
+                    .await?
+            } else {
+                false
+            };
+            (ready, allowed)
         } else {
-            false
+            (false, false)
         };
 
         Ok(DataPlaneTcpRouteInput {

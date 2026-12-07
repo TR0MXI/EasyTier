@@ -32,9 +32,9 @@ use crate::{
 };
 
 pub use dialer::ManualTunnelConnector;
-pub(crate) use dialer::{
-    collect_bind_addrs, convert_idn_to_ascii, interleave_happy_eyeballs, resolve_remote_addr,
-};
+#[cfg(feature = "endpoint-discovery")]
+pub(crate) use dialer::interleave_happy_eyeballs;
+pub(crate) use dialer::{collect_bind_addrs, convert_idn_to_ascii, resolve_remote_addr};
 #[cfg(test)]
 pub(crate) use retry::resolve_manual_endpoint;
 use retry::{
@@ -302,7 +302,7 @@ where
     }
 
     /// 清除所有手动端点的退避计划，使网络恢复后立即可触发重连。
-    pub fn reset_backoffs(&self) {
+    pub(crate) fn reset_backoffs(&self) {
         self.data.state.state_lock.lock().clear();
     }
 

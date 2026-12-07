@@ -135,8 +135,7 @@ impl<'a> LocalDeliveryWorker<'a> {
             .peer_manager_header()
             .is_some_and(|hdr| hdr.packet_type == crate::packet::PacketType::Data as u8)
         {
-            let overlay_mtu =
-                crate::packet::mss::effective_overlay_mtu(&self.delivery.settings.flags(), true);
+            let overlay_mtu = self.delivery.settings.effective_overlay_mtu();
             crate::packet::mss::clamp_tcp_mss_in_place(local.packet.mut_payload(), overlay_mtu);
         }
 

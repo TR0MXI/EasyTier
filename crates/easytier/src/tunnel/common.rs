@@ -118,9 +118,7 @@ impl Bindable for TcpSocket {
     const PROTOCOL: Option<socket2::Protocol> = Some(socket2::Protocol::TCP);
 
     fn finalize(socket: socket2::Socket) -> Result<Self, TunnelError> {
-        let socket = TcpSocket::from_std_stream(socket.into());
-        configure_tunnel_tcp_socket(&socket2::SockRef::from(&socket));
-        Ok(socket)
+        Ok(TcpSocket::from_std_stream(socket.into()))
     }
 }
 
@@ -138,7 +136,6 @@ impl Bindable for UdpSocket {
     const PROTOCOL: Option<socket2::Protocol> = Some(socket2::Protocol::UDP);
 
     fn finalize(socket: socket2::Socket) -> Result<Self, TunnelError> {
-        configure_udp_buffers(&socket2::SockRef::from(&socket));
         Ok(UdpSocket::from_std(socket.into())?)
     }
 }

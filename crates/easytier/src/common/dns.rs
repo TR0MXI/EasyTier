@@ -40,11 +40,11 @@ use easytier_core::socket::{NetNamespace, tcp::TcpBindOptions, udp::UdpBindOptio
 pub fn get_default_resolver_config() -> ResolverConfig {
     let mut default_resolve_config = ResolverConfig::new();
     default_resolve_config.add_name_server(NameServerConfig::new(
-        "223.5.5.5:53".parse().unwrap(),
+        SocketAddr::from(([223, 5, 5, 5], 53)),
         Protocol::Udp,
     ));
     default_resolve_config.add_name_server(NameServerConfig::new(
-        "180.184.1.1:53".parse().unwrap(),
+        SocketAddr::from(([180, 184, 1, 1], 53)),
         Protocol::Udp,
     ));
     default_resolve_config
@@ -426,21 +426,25 @@ impl DnsResolver for RuntimeDnsResolver {
 impl DnsRecordResolver for RuntimeDnsResolver {
     async fn resolve_txt(&self, query: DnsQuery) -> anyhow::Result<String> {
         let context = RuntimeDnsIoContext::from_socket_context(&query.context);
-        if context.is_process_default() {
-            return Ok(resolve_txt_record(&query.host).await?);
-        }
-
-        let resolver = self.contextual_resolver(context);
-        let response = resolver
-            .txt_lookup(&query.host)
-            .await
-            .with_context(|| format!("txt_lookup failed, domain_name: {}", query.host))?;
+        let response = if context.is_process_default() {
+            RESOLVER
+                .txt_lookup(&query.host)
+                .await
+                .with_context(|| format!("txt_lookup failed, domain_name: {}", query.host))?
+        } else {
+            self.contextual_resolver(context)
+                .txt_lookup(&query.host)
+                .await
+                .with_context(|| format!("txt_lookup failed, domain_name: {}", query.host))?
+        };
         let record = response
             .iter()
             .next()
             .with_context(|| format!("no txt record found, domain_name: {}", query.host))?;
-        join_txt_chunks(record.txt_data())
-            .with_context(|| format!("empty txt record, domain_name: {}", query.host))
+        let txt_data = join_txt_chunks(record.txt_data())
+            .with_context(|| format!("empty txt record, domain_name: {}", query.host))?;
+        tracing::info!(?txt_data, domain_name = %query.host, "get txt record");
+        Ok(txt_data)
     }
 
     async fn resolve_srv(&self, query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
@@ -478,35 +482,15 @@ impl DnsRecordResolver for RuntimeDnsResolver {
 
 #[cfg(feature = "dns-resolver")]
 fn join_txt_chunks<T: AsRef<[u8]>>(chunks: &[T]) -> Option<String> {
-    if chunks.is_empty() {
+    let total_len: usize = chunks.iter().map(|chunk| chunk.as_ref().len()).sum();
+    if total_len == 0 {
         return None;
     }
-    let total_len = chunks.iter().map(|chunk| chunk.as_ref().len()).sum();
     let mut joined = Vec::with_capacity(total_len);
     for chunk in chunks {
         joined.extend_from_slice(chunk.as_ref());
     }
     Some(String::from_utf8_lossy(&joined).into_owned())
-}
-
-#[cfg(feature = "dns-resolver")]
-async fn resolve_txt_record(domain_name: &str) -> Result<String, Error> {
-    let r = RESOLVER.clone();
-    let response = r
-        .txt_lookup(domain_name)
-        .await
-        .with_context(|| format!("txt_lookup failed, domain_name: {}", domain_name))?;
-
-    let txt_record = response
-        .iter()
-        .next()
-        .with_context(|| format!("no txt record found, domain_name: {}", domain_name))?;
-
-    let txt_data = join_txt_chunks(txt_record.txt_data())
-        .with_context(|| format!("empty txt record, domain_name: {}", domain_name))?;
-    tracing::info!(?txt_data, ?domain_name, "get txt record");
-
-    Ok(txt_data)
 }
 
 pub async fn socket_addrs(
@@ -650,6 +634,7 @@ mod tests {
     #[test]
     fn join_txt_chunks_concatenates_multi_string_records() {
         assert_eq!(join_txt_chunks::<&[u8]>(&[]), None);
+        assert_eq!(join_txt_chunks(&[b"".as_slice()]), None);
         assert_eq!(
             join_txt_chunks(&[b"tcp://peer.example".as_slice(), b":11010".as_slice()]),
             Some("tcp://peer.example:11010".to_owned())

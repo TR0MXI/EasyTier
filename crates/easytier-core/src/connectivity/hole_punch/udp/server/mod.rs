@@ -108,7 +108,7 @@ where
         self.stop_inner().await;
     }
 
-    pub fn clear_port_mapping_cooldown(&self) {
+    pub(crate) fn clear_port_mapping_cooldown(&self) {
         self.common.clear_port_mapping_cooldown();
     }
 

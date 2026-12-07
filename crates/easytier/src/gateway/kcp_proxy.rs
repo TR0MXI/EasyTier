@@ -98,22 +98,24 @@ async fn connect_kcp_source(
                 KcpStream::new(&kcp_endpoint, conn_id).context("failed to create kcp stream")
             }
         })
-        .hedge_with(Duration::from_millis(1500), |_| true)
+        .hedge(Duration::from_millis(1500))
         .await
         .context("failed to connect to peer")
 }
 
-pub struct KcpProxySrc {
+struct KcpProxySrc {
     kcp_endpoint: Arc<KcpEndpoint>,
     tasks: JoinSet<()>,
 }
 
 impl KcpProxySrc {
-    pub async fn new(datagrams: tokio::sync::mpsc::Sender<WrappedTransportDatagram>) -> Self {
+    async fn new(datagrams: tokio::sync::mpsc::Sender<WrappedTransportDatagram>) -> Self {
         let mut kcp_endpoint = create_kcp_endpoint();
         kcp_endpoint.run().await;
 
-        let output_receiver = kcp_endpoint.output_receiver().unwrap();
+        let output_receiver = kcp_endpoint
+            .output_receiver()
+            .expect("fresh KcpEndpoint has output receiver");
         let mut tasks = JoinSet::new();
 
         tasks.spawn(handle_kcp_output(
@@ -130,7 +132,7 @@ impl KcpProxySrc {
         }
     }
 
-    pub fn get_kcp_endpoint(&self) -> Arc<KcpEndpoint> {
+    fn get_kcp_endpoint(&self) -> Arc<KcpEndpoint> {
         self.kcp_endpoint.clone()
     }
 
@@ -139,7 +141,7 @@ impl KcpProxySrc {
     }
 }
 
-pub struct KcpProxyDst {
+struct KcpProxyDst {
     kcp_endpoint: Arc<KcpEndpoint>,
     destination_ingress: WrappedTransportDestinationIngress,
     tasks: JoinSet<()>,
@@ -148,7 +150,7 @@ pub struct KcpProxyDst {
 }
 
 impl KcpProxyDst {
-    pub async fn new(
+    async fn new(
         destination_ingress: WrappedTransportDestinationIngress,
         datagrams: tokio::sync::mpsc::Sender<WrappedTransportDatagram>,
     ) -> Self {
@@ -156,7 +158,9 @@ impl KcpProxyDst {
         kcp_endpoint.run().await;
 
         let mut tasks = JoinSet::new();
-        let output_receiver = kcp_endpoint.output_receiver().unwrap();
+        let output_receiver = kcp_endpoint
+            .output_receiver()
+            .expect("fresh KcpEndpoint has output receiver");
         tasks.spawn(handle_kcp_output(
             output_receiver,
             WrappedTransportRole::Destination,

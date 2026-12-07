@@ -61,12 +61,11 @@ impl CodelAqm {
                 self.first_above_time = Some(now);
                 false
             }
-            Some(first_above) if now.duration_since(first_above) >= interval => {
+            Some(first_above) if now.saturating_duration_since(first_above) >= interval => {
                 self.dropping = true;
-                self.drop_count = if self
-                    .drop_next
-                    .is_some_and(|prev| now.duration_since(prev) < interval.saturating_mul(16))
-                {
+                self.drop_count = if self.drop_next.is_some_and(|prev| {
+                    now.saturating_duration_since(prev) < interval.saturating_mul(16)
+                }) {
                     self.drop_count.saturating_sub(2).max(1)
                 } else {
                     1
@@ -78,7 +77,7 @@ impl CodelAqm {
         }
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.first_above_time = None;
         self.dropping = false;
         self.drop_count = 0;
