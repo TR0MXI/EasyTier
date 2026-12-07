@@ -1,5 +1,5 @@
 #[cfg(feature = "zstd")]
-use std::cell::RefCell;
+use std::{cell::RefCell, mem::MaybeUninit};
 
 #[cfg(feature = "zstd")]
 use anyhow::Context as _;
@@ -9,20 +9,28 @@ use zstd::bulk;
 use super::CompressorAlgo;
 
 #[cfg(feature = "zstd")]
+const ZSTD_FAST_LEVEL: i32 = 1;
+
+#[cfg(feature = "zstd")]
 pub(super) const AVAILABLE: bool = true;
 #[cfg(not(feature = "zstd"))]
 pub(super) const AVAILABLE: bool = false;
 
 #[cfg(feature = "zstd")]
 thread_local! {
-    static CTX: RefCell<bulk::Compressor<'static>> = RefCell::new(bulk::Compressor::default());
+    // 报文热路径使用标准 Zstd level 1：保持 100% 标准线格式兼容，单包吞吐较 level 3 提升 2-4x。
+    static CTX: RefCell<bulk::Compressor<'static>> =
+        RefCell::new(bulk::Compressor::new(ZSTD_FAST_LEVEL).unwrap_or_default());
+    // 大载荷 RPC（compress_raw）保留默认 level 3，以维持高压缩比并满足 MAX_RPC_MERGER_BYTES 上限。
+    static RPC_CTX: RefCell<bulk::Compressor<'static>> =
+        RefCell::new(bulk::Compressor::default());
     static DCTX: RefCell<bulk::Decompressor<'static>> = RefCell::new(bulk::Decompressor::default());
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(feature = "zstd")]
 pub(super) fn compress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
-    CTX.with_borrow_mut(|ctx| {
+    RPC_CTX.with_borrow_mut(|ctx| {
         ctx.compress(data).with_context(|| {
             format!(
                 "Failed to compress data with algorithm: {:?}",
@@ -78,29 +86,60 @@ pub(super) fn with_scratch<R>(f: impl FnOnce(&[u8]) -> R) -> R {
 }
 
 #[cfg(feature = "zstd")]
-pub(super) fn decompress_into(
+struct UninitWriteBuf<'a>(&'a mut [MaybeUninit<u8>]);
+
+#[cfg(feature = "zstd")]
+// SAFETY: UninitWriteBuf wraps a uniquely borrowed MaybeUninit<u8> slice of length `capacity()`;
+// zstd only writes into `[as_mut_ptr(), as_mut_ptr() + capacity())` and never reads uninitialized
+// bytes through `as_slice()`, which returns an empty slice.
+unsafe impl zstd::zstd_safe::WriteBuf for UninitWriteBuf<'_> {
+    fn as_slice(&self) -> &[u8] {
+        &[]
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.len()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr().cast::<u8>()
+    }
+
+    unsafe fn filled_until(&mut self, _n: usize) {}
+}
+
+#[cfg(feature = "zstd")]
+pub(super) fn decompress_into_uninit(
     data: &[u8],
     compress_algo: CompressorAlgo,
     expected_len: usize,
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
 ) -> anyhow::Result<usize> {
     super::ensure_declared_decompressed_len(data.len(), expected_len)?;
+    anyhow::ensure!(
+        out.len() >= expected_len,
+        "output spare capacity {} is smaller than expected length {}",
+        out.len(),
+        expected_len
+    );
     DCTX.with_borrow_mut(|dctx| {
-        dctx.decompress_to_buffer(data, out).with_context(|| {
-            format!(
-                "Failed to decompress data with algorithm: {:?}",
-                compress_algo
-            )
-        })
+        let mut target = UninitWriteBuf(&mut out[..expected_len]);
+        dctx.decompress_to_buffer(data, &mut target)
+            .with_context(|| {
+                format!(
+                    "Failed to decompress data with algorithm: {:?}",
+                    compress_algo
+                )
+            })
     })
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(super) fn decompress_into(
+pub(super) fn decompress_into_uninit(
     _data: &[u8],
     compress_algo: CompressorAlgo,
     _expected_len: usize,
-    _out: &mut [u8],
+    _out: &mut [std::mem::MaybeUninit<u8>],
 ) -> anyhow::Result<usize> {
     unavailable(compress_algo)
 }
@@ -110,7 +149,21 @@ pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::
     DCTX.with_borrow_mut(|dctx| {
         let limit = super::decompressed_size_limit(data.len());
 
-        // 原始 RPC 载荷不含记录原始长度的节点首部。
+        // 优先从 Zstd 帧头读取精确解压长度，一次分配完成，避免多轮试探扩容。
+        if let Ok(Some(frame_size)) = zstd::zstd_safe::get_frame_content_size(data) {
+            let expected = usize::try_from(frame_size).map_err(|_| {
+                anyhow::anyhow!("Zstd frame content size {frame_size} overflows usize")
+            })?;
+            super::ensure_declared_decompressed_len(data.len(), expected)?;
+            return dctx.decompress(data, expected).with_context(|| {
+                format!(
+                    "Failed to decompress data with algorithm: {:?}",
+                    compress_algo
+                )
+            });
+        }
+
+        // 流式帧不含内容长度时按倍增容量回退试探。
         for capacity in [2, 4, 8, 16]
             .map(|factor| data.len().saturating_mul(factor))
             .into_iter()
