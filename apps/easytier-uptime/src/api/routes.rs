@@ -1,16 +1,14 @@
 use axum::Router;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use tower_http::compression::CompressionLayer;
 
-use super::handlers::AppState;
 use super::handlers::{
-    admin_approve_node, admin_delete_node, admin_get_nodes, admin_login, admin_revoke_approval,
-    admin_update_node, admin_verify_token, create_node, get_all_tags, get_node, get_node_health,
-    get_node_health_stats, get_nodes, health_check,
+    AppState, admin_approve_node, admin_delete_node, admin_get_nodes, admin_login,
+    admin_revoke_approval, admin_update_node, admin_verify_token, create_node, get_all_tags,
+    get_node_connect_url, get_node_health, get_node_health_stats, get_nodes, health_check,
+    test_connection,
 };
-use crate::api::{get_node_connect_url, test_connection};
 use crate::config::AppConfig;
-use crate::db::Db;
 
 pub fn create_routes(config: &AppConfig) -> Router<AppState> {
     let compression_layer = if config.security.enable_compression {

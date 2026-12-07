@@ -29,7 +29,6 @@ easytier-management = { workspace = true, features = ["management", "proxy-packe
 
 async-trait.workspace = true
 log.workspace = true
-once_cell.workspace = true
 tokio = { workspace = true, default-features = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
 
 serde_json.workspace = true

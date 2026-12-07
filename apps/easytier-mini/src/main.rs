@@ -34,6 +34,15 @@ fn required_value(
         .with_context(|| format!("{option} requires a value"))
 }
 
+fn required_utf8_value(
+    args: &mut impl Iterator<Item = OsString>,
+    option: &str,
+) -> anyhow::Result<String> {
+    required_value(args, option)?
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("{option} must be valid UTF-8"))
+}
+
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Command> {
     let mut options = RunOptions::default();
     while let Some(arg) = args.next() {
@@ -59,27 +68,15 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Comman
             if options.config_server.is_some() {
                 anyhow::bail!("--config-server may only be specified once");
             }
-            options.config_server = Some(
-                required_value(&mut args, "--config-server")?
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("--config-server must be valid UTF-8"))?,
-            );
+            options.config_server = Some(required_utf8_value(&mut args, "--config-server")?);
             continue;
         }
         if arg == "--machine-id" {
-            options.machine_id = Some(
-                required_value(&mut args, "--machine-id")?
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("--machine-id must be valid UTF-8"))?,
-            );
+            options.machine_id = Some(required_utf8_value(&mut args, "--machine-id")?);
             continue;
         }
         if arg == "--hostname" {
-            options.hostname = Some(
-                required_value(&mut args, "--hostname")?
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("--hostname must be valid UTF-8"))?,
-            );
+            options.hostname = Some(required_utf8_value(&mut args, "--hostname")?);
             continue;
         }
         if arg == "--secure-mode" {

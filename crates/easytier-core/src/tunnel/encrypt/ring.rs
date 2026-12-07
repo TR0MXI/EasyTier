@@ -1,10 +1,8 @@
-use rand::Rng as _;
 use ring::aead::{self, LessSafeKey, UnboundKey};
-use zerocopy::{FromBytes as _, FromZeros as _, IntoBytes as _};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
 
-use super::{Encryptor, Error};
+use super::{Encryptor, Error, aead_decrypt_packet, aead_encrypt_packet};
 
 #[derive(Clone)]
 pub struct RingCipher {
@@ -18,6 +16,10 @@ enum RingCipherKind {
 }
 
 impl RingCipherKind {
+    fn make_key(algorithm: &'static aead::Algorithm, key: &[u8]) -> LessSafeKey {
+        LessSafeKey::new(UnboundKey::new(algorithm, key).expect("fixed-size key matches algorithm"))
+    }
+
     fn key(&self) -> &LessSafeKey {
         match self {
             Self::Aes128Gcm(cipher, _)
@@ -30,27 +32,15 @@ impl RingCipherKind {
 impl Clone for RingCipherKind {
     fn clone(&self) -> Self {
         match self {
-            Self::Aes128Gcm(_, key) => Self::Aes128Gcm(
-                LessSafeKey::new(
-                    UnboundKey::new(&aead::AES_128_GCM, key)
-                        .expect("AES-128-GCM accepts 16-byte key"),
-                ),
-                *key,
-            ),
-            Self::Aes256Gcm(_, key) => Self::Aes256Gcm(
-                LessSafeKey::new(
-                    UnboundKey::new(&aead::AES_256_GCM, key)
-                        .expect("AES-256-GCM accepts 32-byte key"),
-                ),
-                *key,
-            ),
-            Self::ChaCha20Poly1305(_, key) => Self::ChaCha20Poly1305(
-                LessSafeKey::new(
-                    UnboundKey::new(&aead::CHACHA20_POLY1305, key)
-                        .expect("ChaCha20-Poly1305 accepts 32-byte key"),
-                ),
-                *key,
-            ),
+            Self::Aes128Gcm(_, key) => {
+                Self::Aes128Gcm(Self::make_key(&aead::AES_128_GCM, key), *key)
+            }
+            Self::Aes256Gcm(_, key) => {
+                Self::Aes256Gcm(Self::make_key(&aead::AES_256_GCM, key), *key)
+            }
+            Self::ChaCha20Poly1305(_, key) => {
+                Self::ChaCha20Poly1305(Self::make_key(&aead::CHACHA20_POLY1305, key), *key)
+            }
         }
     }
 }
@@ -59,10 +49,7 @@ impl RingCipher {
     pub fn new_aes128_gcm(key: [u8; 16]) -> Self {
         Self {
             cipher: RingCipherKind::Aes128Gcm(
-                LessSafeKey::new(
-                    UnboundKey::new(&aead::AES_128_GCM, &key)
-                        .expect("AES-128-GCM accepts 16-byte key"),
-                ),
+                RingCipherKind::make_key(&aead::AES_128_GCM, &key),
                 key,
             ),
         }
@@ -71,10 +58,7 @@ impl RingCipher {
     pub fn new_aes256_gcm(key: [u8; 32]) -> Self {
         Self {
             cipher: RingCipherKind::Aes256Gcm(
-                LessSafeKey::new(
-                    UnboundKey::new(&aead::AES_256_GCM, &key)
-                        .expect("AES-256-GCM accepts 32-byte key"),
-                ),
+                RingCipherKind::make_key(&aead::AES_256_GCM, &key),
                 key,
             ),
         }
@@ -83,10 +67,7 @@ impl RingCipher {
     pub fn new_chacha20(key: [u8; 32]) -> Self {
         Self {
             cipher: RingCipherKind::ChaCha20Poly1305(
-                LessSafeKey::new(
-                    UnboundKey::new(&aead::CHACHA20_POLY1305, &key)
-                        .expect("ChaCha20-Poly1305 accepts 32-byte key"),
-                ),
+                RingCipherKind::make_key(&aead::CHACHA20_POLY1305, &key),
                 key,
             ),
         }
@@ -95,42 +76,15 @@ impl RingCipher {
 
 impl Encryptor for RingCipher {
     fn decrypt(&self, packet: &mut ZCPacket) -> Result<(), Error> {
-        let header = packet
-            .peer_manager_header()
-            .ok_or(Error::PacketTooShort(packet.buf_len()))?;
-        if !header.is_encrypted() {
-            return Ok(());
-        }
-
-        let payload_len = packet.payload().len();
-        if payload_len < StandardAeadTail::SIZE {
-            return Err(Error::PacketTooShort(payload_len));
-        }
-
-        let text_and_tag_len = payload_len - StandardAeadTail::SIZE + StandardAeadTail::TAG_SIZE;
-        let tail = StandardAeadTail::ref_from_suffix(packet.payload())
-            .expect("payload length verified >= StandardAeadTail::SIZE")
-            .1;
-        let nonce = aead::Nonce::assume_unique_for_key(tail.nonce);
-
-        self.cipher
-            .key()
-            .open_in_place(
-                nonce,
-                aead::Aad::empty(),
-                &mut packet.mut_payload()[..text_and_tag_len],
-            )
-            .map_err(|_| Error::DecryptionFailed)?;
-
-        packet
-            .mut_peer_manager_header()
-            .expect("peer manager header verified on entry")
-            .set_encrypted(false);
-        let old_len = packet.buf_len();
-        packet
-            .mut_inner()
-            .truncate(old_len - StandardAeadTail::SIZE);
-        Ok(())
+        aead_decrypt_packet(packet, |tail, payload, text_len| {
+            let text_and_tag_len = text_len + StandardAeadTail::TAG_SIZE;
+            let nonce = aead::Nonce::assume_unique_for_key(tail.nonce);
+            self.cipher
+                .key()
+                .open_in_place(nonce, aead::Aad::empty(), &mut payload[..text_and_tag_len])
+                .map(|_| text_len)
+                .map_err(|_| Error::DecryptionFailed)
+        })
     }
 
     fn encrypt(&self, packet: &mut ZCPacket) -> Result<(), Error> {
@@ -138,63 +92,39 @@ impl Encryptor for RingCipher {
     }
 
     fn encrypt_with_nonce(&self, packet: &mut ZCPacket, nonce: Option<&[u8]>) -> Result<(), Error> {
-        let header = packet
-            .peer_manager_header()
-            .ok_or(Error::PacketTooShort(packet.buf_len()))?;
-        if header.is_encrypted() {
-            tracing::warn!(?packet, "packet is already encrypted");
-            return Ok(());
-        }
-
-        let mut tail = StandardAeadTail::new_zeroed();
-        match nonce {
-            Some(nonce) => {
-                tail.nonce = nonce.try_into().map_err(|_| Error::EncryptionFailed)?;
-            }
-            None => rand::rng().fill_bytes(&mut tail.nonce),
-        }
-
-        let nonce = aead::Nonce::assume_unique_for_key(tail.nonce);
-        let tag = self
-            .cipher
-            .key()
-            .seal_in_place_separate_tag(nonce, aead::Aad::empty(), packet.mut_payload())
-            .map_err(|_| Error::EncryptionFailed)?;
-        tail.tag.copy_from_slice(tag.as_ref());
-
-        packet
-            .mut_peer_manager_header()
-            .expect("peer manager header verified on entry")
-            .set_encrypted(true);
-        packet.mut_inner().extend_from_slice(tail.as_bytes());
-        Ok(())
+        aead_encrypt_packet(packet, nonce, |nonce_bytes, payload| {
+            let nonce = aead::Nonce::assume_unique_for_key(*nonce_bytes);
+            let tag = self
+                .cipher
+                .key()
+                .seal_in_place_separate_tag(nonce, aead::Aad::empty(), payload)
+                .map_err(|_| Error::EncryptionFailed)?;
+            let mut tag_bytes = [0u8; StandardAeadTail::TAG_SIZE];
+            tag_bytes.copy_from_slice(tag.as_ref());
+            Ok(tag_bytes)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn round_trip(cipher: RingCipher) {
-        let plaintext = b"ring accelerated packet";
-        let mut packet = ZCPacket::new_with_payload(plaintext);
-        packet.fill_peer_manager_hdr(1, 2, 1);
-
-        cipher
-            .encrypt_with_nonce(&mut packet, Some(&[3; StandardAeadTail::NONCE_SIZE]))
-            .unwrap();
-        assert!(packet.peer_manager_header().unwrap().is_encrypted());
-
-        cipher.decrypt(&mut packet).unwrap();
-        assert_eq!(packet.payload(), plaintext);
-        assert!(!packet.peer_manager_header().unwrap().is_encrypted());
-    }
+    use crate::tunnel::encrypt::tests::assert_encryptor_round_trip;
 
     #[test]
     fn ring_algorithms_round_trip() {
-        round_trip(RingCipher::new_aes128_gcm([1; 16]));
-        round_trip(RingCipher::new_aes256_gcm([2; 32]));
-        round_trip(RingCipher::new_chacha20([3; 32]));
+        assert_encryptor_round_trip(
+            &RingCipher::new_aes128_gcm([1; 16]),
+            b"ring accelerated packet",
+        );
+        assert_encryptor_round_trip(
+            &RingCipher::new_aes256_gcm([2; 32]),
+            b"ring accelerated packet",
+        );
+        assert_encryptor_round_trip(
+            &RingCipher::new_chacha20([3; 32]),
+            b"ring accelerated packet",
+        );
     }
 
     #[test]

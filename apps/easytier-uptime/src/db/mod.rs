@@ -6,7 +6,7 @@ use std::fmt;
 
 use sea_orm::{
     ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait, QueryFilter as _, Set,
-    SqlxSqliteConnector, Statement, TransactionTrait as _, prelude::*, sea_query::OnConflict,
+    SqlxSqliteConnector, prelude::*,
 };
 use sea_orm_migration::MigratorTrait as _;
 use serde::{Deserialize, Serialize};
@@ -16,15 +16,13 @@ use crate::migrator;
 
 #[derive(Debug, Clone)]
 pub struct Db {
-    db_path: String,
-    db: SqlitePool,
     orm_db: DatabaseConnection,
 }
 
 impl Db {
     pub async fn new<T: ToString>(db_path: T) -> anyhow::Result<Self> {
         let db = Self::prepare_db(db_path.to_string().as_str()).await?;
-        let orm_db = SqlxSqliteConnector::from_sqlx_sqlite_pool(db.clone());
+        let orm_db = SqlxSqliteConnector::from_sqlx_sqlite_pool(db);
 
         // 运行数据库迁移
         migrator::Migrator::up(&orm_db, None).await?;
@@ -32,13 +30,10 @@ impl Db {
         // 优化 SQLite 性能
         Self::optimize_sqlite(&orm_db).await?;
 
-        Ok(Self {
-            db_path: db_path.to_string(),
-            db,
-            orm_db,
-        })
+        Ok(Self { orm_db })
     }
 
+    #[cfg(test)]
     pub async fn memory_db() -> Self {
         Self::new(":memory:").await.unwrap()
     }
@@ -81,27 +76,8 @@ impl Db {
         Ok(())
     }
 
-    pub fn inner(&self) -> SqlitePool {
-        self.db.clone()
-    }
-
     pub fn orm_db(&self) -> &DatabaseConnection {
         &self.orm_db
-    }
-
-    /// 清理旧的健康度记录（删除30天前的记录）
-    pub async fn cleanup_old_health_records(&self) -> Result<u64, DbErr> {
-        use chrono::Duration;
-        use entity::health_records;
-
-        let cutoff_date = (chrono::Utc::now() - Duration::days(30)).fixed_offset();
-
-        let result = health_records::Entity::delete_many()
-            .filter(health_records::Column::CheckedAt.lt(cutoff_date))
-            .exec(self.orm_db())
-            .await?;
-
-        Ok(result.rows_affected)
     }
 
     /// 获取数据库统计信息
@@ -159,26 +135,30 @@ impl fmt::Display for HealthStatus {
     }
 }
 
-impl From<String> for HealthStatus {
-    fn from(s: String) -> Self {
-        match s.to_lowercase().as_str() {
-            "healthy" => HealthStatus::Healthy,
-            "unhealthy" => HealthStatus::Unhealthy,
-            "timeout" => HealthStatus::Timeout,
-            "connection_error" => HealthStatus::ConnectionError,
-            _ => HealthStatus::Unknown,
+impl From<&str> for HealthStatus {
+    fn from(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("healthy") {
+            HealthStatus::Healthy
+        } else if s.eq_ignore_ascii_case("unhealthy") {
+            HealthStatus::Unhealthy
+        } else if s.eq_ignore_ascii_case("timeout") {
+            HealthStatus::Timeout
+        } else if s.eq_ignore_ascii_case("connection_error") {
+            HealthStatus::ConnectionError
+        } else {
+            HealthStatus::Unknown
         }
     }
 }
 
-impl From<&str> for HealthStatus {
-    fn from(s: &str) -> Self {
-        HealthStatus::from(s.to_string())
+impl From<String> for HealthStatus {
+    fn from(s: String) -> Self {
+        Self::from(s.as_str())
     }
 }
 
 /// 健康统计信息
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct HealthStats {
     /// 总检查次数
     pub total_checks: u64,
@@ -198,21 +178,6 @@ pub struct HealthStats {
     pub last_status: Option<HealthStatus>,
 }
 
-impl Default for HealthStats {
-    fn default() -> Self {
-        Self {
-            total_checks: 0,
-            healthy_count: 0,
-            unhealthy_count: 0,
-            health_percentage: 0.0,
-            average_response_time: None,
-            uptime_percentage: 0.0,
-            last_check_time: None,
-            last_status: None,
-        }
-    }
-}
-
 impl HealthStats {
     /// 从健康记录列表创建统计信息
     pub fn from_records(records: &[self::entity::health_records::Model]) -> Self {
@@ -221,35 +186,27 @@ impl HealthStats {
         }
 
         let total_checks = records.len() as u64;
-        let healthy_count = records.iter().filter(|r| r.is_healthy()).count() as u64;
+        let mut healthy_count = 0u64;
+        let mut response_time_sum = 0i64;
+        let mut response_time_count = 0u64;
+        for record in records {
+            if record.is_healthy() {
+                healthy_count += 1;
+                if record.response_time > 0 {
+                    response_time_sum += i64::from(record.response_time);
+                    response_time_count += 1;
+                }
+            }
+        }
         let unhealthy_count = total_checks - healthy_count;
+        let health_percentage = (healthy_count as f64 / total_checks as f64) * 100.0;
+        let average_response_time = (response_time_count > 0)
+            .then(|| response_time_sum as f64 / response_time_count as f64);
 
-        let health_percentage = if total_checks > 0 {
-            (healthy_count as f64 / total_checks as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        // 计算平均响应时间（只计算健康状态的记录）
-        let healthy_records: Vec<_> = records
-            .iter()
-            .filter(|r| r.is_healthy() && r.response_time > 0)
-            .collect();
-
-        let average_response_time = if !healthy_records.is_empty() {
-            let total_time: i32 = healthy_records.iter().map(|r| r.response_time).sum();
-            Some(total_time as f64 / healthy_records.len() as f64)
-        } else {
-            None
-        };
-
-        // 正常运行时间百分比（基于健康状态）
-        let uptime_percentage = health_percentage;
-
-        // 获取最后的检查信息
-        let last_record = records.first(); // records 应该按时间倒序排列
+        // 获取最后的检查信息（records 应该按时间倒序排列）
+        let last_record = records.first();
         let last_check_time = last_record.map(|r| r.checked_at.into());
-        let last_status = last_record.map(|r| HealthStatus::from(r.status.clone()));
+        let last_status = last_record.map(entity::health_records::Model::get_status);
 
         Self {
             total_checks,
@@ -257,7 +214,7 @@ impl HealthStats {
             unhealthy_count,
             health_percentage,
             average_response_time,
-            uptime_percentage,
+            uptime_percentage: health_percentage,
             last_check_time,
             last_status,
         }
@@ -268,8 +225,7 @@ impl HealthStats {
 impl entity::health_records::Model {
     /// 检查记录是否为健康状态
     pub fn is_healthy(&self) -> bool {
-        let status = HealthStatus::from(self.status.clone());
-        matches!(status, HealthStatus::Healthy)
+        matches!(self.get_status(), HealthStatus::Healthy)
     }
 
     /// 创建新的活动模型
@@ -292,52 +248,13 @@ impl entity::health_records::Model {
 
     /// 获取健康状态
     pub fn get_status(&self) -> HealthStatus {
-        HealthStatus::from(self.status.clone())
-    }
-}
-
-/// Model 的扩展方法
-impl entity::shared_nodes::Model {
-    /// 创建新的活动模型
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_active_model(
-        name: String,
-        host: String,
-        port: i32,
-        protocol: String,
-        version: Option<String>,
-        description: Option<String>,
-        max_connections: i32,
-        allow_relay: bool,
-        network_name: String,
-        network_secret: Option<String>,
-    ) -> entity::shared_nodes::ActiveModel {
-        let now = chrono::Utc::now().fixed_offset();
-        entity::shared_nodes::ActiveModel {
-            name: Set(name),
-            host: Set(host),
-            port: Set(port),
-            protocol: Set(protocol),
-            version: Set(version.unwrap_or_default()),
-            description: Set(description.unwrap_or_default()),
-            max_connections: Set(max_connections),
-            current_connections: Set(0),
-            is_active: Set(true),
-            is_approved: Set(false),
-            allow_relay: Set(allow_relay),
-            network_name: Set(network_name),
-            network_secret: Set(network_secret.unwrap_or_default()),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
+        HealthStatus::from(self.status.as_str())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter as _};
 
     #[tokio::test]
     async fn test_database_creation() {

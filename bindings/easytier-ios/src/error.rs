@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    ffi::{CStr, CString, c_char},
+    ffi::{CString, c_char},
     ptr,
 };
 
@@ -34,24 +34,10 @@ fn thread_local_error() -> Option<String> {
     })
 }
 
-fn ffi_error() -> Option<String> {
-    unsafe {
-        let mut error_ptr: *const c_char = ptr::null();
-        easytier_ffi::get_error_msg(&mut error_ptr);
-        if error_ptr.is_null() {
-            None
-        } else {
-            let error_str = CStr::from_ptr(error_ptr).to_string_lossy().into_owned();
-            easytier_ffi::free_string(error_ptr);
-            Some(error_str)
-        }
-    }
-}
-
 /// Merge both error layers: this wrapper's own thread-local buffer and
 /// easytier-ffi's last FFI error.
 pub(crate) fn last_error() -> Option<String> {
-    match (ffi_error(), thread_local_error()) {
+    match (easytier_ffi::last_error_message(), thread_local_error()) {
         (Some(ffi_error), Some(local_error)) => Some(format!("{local_error}; {ffi_error}")),
         (Some(ffi_error), None) => Some(ffi_error),
         (None, Some(local_error)) => Some(local_error),

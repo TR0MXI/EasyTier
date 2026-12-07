@@ -143,34 +143,14 @@ fn cidr_to_subnet_mask(prefix_length: u8) -> Ipv4Addr {
     target_os = "freebsd"
 ))]
 async fn run_shell_cmd(cmd: &str) -> Result<(), Error> {
-    let cmd_out: std::process::Output;
-    let stdout: String;
-    let stderr: String;
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd_out = Command::new("cmd")
-            .stdin(std::process::Stdio::null())
-            .arg("/C")
-            .arg(cmd)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .await?;
-        stdout = crate::utils::string::utf8_or_gbk_to_string(cmd_out.stdout.as_slice());
-        stderr = crate::utils::string::utf8_or_gbk_to_string(cmd_out.stderr.as_slice());
-    };
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        cmd_out = Command::new("sh")
-            .env("LC_ALL", "C")
-            .arg("-c")
-            .arg(cmd)
-            .output()
-            .await?;
-        stdout = String::from_utf8_lossy(cmd_out.stdout.as_slice()).to_string();
-        stderr = String::from_utf8_lossy(cmd_out.stderr.as_slice()).to_string();
-    };
+    let cmd_out = Command::new("sh")
+        .env("LC_ALL", "C")
+        .arg("-c")
+        .arg(cmd)
+        .output()
+        .await?;
+    let stdout = String::from_utf8_lossy(cmd_out.stdout.as_slice()).to_string();
+    let stderr = String::from_utf8_lossy(cmd_out.stderr.as_slice()).to_string();
 
     let ec = cmd_out.status.code();
     let succ = cmd_out.status.success();

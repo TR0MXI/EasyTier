@@ -1,16 +1,21 @@
 use async_trait::async_trait;
 use easytier_core::{
+    config::toml::TomlConfig,
     gateway::dhcp::DhcpHost,
     host::{
         packet::PacketSink,
         testkit::{TestDns, TestHost},
     },
-    instance::{CoreHostAdapters, CoreInstance, CorePacketPlane, InstanceRuntimeHost},
+    instance::{
+        CoreHostAdapters, CoreInstance, CorePacketPlane, InstanceRuntimeHost,
+        manager::{InstanceFactory, ProcessRuntimeProvider},
+    },
     process_runtime::CoreProcessRuntime,
 };
 use std::{
+    collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -29,15 +34,80 @@ fn adapters(
     )
 }
 
+#[cfg(any(feature = "management-server", feature = "web-client"))]
+struct TestInstanceFactory {
+    process_runtime: Arc<CoreProcessRuntime>,
+    runtime_hosts: StdMutex<VecDeque<Arc<dyn InstanceRuntimeHost>>>,
+    configure_adapters: fn(&mut CoreHostAdapters<TestHost>),
+}
+
+#[cfg(any(feature = "management-server", feature = "web-client"))]
+impl TestInstanceFactory {
+    fn new() -> Self {
+        Self {
+            process_runtime: CoreProcessRuntime::new(),
+            runtime_hosts: StdMutex::new(VecDeque::new()),
+            configure_adapters: |_| {},
+        }
+    }
+
+    #[cfg(feature = "management-server")]
+    fn with_adapter_config(configure_adapters: fn(&mut CoreHostAdapters<TestHost>)) -> Self {
+        Self {
+            configure_adapters,
+            ..Self::new()
+        }
+    }
+
+    fn with_runtime_hosts(hosts: impl IntoIterator<Item = Arc<dyn InstanceRuntimeHost>>) -> Self {
+        Self {
+            runtime_hosts: StdMutex::new(hosts.into_iter().collect()),
+            ..Self::new()
+        }
+    }
+}
+
+#[cfg(any(feature = "management-server", feature = "web-client"))]
+impl InstanceFactory for TestInstanceFactory {
+    type Instance = CoreInstance<TestHost>;
+    type CreateContext = ();
+    type Error = anyhow::Error;
+
+    fn create(
+        &self,
+        config: TomlConfig,
+        (): Self::CreateContext,
+    ) -> Result<Arc<Self::Instance>, Self::Error> {
+        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
+        let mut adapters = adapters(Arc::new(packet_sink), self.process_runtime.clone());
+        (self.configure_adapters)(&mut adapters);
+        if let Some(runtime_host) = self.runtime_hosts.lock().unwrap().pop_front() {
+            adapters.instance_runtime = runtime_host;
+        }
+        Ok(CoreInstance::from_toml(config, adapters)?)
+    }
+}
+
+#[cfg(any(feature = "management-server", feature = "web-client"))]
+impl ProcessRuntimeProvider for TestInstanceFactory {
+    fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
+        self.process_runtime.clone()
+    }
+}
+
+#[cfg(any(feature = "management-server", feature = "web-client"))]
+fn xor_config() -> TomlConfig {
+    let config = TomlConfig::new_from_str("[flags]\nencryption_algorithm = \"xor\"").unwrap();
+    config.set_listeners(Vec::new());
+    config
+}
+
 #[cfg(all(feature = "proxy-packet", feature = "management-server"))]
 #[tokio::test]
 async fn process_management_rpc_resolves_and_calls_core_instance_directly() {
     use crate::InstanceManagementRpc;
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-    use easytier_core::{
-        config::toml::TomlConfig,
-        instance::manager::{InstanceFactory, InstanceManager},
-    };
+    use easytier_core::instance::manager::InstanceManager;
     use easytier_proto::{
         api::config::{ConfigRpc, GetConfigRequest, InstanceConfigPatch, PatchConfigRequest},
         api::instance::{
@@ -48,28 +118,14 @@ async fn process_management_rpc_resolves_and_calls_core_instance_directly() {
         rpc_types::controller::BaseController,
     };
 
-    struct ManagementTestFactory;
-
-    impl InstanceFactory for ManagementTestFactory {
-        type Instance = CoreInstance<TestHost>;
-        type CreateContext = ();
-        type Error = anyhow::Error;
-
-        fn create(
-            &self,
-            config: TomlConfig,
-            (): Self::CreateContext,
-        ) -> Result<Arc<Self::Instance>, Self::Error> {
-            let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            let mut adapters = adapters(Arc::new(packet_sink), CoreProcessRuntime::new());
+    let manager = Arc::new(InstanceManager::new(
+        TestInstanceFactory::with_adapter_config(|adapters| {
             adapters.config.force_exit_node = true;
             adapters.config.public_ipv6_provider_supported = true;
             adapters.config.easytier_version = "host-version".to_owned();
-            Ok(CoreInstance::from_toml(config, adapters)?)
-        }
-    }
-
-    let manager = Arc::new(InstanceManager::new(ManagementTestFactory, None));
+        }),
+        None,
+    ));
     let config = TomlConfig::new_from_str(
         r#"
 instance_name = "managed-by-name"
@@ -85,7 +141,7 @@ network_secret = "network-secret"
     .unwrap();
     let instance = manager.create(config, ()).unwrap();
     instance.start().await.unwrap();
-    let rpc = InstanceManagementRpc::<ManagementTestFactory>::new(manager);
+    let rpc = InstanceManagementRpc::<TestInstanceFactory>::new(manager);
 
     let response = rpc
         .show_node_info(
@@ -196,11 +252,8 @@ async fn cancelled_delete_finishes_stop_and_keeps_wait_blocked() {
     use std::{path::Path, path::PathBuf};
 
     use crate::{ConfigFileStorage, InstanceMutationHooks, ProcessManagementRpc};
-    use easytier_core::{
-        config::toml::TomlConfig,
-        instance::manager::{
-            ConfigFileControl, ConfigFilePermission, InstanceFactory, InstanceManager,
-        },
+    use easytier_core::instance::manager::{
+        ConfigFileControl, ConfigFilePermission, InstanceManager,
     };
     use easytier_proto::{
         api::manage::{DeleteNetworkInstanceRequest, WebClientService},
@@ -225,34 +278,6 @@ async fn cancelled_delete_finishes_stop_and_keeps_wait_blocked() {
         async fn shutdown(&self) {
             self.shutdown_started.notify_one();
             self.shutdown_release.notified().await;
-        }
-    }
-
-    struct BlockingFactory {
-        runtime_host: Arc<BlockingRuntimeHost>,
-        process_runtime: Arc<CoreProcessRuntime>,
-    }
-
-    impl InstanceFactory for BlockingFactory {
-        type Instance = CoreInstance<TestHost>;
-        type CreateContext = ();
-        type Error = anyhow::Error;
-
-        fn create(
-            &self,
-            config: TomlConfig,
-            (): Self::CreateContext,
-        ) -> Result<Arc<Self::Instance>, Self::Error> {
-            let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            let mut adapters = adapters(Arc::new(packet_sink), self.process_runtime.clone());
-            adapters.instance_runtime = self.runtime_host.clone();
-            Ok(CoreInstance::from_toml(config, adapters)?)
-        }
-    }
-
-    impl easytier_core::instance::manager::ProcessRuntimeProvider for BlockingFactory {
-        fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
-            self.process_runtime.clone()
         }
     }
 
@@ -294,20 +319,13 @@ async fn cancelled_delete_finishes_stop_and_keeps_wait_blocked() {
     }
 
     let runtime_host = Arc::new(BlockingRuntimeHost::default());
-    let process_runtime = CoreProcessRuntime::new();
     let instances = Arc::new(InstanceManager::new(
-        BlockingFactory {
-            runtime_host: runtime_host.clone(),
-            process_runtime,
-        },
+        TestInstanceFactory::with_runtime_hosts([
+            runtime_host.clone() as Arc<dyn InstanceRuntimeHost>
+        ]),
         Some(tokio::runtime::Handle::current()),
     ));
-    let config = TomlConfig::new_from_str(
-        r#"[flags]
-encryption_algorithm = "xor""#,
-    )
-    .unwrap();
-    config.set_listeners(Vec::new());
+    let config = xor_config();
     let instance_id = config.get_id();
     instances
         .run_network_instance(
@@ -320,7 +338,7 @@ encryption_algorithm = "xor""#,
         .unwrap();
     let storage = Arc::new(RecordingStorage::default());
     let hooks = Arc::new(RecordingHooks::default());
-    let rpc = ProcessManagementRpc::<BlockingFactory>::new(
+    let rpc = ProcessManagementRpc::<TestInstanceFactory>::new(
         instances.clone(),
         hooks.clone(),
         storage.clone(),
@@ -370,9 +388,7 @@ encryption_algorithm = "xor""#,
 async fn process_management_rpc_owns_instance_create_list_and_delete() {
     use crate::{ProcessManagementRpc, UnsupportedConfigFileStorage, register_web_client_rpc};
     use easytier_core::{
-        config::toml::TomlConfig,
-        instance::manager::{InstanceFactory, InstanceManager},
-        rpc::service_registry::ServiceRegistry,
+        instance::manager::InstanceManager, rpc::service_registry::ServiceRegistry,
     };
     use easytier_proto::{
         api::manage::{
@@ -383,34 +399,8 @@ async fn process_management_rpc_owns_instance_create_list_and_delete() {
         rpc_types::controller::BaseController,
     };
 
-    struct ManagementTestFactory(Arc<CoreProcessRuntime>);
-
-    impl InstanceFactory for ManagementTestFactory {
-        type Instance = CoreInstance<TestHost>;
-        type CreateContext = ();
-        type Error = anyhow::Error;
-
-        fn create(
-            &self,
-            config: TomlConfig,
-            (): Self::CreateContext,
-        ) -> Result<Arc<Self::Instance>, Self::Error> {
-            let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            Ok(CoreInstance::from_toml(
-                config,
-                adapters(Arc::new(packet_sink), self.0.clone()),
-            )?)
-        }
-    }
-
-    impl easytier_core::instance::manager::ProcessRuntimeProvider for ManagementTestFactory {
-        fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
-            self.0.clone()
-        }
-    }
-
     let instances = Arc::new(InstanceManager::new(
-        ManagementTestFactory(CoreProcessRuntime::new()),
+        TestInstanceFactory::new(),
         Some(tokio::runtime::Handle::current()),
     ));
     let registry = ServiceRegistry::new();
@@ -454,7 +444,7 @@ async fn process_management_rpc_owns_instance_create_list_and_delete() {
         });
         assert_eq!(method.is_some(), cfg!(feature = "vpn-portal"));
     }
-    let rpc = ProcessManagementRpc::<ManagementTestFactory>::new(
+    let rpc = ProcessManagementRpc::<TestInstanceFactory>::new(
         instances.clone(),
         Arc::new(()),
         Arc::new(UnsupportedConfigFileStorage),
@@ -500,13 +490,8 @@ async fn process_management_rpc_owns_instance_create_list_and_delete() {
 #[cfg(feature = "web-client")]
 #[tokio::test]
 async fn process_management_rpc_collects_only_requested_instances() {
-    use std::{collections::VecDeque, sync::Mutex as StdMutex};
-
     use crate::{ProcessManagementRpc, UnsupportedConfigFileStorage};
-    use easytier_core::{
-        config::toml::TomlConfig,
-        instance::manager::{InstanceFactory, InstanceManager},
-    };
+    use easytier_core::instance::manager::InstanceManager;
     use easytier_proto::{
         api::manage::{CollectNetworkInfoRequest, WebClientService},
         rpc_types::controller::BaseController,
@@ -534,54 +519,23 @@ async fn process_management_rpc_collects_only_requested_instances() {
         }
     }
 
-    struct RecordingFactory {
-        process_runtime: Arc<CoreProcessRuntime>,
-        runtime_hosts: StdMutex<VecDeque<Arc<RecordingRuntimeHost>>>,
-    }
-
-    impl InstanceFactory for RecordingFactory {
-        type Instance = CoreInstance<TestHost>;
-        type CreateContext = ();
-        type Error = anyhow::Error;
-
-        fn create(
-            &self,
-            config: TomlConfig,
-            (): Self::CreateContext,
-        ) -> Result<Arc<Self::Instance>, Self::Error> {
-            let runtime_host = self.runtime_hosts.lock().unwrap().pop_front().unwrap();
-            let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            let mut adapters = adapters(Arc::new(packet_sink), self.process_runtime.clone());
-            adapters.instance_runtime = runtime_host;
-            Ok(CoreInstance::from_toml(config, adapters)?)
-        }
-    }
-
     let requested_runtime = Arc::new(RecordingRuntimeHost::default());
     let unrequested_runtime = Arc::new(RecordingRuntimeHost::default());
     let instances = Arc::new(InstanceManager::new(
-        RecordingFactory {
-            process_runtime: CoreProcessRuntime::new(),
-            runtime_hosts: StdMutex::new(VecDeque::from([
-                requested_runtime.clone(),
-                unrequested_runtime.clone(),
-            ])),
-        },
+        TestInstanceFactory::with_runtime_hosts([
+            requested_runtime.clone() as Arc<dyn InstanceRuntimeHost>,
+            unrequested_runtime.clone() as Arc<dyn InstanceRuntimeHost>,
+        ]),
         Some(tokio::runtime::Handle::current()),
     ));
     let requested_id = uuid::Uuid::new_v4();
     let unrequested_id = uuid::Uuid::new_v4();
     for instance_id in [requested_id, unrequested_id] {
-        let config = TomlConfig::new_from_str(
-            r#"[flags]
-encryption_algorithm = "xor""#,
-        )
-        .unwrap();
+        let config = xor_config();
         config.set_id(instance_id);
-        config.set_listeners(Vec::new());
         instances.create(config, ()).unwrap().start().await.unwrap();
     }
-    let rpc = ProcessManagementRpc::<RecordingFactory>::new(
+    let rpc = ProcessManagementRpc::<TestInstanceFactory>::new(
         instances,
         Arc::new(()),
         Arc::new(UnsupportedConfigFileStorage),
@@ -634,36 +588,7 @@ encryption_algorithm = "xor""#,
 #[tokio::test]
 async fn owned_selection_and_cleanup_share_the_canonical_transaction() {
     use crate::{InstanceMutationHooks, ProcessManagement, UnsupportedConfigFileStorage};
-    use easytier_core::{
-        config::toml::TomlConfig,
-        instance::manager::{ConfigFileControl, InstanceFactory, InstanceManager},
-    };
-
-    struct ManagementTestFactory(Arc<CoreProcessRuntime>);
-
-    impl InstanceFactory for ManagementTestFactory {
-        type Instance = CoreInstance<TestHost>;
-        type CreateContext = ();
-        type Error = anyhow::Error;
-
-        fn create(
-            &self,
-            config: TomlConfig,
-            (): Self::CreateContext,
-        ) -> Result<Arc<Self::Instance>, Self::Error> {
-            let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            Ok(CoreInstance::from_toml(
-                config,
-                adapters(Arc::new(packet_sink), self.0.clone()),
-            )?)
-        }
-    }
-
-    impl easytier_core::instance::manager::ProcessRuntimeProvider for ManagementTestFactory {
-        fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
-            self.0.clone()
-        }
-    }
+    use easytier_core::instance::manager::{ConfigFileControl, InstanceManager};
 
     #[derive(Default)]
     struct BlockingRemovalHook {
@@ -686,21 +611,16 @@ async fn owned_selection_and_cleanup_share_the_canonical_transaction() {
     }
 
     let instances = Arc::new(InstanceManager::new(
-        ManagementTestFactory(CoreProcessRuntime::new()),
+        TestInstanceFactory::new(),
         Some(tokio::runtime::Handle::current()),
     ));
-    let config = TomlConfig::new_from_str(
-        r#"[flags]
-encryption_algorithm = "xor""#,
-    )
-    .unwrap();
-    config.set_listeners(Vec::new());
+    let config = xor_config();
     let instance_id = config.get_id();
     instances
         .run_network_instance(config, ConfigFileControl::STATIC_CONFIG)
         .unwrap();
     let hooks = Arc::new(BlockingRemovalHook::default());
-    let management = ProcessManagement::<ManagementTestFactory>::new(
+    let management = ProcessManagement::<TestInstanceFactory>::new(
         instances.clone(),
         hooks.clone(),
         Arc::new(UnsupportedConfigFileStorage),
@@ -726,14 +646,9 @@ encryption_algorithm = "xor""#,
 
     let old_name = format!("old-{instance_id}");
     let new_name = format!("new-{instance_id}");
-    let old_config = TomlConfig::new_from_str(
-        r#"[flags]
-encryption_algorithm = "xor""#,
-    )
-    .unwrap();
+    let old_config = xor_config();
     old_config.set_id(instance_id);
     old_config.set_inst_name(old_name.clone());
-    old_config.set_listeners(Vec::new());
     instances
         .run_network_instance(old_config, ConfigFileControl::STATIC_CONFIG)
         .unwrap();
@@ -750,14 +665,9 @@ encryption_algorithm = "xor""#,
         .delete_network_instances([instance_id])
         .await
         .unwrap();
-    let new_config = TomlConfig::new_from_str(
-        r#"[flags]
-encryption_algorithm = "xor""#,
-    )
-    .unwrap();
+    let new_config = xor_config();
     new_config.set_id(instance_id);
     new_config.set_inst_name(new_name.clone());
-    new_config.set_listeners(Vec::new());
     instances
         .run_network_instance(new_config, ConfigFileControl::STATIC_CONFIG)
         .unwrap();
@@ -807,15 +717,11 @@ async fn process_management_rpc_rolls_back_instance_and_file_on_hook_failure() {
     use std::{
         collections::HashMap,
         path::{Path, PathBuf},
-        sync::Mutex as StdMutex,
     };
 
     use crate::{ConfigFileStorage, InstanceMutationHooks, ProcessManagementRpc};
-    use easytier_core::{
-        config::toml::TomlConfig,
-        instance::manager::{
-            ConfigFileControl, ConfigFilePermission, InstanceFactory, InstanceManager,
-        },
+    use easytier_core::instance::manager::{
+        ConfigFileControl, ConfigFilePermission, InstanceManager,
     };
     use easytier_proto::{
         api::manage::{
@@ -823,32 +729,6 @@ async fn process_management_rpc_rolls_back_instance_and_file_on_hook_failure() {
         },
         rpc_types::controller::BaseController,
     };
-
-    struct ManagementTestFactory(Arc<CoreProcessRuntime>);
-
-    impl InstanceFactory for ManagementTestFactory {
-        type Instance = CoreInstance<TestHost>;
-        type CreateContext = ();
-        type Error = anyhow::Error;
-
-        fn create(
-            &self,
-            config: TomlConfig,
-            (): Self::CreateContext,
-        ) -> Result<Arc<Self::Instance>, Self::Error> {
-            let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            Ok(CoreInstance::from_toml(
-                config,
-                adapters(Arc::new(packet_sink), self.0.clone()),
-            )?)
-        }
-    }
-
-    impl easytier_core::instance::manager::ProcessRuntimeProvider for ManagementTestFactory {
-        fn process_runtime(&self) -> Arc<CoreProcessRuntime> {
-            self.0.clone()
-        }
-    }
 
     #[derive(Default)]
     struct MemoryStorage(StdMutex<HashMap<PathBuf, Vec<u8>>>);
@@ -891,7 +771,7 @@ async fn process_management_rpc_rolls_back_instance_and_file_on_hook_failure() {
     }
 
     let instances = Arc::new(InstanceManager::new(
-        ManagementTestFactory(CoreProcessRuntime::new()),
+        TestInstanceFactory::new(),
         Some(tokio::runtime::Handle::current()),
     ));
     let storage = Arc::new(MemoryStorage::default());
@@ -903,21 +783,16 @@ async fn process_management_rpc_rolls_back_instance_and_file_on_hook_failure() {
         .lock()
         .unwrap()
         .insert(config_path.clone(), original_file.clone());
-    let original = TomlConfig::new_from_str(
-        r#"[flags]
-encryption_algorithm = "xor""#,
-    )
-    .unwrap();
+    let original = xor_config();
     original.set_id(instance_id);
     original.set_inst_name("original-instance".to_owned());
-    original.set_listeners(Vec::new());
     instances
         .run_network_instance(
             original,
             ConfigFileControl::new(Some(config_path.clone()), ConfigFilePermission::default()),
         )
         .unwrap();
-    let rpc = ProcessManagementRpc::<ManagementTestFactory>::new(
+    let rpc = ProcessManagementRpc::<TestInstanceFactory>::new(
         instances.clone(),
         Arc::new(RejectPostRun),
         storage.clone(),

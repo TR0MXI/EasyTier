@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -14,17 +13,10 @@ import (
 )
 
 type packetConn struct {
-	instance *Instance
-	resource coreabi.ResourceID
-	local    netip.AddrPort
+	deadlinedResource
 
 	readMu  sync.Mutex
 	writeMu sync.Mutex
-
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeDone chan struct{}
-	closeErr  error
 }
 
 type datagramConn struct {
@@ -39,10 +31,9 @@ func newPacketConn(
 	result coreabi.OperationResult,
 ) *packetConn {
 	return &packetConn{
-		instance:  instance,
-		resource:  result.Resource,
-		local:     result.Local,
-		closeDone: make(chan struct{}),
+		deadlinedResource: deadlinedResource{
+			dataPlaneResource: newDataPlaneResource(instance, result),
+		},
 	}
 }
 
@@ -118,51 +109,8 @@ func (conn *packetConn) WriteTo(buffer []byte, address net.Addr) (int, error) {
 	return result.Length, nil
 }
 
-func (conn *packetConn) Close() error {
-	conn.closeOnce.Do(func() {
-		conn.closed.Store(true)
-		conn.closeErr = conn.instance.closeDataPlaneResource(conn.resource)
-		close(conn.closeDone)
-	})
-	<-conn.closeDone
-	return conn.closeErr
-}
-
 func (conn *packetConn) LocalAddr() net.Addr {
 	return net.UDPAddrFromAddrPort(conn.local)
-}
-
-func (conn *packetConn) SetDeadline(deadline time.Time) error {
-	if conn.closed.Load() {
-		return net.ErrClosed
-	}
-	return conn.instance.setDataPlaneResourceDeadline(
-		conn.resource,
-		coreabi.DeadlineRead|coreabi.DeadlineWrite,
-		deadline,
-	)
-}
-
-func (conn *packetConn) SetReadDeadline(deadline time.Time) error {
-	if conn.closed.Load() {
-		return net.ErrClosed
-	}
-	return conn.instance.setDataPlaneResourceDeadline(
-		conn.resource,
-		coreabi.DeadlineRead,
-		deadline,
-	)
-}
-
-func (conn *packetConn) SetWriteDeadline(deadline time.Time) error {
-	if conn.closed.Load() {
-		return net.ErrClosed
-	}
-	return conn.instance.setDataPlaneResourceDeadline(
-		conn.resource,
-		coreabi.DeadlineWrite,
-		deadline,
-	)
 }
 
 func udpAddrPort(address net.Addr) (netip.AddrPort, error) {

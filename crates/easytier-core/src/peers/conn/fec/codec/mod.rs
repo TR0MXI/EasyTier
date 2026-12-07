@@ -377,27 +377,10 @@ impl Decoder {
             return Ok(());
         }
         // 仅移出与当前列有关的方程行代入并重新插入，其余无关行保持已约简状态不变。
-        let mut affected = Vec::new();
-        let mut write = 0;
-        for read in 0..self.rows.len() {
-            if self.rows[read].coefficients[slot] != 0 {
-                let row = std::mem::replace(
-                    &mut self.rows[read],
-                    Row {
-                        coefficients: [0; RECEIVE_WINDOW],
-                        data: Vec::new(),
-                        first: Instant::now(),
-                    },
-                );
-                affected.push(row);
-            } else {
-                if write != read {
-                    self.rows.swap(write, read);
-                }
-                write += 1;
-            }
-        }
-        self.rows.truncate(write);
+        let affected: Vec<_> = self
+            .rows
+            .extract_if(.., |row| row.coefficients[slot] != 0)
+            .collect();
 
         for mut row in affected {
             let factor = row.coefficients[slot];

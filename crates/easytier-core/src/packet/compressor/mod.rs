@@ -13,6 +13,34 @@ fn decompressed_size_limit(compressed_len: usize) -> usize {
     compressed_len.saturating_mul(32).max(64 * 1024)
 }
 
+#[cfg(any(feature = "zstd", feature = "lzo"))]
+fn ensure_declared_decompressed_len(
+    compressed_len: usize,
+    expected_len: usize,
+) -> anyhow::Result<()> {
+    let limit = decompressed_size_limit(compressed_len);
+    anyhow::ensure!(
+        expected_len <= limit,
+        "Declared decompressed length {expected_len} exceeds limit {limit}"
+    );
+    Ok(())
+}
+
+fn apply_compressed_payload(
+    zc_packet: &mut ZCPacket,
+    payload_offset: usize,
+    compressed: &[u8],
+    tail: &CompressorTail,
+) {
+    zc_packet
+        .mut_peer_manager_header()
+        .expect("peer manager header verified on entry")
+        .set_compressed(true);
+    zc_packet.mut_inner().truncate(payload_offset);
+    zc_packet.mut_inner().extend_from_slice(compressed);
+    zc_packet.mut_inner().extend_from_slice(tail.as_bytes());
+}
+
 pub struct DefaultCompressor {}
 
 impl Default for DefaultCompressor {
@@ -26,7 +54,7 @@ impl DefaultCompressor {
         DefaultCompressor {}
     }
 
-    pub(crate) async fn compress(
+    pub(crate) fn compress(
         &self,
         zc_packet: &mut ZCPacket,
         compress_algo: CompressorAlgo,
@@ -48,36 +76,21 @@ impl DefaultCompressor {
         match compress_algo {
             CompressorAlgo::ZstdDefault => {
                 let compressed_len = zstd::compress_to_scratch(zc_packet.payload(), compress_algo)?;
-                if compressed_len + COMPRESSOR_TAIL_SIZE > original_len {
-                    return Ok(());
+                if compressed_len + COMPRESSOR_TAIL_SIZE <= original_len {
+                    zstd::with_scratch(|buf| {
+                        apply_compressed_payload(zc_packet, payload_offset, buf, &tail);
+                    });
                 }
-                zc_packet
-                    .mut_peer_manager_header()
-                    .expect("peer manager header verified on entry")
-                    .set_compressed(true);
-                zc_packet.mut_inner().truncate(payload_offset);
-                zstd::with_scratch(|buf| {
-                    zc_packet.mut_inner().extend_from_slice(buf);
-                });
-                zc_packet.mut_inner().extend_from_slice(tail.as_bytes());
-                Ok(())
             }
             CompressorAlgo::Lzo => {
                 let buf = lzo::compress(zc_packet.payload(), compress_algo)?;
-                if buf.len() + COMPRESSOR_TAIL_SIZE > original_len {
-                    return Ok(());
+                if buf.len() + COMPRESSOR_TAIL_SIZE <= original_len {
+                    apply_compressed_payload(zc_packet, payload_offset, &buf, &tail);
                 }
-                zc_packet
-                    .mut_peer_manager_header()
-                    .expect("peer manager header verified on entry")
-                    .set_compressed(true);
-                zc_packet.mut_inner().truncate(payload_offset);
-                zc_packet.mut_inner().extend_from_slice(&buf);
-                zc_packet.mut_inner().extend_from_slice(tail.as_bytes());
-                Ok(())
             }
-            CompressorAlgo::None => Ok(()),
+            CompressorAlgo::None => {}
         }
+        Ok(())
     }
 
     pub(crate) fn decompress_packet(zc_packet: &mut ZCPacket) -> Result<(), Error> {
@@ -181,7 +194,7 @@ fn decompress_payload(
     expected_len: Option<usize>,
 ) -> Result<Vec<u8>, Error> {
     match algo {
-        CompressorAlgo::ZstdDefault => zstd::decompress(data, algo, expected_len),
+        CompressorAlgo::ZstdDefault => zstd::decompress(data, algo),
         CompressorAlgo::Lzo => lzo::decompress(data, algo, expected_len),
         CompressorAlgo::None => Ok(data.to_vec()),
     }
@@ -209,10 +222,7 @@ pub mod tests {
             packet.payload_len()
         );
 
-        compressor
-            .compress(&mut packet, compress_algo)
-            .await
-            .unwrap();
+        compressor.compress(&mut packet, compress_algo).unwrap();
         println!(
             "Compressed packet: {:?}, len: {}",
             packet,
@@ -234,10 +244,7 @@ pub mod tests {
         let compressor = DefaultCompressor {};
 
         // 短文本的压缩结果没有体积优势。
-        compressor
-            .compress(&mut packet, compress_algo)
-            .await
-            .unwrap();
+        compressor.compress(&mut packet, compress_algo).unwrap();
         assert!(!packet.peer_manager_header().unwrap().is_compressed());
 
         DefaultCompressor::decompress_packet(&mut packet).unwrap();
@@ -272,7 +279,6 @@ pub mod tests {
             packet.fill_peer_manager_hdr(1, 2, crate::packet::PacketType::Data as u8);
             compressor
                 .compress(&mut packet, CompressorAlgo::ZstdDefault)
-                .await
                 .unwrap();
             let header = packet.mut_peer_manager_header().unwrap();
             assert!(header.is_compressed());

@@ -341,43 +341,27 @@ async fn concurrent_flows_count_against_the_same_rule() {
 }
 
 #[tokio::test]
-async fn test_lock_free_hot_reload_demo() {
-    println!("\n=== ACL 优化演示：无锁热加载 ===");
-
-    // 创建初始配置
-    let initial_config = create_test_acl_config();
-    let processor = AclProcessor::new(initial_config);
+async fn test_lock_free_hot_reload_preserves_shared_state() {
+    let processor = AclProcessor::new(create_test_acl_config());
     let packet_info = create_test_packet_info();
 
-    // 处理一些数据包
-    println!("1. 处理初始数据包...");
     let result1 = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result1.action, Action::Allow);
-    println!("   ✓ 数据包被允许通过");
 
-    // 获取共享状态
     let (conn_track, rate_limiters, stats) = processor.get_shared_state();
-    println!("2. 保存连接跟踪和统计状态...");
-    println!("   ✓ 连接数: {}", conn_track.len());
-    println!("   ✓ 限流器数量: {}", rate_limiters.len());
-    println!("   ✓ 统计计数器数量: {}", stats.len());
 
-    // 创建新配置（模拟热加载）
     let mut new_config = create_test_acl_config();
     if let Some(ref mut acl_v1) = new_config.acl_v1 {
-        let drop_rule = Rule {
+        acl_v1.chains[0].rules.push(Rule {
             name: "drop_all".to_string(),
             priority: 200,
             enabled: true,
             action: Action::Drop as i32,
             protocol: Protocol::Any as i32,
             ..Default::default()
-        };
-        acl_v1.chains[0].rules.push(drop_rule);
+        });
     }
 
-    // 创建新的处理器实例（热加载）
-    println!("3. 执行热加载（创建新的处理器实例）...");
     let new_processor = AclProcessor::new_with_shared_state(
         new_config,
         Some(conn_track.clone()),
@@ -385,145 +369,90 @@ async fn test_lock_free_hot_reload_demo() {
         Some(stats.clone()),
     );
 
-    // 验证新处理器的行为
     let result2 = new_processor.process_packet(&packet_info, ChainType::Inbound);
-    assert_eq!(result2.action, Action::Drop); // 新规则应该拒绝
-    println!("   ✓ 新规则生效：数据包被拒绝");
+    assert_eq!(result2.action, Action::Drop);
 
-    // 验证状态被保留
     let (new_conn_track, new_rate_limiters, new_stats) = new_processor.get_shared_state();
     assert!(Arc::ptr_eq(&conn_track, &new_conn_track));
     assert!(Arc::ptr_eq(&rate_limiters, &new_rate_limiters));
     assert!(Arc::ptr_eq(&stats, &new_stats));
-    println!("   ✓ 连接状态和统计信息被完整保留");
-
-    println!("\n=== 性能优化效果 ===");
-    println!("✓ 无锁访问：处理器内部不再有任何锁");
-    println!("✓ 零拷贝：规则访问直接引用，无需克隆Arc");
-    println!("✓ 热加载：创建新实例替换，保留所有状态");
-    println!("✓ 内存效率：消除了多层Arc包装的开销");
 }
 
 #[tokio::test]
 async fn test_performance_and_security_balance() {
-    // 配置具有不同匹配条件的规则。
-    let mut acl_config = Acl::default();
-
-    let mut acl_v1 = AclV1::default();
-    let mut chain = Chain {
-        name: "performance_test".to_string(),
-        chain_type: ChainType::Inbound as i32,
-        enabled: true,
-        ..Default::default()
+    let acl_config = Acl {
+        acl_v1: Some(AclV1 {
+            chains: vec![Chain {
+                name: "performance_test".to_string(),
+                chain_type: ChainType::Inbound as i32,
+                enabled: true,
+                rules: vec![
+                    Rule {
+                        name: "simple_udp".to_string(),
+                        priority: 300,
+                        enabled: true,
+                        action: Action::Allow as i32,
+                        protocol: Protocol::Udp as i32,
+                        ..Default::default()
+                    },
+                    Rule {
+                        name: "security_tcp".to_string(),
+                        priority: 200,
+                        enabled: true,
+                        action: Action::Allow as i32,
+                        protocol: Protocol::Tcp as i32,
+                        stateful: true,
+                        rate_limit: 100,
+                        burst_limit: 200,
+                        ..Default::default()
+                    },
+                    Rule {
+                        name: "default_allow".to_string(),
+                        priority: 100,
+                        enabled: true,
+                        action: Action::Allow as i32,
+                        protocol: Protocol::Any as i32,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            group: None,
+        }),
     };
-
-    // 高优先级 UDP 规则允许直接复用缓存结果。
-    let simple_rule = Rule {
-        name: "simple_udp".to_string(),
-        priority: 300,
-        enabled: true,
-        action: Action::Allow as i32,
-        protocol: Protocol::Udp as i32,
-        ..Default::default()
-    };
-    // 无需跟踪连接状态或重新限速。
-    chain.rules.push(simple_rule);
-
-    // 中优先级 TCP 规则需要跟踪状态并执行限速。
-    let security_rule = Rule {
-        name: "security_tcp".to_string(),
-        priority: 200,
-        enabled: true,
-        action: Action::Allow as i32,
-        protocol: Protocol::Tcp as i32,
-        stateful: true,
-        rate_limit: 100,
-        burst_limit: 200,
-        ..Default::default()
-    };
-    chain.rules.push(security_rule);
-
-    // 低优先级规则默认放行其他协议。
-    let default_rule = Rule {
-        name: "default_allow".to_string(),
-        priority: 100,
-        enabled: true,
-        action: Action::Allow as i32,
-        protocol: Protocol::Any as i32,
-        ..Default::default()
-    };
-    chain.rules.push(default_rule);
-
-    acl_v1.chains.push(chain);
-    acl_config.acl_v1 = Some(acl_v1);
 
     let processor = AclProcessor::new(acl_config);
-
-    // UDP 包应匹配高优先级规则并缓存结果。
     let udp_packet = PacketInfo {
         src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
         dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         src_port: Some(12345),
-        dst_port: Some(53),      // DNS 端口。
-        protocol: Protocol::Udp, // UDP 协议号。
+        dst_port: Some(53),
+        protocol: Protocol::Udp,
         packet_size: 512,
         src_groups: Arc::new(vec![]),
         dst_groups: Arc::new(vec![]),
     };
-
-    // TCP 包命中需要跟踪状态和限速的规则。
     let tcp_packet = PacketInfo {
-        src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        src_port: Some(12345),
-        dst_port: Some(80),      // HTTP 端口。
-        protocol: Protocol::Tcp, // TCP 协议号。
+        dst_port: Some(80),
+        protocol: Protocol::Tcp,
         packet_size: 1024,
-        src_groups: Arc::new(vec![]),
-        dst_groups: Arc::new(vec![]),
+        ..udp_packet.clone()
     };
 
-    println!("\n=== Performance Test Results ===");
-    for i in 1..=5 {
+    for _ in 0..5 {
         let result = processor.process_packet(&udp_packet, ChainType::Inbound);
         assert_eq!(result.action, Action::Allow);
-        // 若多条规则均接受当前协议，UDP 包应命中优先级最高的匹配规则。
-        println!(
-            "UDP packet {}: Allowed by rule (priority {:?})",
-            i, result.matched_rule
-        );
+        assert_eq!(result.matched_rule, Some(RuleId::Priority(300)));
     }
-
-    // 对重复的 TCP 包仍需跟踪状态并执行限速。
-    for i in 1..=3 {
+    for _ in 0..3 {
         let result = processor.process_packet(&tcp_packet, ChainType::Inbound);
-        println!(
-            "TCP packet {}: {:?} by rule (priority {:?})",
-            i, result.action, result.matched_rule
-        );
+        assert_eq!(result.action, Action::Allow);
+        assert_eq!(result.matched_rule, Some(RuleId::Stateful(200)));
     }
 
     let stats = processor.get_stats();
-    println!("\nStatistics:");
-    println!(
-        "  Cache hits: {}",
-        stats.get(AclStatKey::CacheHits.as_str()).unwrap_or(&0)
-    );
-    println!(
-        "  Rule matches: {}",
-        stats.get(AclStatKey::RuleMatches.as_str()).unwrap_or(&0)
-    );
-    println!(
-        "  Cache hit rate: {:.1}%",
-        processor.get_cache_hit_rate() * 100.0
-    );
-
-    println!("\n✓ Stateful + rate-limited rules: Always processed for security");
-    println!("✓ Simple rules: Cached for performance");
-    println!(
-        "✓ Cache hit rate: {:.1}%",
-        processor.get_cache_hit_rate() * 100.0
-    );
+    assert_eq!(stats.get(AclStatKey::CacheHits.as_str()), Some(&6));
+    assert_eq!(stats.get(AclStatKey::RuleMatches.as_str()), Some(&2));
 }
 
 #[test]

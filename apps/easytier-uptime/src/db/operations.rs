@@ -74,14 +74,6 @@ impl NodeOperations {
             ))
     }
 
-    /// 获取所有节点
-    pub async fn get_all_nodes(db: &Db) -> Result<Vec<shared_nodes::Model>, DbErr> {
-        shared_nodes::Entity::find()
-            .order_by_asc(shared_nodes::Column::Id)
-            .all(db.orm_db())
-            .await
-    }
-
     /// 根据ID获取节点
     pub async fn get_node_by_id(db: &Db, id: i32) -> Result<Option<shared_nodes::Model>, DbErr> {
         shared_nodes::Entity::find_by_id(id).one(db.orm_db()).await
@@ -118,147 +110,6 @@ impl NodeOperations {
         Ok(())
     }
 
-    /// 删除节点
-    pub async fn delete_node(db: &Db, id: i32) -> Result<u64, DbErr> {
-        let result = shared_nodes::Entity::delete_by_id(id)
-            .exec(db.orm_db())
-            .await?;
-        Ok(result.rows_affected)
-    }
-
-    /// 获取活跃节点
-    pub async fn get_active_nodes(db: &Db) -> Result<Vec<shared_nodes::Model>, DbErr> {
-        shared_nodes::Entity::find()
-            .filter(shared_nodes::Column::IsActive.eq(true))
-            .order_by_asc(shared_nodes::Column::Id)
-            .all(db.orm_db())
-            .await
-    }
-
-    /// 检查节点是否存在（根据host、port、protocol）
-    pub async fn node_exists(
-        db: &Db,
-        host: &str,
-        port: i32,
-        protocol: &str,
-    ) -> Result<bool, DbErr> {
-        let count = shared_nodes::Entity::find()
-            .filter(shared_nodes::Column::Host.eq(host))
-            .filter(shared_nodes::Column::Port.eq(port))
-            .filter(shared_nodes::Column::Protocol.eq(protocol))
-            .count(db.orm_db())
-            .await?;
-
-        Ok(count > 0)
-    }
-}
-
-/// 健康记录操作
-pub struct HealthOperations;
-
-impl HealthOperations {
-    /// 创建健康记录
-    pub async fn create_health_record(
-        db: &Db,
-        node_id: i32,
-        status: HealthStatus,
-        response_time: Option<i32>,
-        error_message: Option<String>,
-        checked_at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<(), DbErr> {
-        let record = health_records::Model::new_active_model(
-            node_id,
-            status,
-            response_time,
-            error_message,
-            checked_at,
-        );
-
-        health_records::Entity::insert(record)
-            .exec_without_returning(db.orm_db())
-            .await?;
-        Ok(())
-    }
-
-    /// 获取节点的健康记录
-    pub async fn get_node_health_records(
-        db: &Db,
-        node_id: i32,
-        from_date: Option<chrono::DateTime<chrono::Utc>>,
-        limit: Option<u64>,
-    ) -> Result<Vec<health_records::Model>, DbErr> {
-        let mut query = health_records::Entity::find()
-            .filter(health_records::Column::NodeId.eq(node_id))
-            .order_by_desc(health_records::Column::CheckedAt);
-
-        if let Some(from_date) = from_date {
-            query = query.filter(health_records::Column::CheckedAt.gte(from_date.fixed_offset()));
-        }
-
-        if let Some(limit) = limit {
-            query = query.limit(Some(limit));
-        }
-
-        query.all(db.orm_db()).await
-    }
-
-    /// 获取节点最近的健康状态
-    pub async fn get_latest_health_status(
-        db: &Db,
-        node_id: i32,
-    ) -> Result<Option<health_records::Model>, DbErr> {
-        health_records::Entity::find()
-            .filter(health_records::Column::NodeId.eq(node_id))
-            .order_by_desc(health_records::Column::CheckedAt)
-            .one(db.orm_db())
-            .await
-    }
-
-    /// 获取健康统计信息
-    pub async fn get_health_stats(db: &Db, node_id: i32, hours: i64) -> Result<HealthStats, DbErr> {
-        let since = (chrono::Utc::now() - chrono::Duration::hours(hours)).fixed_offset();
-
-        let records = health_records::Entity::find()
-            .filter(health_records::Column::NodeId.eq(node_id))
-            .filter(health_records::Column::CheckedAt.gte(since))
-            .order_by_desc(health_records::Column::CheckedAt)
-            .all(db.orm_db())
-            .await?;
-
-        Ok(HealthStats::from_records(&records))
-    }
-
-    /// 获取指定闭区间内的健康统计信息
-    pub async fn get_health_stats_in_range(
-        db: &Db,
-        node_id: i32,
-        since: chrono::DateTime<chrono::Utc>,
-        until: chrono::DateTime<chrono::Utc>,
-    ) -> Result<HealthStats, DbErr> {
-        let records = health_records::Entity::find()
-            .filter(health_records::Column::NodeId.eq(node_id))
-            .filter(health_records::Column::CheckedAt.gte(since.fixed_offset()))
-            .filter(health_records::Column::CheckedAt.lte(until.fixed_offset()))
-            .order_by_desc(health_records::Column::CheckedAt)
-            .all(db.orm_db())
-            .await?;
-
-        Ok(HealthStats::from_records(&records))
-    }
-
-    /// 清理旧的健康记录
-    pub async fn cleanup_old_records(db: &Db, days: i64) -> Result<u64, DbErr> {
-        let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).fixed_offset();
-
-        let result = health_records::Entity::delete_many()
-            .filter(health_records::Column::CheckedAt.lt(cutoff))
-            .exec(db.orm_db())
-            .await?;
-
-        Ok(result.rows_affected)
-    }
-}
-impl NodeOperations {
     /// 获取节点的全部标签
     pub async fn get_node_tags(db: &Db, node_id: i32) -> Result<Vec<String>, DbErr> {
         let tags = node_tags::Entity::find()
@@ -352,7 +203,7 @@ impl NodeOperations {
         Ok(())
     }
 
-    // 新增：获取所有唯一标签（按字母排序）
+    // 获取所有唯一标签（按字母排序）
     pub async fn get_all_tags(db: &Db) -> Result<Vec<String>, DbErr> {
         let rows = node_tags::Entity::find().all(db.orm_db()).await?;
         let mut set: HashSet<String> = HashSet::new();
@@ -364,7 +215,7 @@ impl NodeOperations {
         Ok(list)
     }
 
-    // 新增：使用多标签（OR 语义）过滤节点，返回匹配的节点ID
+    // 使用多标签（OR 语义）过滤节点，返回匹配的节点ID
     pub async fn filter_node_ids_by_tags_any(db: &Db, tags: &[String]) -> Result<Vec<i32>, DbErr> {
         if tags.is_empty() {
             return Ok(vec![]);
@@ -381,6 +232,88 @@ impl NodeOperations {
     }
 }
 
+/// 健康记录操作
+pub struct HealthOperations;
+
+impl HealthOperations {
+    /// 创建健康记录
+    pub async fn create_health_record(
+        db: &Db,
+        node_id: i32,
+        status: HealthStatus,
+        response_time: Option<i32>,
+        error_message: Option<String>,
+        checked_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), DbErr> {
+        let record = health_records::Model::new_active_model(
+            node_id,
+            status,
+            response_time,
+            error_message,
+            checked_at,
+        );
+
+        health_records::Entity::insert(record)
+            .exec_without_returning(db.orm_db())
+            .await?;
+        Ok(())
+    }
+
+    /// 获取节点的健康记录
+    pub async fn get_node_health_records(
+        db: &Db,
+        node_id: i32,
+        from_date: Option<chrono::DateTime<chrono::Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<health_records::Model>, DbErr> {
+        let mut query = health_records::Entity::find()
+            .filter(health_records::Column::NodeId.eq(node_id))
+            .order_by_desc(health_records::Column::CheckedAt);
+
+        if let Some(from_date) = from_date {
+            query = query.filter(health_records::Column::CheckedAt.gte(from_date.fixed_offset()));
+        }
+
+        if let Some(limit) = limit {
+            query = query.limit(Some(limit));
+        }
+
+        query.all(db.orm_db()).await
+    }
+
+    /// 获取健康统计信息
+    pub async fn get_health_stats(db: &Db, node_id: i32, hours: i64) -> Result<HealthStats, DbErr> {
+        let since = (chrono::Utc::now() - chrono::Duration::hours(hours)).fixed_offset();
+
+        let records = health_records::Entity::find()
+            .filter(health_records::Column::NodeId.eq(node_id))
+            .filter(health_records::Column::CheckedAt.gte(since))
+            .order_by_desc(health_records::Column::CheckedAt)
+            .all(db.orm_db())
+            .await?;
+
+        Ok(HealthStats::from_records(&records))
+    }
+
+    /// 获取指定闭区间内的健康统计信息
+    pub async fn get_health_stats_in_range(
+        db: &Db,
+        node_id: i32,
+        since: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<HealthStats, DbErr> {
+        let records = health_records::Entity::find()
+            .filter(health_records::Column::NodeId.eq(node_id))
+            .filter(health_records::Column::CheckedAt.gte(since.fixed_offset()))
+            .filter(health_records::Column::CheckedAt.lte(until.fixed_offset()))
+            .order_by_desc(health_records::Column::CheckedAt)
+            .all(db.orm_db())
+            .await?;
+
+        Ok(HealthStats::from_records(&records))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,20 +323,7 @@ mod tests {
     async fn test_node_operations() {
         let db = Db::memory_db().await;
 
-        let req = CreateNodeRequest {
-            name: "Test Node".to_string(),
-            host: "test.example.com".to_string(),
-            port: 11010,
-            protocol: "tcp".to_string(),
-            description: Some("Test node".to_string()),
-            max_connections: 100,
-            allow_relay: false,
-            network_name: "test-network".to_string(),
-            network_secret: Some("test-secret".to_string()),
-            qq_number: Some("123456789".to_string()),
-            wechat: Some("test_wechat".to_string()),
-            mail: Some("test@example.com".to_string()),
-        };
+        let req = CreateNodeRequest::test_fixture("Test Node", "test.example.com");
 
         // 测试创建节点
         let node = NodeOperations::create_node(&db, req).await.unwrap();
@@ -432,44 +352,24 @@ mod tests {
             .await
             .unwrap();
 
-        // 测试获取所有节点
-        let all_nodes = NodeOperations::get_all_nodes(&db).await.unwrap();
-        assert_eq!(all_nodes.len(), 1);
-        let offline_node = &all_nodes[0];
+        let offline_node = NodeOperations::get_node_by_id(&db, node.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!offline_node.is_active);
         assert_eq!(offline_node.current_connections, 1);
         assert_eq!(offline_node.version, "2.0");
 
-        // 测试节点存在性检查
-        let exists = NodeOperations::node_exists(&db, "test.example.com", 11010, "tcp")
-            .await
-            .unwrap();
-        assert!(exists);
-
-        let not_exists = NodeOperations::node_exists(&db, "nonexistent.com", 8080, "tcp")
-            .await
-            .unwrap();
-        assert!(!not_exists);
+        let targets = NodeOperations::get_probe_targets(&db).await.unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, node.id);
     }
 
     #[tokio::test]
     async fn test_health_operations() {
         let db = Db::memory_db().await;
 
-        let req = CreateNodeRequest {
-            name: "Test Node".to_string(),
-            host: "test.example.com".to_string(),
-            port: 11010,
-            protocol: "tcp".to_string(),
-            description: Some("Test node".to_string()),
-            max_connections: 100,
-            allow_relay: false,
-            network_name: "test-network".to_string(),
-            network_secret: Some("test-secret".to_string()),
-            qq_number: Some("123456789".to_string()),
-            wechat: Some("test_wechat".to_string()),
-            mail: Some("test@example.com".to_string()),
-        };
+        let req = CreateNodeRequest::test_fixture("Test Node", "test.example.com");
 
         // 创建测试节点
         let node = NodeOperations::create_node(&db, req).await.unwrap();
@@ -495,13 +395,6 @@ mod tests {
         assert!(record.is_healthy());
         assert_eq!(record.response_time, 100);
 
-        // 测试获取最新状态
-        let latest = HealthOperations::get_latest_health_status(&db, node.id)
-            .await
-            .unwrap();
-        assert!(latest.is_some());
-        assert_eq!(latest.unwrap().id, record.id);
-
         // 测试健康统计
         let stats = HealthOperations::get_health_stats(&db, node.id, 24)
             .await
@@ -516,20 +409,7 @@ mod tests {
         let db = Db::memory_db().await;
         let node = NodeOperations::create_node(
             &db,
-            CreateNodeRequest {
-                name: "Window Node".to_string(),
-                host: "window.example.com".to_string(),
-                port: 11010,
-                protocol: "tcp".to_string(),
-                description: None,
-                max_connections: 100,
-                allow_relay: false,
-                network_name: "net".to_string(),
-                network_secret: Some("sec".to_string()),
-                qq_number: None,
-                wechat: None,
-                mail: Some("ops@example.com".to_string()),
-            },
+            CreateNodeRequest::test_fixture("Window Node", "window.example.com"),
         )
         .await
         .unwrap();

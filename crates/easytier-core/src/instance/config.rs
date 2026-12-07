@@ -203,7 +203,7 @@ impl CoreInstanceConfig {
             );
         }
         let instance_id = config.get_id();
-        let identity: crate::config::NetworkIdentity = config.get_network_identity().into();
+        let identity = config.get_network_identity();
         let managed_credentials = config.get_managed_credentials();
         if !managed_credentials.is_empty() && identity.network_secret.is_none() {
             anyhow::bail!(

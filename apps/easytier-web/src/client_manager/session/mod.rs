@@ -117,6 +117,17 @@ pub(super) struct ManagedRuntimeState {
     pub(super) runtime_config_cache_epoch: u64,
 }
 
+impl ManagedRuntimeState {
+    pub(super) fn invalidate_full(&mut self) {
+        self.applied_config_revision = None;
+        self.applied_config_revision_known = true;
+        self.known_runtime_base_revision = None;
+        self.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
+        self.runtime_config_epoch = self.runtime_config_epoch.wrapping_add(1);
+        self.runtime_config_cache_epoch = self.runtime_config_cache_epoch.wrapping_add(1);
+    }
+}
+
 pub(super) type SharedManagedRuntimeState = Arc<Mutex<ManagedRuntimeState>>;
 
 impl SessionAuthState {
@@ -261,13 +272,6 @@ struct WebhookConnectNotification {
     req: crate::webhook::NodeConnectedRequest,
 }
 
-fn storage_tokens_match(left: &StorageToken, right: &StorageToken) -> bool {
-    left.token == right.token
-        && left.client_url == right.client_url
-        && left.machine_id == right.machine_id
-        && left.user_id == right.user_id
-}
-
 fn connection_state_matches(
     data: &SessionData,
     storage_token: &StorageToken,
@@ -275,10 +279,7 @@ fn connection_state_matches(
 ) -> bool {
     data.auth_state.is_authorized()
         && data.binding_version == Some(binding_version)
-        && data
-            .storage_token
-            .as_ref()
-            .is_some_and(|current| storage_tokens_match(current, storage_token))
+        && data.storage_token.as_ref() == Some(storage_token)
 }
 
 fn connected_delivery_state_matches(
@@ -575,13 +576,7 @@ impl SessionRpcService {
             (previous.support_dns_config_patch == Some(true))
                 != (req.support_dns_config_patch == Some(true))
         }) {
-            let mut runtime = data.managed_runtime();
-            runtime.applied_config_revision = None;
-            runtime.applied_config_revision_known = true;
-            runtime.known_runtime_base_revision = None;
-            runtime.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
-            runtime.runtime_config_epoch = runtime.runtime_config_epoch.wrapping_add(1);
-            runtime.runtime_config_cache_epoch = runtime.runtime_config_cache_epoch.wrapping_add(1);
+            data.managed_runtime().invalidate_full();
         }
         data.req = Some(req);
         data.req
@@ -1134,14 +1129,7 @@ impl Session {
             if data.storage_token.is_none() {
                 return;
             }
-            let mut runtime = data.managed_runtime();
-            runtime.applied_config_revision = None;
-            runtime.applied_config_revision_known = true;
-            runtime.known_runtime_base_revision = None;
-            runtime.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
-            runtime.runtime_config_epoch = runtime.runtime_config_epoch.wrapping_add(1);
-            runtime.runtime_config_cache_epoch = runtime.runtime_config_cache_epoch.wrapping_add(1);
-            drop(runtime);
+            data.managed_runtime().invalidate_full();
             data.req.as_ref().map(|_| data.notifier.clone())
         };
         if let Some(notifier) = notify {

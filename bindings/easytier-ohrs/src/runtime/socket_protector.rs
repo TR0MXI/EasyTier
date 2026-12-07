@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use easytier::socket_protector::{NativeSocketProtector, set_native_socket_protector};
-use once_cell::sync::Lazy;
 use serde::Serialize;
 use std::io;
 #[cfg(target_env = "ohos")]
@@ -24,8 +23,8 @@ static PROTECT_ENABLED: AtomicBool = AtomicBool::new(false);
 static CACHED_PHYSICAL_NET_ID: AtomicI32 = AtomicI32::new(0);
 static PROTECT_OK_COUNT: AtomicU64 = AtomicU64::new(0);
 static PROTECT_ERR_COUNT: AtomicU64 = AtomicU64::new(0);
-static LAST_PROTECT_ERROR: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
-static PHYSICAL_DNS_SERVERS: Lazy<RwLock<Vec<SocketAddr>>> = Lazy::new(|| RwLock::new(Vec::new()));
+static LAST_PROTECT_ERROR: Mutex<String> = Mutex::new(String::new());
+static PHYSICAL_DNS_SERVERS: RwLock<Vec<SocketAddr>> = RwLock::new(Vec::new());
 
 #[cfg(target_env = "ohos")]
 fn set_last_error(msg: String) {

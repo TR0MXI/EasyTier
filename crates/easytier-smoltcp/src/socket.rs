@@ -77,13 +77,6 @@ fn ep2sa(ep: &IpEndpoint) -> SocketAddr {
     SocketAddr::new(ep.addr.into(), ep.port)
 }
 
-fn sa2ep(addr: SocketAddr) -> IpEndpoint {
-    match addr {
-        SocketAddr::V4(addr) => addr.into(),
-        SocketAddr::V6(addr) => addr.into(),
-    }
-}
-
 /// 本地套接字与远端之间的 TCP 字节流。
 pub struct TcpStream {
     handle: SocketHandle,
@@ -256,7 +249,7 @@ impl UdpSocket {
         target: SocketAddr,
     ) -> Poll<io::Result<usize>> {
         let mut socket = self.reactor.get_socket::<udp::Socket>(*self.handle);
-        let target_ip: IpEndpoint = sa2ep(target);
+        let target_ip: IpEndpoint = super::socket_addr_to_endpoint(target);
 
         match socket.send_slice(buf, target_ip) {
             // 缓冲区已满。

@@ -1,5 +1,3 @@
-#![allow(unused)]
-
 mod api;
 mod config;
 mod db;
@@ -11,15 +9,13 @@ use anyhow::Context;
 use api::routes::create_routes;
 use clap::Parser;
 use config::AppConfig;
-use db::{Db, operations::NodeOperations};
+use db::Db;
 use easytier::common::log;
 use health_checker::HealthChecker;
 use health_checker_manager::HealthCheckerManager;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing_subscriber::EnvFilter;
 
 use crate::db::cleanup::{CleanupConfig, CleanupManager};
 
@@ -102,17 +98,20 @@ async fn run(config: AppConfig) -> anyhow::Result<()> {
     tracing::info!("Starting server on http://{}", addr);
     tracing::info!("Available endpoints:");
     tracing::info!("  GET  /health - Health check");
+    tracing::info!("  GET  /node/:id - Get node connect URL");
     tracing::info!("  GET  /api/nodes - Get nodes (paginated, approved only)");
     tracing::info!("  POST /api/nodes - Create node (pending approval)");
-    tracing::info!("  GET  /api/nodes/:id - Get node by ID");
-    tracing::info!("  PUT  /api/nodes/:id - Update node");
-    tracing::info!("  DELETE /api/nodes/:id - Delete node");
+    tracing::info!("  GET  /api/tags - Get all tags");
+    tracing::info!("  POST /api/test_connection - Test node connection");
     tracing::info!("  GET  /api/nodes/:id/health - Get node health history");
     tracing::info!("  GET  /api/nodes/:id/health/stats - Get node health stats");
     tracing::info!("Admin endpoints:");
     tracing::info!("  POST /api/admin/login - Admin login");
+    tracing::info!("  GET  /api/admin/verify - Verify admin token");
     tracing::info!("  GET  /api/admin/nodes - Get all nodes (including pending)");
-    tracing::info!("  PUT  /api/admin/nodes/:id/approve - Approve/reject node");
+    tracing::info!("  PUT  /api/admin/nodes/:id - Update node");
+    tracing::info!("  PUT  /api/admin/nodes/:id/approve - Approve node");
+    tracing::info!("  PUT  /api/admin/nodes/:id/revoke - Revoke node approval");
     tracing::info!("  DELETE /api/admin/nodes/:id - Delete node (admin only)");
 
     // 启动服务器

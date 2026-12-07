@@ -19,7 +19,6 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, default-features = true, features = ["env-filter"] }
 
 [dev-dependencies]
-easytier-core = { workspace = true, default-features = true }
 easytier-ffi = {
   workspace = true,
   features = [

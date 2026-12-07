@@ -5,8 +5,7 @@ pub mod state;
 pub mod tun_watcher;
 
 use easytier::instance::factory::{NativeInstanceManager, native_instance_manager_with_runtime};
-use once_cell::sync::Lazy;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 
@@ -14,7 +13,7 @@ use tokio::runtime::{Builder, Runtime};
 /// local authoritative DNS, web-client, and N-API bridge calls).
 /// Instance data planes run on their own upstream `NativeInstanceExecutor`s, so
 /// a single worker thread with a 512 KiB stack is sufficient here.
-pub static ASYNC_RUNTIME: Lazy<Runtime> = Lazy::new(|| {
+pub static ASYNC_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
     Builder::new_multi_thread()
         .worker_threads(1)
         .max_blocking_threads(4)
@@ -27,7 +26,7 @@ pub static ASYNC_RUNTIME: Lazy<Runtime> = Lazy::new(|| {
 });
 
 /// Process-wide EasyTier instance manager backed by the upstream native factory.
-pub static INSTANCE_MANAGER: Lazy<Arc<NativeInstanceManager>> = Lazy::new(|| {
+pub static INSTANCE_MANAGER: LazyLock<Arc<NativeInstanceManager>> = LazyLock::new(|| {
     Arc::new(native_instance_manager_with_runtime(
         ASYNC_RUNTIME.handle().clone(),
     ))

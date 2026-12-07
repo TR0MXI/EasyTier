@@ -973,9 +973,7 @@ mod tests {
         easytier_ffi::data_plane_session_close(session);
     }
 
-    #[test]
-    fn ring_connector_pair_sees_peer() {
-        let _guard = acquire();
+    fn start_connected_ring_pair() -> (String, String, InstanceGuard) {
         let server = unique_instance("srv");
         let client = unique_instance("cli");
         let server_id = uuid::Uuid::new_v4();
@@ -996,7 +994,7 @@ mod tests {
             "run server failed: {:?}",
             take_last_error()
         );
-        let _cleanup = InstanceGuard;
+        let cleanup = InstanceGuard;
 
         let client_config = CString::new(format!(
             "instance_name = \"{client}\"\n\
@@ -1028,7 +1026,6 @@ mod tests {
                     "instance": {"instance_selector": {"name": client}},
                 }),
             );
-            eprintln!("[dbg] ListPeer raw: {peers}");
             let peers: serde_json::Value = serde_json::from_str(&peers).unwrap();
             let connected = peers["peer_infos"]
                 .as_array()
@@ -1041,7 +1038,7 @@ mod tests {
                 })
                 .unwrap_or(false);
             if connected {
-                break;
+                return (server, client, cleanup);
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1051,85 +1048,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ring_connector_pair_sees_peer() {
+        let _guard = acquire();
+        let (_server, _client, _cleanup) = start_connected_ring_pair();
+    }
+
     /// End to end: two instances linked over the ring registry, a TCP echo
     /// listener on the far end's virtual IP, and a patched loopback port
     /// forward on the near end carrying a full byte round trip.
     #[test]
     fn port_forward_echo_roundtrip_over_ring() {
         let _guard = acquire();
-        let server = unique_instance("srv");
-        let client = unique_instance("cli");
-        let server_id = uuid::Uuid::new_v4();
-        let client_id = uuid::Uuid::new_v4();
-        let server_ipv4 = "10.126.126.99";
-
-        let server_config = CString::new(format!(
-            "instance_name = \"{server}\"\n\
-             instance_id = \"{server_id}\"\n\
-             ipv4 = \"{server_ipv4}\"\n\
-             listeners = []\n\
-             flags.no_tun = true\n"
-        ))
-        .unwrap();
-        // SAFETY: `server_config` is a valid NUL-terminated string.
-        assert_eq!(
-            unsafe { easytier_ios_run_instance(server_config.as_ptr()) },
-            0,
-            "run server failed: {:?}",
-            take_last_error()
-        );
-        let _cleanup = InstanceGuard;
-
-        let client_config = CString::new(format!(
-            "instance_name = \"{client}\"\n\
-             instance_id = \"{client_id}\"\n\
-             ipv4 = \"10.126.126.100\"\n\
-             listeners = []\n\
-             flags.no_tun = true\n\
-             [[peer]]\n\
-             uri = \"ring://{server_id}\"\n"
-        ))
-        .unwrap();
-        // SAFETY: `client_config` is a valid NUL-terminated string.
-        assert_eq!(
-            unsafe { easytier_ios_run_instance(client_config.as_ptr()) },
-            0,
-            "run client failed: {:?}",
-            take_last_error()
-        );
-
-        // Peer setup over the ring registry is asynchronous; wait until the
-        // client reports a connected route to the server instance before
-        // relying on overlay connectivity.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            let peers = call_json_rpc(
-                "api.instance.PeerManageRpcService",
-                "ListPeer",
-                &serde_json::json!({
-                    "instance": {"instance_selector": {"name": client}},
-                }),
-            );
-            let peers: serde_json::Value = serde_json::from_str(&peers).unwrap();
-            let connected = peers["peer_infos"]
-                .as_array()
-                .map(|infos| {
-                    infos.iter().any(|info| {
-                        info["directly_connected_conns"]
-                            .as_array()
-                            .is_some_and(|conns| !conns.is_empty())
-                    })
-                })
-                .unwrap_or(false);
-            if connected {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "client never connected to server: {peers}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
+        let (server, client, _cleanup) = start_connected_ring_pair();
 
         // The forward target must be a TCP listener on the server instance's
         // virtual IP. In `no_tun` mode the kernel has no such address, so the

@@ -200,6 +200,28 @@ impl<S: VirtualUdpSocket> UdpSessionStunResponder<S> for NoopUdpSessionStunRespo
     }
 }
 
+async fn send_hole_punch_control_packet<F: VirtualUdpSocketFactory>(
+    factory: &F,
+    context: SocketContext,
+    ip_version: IpVersion,
+    localhost: std::net::IpAddr,
+    listener_port: u16,
+    packet: bytes::Bytes,
+) -> anyhow::Result<()> {
+    let socket = factory
+        .bind_udp(
+            UdpBindOptions::hole_punch_control()
+                .with_need_protect(false)
+                .with_context(context.with_ip_version(ip_version))
+                .with_local_addr(Some(SocketAddr::new(localhost, 0))),
+        )
+        .await?;
+    socket
+        .send_to(&packet, SocketAddr::new(localhost, listener_port))
+        .await?;
+    Ok(())
+}
+
 /// 发送 IPv4 打洞控制数据报。
 pub async fn send_v4_hole_punch_control_packet<F>(
     factory: &F,
@@ -210,21 +232,15 @@ pub async fn send_v4_hole_punch_control_packet<F>(
 where
     F: VirtualUdpSocketFactory,
 {
-    let socket = factory
-        .bind_udp(
-            UdpBindOptions::hole_punch_control()
-                .with_need_protect(false)
-                .with_context(context.with_ip_version(IpVersion::V4))
-                .with_local_addr(Some(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::LOCALHOST,
-                    0,
-                )))),
-        )
-        .await?;
-    let packet = new_v4_hole_punch_packet(&dst_addr).into_bytes();
-    let listener_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener_port));
-    socket.send_to(&packet, listener_addr).await?;
-    Ok(())
+    send_hole_punch_control_packet(
+        factory,
+        context,
+        IpVersion::V4,
+        Ipv4Addr::LOCALHOST.into(),
+        listener_port,
+        new_v4_hole_punch_packet(&dst_addr).into_bytes(),
+    )
+    .await
 }
 
 /// 发送 IPv6 打洞控制数据报。
@@ -238,23 +254,15 @@ pub async fn send_v6_hole_punch_control_packet<F>(
 where
     F: VirtualUdpSocketFactory,
 {
-    let socket = factory
-        .bind_udp(
-            UdpBindOptions::hole_punch_control()
-                .with_need_protect(false)
-                .with_context(context.with_ip_version(IpVersion::V6))
-                .with_local_addr(Some(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::LOCALHOST,
-                    0,
-                    0,
-                    0,
-                )))),
-        )
-        .await?;
-    let packet = new_v6_hole_punch_packet(&dst_addr, preferred_src).into_bytes();
-    let listener_addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, listener_port, 0, 0));
-    socket.send_to(&packet, listener_addr).await?;
-    Ok(())
+    send_hole_punch_control_packet(
+        factory,
+        context,
+        IpVersion::V6,
+        Ipv6Addr::LOCALHOST.into(),
+        listener_port,
+        new_v6_hole_punch_packet(&dst_addr, preferred_src).into_bytes(),
+    )
+    .await
 }
 
 /// 宿主创建 UDP 套接字的用途。

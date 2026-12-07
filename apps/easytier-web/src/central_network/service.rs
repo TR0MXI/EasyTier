@@ -211,6 +211,7 @@ pub struct CentralNetworkService {
 }
 
 impl CentralNetworkService {
+    #[cfg(test)]
     pub fn new(db: Db, client_manager: Arc<ClientManager>) -> Self {
         Self::with_gateway(db, client_manager, None)
     }
@@ -233,6 +234,7 @@ impl CentralNetworkService {
         self.mutation_lock.lock().await
     }
 
+    #[cfg(test)]
     pub fn network_instances(
         &self,
     ) -> Option<&Arc<crate::central_network::gateway::NetworkInstanceManager>> {

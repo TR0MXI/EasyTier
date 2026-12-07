@@ -4,7 +4,6 @@ use nix::libc;
 use std::ffi::CString;
 use std::io;
 use std::mem;
-use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
@@ -12,36 +11,20 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use super::bpf_common::{
+    BPF_ABS, BPF_H, BPF_K, BPF_LD, BPF_RET, BPF_W, BpfBuilder, BpfInsn, ETH_HDR_LEN,
+    check_addr_family_match, emit_tcp_filter_body, ja, stmt,
+};
 use crate::socket::fake_tcp::stack;
 
-const ETH_HDR_LEN: usize = 14;
 const ETH_TYPE_OFFSET: u32 = 12;
 const ETHERTYPE_IPV4: u32 = 0x0800;
 const ETHERTYPE_IPV6: u32 = 0x86DD;
-const IPPROTO_TCP_U32: u32 = 6;
 
 const DLT_EN10MB: u32 = 1;
 const DLT_NULL: u32 = 4;
 const DLT_RAW: u32 = 12;
 const DLT_LOOP: u32 = 108;
-
-const BPF_LD: u16 = 0x00;
-const BPF_LDX: u16 = 0x01;
-const BPF_JMP: u16 = 0x05;
-const BPF_RET: u16 = 0x06;
-
-const BPF_W: u16 = 0x00;
-const BPF_H: u16 = 0x08;
-const BPF_B: u16 = 0x10;
-
-const BPF_ABS: u16 = 0x20;
-const BPF_IND: u16 = 0x40;
-const BPF_MSH: u16 = 0xa0;
-
-const BPF_JA: u16 = 0x00;
-const BPF_JEQ: u16 = 0x10;
-
-const BPF_K: u16 = 0x00;
 
 const BPF_GROUP: u8 = b'B';
 
@@ -123,15 +106,6 @@ fn family_word_for_null(family: u32) -> u32 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct BpfInsn {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
-
-#[repr(C)]
 struct BpfProgram {
     bf_len: u32,
     bf_insns: *mut BpfInsn,
@@ -154,58 +128,26 @@ fn parse_bpf_record(buf: &[u8], align: usize) -> Option<(usize, std::ops::Range<
     for shift in 0..max_shift {
         let rest = &buf[shift..];
 
-        let try_ts8 = || -> Option<(usize, std::ops::Range<usize>, u16, u32)> {
-            let base_hdr_len = 18usize;
+        for ts_len in [8usize, 16] {
+            let base_hdr_len = ts_len + 10;
             if rest.len() < base_hdr_len {
-                return None;
+                continue;
             }
-            let caplen = read_u32_ne(rest.get(8..12)?) as usize;
-            let datalen = read_u32_ne(rest.get(12..16)?) as usize;
-            let hdrlen = read_u16_ne(rest.get(16..18)?) as usize;
-            if hdrlen < base_hdr_len || hdrlen > 512 {
-                return None;
-            }
-            if caplen > datalen {
-                return None;
+            let caplen = read_u32_ne(rest.get(ts_len..ts_len + 4)?) as usize;
+            let datalen = read_u32_ne(rest.get(ts_len + 4..ts_len + 8)?) as usize;
+            let hdrlen = read_u16_ne(rest.get(ts_len + 8..ts_len + 10)?) as usize;
+            if hdrlen < base_hdr_len || hdrlen > 512 || caplen > datalen {
+                continue;
             }
             let pkt_start = shift + hdrlen;
-            let pkt_end = pkt_start.checked_add(caplen)?;
+            let Some(pkt_end) = pkt_start.checked_add(caplen) else {
+                continue;
+            };
             if pkt_end > buf.len() {
-                return None;
+                continue;
             }
             let advance = shift + bpf_word_align_with(align, hdrlen + caplen);
-            Some((advance, pkt_start..pkt_end, hdrlen as u16, caplen as u32))
-        };
-
-        if let Some(v) = try_ts8() {
-            return Some(v);
-        }
-
-        let try_ts16 = || -> Option<(usize, std::ops::Range<usize>, u16, u32)> {
-            let base_hdr_len = 26usize;
-            if rest.len() < base_hdr_len {
-                return None;
-            }
-            let caplen = read_u32_ne(rest.get(16..20)?) as usize;
-            let datalen = read_u32_ne(rest.get(20..24)?) as usize;
-            let hdrlen = read_u16_ne(rest.get(24..26)?) as usize;
-            if hdrlen < base_hdr_len || hdrlen > 512 {
-                return None;
-            }
-            if caplen > datalen {
-                return None;
-            }
-            let pkt_start = shift + hdrlen;
-            let pkt_end = pkt_start.checked_add(caplen)?;
-            if pkt_end > buf.len() {
-                return None;
-            }
-            let advance = shift + bpf_word_align_with(align, hdrlen + caplen);
-            Some((advance, pkt_start..pkt_end, hdrlen as u16, caplen as u32))
-        };
-
-        if let Some(v) = try_ts16() {
-            return Some(v);
+            return Some((advance, pkt_start..pkt_end, hdrlen as u16, caplen as u32));
         }
     }
     None
@@ -254,153 +196,11 @@ unsafe fn ioctl_void(fd: libc::c_int, req: libc::c_ulong) -> io::Result<()> {
     Ok(())
 }
 
-fn stmt(code: u16, k: u32) -> BpfInsn {
-    BpfInsn {
-        code,
-        jt: 0,
-        jf: 0,
-        k,
-    }
-}
-
-fn jeq(k: u32, jt: u8, jf: u8) -> BpfInsn {
-    BpfInsn {
-        code: BPF_JMP | BPF_JEQ | BPF_K,
-        jt,
-        jf,
-        k,
-    }
-}
-
-fn ja(k: u32) -> BpfInsn {
-    BpfInsn {
-        code: BPF_JMP | BPF_JA,
-        jt: 0,
-        jf: 0,
-        k,
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Label(usize);
-
-struct JeqPatch {
-    idx: usize,
-    t: Label,
-    f: Label,
-}
-
-struct JaPatch {
-    idx: usize,
-    target: Label,
-}
-
-struct BpfBuilder {
-    insns: Vec<BpfInsn>,
-    labels: Vec<Option<usize>>,
-    jeq_patches: Vec<JeqPatch>,
-    ja_patches: Vec<JaPatch>,
-}
-
-impl BpfBuilder {
-    fn new() -> Self {
-        Self {
-            insns: Vec::new(),
-            labels: Vec::new(),
-            jeq_patches: Vec::new(),
-            ja_patches: Vec::new(),
-        }
-    }
-
-    fn new_label(&mut self) -> Label {
-        let idx = self.labels.len();
-        self.labels.push(None);
-        Label(idx)
-    }
-
-    fn set_label(&mut self, label: Label) {
-        self.labels[label.0] = Some(self.insns.len());
-    }
-
-    fn push(&mut self, insn: BpfInsn) {
-        self.insns.push(insn);
-    }
-
-    fn push_jeq(&mut self, k: u32, t: Label, f: Label) {
-        let idx = self.insns.len();
-        self.insns.push(jeq(k, 0, 0));
-        self.jeq_patches.push(JeqPatch { idx, t, f });
-    }
-
-    fn push_ja(&mut self, target: Label) {
-        let idx = self.insns.len();
-        self.insns.push(ja(0));
-        self.ja_patches.push(JaPatch { idx, target });
-    }
-
-    fn finish(mut self) -> io::Result<Vec<BpfInsn>> {
-        for patch in self.jeq_patches {
-            let JeqPatch { idx, t, f } = patch;
-            let cur = idx + 1;
-            let t_pos =
-                self.labels.get(t.0).and_then(|v| *v).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "unresolved label")
-                })?;
-            let f_pos =
-                self.labels.get(f.0).and_then(|v| *v).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "unresolved label")
-                })?;
-
-            if t_pos < cur || f_pos < cur {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "backward bpf jump",
-                ));
-            }
-
-            let jt: u8 = (t_pos - cur)
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bpf jump too far"))?;
-            let jf: u8 = (f_pos - cur)
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bpf jump too far"))?;
-
-            self.insns[idx].jt = jt;
-            self.insns[idx].jf = jf;
-        }
-
-        for patch in self.ja_patches {
-            let JaPatch { idx, target } = patch;
-            let cur = idx + 1;
-            let t_pos =
-                self.labels.get(target.0).and_then(|v| *v).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "unresolved label")
-                })?;
-            if t_pos < cur {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "backward bpf jump",
-                ));
-            }
-            self.insns[idx].k = (t_pos - cur) as u32;
-        }
-
-        Ok(self.insns)
-    }
-}
-
 fn build_tcp_filter_ethernet(
     src_addr: Option<SocketAddr>,
     dst_addr: SocketAddr,
 ) -> io::Result<Vec<BpfInsn>> {
-    if let Some(src) = src_addr
-        && src.is_ipv4() != dst_addr.is_ipv4()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "src/dst addr family mismatch",
-        ));
-    }
+    check_addr_family_match(src_addr, dst_addr)?;
 
     let mut b = BpfBuilder::new();
     let l_check_ipv6 = b.new_label();
@@ -415,106 +215,21 @@ fn build_tcp_filter_ethernet(
     b.set_label(l_check_ipv6);
     b.push_jeq(ETHERTYPE_IPV6, l_ipv6, l_reject);
 
-    if dst_addr.is_ipv4() {
-        b.set_label(l_ipv4);
-        let l_v4_proto_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_B | BPF_ABS, (ETH_HDR_LEN + 9) as u32));
-        b.push_jeq(IPPROTO_TCP_U32, l_v4_proto_ok, l_reject);
-
-        b.set_label(l_v4_proto_ok);
-        let dst_ip = match dst_addr.ip() {
-            IpAddr::V4(ip) => u32::from(ip),
-            _ => unreachable!(),
-        };
-        let l_v4_dstip_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_W | BPF_ABS, (ETH_HDR_LEN + 16) as u32));
-        b.push_jeq(dst_ip, l_v4_dstip_ok, l_reject);
-
-        b.set_label(l_v4_dstip_ok);
-        if let Some(src) = src_addr {
-            let src_ip = match src.ip() {
-                IpAddr::V4(ip) => u32::from(ip),
-                _ => unreachable!(),
-            };
-            let l_v4_srcip_ok = b.new_label();
-            b.push(stmt(BPF_LD | BPF_W | BPF_ABS, (ETH_HDR_LEN + 12) as u32));
-            b.push_jeq(src_ip, l_v4_srcip_ok, l_reject);
-            b.set_label(l_v4_srcip_ok);
-        }
-
-        b.push(stmt(BPF_LDX | BPF_B | BPF_MSH, ETH_HDR_LEN as u32));
-
-        let l_v4_dstport_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_H | BPF_IND, (ETH_HDR_LEN + 2) as u32));
-        b.push_jeq(dst_addr.port() as u32, l_v4_dstport_ok, l_reject);
-
-        b.set_label(l_v4_dstport_ok);
-        if let Some(src) = src_addr {
-            b.push(stmt(BPF_LD | BPF_H | BPF_IND, ETH_HDR_LEN as u32));
-            b.push_jeq(src.port() as u32, l_accept, l_reject);
-        } else {
-            b.push_ja(l_accept);
-        }
-    } else {
-        b.set_label(l_ipv6);
-        let l_v6_proto_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_B | BPF_ABS, (ETH_HDR_LEN + 6) as u32));
-        b.push_jeq(IPPROTO_TCP_U32, l_v6_proto_ok, l_reject);
-
-        b.set_label(l_v6_proto_ok);
-        let dst_ip = match dst_addr.ip() {
-            IpAddr::V6(ip) => ip.octets(),
-            _ => unreachable!(),
-        };
-        for (i, chunk) in dst_ip.chunks_exact(4).enumerate() {
-            let off = ETH_HDR_LEN + 24 + (i * 4);
-            let v = u32::from_be_bytes(chunk.try_into().unwrap());
-            let l_v6_dstip_word_ok = b.new_label();
-            b.push(stmt(BPF_LD | BPF_W | BPF_ABS, off as u32));
-            b.push_jeq(v, l_v6_dstip_word_ok, l_reject);
-            b.set_label(l_v6_dstip_word_ok);
-        }
-
-        if let Some(src) = src_addr {
-            let src_ip = match src.ip() {
-                IpAddr::V6(ip) => ip.octets(),
-                _ => unreachable!(),
-            };
-            for (i, chunk) in src_ip.chunks_exact(4).enumerate() {
-                let off = ETH_HDR_LEN + 8 + (i * 4);
-                let v = u32::from_be_bytes(chunk.try_into().unwrap());
-                let l_v6_srcip_word_ok = b.new_label();
-                b.push(stmt(BPF_LD | BPF_W | BPF_ABS, off as u32));
-                b.push_jeq(v, l_v6_srcip_word_ok, l_reject);
-                b.set_label(l_v6_srcip_word_ok);
-            }
-        }
-
-        let l_v6_dstport_ok = b.new_label();
-        b.push(stmt(
-            BPF_LD | BPF_H | BPF_ABS,
-            (ETH_HDR_LEN + 40 + 2) as u32,
-        ));
-        b.push_jeq(dst_addr.port() as u32, l_v6_dstport_ok, l_reject);
-
-        b.set_label(l_v6_dstport_ok);
-        if let Some(src) = src_addr {
-            b.push(stmt(BPF_LD | BPF_H | BPF_ABS, (ETH_HDR_LEN + 40) as u32));
-            b.push_jeq(src.port() as u32, l_accept, l_reject);
-        } else {
-            b.push_ja(l_accept);
-        }
-    }
+    b.set_label(if dst_addr.is_ipv4() { l_ipv4 } else { l_ipv6 });
+    emit_tcp_filter_body(
+        &mut b,
+        ETH_HDR_LEN as u32,
+        src_addr,
+        dst_addr,
+        l_accept,
+        l_reject,
+    );
 
     b.set_label(l_accept);
     b.push(stmt(BPF_RET | BPF_K, 0xFFFF));
 
     b.set_label(l_reject);
-    if dst_addr.is_ipv4() {
-        b.set_label(l_ipv6);
-    } else {
-        b.set_label(l_ipv4);
-    }
+    b.set_label(if dst_addr.is_ipv4() { l_ipv6 } else { l_ipv4 });
     b.push(stmt(BPF_RET | BPF_K, 0));
 
     b.finish()
@@ -526,14 +241,7 @@ fn build_tcp_filter_ip(
     dst_addr: SocketAddr,
     family_word: Option<u32>,
 ) -> io::Result<Vec<BpfInsn>> {
-    if let Some(src) = src_addr
-        && src.is_ipv4() != dst_addr.is_ipv4()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "src/dst addr family mismatch",
-        ));
-    }
+    check_addr_family_match(src_addr, dst_addr)?;
 
     let mut b = BpfBuilder::new();
     let l_accept = b.new_label();
@@ -546,91 +254,7 @@ fn build_tcp_filter_ip(
         b.set_label(l_family_ok);
     }
 
-    if dst_addr.is_ipv4() {
-        let l_v4_proto_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_B | BPF_ABS, base + 9));
-        b.push_jeq(IPPROTO_TCP_U32, l_v4_proto_ok, l_reject);
-
-        b.set_label(l_v4_proto_ok);
-        let dst_ip = match dst_addr.ip() {
-            IpAddr::V4(ip) => u32::from(ip),
-            _ => unreachable!(),
-        };
-        let l_v4_dstip_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_W | BPF_ABS, base + 16));
-        b.push_jeq(dst_ip, l_v4_dstip_ok, l_reject);
-
-        b.set_label(l_v4_dstip_ok);
-        if let Some(src) = src_addr {
-            let src_ip = match src.ip() {
-                IpAddr::V4(ip) => u32::from(ip),
-                _ => unreachable!(),
-            };
-            let l_v4_srcip_ok = b.new_label();
-            b.push(stmt(BPF_LD | BPF_W | BPF_ABS, base + 12));
-            b.push_jeq(src_ip, l_v4_srcip_ok, l_reject);
-            b.set_label(l_v4_srcip_ok);
-        }
-
-        b.push(stmt(BPF_LDX | BPF_B | BPF_MSH, base));
-
-        let l_v4_dstport_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_H | BPF_IND, base + 2));
-        b.push_jeq(dst_addr.port() as u32, l_v4_dstport_ok, l_reject);
-
-        b.set_label(l_v4_dstport_ok);
-        if let Some(src) = src_addr {
-            b.push(stmt(BPF_LD | BPF_H | BPF_IND, base));
-            b.push_jeq(src.port() as u32, l_accept, l_reject);
-        } else {
-            b.push_ja(l_accept);
-        }
-    } else {
-        let l_v6_proto_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_B | BPF_ABS, base + 6));
-        b.push_jeq(IPPROTO_TCP_U32, l_v6_proto_ok, l_reject);
-
-        b.set_label(l_v6_proto_ok);
-        let dst_ip = match dst_addr.ip() {
-            IpAddr::V6(ip) => ip.octets(),
-            _ => unreachable!(),
-        };
-        for (i, chunk) in dst_ip.chunks_exact(4).enumerate() {
-            let off = base + 24 + (i * 4) as u32;
-            let v = u32::from_be_bytes(chunk.try_into().unwrap());
-            let l_v6_dstip_word_ok = b.new_label();
-            b.push(stmt(BPF_LD | BPF_W | BPF_ABS, off));
-            b.push_jeq(v, l_v6_dstip_word_ok, l_reject);
-            b.set_label(l_v6_dstip_word_ok);
-        }
-
-        if let Some(src) = src_addr {
-            let src_ip = match src.ip() {
-                IpAddr::V6(ip) => ip.octets(),
-                _ => unreachable!(),
-            };
-            for (i, chunk) in src_ip.chunks_exact(4).enumerate() {
-                let off = base + 8 + (i * 4) as u32;
-                let v = u32::from_be_bytes(chunk.try_into().unwrap());
-                let l_v6_srcip_word_ok = b.new_label();
-                b.push(stmt(BPF_LD | BPF_W | BPF_ABS, off));
-                b.push_jeq(v, l_v6_srcip_word_ok, l_reject);
-                b.set_label(l_v6_srcip_word_ok);
-            }
-        }
-
-        let l_v6_dstport_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_H | BPF_ABS, base + 40 + 2));
-        b.push_jeq(dst_addr.port() as u32, l_v6_dstport_ok, l_reject);
-
-        b.set_label(l_v6_dstport_ok);
-        if let Some(src) = src_addr {
-            b.push(stmt(BPF_LD | BPF_H | BPF_ABS, base + 40));
-            b.push_jeq(src.port() as u32, l_accept, l_reject);
-        } else {
-            b.push_ja(l_accept);
-        }
-    }
+    emit_tcp_filter_body(&mut b, base, src_addr, dst_addr, l_accept, l_reject);
 
     b.set_label(l_accept);
     b.push(stmt(BPF_RET | BPF_K, 0xFFFF));

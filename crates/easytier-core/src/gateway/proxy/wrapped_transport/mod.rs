@@ -306,29 +306,72 @@ impl WrappedTransportProxyModule {
         }
     }
 
+    async fn stop_transport(
+        &self,
+        state: &mut WrappedTransportProxyState,
+        transport: WrappedTransportKind,
+    ) {
+        let (started, engine) = match transport {
+            WrappedTransportKind::Kcp => (&mut state.kcp_started, &self.kcp),
+            WrappedTransportKind::Quic => (&mut state.quic_started, &self.quic),
+        };
+        if *started {
+            self.packet_plane
+                .stop_source(&mut state.packet, transport)
+                .await;
+            if let Some(engine) = engine {
+                engine.stop().await;
+            }
+            *started = false;
+        }
+    }
+
+    async fn start_transport(
+        &self,
+        state: &mut WrappedTransportProxyState,
+        transport: WrappedTransportKind,
+        directions: WrappedTransportDirections,
+    ) -> anyhow::Result<()> {
+        let engine = match transport {
+            WrappedTransportKind::Kcp => &self.kcp,
+            WrappedTransportKind::Quic => &self.quic,
+        };
+        let Some(engine) = engine else {
+            return Ok(());
+        };
+        if !directions.enabled() {
+            return Ok(());
+        }
+        let datagrams = self.spawn_datagram_egress(state);
+        match transport {
+            WrappedTransportKind::Kcp => state.kcp_started = true,
+            WrappedTransportKind::Quic => state.quic_started = true,
+        }
+        let options = self.packet_plane.engine_start(
+            &state.packet,
+            transport,
+            directions,
+            self.packets.my_peer_id(),
+            datagrams,
+        );
+        engine.prepare(options).await?;
+        self.register_peer_filters(state, engine, transport, directions);
+        self.packet_plane
+            .start_source(&mut state.packet, transport, directions)
+            .await?;
+        engine.activate().await?;
+        self.packet_plane
+            .mark_source_connect_ready(&mut state.packet, transport, directions);
+        Ok(())
+    }
+
     async fn stop_started(&self, state: &mut WrappedTransportProxyState) {
         self.packet_plane.clear_connect_ready(&mut state.packet);
         for guard in state.pipeline_guards.drain(..).rev() {
             guard.close();
         }
-        if state.quic_started {
-            self.packet_plane
-                .stop_source(&mut state.packet, WrappedTransportKind::Quic)
-                .await;
-            if let Some(quic) = &self.quic {
-                quic.stop().await;
-            }
-            state.quic_started = false;
-        }
-        if state.kcp_started {
-            self.packet_plane
-                .stop_source(&mut state.packet, WrappedTransportKind::Kcp)
-                .await;
-            if let Some(kcp) = &self.kcp {
-                kcp.stop().await;
-            }
-            state.kcp_started = false;
-        }
+        self.stop_transport(state, WrappedTransportKind::Quic).await;
+        self.stop_transport(state, WrappedTransportKind::Kcp).await;
         self.packet_plane.stop_destination(&mut state.packet).await;
         state.tasks.shutdown().await;
         state.active = false;
@@ -343,99 +386,25 @@ impl WrappedTransportProxyModule {
             self.stop_started(&mut state).await;
         }
         let (kcp_directions, quic_directions) = self.directions();
-        if let Err(error) = self
-            .packet_plane
-            .start_destinations(
-                &mut state.packet,
-                kcp_directions,
-                quic_directions,
-                self.kcp.is_some(),
-                self.quic.is_some(),
-            )
-            .await
-        {
+        let result = async {
+            self.packet_plane
+                .start_destinations(
+                    &mut state.packet,
+                    kcp_directions,
+                    quic_directions,
+                    self.kcp.is_some(),
+                    self.quic.is_some(),
+                )
+                .await?;
+            self.start_transport(&mut state, WrappedTransportKind::Kcp, kcp_directions)
+                .await?;
+            self.start_transport(&mut state, WrappedTransportKind::Quic, quic_directions)
+                .await
+        }
+        .await;
+        if let Err(error) = result {
             self.stop_started(&mut state).await;
             return Err(error);
-        }
-
-        if let Some(kcp) = &self.kcp
-            && kcp_directions.enabled()
-        {
-            let datagrams = self.spawn_datagram_egress(&mut state);
-            state.kcp_started = true;
-            let options = self.packet_plane.engine_start(
-                &state.packet,
-                WrappedTransportKind::Kcp,
-                kcp_directions,
-                self.packets.my_peer_id(),
-                datagrams,
-            );
-            if let Err(error) = kcp.prepare(options).await {
-                self.stop_started(&mut state).await;
-                return Err(error);
-            }
-            self.register_peer_filters(&mut state, kcp, WrappedTransportKind::Kcp, kcp_directions);
-            if let Err(error) = self
-                .packet_plane
-                .start_source(&mut state.packet, WrappedTransportKind::Kcp, kcp_directions)
-                .await
-            {
-                self.stop_started(&mut state).await;
-                return Err(error);
-            }
-            if let Err(error) = kcp.activate().await {
-                self.stop_started(&mut state).await;
-                return Err(error);
-            }
-            self.packet_plane.mark_source_connect_ready(
-                &mut state.packet,
-                WrappedTransportKind::Kcp,
-                kcp_directions,
-            );
-        }
-        if let Some(quic) = &self.quic
-            && quic_directions.enabled()
-        {
-            let datagrams = self.spawn_datagram_egress(&mut state);
-            state.quic_started = true;
-            let options = self.packet_plane.engine_start(
-                &state.packet,
-                WrappedTransportKind::Quic,
-                quic_directions,
-                self.packets.my_peer_id(),
-                datagrams,
-            );
-            if let Err(error) = quic.prepare(options).await {
-                self.stop_started(&mut state).await;
-                return Err(error);
-            }
-            self.register_peer_filters(
-                &mut state,
-                quic,
-                WrappedTransportKind::Quic,
-                quic_directions,
-            );
-            if let Err(error) = self
-                .packet_plane
-                .start_source(
-                    &mut state.packet,
-                    WrappedTransportKind::Quic,
-                    quic_directions,
-                )
-                .await
-            {
-                self.stop_started(&mut state).await;
-                return Err(error);
-            }
-            if let Err(error) = quic.activate().await {
-                self.stop_started(&mut state).await;
-                return Err(error);
-            }
-            self.packet_plane.mark_source_connect_ready(
-                &mut state.packet,
-                WrappedTransportKind::Quic,
-                quic_directions,
-            );
         }
         state.active = true;
         Ok(())

@@ -189,104 +189,76 @@ pub struct PeerManagerHeader {
 pub const PEER_MANAGER_HEADER_SIZE: usize = std::mem::size_of::<PeerManagerHeader>();
 
 impl PeerManagerHeader {
+    #[inline]
+    fn has_flag(&self, flag: PeerManagerHeaderFlags) -> bool {
+        PeerManagerHeaderFlags::from_bits_retain(self.flags).contains(flag)
+    }
+
+    #[inline]
+    fn set_flag(&mut self, flag: PeerManagerHeaderFlags, enabled: bool) -> &mut Self {
+        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
+        flags.set(flag, enabled);
+        self.flags = flags.bits();
+        self
+    }
+
     /// 检查载荷加密标志。
     pub fn is_encrypted(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits_retain(self.flags)
-            .contains(PeerManagerHeaderFlags::ENCRYPTED)
+        self.has_flag(PeerManagerHeaderFlags::ENCRYPTED)
     }
 
     /// 设置或清除载荷加密标志。
     pub fn set_encrypted(&mut self, encrypted: bool) {
-        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
-        if encrypted {
-            flags.insert(PeerManagerHeaderFlags::ENCRYPTED);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::ENCRYPTED);
-        }
-        self.flags = flags.bits();
+        self.set_flag(PeerManagerHeaderFlags::ENCRYPTED, encrypted);
     }
 
     /// 判断是否按延迟优先选路。
     pub fn is_latency_first(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits_retain(self.flags)
-            .contains(PeerManagerHeaderFlags::LATENCY_FIRST)
+        self.has_flag(PeerManagerHeaderFlags::LATENCY_FIRST)
     }
 
     /// 判断是否应交给出口节点。
     pub fn is_exit_node(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits_retain(self.flags)
-            .contains(PeerManagerHeaderFlags::EXIT_NODE)
+        self.has_flag(PeerManagerHeaderFlags::EXIT_NODE)
     }
 
     /// 判断是否应绕过代理。
     pub fn is_no_proxy(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits_retain(self.flags)
-            .contains(PeerManagerHeaderFlags::NO_PROXY)
+        self.has_flag(PeerManagerHeaderFlags::NO_PROXY)
     }
 
     /// 检查压缩标志。
     pub fn is_compressed(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits_retain(self.flags)
-            .contains(PeerManagerHeaderFlags::COMPRESSED)
+        self.has_flag(PeerManagerHeaderFlags::COMPRESSED)
     }
 
     /// 设置或清除延迟优先标志。
     pub fn set_latency_first(&mut self, latency_first: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
-        if latency_first {
-            flags.insert(PeerManagerHeaderFlags::LATENCY_FIRST);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::LATENCY_FIRST);
-        }
-        self.flags = flags.bits();
-        self
+        self.set_flag(PeerManagerHeaderFlags::LATENCY_FIRST, latency_first)
     }
 
     /// 设置或清除出口节点标志。
     pub fn set_exit_node(&mut self, exit_node: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
-        if exit_node {
-            flags.insert(PeerManagerHeaderFlags::EXIT_NODE);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::EXIT_NODE);
-        }
-        self.flags = flags.bits();
-        self
+        self.set_flag(PeerManagerHeaderFlags::EXIT_NODE, exit_node)
     }
 
     /// 设置或清除绕过代理标志。
     pub fn set_no_proxy(&mut self, no_proxy: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
-        if no_proxy {
-            flags.insert(PeerManagerHeaderFlags::NO_PROXY);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::NO_PROXY);
-        }
-        self.flags = flags.bits();
-        self
+        self.set_flag(PeerManagerHeaderFlags::NO_PROXY, no_proxy)
     }
 
     /// 设置或清除压缩标志。
     pub fn set_compressed(&mut self, compressed: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
-        if compressed {
-            flags.insert(PeerManagerHeaderFlags::COMPRESSED);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::COMPRESSED);
-        }
-        self.flags = flags.bits();
-        self
+        self.set_flag(PeerManagerHeaderFlags::COMPRESSED, compressed)
     }
 
     pub(crate) fn liveness_probe_token(&self) -> Option<u8> {
-        PeerManagerHeaderFlags::from_bits_retain(self.flags)
-            .contains(PeerManagerHeaderFlags::LIVENESS_PROBE)
+        self.has_flag(PeerManagerHeaderFlags::LIVENESS_PROBE)
             .then_some(self.reserved)
     }
 
     pub(crate) fn liveness_echo_token(&self) -> Option<u8> {
-        PeerManagerHeaderFlags::from_bits_retain(self.flags)
-            .contains(PeerManagerHeaderFlags::LIVENESS_ECHO)
+        self.has_flag(PeerManagerHeaderFlags::LIVENESS_ECHO)
             .then_some(self.reserved)
     }
 
@@ -299,18 +271,16 @@ impl PeerManagerHeader {
     }
 
     pub(crate) fn clear_liveness_marker(&mut self) {
-        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
-        flags
-            .remove(PeerManagerHeaderFlags::LIVENESS_PROBE | PeerManagerHeaderFlags::LIVENESS_ECHO);
-        self.flags = flags.bits();
+        self.set_flag(
+            PeerManagerHeaderFlags::LIVENESS_PROBE | PeerManagerHeaderFlags::LIVENESS_ECHO,
+            false,
+        );
         self.reserved = 0;
     }
 
     fn set_liveness_marker(&mut self, marker: PeerManagerHeaderFlags, token: u8) {
         self.clear_liveness_marker();
-        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
-        flags.insert(marker);
-        self.flags = flags.bits();
+        self.set_flag(marker, true);
         self.reserved = token;
     }
 
@@ -330,20 +300,12 @@ impl PeerManagerHeader {
 
     /// 控制是否跳过 TUN 交付。
     pub fn set_not_send_to_tun(&mut self, not_send_to_tun: bool) -> &mut Self {
-        let mut flags = PeerManagerHeaderFlags::from_bits_retain(self.flags);
-        if not_send_to_tun {
-            flags.insert(PeerManagerHeaderFlags::NOT_SEND_TO_TUN);
-        } else {
-            flags.remove(PeerManagerHeaderFlags::NOT_SEND_TO_TUN);
-        }
-        self.flags = flags.bits();
-        self
+        self.set_flag(PeerManagerHeaderFlags::NOT_SEND_TO_TUN, not_send_to_tun)
     }
 
     /// 检查是否应跳过 TUN 交付。
     pub fn is_not_send_to_tun(&self) -> bool {
-        PeerManagerHeaderFlags::from_bits_retain(self.flags)
-            .contains(PeerManagerHeaderFlags::NOT_SEND_TO_TUN)
+        self.has_flag(PeerManagerHeaderFlags::NOT_SEND_TO_TUN)
     }
 }
 

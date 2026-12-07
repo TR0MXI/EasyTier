@@ -1,6 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
+use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
@@ -89,6 +89,24 @@ fn data_plane_endpoint(host: Arc<TestHost>, ip: cidr::Ipv4Inet) -> DataPlaneEndp
     }
 }
 
+impl DataPlaneEndpoint {
+    async fn start(ip: &str) -> Self {
+        Self::start_with_host(Arc::new(TestHost::default()), ip).await
+    }
+
+    async fn start_with_host(host: Arc<TestHost>, ip: &str) -> Self {
+        let endpoint = data_plane_endpoint(host, ip.parse().unwrap());
+        endpoint.peer_manager.run().await.unwrap();
+        endpoint.gateway.start_runtime().await.unwrap();
+        endpoint
+    }
+
+    async fn stop(&self) {
+        self.gateway.stop_runtime().await;
+        self.peer_manager.clear_resources().await;
+    }
+}
+
 async fn setup_data_plane_pair() -> (DataPlaneEndpoint, DataPlaneEndpoint) {
     let host = Arc::new(TestHost::default());
     let a = data_plane_endpoint(host.clone(), "10.126.126.1/24".parse().unwrap());
@@ -141,11 +159,7 @@ async fn setup_data_plane_pair() -> (DataPlaneEndpoint, DataPlaneEndpoint) {
 }
 
 async fn stop_data_plane_pair(a: &DataPlaneEndpoint, b: &DataPlaneEndpoint) {
-    tokio::join!(a.gateway.stop_runtime(), b.gateway.stop_runtime());
-    tokio::join!(
-        a.peer_manager.clear_resources(),
-        b.peer_manager.clear_resources()
-    );
+    tokio::join!(a.stop(), b.stop());
 }
 
 async fn wait_for_session_completion(
@@ -159,40 +173,29 @@ async fn wait_for_session_completion(
     completions[0]
 }
 
+fn take_ok<T>(
+    session: &DataPlaneSession<TestHost>,
+    op_id: DataPlaneOperationId,
+    extract: impl FnOnce(&DataPlaneOperationResult) -> Option<T>,
+) -> T {
+    session
+        .take_result_with(op_id, |outcome| outcome.as_ref().ok().and_then(extract))
+        .unwrap()
+        .unwrap()
+}
+
 fn build_tcp_packet(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
-    let mut buf = vec![0u8; 40];
-    let src_ip = match src.ip() {
-        IpAddr::V4(ip) => ip,
-        IpAddr::V6(_) => panic!("test only supports ipv4"),
+    let (SocketAddr::V4(src), SocketAddr::V4(dst)) = (src, dst) else {
+        panic!("test only supports ipv4");
     };
-    let dst_ip = match dst.ip() {
-        IpAddr::V4(ip) => ip,
-        IpAddr::V6(_) => panic!("test only supports ipv4"),
-    };
-
-    {
-        let mut ip_packet = Ipv4Packet::new_unchecked(&mut buf);
-        ip_packet.set_version(4);
-        ip_packet.set_header_len(20);
-        ip_packet.set_total_len(40);
-        ip_packet.set_hop_limit(64);
-        ip_packet.set_next_header(IpProtocol::Tcp);
-        ip_packet.set_src_addr(src_ip);
-        ip_packet.set_dst_addr(dst_ip);
-
-        let mut tcp_packet = TcpPacket::new_unchecked(ip_packet.payload_mut());
-        tcp_packet.set_src_port(src.port());
-        tcp_packet.set_dst_port(dst.port());
-        tcp_packet.set_header_len(20);
-        tcp_packet.set_syn(true);
-        tcp_packet.set_ack(true);
-        tcp_packet.set_window_len(65535);
-        tcp_packet.fill_checksum(&IpAddress::Ipv4(src_ip), &IpAddress::Ipv4(dst_ip));
-
-        ip_packet.fill_checksum();
-    }
-
-    buf
+    crate::gateway::proxy::build_test_tcp_packet(
+        SocketAddrV4::new(*src.ip(), src.port()),
+        SocketAddrV4::new(*dst.ip(), dst.port()),
+        true,
+        true,
+    )
+    .payload()
+    .to_vec()
 }
 
 pub(super) const UDP_LOCAL_IP: Ipv4Addr = Ipv4Addr::new(10, 144, 144, 1);
@@ -280,16 +283,13 @@ async fn data_plane_sessions_complete_tcp_operations_end_to_end() {
         .unwrap();
     let completion = wait_for_session_completion(&session_b).await;
     assert_eq!(completion.operation_id, bind);
-    let (listener, listen_addr) = session_b
-        .take_result_with(bind, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpBound {
-                listener,
-                local_addr,
-            }) => Some((*listener, *local_addr)),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
+    let (listener, listen_addr) = take_ok(&session_b, bind, |res| match res {
+        DataPlaneOperationResult::TcpBound {
+            listener,
+            local_addr,
+        } => Some((*listener, *local_addr)),
+        _ => None,
+    });
 
     let accept = session_b
         .submit_tcp_accept(listener, Some(Duration::from_secs(10)))
@@ -303,20 +303,14 @@ async fn data_plane_sessions_complete_tcp_operations_end_to_end() {
     );
     assert_eq!(connect_completion.operation_id, connect);
     assert_eq!(accept_completion.operation_id, accept);
-    let client = session_a
-        .take_result_with(connect, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpConnected { stream, .. }) => Some(*stream),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-    let server = session_b
-        .take_result_with(accept, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpAccepted { stream, .. }) => Some(*stream),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
+    let client = take_ok(&session_a, connect, |res| match res {
+        DataPlaneOperationResult::TcpConnected { stream, .. } => Some(*stream),
+        _ => None,
+    });
+    let server = take_ok(&session_b, accept, |res| match res {
+        DataPlaneOperationResult::TcpAccepted { stream, .. } => Some(*stream),
+        _ => None,
+    });
 
     let read = session_b.submit_tcp_read(server, 16).unwrap();
     let write = session_a
@@ -328,20 +322,14 @@ async fn data_plane_sessions_complete_tcp_operations_end_to_end() {
     );
     assert_eq!(write_completion.operation_id, write);
     assert_eq!(read_completion.operation_id, read);
-    let written = session_a
-        .take_result_with(write, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpWritten { len }) => Some(*len),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-    let received = session_b
-        .take_result_with(read, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpRead { data, eof }) if !eof => Some(data.clone()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
+    let written = take_ok(&session_a, write, |res| match res {
+        DataPlaneOperationResult::TcpWritten { len } => Some(*len),
+        _ => None,
+    });
+    let received = take_ok(&session_b, read, |res| match res {
+        DataPlaneOperationResult::TcpRead { data, eof } if !eof => Some(data.clone()),
+        _ => None,
+    });
     assert_eq!(written, 4);
     assert_eq!(received, b"ping");
 
@@ -351,20 +339,13 @@ async fn data_plane_sessions_complete_tcp_operations_end_to_end() {
     let eof_completion = wait_for_session_completion(&session_b).await;
     assert_eq!(shutdown_completion.operation_id, shutdown);
     assert_eq!(eof_completion.operation_id, eof_read);
-    session_a
-        .take_result_with(shutdown, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpWriteShutdown) => Some(()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-    let eof = session_b
-        .take_result_with(eof_read, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpRead { data, eof }) => Some((data.clone(), *eof)),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
+    take_ok(&session_a, shutdown, |res| {
+        matches!(res, DataPlaneOperationResult::TcpWriteShutdown).then_some(())
+    });
+    let eof = take_ok(&session_b, eof_read, |res| match res {
+        DataPlaneOperationResult::TcpRead { data, eof } => Some((data.clone(), *eof)),
+        _ => None,
+    });
     assert_eq!(eof, (Vec::new(), true));
 
     let response_read = session_a.submit_tcp_read(client, 16).unwrap();
@@ -377,20 +358,14 @@ async fn data_plane_sessions_complete_tcp_operations_end_to_end() {
     );
     assert_eq!(response_read_completion.operation_id, response_read);
     assert_eq!(response_write_completion.operation_id, response_write);
-    let response = session_a
-        .take_result_with(response_read, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpRead { data, eof }) if !eof => Some(data.clone()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-    let response_len = session_b
-        .take_result_with(response_write, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::TcpWritten { len }) => Some(*len),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
+    let response = take_ok(&session_a, response_read, |res| match res {
+        DataPlaneOperationResult::TcpRead { data, eof } if !eof => Some(data.clone()),
+        _ => None,
+    });
+    let response_len = take_ok(&session_b, response_write, |res| match res {
+        DataPlaneOperationResult::TcpWritten { len } => Some(*len),
+        _ => None,
+    });
     assert_eq!(response, b"pong");
     assert_eq!(response_len, 4);
 
@@ -439,24 +414,14 @@ async fn data_plane_sessions_report_udp_truncation() {
     );
     assert_eq!(completion_a.operation_id, bind_a);
     assert_eq!(completion_b.operation_id, bind_b);
-    let (socket_a, addr_a) = session_a
-        .take_result_with(bind_a, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::UdpBound { socket, local_addr }) => {
-                Some((*socket, *local_addr))
-            }
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-    let (socket_b, addr_b) = session_b
-        .take_result_with(bind_b, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::UdpBound { socket, local_addr }) => {
-                Some((*socket, *local_addr))
-            }
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
+    let (socket_a, addr_a) = take_ok(&session_a, bind_a, |res| match res {
+        DataPlaneOperationResult::UdpBound { socket, local_addr } => Some((*socket, *local_addr)),
+        _ => None,
+    });
+    let (socket_b, addr_b) = take_ok(&session_b, bind_b, |res| match res {
+        DataPlaneOperationResult::UdpBound { socket, local_addr } => Some((*socket, *local_addr)),
+        _ => None,
+    });
 
     let receive = session_b.submit_udp_receive(socket_b, 2).unwrap();
     let send = session_a
@@ -468,17 +433,14 @@ async fn data_plane_sessions_report_udp_truncation() {
     );
     assert_eq!(send_completion.operation_id, send);
     assert_eq!(receive_completion.operation_id, receive);
-    let (data, peer_addr, truncated) = session_b
-        .take_result_with(receive, |outcome| match outcome {
-            Ok(DataPlaneOperationResult::UdpReceived {
-                data,
-                peer_addr,
-                truncated,
-            }) => Some((data.clone(), *peer_addr, *truncated)),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
+    let (data, peer_addr, truncated) = take_ok(&session_b, receive, |res| match res {
+        DataPlaneOperationResult::UdpReceived {
+            data,
+            peer_addr,
+            truncated,
+        } => Some((data.clone(), *peer_addr, *truncated)),
+        _ => None,
+    });
     assert_eq!(data, b"pi");
     assert_eq!(peer_addr, addr_a);
     assert!(truncated);
@@ -492,10 +454,7 @@ async fn data_plane_sessions_report_udp_truncation() {
 
 #[tokio::test]
 async fn public_tcp_connect_never_falls_back_to_an_unrelated_host() {
-    let host = Arc::new(TestHost::default());
-    let endpoint = data_plane_endpoint(host, "10.126.131.1/24".parse().unwrap());
-    endpoint.peer_manager.run().await.unwrap();
-    endpoint.gateway.start_runtime().await.unwrap();
+    let endpoint = DataPlaneEndpoint::start("10.126.131.1/24").await;
 
     let error = match endpoint
         .gateway
@@ -508,8 +467,7 @@ async fn public_tcp_connect_never_falls_back_to_an_unrelated_host() {
     assert_eq!(error.kind(), DataPlaneErrorKind::NoOverlayRoute);
     assert_eq!(endpoint.gateway.host.tcp_binds.load(Ordering::Relaxed), 0);
 
-    endpoint.gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }
 
 #[tokio::test]
@@ -638,10 +596,7 @@ async fn udp_fixed_ports_are_owned_by_each_instance_until_socket_drop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_udp_binds_have_exactly_one_owner() {
-    let host = Arc::new(TestHost::default());
-    let endpoint = data_plane_endpoint(host, "10.126.132.1/24".parse().unwrap());
-    endpoint.peer_manager.run().await.unwrap();
-    endpoint.gateway.start_runtime().await.unwrap();
+    let endpoint = DataPlaneEndpoint::start("10.126.132.1/24").await;
     let barrier = Arc::new(tokio::sync::Barrier::new(8));
     let mut tasks = JoinSet::new();
     for _ in 0..8 {
@@ -666,18 +621,12 @@ async fn concurrent_udp_binds_have_exactly_one_owner() {
     assert_eq!(endpoint.gateway.host.udp_binds.load(Ordering::Relaxed), 0);
     drop(sockets);
     assert_eq!(endpoint.gateway.entries.count(), 0);
-    endpoint.gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }
 
 #[tokio::test]
 async fn udp_ephemeral_allocation_advances_past_collisions() {
-    let endpoint = data_plane_endpoint(
-        Arc::new(TestHost::default()),
-        "10.126.132.1/24".parse().unwrap(),
-    );
-    endpoint.peer_manager.run().await.unwrap();
-    endpoint.gateway.start_runtime().await.unwrap();
+    let endpoint = DataPlaneEndpoint::start("10.126.132.1/24").await;
     let gateway = &endpoint.gateway;
     let timeout = Duration::from_secs(10);
     let fixed = gateway.data_plane_udp_bind(11000, timeout).await.unwrap();
@@ -699,16 +648,13 @@ async fn udp_ephemeral_allocation_advances_past_collisions() {
     slow.nth(2);
     assert_eq!(net.get_port(), last + 1);
     drop((fixed, socket, next));
-    gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }
 
 #[tokio::test]
 async fn udp_ephemeral_bind_wraps_and_reports_exhaustion() {
     let host = Arc::new(TestHost::default());
-    let endpoint = data_plane_endpoint(host.clone(), "10.126.132.1/24".parse().unwrap());
-    endpoint.peer_manager.run().await.unwrap();
-    endpoint.gateway.start_runtime().await.unwrap();
+    let endpoint = DataPlaneEndpoint::start_with_host(host.clone(), "10.126.132.1/24").await;
     let gateway = &endpoint.gateway;
     let timeout = Duration::from_secs(10);
     let fixed = gateway.data_plane_udp_bind(60001, timeout).await.unwrap();
@@ -726,16 +672,12 @@ async fn udp_ephemeral_bind_wraps_and_reports_exhaustion() {
     assert_eq!(host.udp_binds.load(Ordering::Relaxed), 0);
 
     drop((fixed, socket));
-    gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }
 
 #[tokio::test]
 async fn final_data_plane_lease_releases_net_and_same_ipv4_reacquires_it() {
-    let host = Arc::new(TestHost::default());
-    let endpoint = data_plane_endpoint(host, "10.126.127.1/24".parse().unwrap());
-    endpoint.peer_manager.run().await.unwrap();
-    endpoint.gateway.start_runtime().await.unwrap();
+    let endpoint = DataPlaneEndpoint::start("10.126.127.1/24").await;
 
     let socket = endpoint
         .gateway
@@ -764,16 +706,12 @@ async fn final_data_plane_lease_releases_net_and_same_ipv4_reacquires_it() {
     assert!(endpoint.gateway.net.lock().await.is_some());
 
     drop(socket);
-    endpoint.gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }
 
 #[tokio::test]
 async fn immediate_consumer_reacquire_never_leases_closing_generation() {
-    let host = Arc::new(TestHost::default());
-    let endpoint = data_plane_endpoint(host, "10.126.133.1/24".parse().unwrap());
-    endpoint.peer_manager.run().await.unwrap();
-    endpoint.gateway.start_runtime().await.unwrap();
+    let endpoint = DataPlaneEndpoint::start("10.126.133.1/24").await;
     let destination: SocketAddr = "10.126.133.2:31001".parse().unwrap();
 
     for _ in 0..20 {
@@ -790,8 +728,7 @@ async fn immediate_consumer_reacquire_never_leases_closing_generation() {
         tokio::task::yield_now().await;
     }
 
-    endpoint.gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }
 
 #[tokio::test]
@@ -843,10 +780,7 @@ async fn tcp_connect_survives_ipv4_generation_replacement() {
 
 #[tokio::test]
 async fn ipv4_change_closes_existing_generation_with_typed_error() {
-    let host = Arc::new(TestHost::default());
-    let endpoint = data_plane_endpoint(host, "10.126.128.1/24".parse().unwrap());
-    endpoint.peer_manager.run().await.unwrap();
-    endpoint.gateway.start_runtime().await.unwrap();
+    let endpoint = DataPlaneEndpoint::start("10.126.128.1/24").await;
     let socket = endpoint
         .gateway
         .data_plane_udp_bind(0, Duration::from_secs(1))
@@ -869,14 +803,15 @@ async fn ipv4_change_closes_existing_generation_with_typed_error() {
     assert_eq!(data_plane_error.kind(), DataPlaneErrorKind::NetworkChanged);
 
     drop(socket);
-    endpoint.gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }
 
 #[tokio::test]
 async fn readiness_timeout_has_stable_error_kind() {
-    let host = Arc::new(TestHost::default());
-    let endpoint = data_plane_endpoint(host, "10.126.130.1/24".parse().unwrap());
+    let endpoint = data_plane_endpoint(
+        Arc::new(TestHost::default()),
+        "10.126.130.1/24".parse().unwrap(),
+    );
     endpoint
         .gateway
         .runtime_config
@@ -894,8 +829,7 @@ async fn readiness_timeout_has_stable_error_kind() {
     };
     assert_eq!(error.kind(), DataPlaneErrorKind::DeadlineExceeded);
 
-    endpoint.gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }
 
 #[tokio::test]
@@ -1087,12 +1021,7 @@ async fn data_plane_only_buffers_eligible_local_udp_fragments() {
 
 #[tokio::test]
 async fn data_plane_udp_receives_fragments_after_unbound_datagrams() {
-    let endpoint = data_plane_endpoint(
-        Arc::new(TestHost::default()),
-        "10.144.144.1/24".parse().unwrap(),
-    );
-    endpoint.peer_manager.run().await.unwrap();
-    endpoint.gateway.start_runtime().await.unwrap();
+    let endpoint = DataPlaneEndpoint::start("10.144.144.1/24").await;
     let timeout = Duration::from_secs(10);
     let socket = endpoint
         .gateway
@@ -1186,6 +1115,5 @@ async fn data_plane_udp_receives_fragments_after_unbound_datagrams() {
         }
     }
     drop(socket);
-    endpoint.gateway.stop_runtime().await;
-    endpoint.peer_manager.clear_resources().await;
+    endpoint.stop().await;
 }

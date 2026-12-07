@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 #[macro_use]
 extern crate rust_i18n;
 
@@ -462,19 +460,19 @@ async fn main() {
         restful::oidc::OidcConfig::disabled()
     };
 
-    let _restful_server_tasks = restful::RestfulServer::new(
-        std::net::SocketAddr::new(cli.api_server_addr, cli.api_server_port),
-        mgr.clone(),
+    let _restful_server_tasks = restful::RestfulServer::new(restful::RestfulServerConfig {
+        bind_addr: std::net::SocketAddr::new(cli.api_server_addr, cli.api_server_port),
+        client_mgr: mgr.clone(),
         central_service,
         db,
-        web_router_restful,
+        web_router: web_router_restful,
         feature_flags,
         oidc_config,
         webhook_config,
-        cli.config_server_protocol.clone(),
-        cli.config_server_port,
-        cli.config_server_host.clone(),
-    )
+        config_server_protocol: cli.config_server_protocol.clone(),
+        config_server_port: cli.config_server_port,
+        config_server_host: cli.config_server_host.clone(),
+    })
     .await
     .unwrap()
     .start()

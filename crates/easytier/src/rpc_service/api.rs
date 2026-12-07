@@ -20,27 +20,45 @@ use crate::{
     },
 };
 
+macro_rules! impl_api_rpc_server_common {
+    ($server:ident) => {
+        impl $server<RuntimeRpcListener> {
+            pub fn new(
+                rpc_portal: Option<String>,
+                rpc_portal_whitelist: Option<Vec<IpCidr>>,
+                instance_manager: Arc<NativeInstanceManager>,
+            ) -> anyhow::Result<Self> {
+                let rpc_addr = parse_rpc_portal(rpc_portal)?;
+                let mut server =
+                    Self::from_tunnel(runtime_rpc_listener(rpc_addr), instance_manager);
+                server.rpc_server.set_whitelist(rpc_portal_whitelist);
+                Ok(server)
+            }
+        }
+
+        impl<T> $server<T>
+        where
+            T: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
+        {
+            pub async fn serve(mut self) -> Result<Self, Error> {
+                self.rpc_server.serve().await?;
+                Ok(self)
+            }
+
+            pub fn with_rx_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+                self.rpc_server.set_rx_timeout(timeout);
+                self
+            }
+        }
+    };
+}
+
 #[cfg(feature = "management")]
 pub struct ApiRpcServer<T>
 where
     T: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
 {
     rpc_server: ManagementServer<T>,
-}
-
-#[cfg(feature = "management")]
-impl ApiRpcServer<RuntimeRpcListener> {
-    pub fn new(
-        rpc_portal: Option<String>,
-        rpc_portal_whitelist: Option<Vec<IpCidr>>,
-        instance_manager: Arc<NativeInstanceManager>,
-    ) -> anyhow::Result<Self> {
-        let rpc_addr = parse_rpc_portal(rpc_portal)?;
-        let mut server = Self::from_tunnel(runtime_rpc_listener(rpc_addr), instance_manager);
-        server.rpc_server.set_whitelist(rpc_portal_whitelist);
-
-        Ok(server)
-    }
 }
 
 #[cfg(feature = "management")]
@@ -61,39 +79,13 @@ where
 }
 
 #[cfg(feature = "management")]
-impl<T> ApiRpcServer<T>
-where
-    T: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
-{
-    pub async fn serve(mut self) -> Result<Self, Error> {
-        self.rpc_server.serve().await?;
-        Ok(self)
-    }
-
-    pub fn with_rx_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        self.rpc_server.set_rx_timeout(timeout);
-        self
-    }
-}
+impl_api_rpc_server_common!(ApiRpcServer);
 
 pub struct ReadOnlyApiRpcServer<T>
 where
     T: SocketListener<Accepted = Box<dyn Tunnel>> + 'static,
 {
     rpc_server: ReadOnlyManagementServer<T>,
-}
-
-impl ReadOnlyApiRpcServer<RuntimeRpcListener> {
-    pub fn new(
-        rpc_portal: Option<String>,
-        rpc_portal_whitelist: Option<Vec<IpCidr>>,
-        instance_manager: Arc<NativeInstanceManager>,
-    ) -> anyhow::Result<Self> {
-        let rpc_addr = parse_rpc_portal(rpc_portal)?;
-        let mut server = Self::from_tunnel(runtime_rpc_listener(rpc_addr), instance_manager);
-        server.rpc_server.set_whitelist(rpc_portal_whitelist);
-        Ok(server)
-    }
 }
 
 impl<T> ReadOnlyApiRpcServer<T>
@@ -105,17 +97,9 @@ where
             rpc_server: ReadOnlyManagementServer::new(tunnel, instance_manager),
         }
     }
-
-    pub async fn serve(mut self) -> Result<Self, Error> {
-        self.rpc_server.serve().await?;
-        Ok(self)
-    }
-
-    pub fn with_rx_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        self.rpc_server.set_rx_timeout(timeout);
-        self
-    }
 }
+
+impl_api_rpc_server_common!(ReadOnlyApiRpcServer);
 
 fn parse_rpc_portal(rpc_portal: Option<String>) -> anyhow::Result<SocketAddr> {
     let mut rpc_addr = if let Some(Ok(port)) = rpc_portal.as_ref().map(|s| s.parse::<u16>()) {

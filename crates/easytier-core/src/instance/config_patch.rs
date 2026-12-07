@@ -43,14 +43,14 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
         // 先取出凭证集合，避免后续构造宿主副本时复制密钥材料。
         let mut patch = patch;
         let managed_credentials = patch.managed_credentials.take();
-        let patch_for_host = patch_without_managed_credentials(&patch);
+        let patch_for_host = patch.clone();
 
         // 按资源预留边界分批校验、持久化并提交：
         // 1. 端口转发独立预留宿主监听资源；
         // 2. 纯配置段合并为单次校验、持久化与提交，未触碰段跳过；
         // 3. VPN 入口客户端与托管凭证各自保持既有的预留/回滚语义。
         let mut latest_runtime: Option<CoreInstanceRuntimeConfig> = None;
-        let mut runtime_commit_pending = false;
+        let mut pending_runtime: Option<CoreInstanceRuntimeConfig> = None;
         let patch_result: anyhow::Result<(bool, bool)> = async {
             if !patch.port_forwards.is_empty() {
                 patch_port_forwards(&candidate, patch.port_forwards)?;
@@ -178,8 +178,8 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                         .await;
                     exit_nodes_changed = false;
                 }
-                latest_runtime = Some(runtime);
-                runtime_commit_pending = true;
+                latest_runtime = Some(runtime.clone());
+                pending_runtime = Some(runtime);
                 pure_config_dirty = false;
             }
 
@@ -209,8 +209,9 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                     self.update_exit_nodes(normalized.peer.exit_nodes.clone())
                         .await;
                 }
-                latest_runtime = Some(normalized.runtime_snapshot());
-                runtime_commit_pending = true;
+                let runtime = normalized.runtime_snapshot();
+                latest_runtime = Some(runtime.clone());
+                pending_runtime = Some(runtime);
             } else if pure_config_dirty {
                 let normalized =
                     validate_persist_and_commit_candidate(self, &config, &candidate, persistence)
@@ -219,8 +220,9 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                     self.update_exit_nodes(normalized.peer.exit_nodes.clone())
                         .await;
                 }
-                latest_runtime = Some(normalized.runtime_snapshot());
-                runtime_commit_pending = true;
+                let runtime = normalized.runtime_snapshot();
+                latest_runtime = Some(runtime.clone());
+                pending_runtime = Some(runtime);
             }
 
             if patch_for_host != InstanceConfigPatch::default() {
@@ -234,11 +236,7 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
         }
         .await;
 
-        if runtime_commit_pending {
-            let runtime = match latest_runtime {
-                Some(runtime) => runtime,
-                None => runtime_config_from_toml(self, &config)?,
-            };
+        if let Some(runtime) = pending_runtime {
             self.update_runtime_config_under_operation(runtime).await?;
         }
         let (provider_config_changed, managed_credentials_changed) = patch_result?;
@@ -276,12 +274,6 @@ fn patch_dns(
     crate::config::dns::compile_dns(&dns)?;
     candidate.set_dns(Some(dns));
     Ok(true)
-}
-
-fn patch_without_managed_credentials(patch: &InstanceConfigPatch) -> InstanceConfigPatch {
-    let mut patch = patch.clone();
-    patch.managed_credentials = None;
-    patch
 }
 
 fn validate_candidate<H>(
@@ -334,17 +326,6 @@ where
     Ok(true)
 }
 
-fn runtime_config_from_toml<H>(
-    instance: &CoreInstance<H>,
-    config: &TomlConfig,
-) -> anyhow::Result<CoreInstanceRuntimeConfig>
-where
-    H: CoreInstanceHost,
-{
-    let normalized = CoreInstanceConfig::from_toml_with_host(config, instance.host_config())?;
-    Ok(normalized.runtime_snapshot())
-}
-
 impl CoreInstanceConfig {
     /// 从已规范化的实例配置生成可发布的运行时快照。
     pub fn runtime_snapshot(&self) -> CoreInstanceRuntimeConfig {
@@ -385,27 +366,6 @@ fn trace_patchables<T: Debug>(patches: &[Patchable<T>]) {
             }
             None => tracing::warn!("ignored invalid configuration patch action"),
         }
-    }
-}
-
-#[cfg(test)]
-mod managed_credential_tests {
-    use easytier_proto::api::manage::ManagedCredentialSet;
-
-    use super::*;
-
-    #[test]
-    fn event_patch_drops_managed_credential_secrets() {
-        let patch = InstanceConfigPatch {
-            managed_credentials: Some(ManagedCredentialSet::default()),
-            ..Default::default()
-        };
-
-        assert!(
-            patch_without_managed_credentials(&patch)
-                .managed_credentials
-                .is_none()
-        );
     }
 }
 

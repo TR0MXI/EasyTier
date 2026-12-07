@@ -307,20 +307,15 @@ where
     P: DirectConnectorPeer,
 {
     async fn try_direct_connect(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
-        let backoffs_ms = [1000, 2000, 2000, 5000, 5000, 10000, 30000, 60000];
-        let mut backoff_index = 0usize;
-        let mut attempt = 0usize;
+        let mut backoff = crate::connectivity::hole_punch::policy::BackOff::new(vec![
+            0, 1000, 2000, 2000, 5000, 5000, 10000, 30000, 60000,
+        ]);
 
         loop {
             if self.peer_blacklist.contains(&dst_peer_id) {
                 anyhow::bail!("peer {dst_peer_id} is blacklisted");
             }
-            if attempt > 0 {
-                crate::foundation::time::sleep(Duration::from_millis(backoffs_ms[backoff_index]))
-                    .await;
-                backoff_index = (backoff_index + 1).min(backoffs_ms.len() - 1);
-            }
-            attempt += 1;
+            backoff.sleep_for_next_backoff().await;
 
             let rpc_stub = self.peer_manager.direct_rpc(dst_peer_id);
             let ip_list = match rpc_stub

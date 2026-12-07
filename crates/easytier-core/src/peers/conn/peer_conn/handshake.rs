@@ -25,31 +25,7 @@ impl PeerConn {
 
         *need_retry = true;
         let rsp_len = rsp.buf_len() as u64;
-
-        let Some(peer_mgr_hdr) = rsp.peer_manager_header() else {
-            return Err(Error::WaitRespError(format!(
-                "unexpected packet: {:?}, cannot decode peer manager hdr",
-                rsp
-            )));
-        };
-
-        if peer_mgr_hdr.packet_type != PacketType::HandShake as u8 {
-            return Err(Error::WaitRespError(format!(
-                "unexpected packet type: {:?}, packet: {:?}",
-                peer_mgr_hdr.packet_type, rsp
-            )));
-        }
-
-        let rsp = HandshakeRequest::decode(rsp.payload()).map_err(|e| {
-            Error::WaitRespError(format!("decode handshake response error: {:?}", e))
-        })?;
-
-        if rsp.network_secret_digest.len() != std::mem::size_of::<NetworkSecretDigest>() {
-            return Err(Error::WaitRespError(
-                "invalid network secret digest".to_owned(),
-            ));
-        }
-
+        let rsp = Self::decode_handshake_packet(&rsp)?;
         self.record_control_rx(&rsp.network_name, rsp_len);
 
         Ok(rsp)
@@ -438,13 +414,7 @@ impl PeerConn {
             .get_remote_static()
             .map(|x: &[u8]| x.to_vec())
             .unwrap_or_default();
-        let remote_static_key = if remote_static.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&remote_static);
-            Some(key)
-        } else {
-            None
-        };
+        let remote_static_key = <[u8; 32]>::try_from(remote_static.as_slice()).ok();
 
         // 用统一的认证逻辑校验服务端。
         let secure_auth_level = if msg2_pb.role_hint != 1 && pinned_remote_pubkey.is_none() {
@@ -473,17 +443,8 @@ impl PeerConn {
         let root_key = msg2_pb
             .root_key_32
             .as_deref()
-            .filter(|v| v.len() == 32)
-            .map(|v| {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(v);
-                key
-            });
-        let session_action = match action {
-            PeerConnSessionActionPb::Join => PeerSessionAction::Join,
-            PeerConnSessionActionPb::Sync => PeerSessionAction::Sync,
-            PeerConnSessionActionPb::Create => PeerSessionAction::Create,
-        };
+            .and_then(|v| <[u8; 32]>::try_from(v).ok());
+        let session_action = PeerSessionAction::from(action);
         let session = self.get_peer_session_store().apply_initiator_action(
             &SessionKey::new(network.network_name.clone(), remote_peer_id),
             NegotiatedPeerSession {
@@ -648,11 +609,7 @@ impl PeerConn {
         let msg2_pb = PeerConnNoiseMsg2Pb {
             b_network_name: b_network_name_for_reply,
             role_hint,
-            action: match action {
-                PeerSessionAction::Join => PeerConnSessionActionPb::Join as i32,
-                PeerSessionAction::Sync => PeerConnSessionActionPb::Sync as i32,
-                PeerSessionAction::Create => PeerConnSessionActionPb::Create as i32,
-            },
+            action: PeerConnSessionActionPb::from(action) as i32,
             b_session_generation,
             root_key_32: root_key_32.map(|k| k.to_vec()),
             initial_epoch,
@@ -701,13 +658,7 @@ impl PeerConn {
             .get_remote_static()
             .map(|x: &[u8]| x.to_vec())
             .unwrap_or_default();
-        let remote_static_key = if remote_static.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&remote_static);
-            Some(key)
-        } else {
-            None
-        };
+        let remote_static_key = <[u8; 32]>::try_from(remote_static.as_slice()).ok();
         session.check_or_set_peer_static_pubkey(remote_static_key)?;
 
         // 用统一逻辑校验客户端。服务端担任回应方，不使用固定的远端公钥。

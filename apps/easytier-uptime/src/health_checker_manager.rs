@@ -77,11 +77,6 @@ impl HealthCheckerManager {
         self.health_checker.monitored_node_ids().count()
     }
 
-    /// 获取当前监控的节点ID列表
-    pub fn get_monitored_nodes(&self) -> Vec<i32> {
-        self.health_checker.monitored_node_ids().collect()
-    }
-
     pub fn node_health_snapshot(&self, node_id: i32) -> NodeHealthSnapshot {
         self.health_checker.node_health_snapshot(node_id)
     }

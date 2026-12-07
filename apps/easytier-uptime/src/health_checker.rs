@@ -21,10 +21,6 @@ use crate::db::{
     operations::{HealthOperations, NodeOperations, ProbeTarget},
 };
 
-pub struct HealthCheckOneNode {
-    node_id: String,
-}
-
 struct InstanceCleanupGuard {
     manager: Arc<NativeInstanceManager>,
     instance_id: Option<uuid::Uuid>,
@@ -805,20 +801,7 @@ mod tests {
         let db = Db::memory_db().await;
         let node = NodeOperations::create_node(
             &db,
-            CreateNodeRequest {
-                name: "Boundary Node".to_string(),
-                host: "boundary.example.com".to_string(),
-                port: 11010,
-                protocol: "tcp".to_string(),
-                description: None,
-                max_connections: 100,
-                allow_relay: false,
-                network_name: "net".to_string(),
-                network_secret: Some("sec".to_string()),
-                qq_number: None,
-                wechat: None,
-                mail: Some("ops@example.com".to_string()),
-            },
+            CreateNodeRequest::test_fixture("Boundary Node", "boundary.example.com"),
         )
         .await
         .unwrap();
@@ -874,20 +857,7 @@ mod tests {
         let db = Db::memory_db().await;
         let node = NodeOperations::create_node(
             &db,
-            CreateNodeRequest {
-                name: "Sample Node".to_string(),
-                host: "sample.example.com".to_string(),
-                port: 11010,
-                protocol: "tcp".to_string(),
-                description: None,
-                max_connections: 100,
-                allow_relay: false,
-                network_name: "net".to_string(),
-                network_secret: Some("sec".to_string()),
-                qq_number: None,
-                wechat: None,
-                mail: Some("ops@example.com".to_string()),
-            },
+            CreateNodeRequest::test_fixture("Sample Node", "sample.example.com"),
         )
         .await
         .unwrap();

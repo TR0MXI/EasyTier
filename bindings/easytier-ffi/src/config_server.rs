@@ -26,14 +26,10 @@ thread_local! {
     static IN_CONFIG_SERVER_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
-static CONFIG_SERVER_CLIENT: once_cell::sync::Lazy<Mutex<Option<ManagedConfigServerClient>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(None));
-static CONFIG_SERVER_CLIENT_ACTIVE: once_cell::sync::Lazy<AtomicBool> =
-    once_cell::sync::Lazy::new(|| AtomicBool::new(false));
-static CONFIG_SERVER_CLIENT_STOPPING: once_cell::sync::Lazy<AtomicBool> =
-    once_cell::sync::Lazy::new(|| AtomicBool::new(false));
-static LAST_CONFIG_SERVER_CALLBACK_ERROR: once_cell::sync::Lazy<Mutex<Option<String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(None));
+static CONFIG_SERVER_CLIENT: Mutex<Option<ManagedConfigServerClient>> = Mutex::new(None);
+static CONFIG_SERVER_CLIENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONFIG_SERVER_CLIENT_STOPPING: AtomicBool = AtomicBool::new(false);
+static LAST_CONFIG_SERVER_CALLBACK_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 pub(crate) struct ConfigServerCallbackScope;
 

@@ -847,6 +847,19 @@ pub enum NicBackend {
     Shared(SharedVirtualNicMember),
 }
 
+macro_rules! delegate_nic_backend {
+    ($(pub async fn $method:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+        $(
+            pub async fn $method(&self $(, $arg: $ty)*) -> $ret {
+                match self {
+                    Self::Dedicated(nic) => nic.lock().await.$method($($arg),*).await,
+                    Self::Shared(member) => member.$method($($arg),*).await,
+                }
+            }
+        )*
+    };
+}
+
 impl NicBackend {
     pub(crate) async fn shared_ipv4_addresses(
         &self,
@@ -854,13 +867,6 @@ impl NicBackend {
         match self {
             Self::Dedicated(_) => None,
             Self::Shared(member) => Some(member.ipv4_addresses().await),
-        }
-    }
-
-    pub async fn create_dev(&self) -> Result<Box<dyn Tunnel>, Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.create_dev().await,
-            Self::Shared(member) => member.create_dev().await,
         }
     }
 
@@ -914,101 +920,19 @@ impl NicBackend {
         }
     }
 
-    pub async fn link_up(&self) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.link_up().await,
-            Self::Shared(member) => member.link_up().await,
-        }
-    }
-
-    pub async fn add_route(&self, address: Ipv4Addr, cidr: u8) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.add_route(address, cidr).await,
-            Self::Shared(member) => member.add_route(address, cidr).await,
-        }
-    }
-
-    pub async fn add_route_with_cost(
-        &self,
-        address: Ipv4Addr,
-        cidr: u8,
-        cost: Option<i32>,
-    ) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => {
-                nic.lock()
-                    .await
-                    .add_route_with_cost(address, cidr, cost)
-                    .await
-            }
-            Self::Shared(member) => member.add_route_with_cost(address, cidr, cost).await,
-        }
-    }
-
-    pub async fn remove_route(&self, address: Ipv4Addr, cidr: u8) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.remove_route(address, cidr).await,
-            Self::Shared(member) => member.remove_route(address, cidr).await,
-        }
-    }
-
-    pub async fn add_ipv6_route(&self, address: Ipv6Addr, cidr: u8) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.add_ipv6_route(address, cidr).await,
-            Self::Shared(member) => member.add_ipv6_route(address, cidr).await,
-        }
-    }
-
-    pub async fn add_ipv6_route_with_cost(
-        &self,
-        address: Ipv6Addr,
-        cidr: u8,
-        cost: Option<i32>,
-    ) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => {
-                nic.lock()
-                    .await
-                    .add_ipv6_route_with_cost(address, cidr, cost)
-                    .await
-            }
-            Self::Shared(member) => member.add_ipv6_route_with_cost(address, cidr, cost).await,
-        }
-    }
-
-    pub async fn remove_ipv6_route(&self, address: Ipv6Addr, cidr: u8) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.remove_ipv6_route(address, cidr).await,
-            Self::Shared(member) => member.remove_ipv6_route(address, cidr).await,
-        }
-    }
-
-    pub async fn remove_ip(&self, ip: Option<Ipv4Inet>) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.remove_ip(ip).await,
-            Self::Shared(member) => member.remove_ip(ip).await,
-        }
-    }
-
-    pub async fn remove_ipv6(&self, ip: Option<Ipv6Inet>) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.remove_ipv6(ip).await,
-            Self::Shared(member) => member.remove_ipv6(ip).await,
-        }
-    }
-
-    pub async fn add_ip(&self, ip: Ipv4Addr, cidr: i32) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.add_ip(ip, cidr).await,
-            Self::Shared(member) => member.add_ip(ip, cidr).await,
-        }
-    }
-
-    pub async fn add_ipv6(&self, ip: Ipv6Addr, cidr: i32) -> Result<(), Error> {
-        match self {
-            Self::Dedicated(nic) => nic.lock().await.add_ipv6(ip, cidr).await,
-            Self::Shared(member) => member.add_ipv6(ip, cidr).await,
-        }
+    delegate_nic_backend! {
+        pub async fn create_dev(&self) -> Result<Box<dyn Tunnel>, Error>;
+        pub async fn link_up(&self) -> Result<(), Error>;
+        pub async fn add_route(&self, address: Ipv4Addr, cidr: u8) -> Result<(), Error>;
+        pub async fn add_route_with_cost(&self, address: Ipv4Addr, cidr: u8, cost: Option<i32>) -> Result<(), Error>;
+        pub async fn remove_route(&self, address: Ipv4Addr, cidr: u8) -> Result<(), Error>;
+        pub async fn add_ipv6_route(&self, address: Ipv6Addr, cidr: u8) -> Result<(), Error>;
+        pub async fn add_ipv6_route_with_cost(&self, address: Ipv6Addr, cidr: u8, cost: Option<i32>) -> Result<(), Error>;
+        pub async fn remove_ipv6_route(&self, address: Ipv6Addr, cidr: u8) -> Result<(), Error>;
+        pub async fn remove_ip(&self, ip: Option<Ipv4Inet>) -> Result<(), Error>;
+        pub async fn remove_ipv6(&self, ip: Option<Ipv6Inet>) -> Result<(), Error>;
+        pub async fn add_ip(&self, ip: Ipv4Addr, cidr: i32) -> Result<(), Error>;
+        pub async fn add_ipv6(&self, ip: Ipv6Addr, cidr: i32) -> Result<(), Error>;
     }
 }
 

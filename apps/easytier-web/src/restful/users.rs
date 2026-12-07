@@ -1,11 +1,6 @@
-use std::collections::HashSet;
-
-use axum_login::{AuthUser, AuthnBackend, AuthzBackend, UserId};
+use axum_login::{AuthUser, AuthnBackend, UserId};
 use password_auth::verify_password;
-use sea_orm::{
-    ColumnTrait, EntityTrait, FromQueryResult, IntoActiveModel, JoinType, QueryFilter,
-    QuerySelect as _, RelationTrait, Set,
-};
+use sea_orm::{ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use tokio::task;
 
@@ -14,7 +9,6 @@ use crate::db::{self, entity};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub(crate) db_user: entity::users::Model,
-    pub tokens: Vec<String>,
 }
 
 // Here we've implemented `Debug` manually to avoid accidentally logging the
@@ -73,10 +67,6 @@ impl Backend {
         Self { db }
     }
 
-    pub fn db(&self) -> &db::Db {
-        &self.db
-    }
-
     pub async fn register_new_user(&self, new_user: &RegisterNewUser) -> anyhow::Result<()> {
         let hashed_password = password_auth::generate_hash(new_user.credentials.password.as_str());
         self.db
@@ -99,19 +89,13 @@ impl Backend {
             .one(self.db.orm_db())
             .await?
         {
-            return Ok(User {
-                tokens: vec![db_user.username.clone()],
-                db_user,
-            });
+            return Ok(User { db_user });
         }
 
         // User not found – auto-provision a local account backed by the IdP identity.
         let db_user = self.db.auto_create_user(username).await?;
         tracing::info!("Auto-provisioned OIDC user '{username}'");
-        Ok(User {
-            tokens: vec![db_user.username.clone()],
-            db_user,
-        })
+        Ok(User { db_user })
     }
 
     pub async fn change_password(
@@ -128,7 +112,7 @@ impl Backend {
             .await?
             .ok_or(anyhow::anyhow!("User not found"))?
             .into_active_model();
-        user.password = Set(hashed_password.clone());
+        user.password = Set(hashed_password);
 
         entity::users::Entity::update(user)
             .exec(self.db.orm_db())
@@ -165,77 +149,18 @@ impl AuthnBackend for Backend {
             // input with an argon2 password hash.
             Ok(user
                 .filter(|user| verify_password(creds.password, &user.password).is_ok())
-                .map(|user| User {
-                    db_user: user.clone(),
-                    tokens: vec![user.username.clone()],
-                }))
+                .map(|db_user| User { db_user }))
         })
         .await?
     }
 
     async fn get_user(&self, user_id: &UserId<Self>) -> Result<Option<Self::User>, Self::Error> {
-        let mut user = entity::users::Entity::find()
+        let user = entity::users::Entity::find()
             .filter(entity::users::Column::Id.eq(*user_id))
             .one(self.db.orm_db())
             .await?;
 
-        if let Some(u) = &mut user {
-            let mut user = User {
-                db_user: u.clone(),
-                tokens: vec![],
-            };
-            // username is a token
-            user.tokens.push(u.username.clone());
-            Ok(Some(user))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Hash, FromQueryResult)]
-pub struct Permission {
-    pub name: String,
-}
-
-impl From<&str> for Permission {
-    fn from(name: &str) -> Self {
-        Permission {
-            name: name.to_string(),
-        }
-    }
-}
-
-impl AuthzBackend for Backend {
-    type Permission = Permission;
-
-    async fn get_group_permissions(
-        &self,
-        _user: &Self::User,
-    ) -> Result<HashSet<Self::Permission>, Self::Error> {
-        let permissions = entity::users::Entity::find()
-            .column_as(entity::permissions::Column::Name, "name")
-            .join(
-                JoinType::LeftJoin,
-                entity::users::Relation::UsersGroups.def(),
-            )
-            .join(
-                JoinType::LeftJoin,
-                entity::users_groups::Relation::Groups.def(),
-            )
-            .join(
-                JoinType::LeftJoin,
-                entity::groups::Relation::GroupsPermissions.def(),
-            )
-            .join(
-                JoinType::LeftJoin,
-                entity::groups_permissions::Relation::Permissions.def(),
-            )
-            .into_model::<Self::Permission>()
-            .all(self.db.orm_db())
-            .await?;
-
-        Ok(permissions.into_iter().collect())
+        Ok(user.map(|db_user| User { db_user }))
     }
 }
 

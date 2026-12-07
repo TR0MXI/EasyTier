@@ -228,14 +228,11 @@ impl Net {
 
     /// 设置是否启用 AnyIP。
     pub fn set_any_ip(&self, any_ip: bool) {
-        let iface = self.reactor.iface().clone();
-        let mut iface: parking_lot::lock_api::MutexGuard<'_, parking_lot::RawMutex, Interface> =
-            iface.lock();
-        iface.set_any_ip(any_ip);
+        self.reactor.iface().lock().set_any_ip(any_ip);
     }
 }
 
-fn socket_addr_to_endpoint(addr: SocketAddr) -> smoltcp::wire::IpEndpoint {
+pub(crate) fn socket_addr_to_endpoint(addr: SocketAddr) -> smoltcp::wire::IpEndpoint {
     match addr {
         SocketAddr::V4(addr) => addr.into(),
         SocketAddr::V6(addr) => addr.into(),

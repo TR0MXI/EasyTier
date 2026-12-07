@@ -1,8 +1,8 @@
 use std::{io, task::Poll};
 
 use crate::{
-    imports::{HOST_PENDING, cancel_operation, start_management_call, take_management_call},
-    wire::common::{host_error, status},
+    imports::{cancel_operation, start_management_call, take_management_call},
+    wire::common::status,
 };
 use easytier_core::host::{management::HostManagementIo, socket::HostOperationId};
 
@@ -26,37 +26,12 @@ impl HostManagementIo for WasiHostManagementIo {
     }
 
     fn take_call(&self, operation: HostOperationId) -> Poll<io::Result<Vec<u8>>> {
-        let required = unsafe { take_management_call(operation.0, 0, 0) };
-        if required == HOST_PENDING {
-            return Poll::Pending;
-        }
-        if required <= 0 {
-            return Poll::Ready(Err(host_error("take_management_call", required)));
-        }
-        let required = usize::try_from(required).expect("positive i32 fits usize");
-        if required > MAX_MANAGEMENT_RESULT_LEN {
-            let _ = unsafe { cancel_operation(operation.0) };
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "host management response is too long",
-            )));
-        }
-        let mut response = vec![0; required];
-        let copied = unsafe {
-            take_management_call(
-                operation.0,
-                response.as_mut_ptr() as u32,
-                u32::try_from(required).expect("management result limit fits u32"),
-            )
-        };
-        if copied != i32::try_from(required).expect("management result length fits i32") {
-            let _ = unsafe { cancel_operation(operation.0) };
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "host management response length changed",
-            )));
-        }
-        Poll::Ready(Ok(response))
+        super::take_host_bytes(
+            "take_management_call",
+            operation,
+            MAX_MANAGEMENT_RESULT_LEN,
+            take_management_call,
+        )
     }
 
     fn cancel_operation(&self, operation: HostOperationId) -> io::Result<()> {

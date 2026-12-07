@@ -12,10 +12,9 @@ use std::{
     time::Duration,
 };
 
-use crate::foundation::time::Instant;
 use anyhow::Context as _;
 use async_trait::async_trait;
-use dashmap::DashMap;
+use easytier_utils::collections::ExpiringSet;
 use rand::RngExt as _;
 use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
@@ -382,48 +381,16 @@ fn fallback_listener_options(
     TcpListenOptions::hole_punch(bind_addr).with_bind(bind)
 }
 
-struct TcpHolePunchBlacklist {
-    entries: DashMap<PeerId, Instant>,
-}
-
-impl TcpHolePunchBlacklist {
-    fn new() -> Self {
-        Self {
-            entries: DashMap::new(),
-        }
-    }
-
-    fn insert(&self, peer_id: PeerId) {
-        self.entries.insert(peer_id, Instant::now());
-    }
-
-    fn contains(&self, peer_id: PeerId) -> bool {
-        let active = self
-            .entries
-            .get(&peer_id)
-            .is_some_and(|inserted_at| inserted_at.elapsed() < BLACKLIST_TIMEOUT);
-        if !active {
-            self.entries.remove(&peer_id);
-        }
-        active
-    }
-
-    fn cleanup(&self) {
-        self.entries
-            .retain(|_, inserted_at| inserted_at.elapsed() < BLACKLIST_TIMEOUT);
-    }
-}
-
 fn handle_rpc_result<T>(
     result: Result<T, rpc_types::error::Error>,
     dst_peer_id: PeerId,
-    blacklist: &TcpHolePunchBlacklist,
+    blacklist: &ExpiringSet<PeerId>,
 ) -> Result<T, rpc_types::error::Error> {
     match result {
         Ok(result) => Ok(result),
         Err(error) => {
             if matches!(error, rpc_types::error::Error::InvalidServiceKey(_, _)) {
-                blacklist.insert(dst_peer_id);
+                blacklist.insert(dst_peer_id, BLACKLIST_TIMEOUT);
             }
             Err(error)
         }
@@ -593,7 +560,7 @@ where
     socket_context: SocketContext,
     peer_source: Arc<P>,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
-    blacklist: TcpHolePunchBlacklist,
+    blacklist: ExpiringSet<PeerId>,
 }
 
 impl<H, P> TcpHolePunchConnectorData<H, P>
@@ -610,7 +577,7 @@ where
                 break;
             }
 
-            if self.blacklist.contains(dst_peer_id) {
+            if self.blacklist.contains(&dst_peer_id) {
                 tracing::warn!(
                     dst_peer_id,
                     "tcp hole punch initiator skipped (blacklisted)"
@@ -765,7 +732,7 @@ where
                 tracing::trace!(peer_id, "tcp hole punch task collect skip self");
                 continue;
             }
-            if self.blacklist.contains(peer_id) {
+            if self.blacklist.contains(&peer_id) {
                 tracing::debug!(peer_id, "tcp hole punch task collect skip blacklisted");
                 continue;
             }
@@ -873,7 +840,7 @@ where
             socket_context: socket_context.clone(),
             peer_source: peer_source.clone(),
             transport_sink: transport_sink.clone(),
-            blacklist: TcpHolePunchBlacklist::new(),
+            blacklist: ExpiringSet::default(),
         });
         Self {
             server: TcpHolePunchServer::new(host, stun, socket_context, transport_sink),
@@ -1077,16 +1044,6 @@ mod tests {
         assert!(is_symmetric_tcp_nat(NatType::SymmetricEasyDec));
         assert!(!is_symmetric_tcp_nat(NatType::PortRestricted));
         assert!(!is_symmetric_tcp_nat(NatType::Unknown));
-    }
-
-    #[test]
-    fn blacklist_tracks_and_cleans_entries() {
-        let blacklist = TcpHolePunchBlacklist::new();
-        assert!(!blacklist.contains(7));
-        blacklist.insert(7);
-        assert!(blacklist.contains(7));
-        blacklist.cleanup();
-        assert!(blacklist.contains(7));
     }
 
     #[test]

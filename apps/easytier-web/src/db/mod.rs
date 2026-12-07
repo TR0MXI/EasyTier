@@ -12,7 +12,7 @@ use easytier_management::remote_client::{ListNetworkProps, Storage};
 use entity::user_running_network_configs;
 use sea_orm::{
     ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait, QueryFilter as _, Set,
-    SqlxSqliteConnector, TransactionTrait as _, sea_query::OnConflict,
+    SqlxSqliteConnector, TransactionTrait as _,
 };
 use sea_orm_migration::MigratorTrait as _;
 use sqlx::{Sqlite, SqlitePool, migrate::MigrateDatabase as _, types::chrono};
@@ -227,7 +227,6 @@ fn restrict_database_file_permissions(_db_path: &str) -> anyhow::Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct Db {
-    db_path: String,
     db: SqlitePool,
     orm_db: DatabaseConnection,
 }
@@ -238,13 +237,10 @@ impl Db {
         let orm_db = SqlxSqliteConnector::from_sqlx_sqlite_pool(db.clone());
         migrator::Migrator::up(&orm_db, None).await?;
 
-        Ok(Self {
-            db_path: db_path.to_string(),
-            db,
-            orm_db,
-        })
+        Ok(Self { db, orm_db })
     }
 
+    #[cfg(test)]
     pub async fn memory_db() -> Self {
         Self::new(":memory:").await.unwrap()
     }
@@ -362,12 +358,14 @@ impl Db {
         Ok(revision.map(|row| row.config_revision))
     }
 
+    #[cfg(test)]
     pub async fn set_managed_config_revision(
         &self,
         (user_id, device_id): (UserIdInDb, Uuid),
         config_revision: &str,
     ) -> Result<(), DbErr> {
         use entity::managed_config_revisions as mcr;
+        use sea_orm::sea_query::OnConflict;
 
         let now = chrono::Local::now().fixed_offset();
         let on_conflict = OnConflict::columns([mcr::Column::UserId, mcr::Column::DeviceId])
@@ -591,6 +589,7 @@ impl Db {
         })
     }
 
+    #[cfg(test)]
     pub async fn delete_web_network_configs(
         &self,
         (user_id, device_id): (UserIdInDb, Uuid),

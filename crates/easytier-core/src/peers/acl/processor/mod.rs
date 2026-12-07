@@ -11,11 +11,13 @@ use std::{
     time::Duration,
 };
 
-use atomic_shim::AtomicU64;
 use easytier_proto::acl::*;
 use tokio::task::JoinSet;
 
-use crate::foundation::{RapidDashMap, time::Instant};
+use crate::foundation::{
+    RapidDashMap,
+    time::{AtomicTimestampMs, CoarseClock},
+};
 
 pub(crate) use types::AclCacheEntry;
 use types::RuleCounters;
@@ -47,7 +49,7 @@ pub struct AclProcessor {
     rule_cache_len: Arc<AtomicUsize>,
     cache_max_size: usize,
     cache_cleanup_interval: Duration,
-    cache_origin: Instant,
+    cache_clock: CoarseClock,
 
     // 固定数组原子统计计数。
     stats: Arc<AclStatsCounters>,
@@ -62,34 +64,50 @@ impl AclProcessor {
         Self::new_with_shared_state(acl_config, None, None, None)
     }
 
-    /// 创建禁用状态的空处理器，不启动任何后台清理任务。
-    pub fn new_disabled(shared_state: Option<SharedState>) -> Self {
-        let (conn_track, rate_limiters, stats) = match shared_state {
-            Some((conn_track, rate_limiters, stats)) => (conn_track, rate_limiters, stats),
-            None => (
-                Arc::new(ConnTrackTable::default()),
-                Arc::default(),
-                Arc::default(),
-            ),
-        };
+    fn from_parts(
+        rules: (
+            Vec<FastLookupRule>,
+            Vec<FastLookupRule>,
+            Vec<FastLookupRule>,
+        ),
+        defaults: (Action, Action, Action),
+        conn_track: Option<Arc<ConnTrackTable>>,
+        rate_limiters: Option<Arc<RapidDashMap<RateLimitKey, Arc<RateLimitValue>>>>,
+        stats: Option<Arc<AclStatsCounters>>,
+    ) -> Self {
         Self {
-            inbound_rules: Vec::new(),
-            outbound_rules: Vec::new(),
-            forward_rules: Vec::new(),
-            default_inbound_action: Action::Allow,
-            default_outbound_action: Action::Allow,
-            default_forward_action: Action::Allow,
+            inbound_rules: rules.0,
+            outbound_rules: rules.1,
+            forward_rules: rules.2,
+            default_inbound_action: defaults.0,
+            default_outbound_action: defaults.1,
+            default_forward_action: defaults.2,
             default_rule_stats: Arc::default(),
-            conn_track,
-            rate_limiters,
+            conn_track: conn_track.unwrap_or_else(|| Arc::new(ConnTrackTable::default())),
+            rate_limiters: rate_limiters.unwrap_or_default(),
             rule_cache: Arc::default(),
             rule_cache_len: Arc::new(AtomicUsize::new(0)),
             cache_max_size: 1024,
             cache_cleanup_interval: Duration::from_secs(20),
-            cache_origin: Instant::now(),
-            stats,
+            cache_clock: CoarseClock::new(),
+            stats: stats.unwrap_or_default(),
             tasks: JoinSet::new(),
         }
+    }
+
+    /// 创建禁用状态的空处理器，不启动任何后台清理任务。
+    pub fn new_disabled(shared_state: Option<SharedState>) -> Self {
+        let (conn_track, rate_limiters, stats) = match shared_state {
+            Some((ct, rl, st)) => (Some(ct), Some(rl), Some(st)),
+            None => (None, None, None),
+        };
+        Self::from_parts(
+            (Vec::new(), Vec::new(), Vec::new()),
+            (Action::Allow, Action::Allow, Action::Allow),
+            conn_track,
+            rate_limiters,
+            stats,
+        )
     }
 
     /// 创建复用现有连接跟踪和限速状态的处理器，用于热更新规则。
@@ -99,79 +117,39 @@ impl AclProcessor {
         rate_limiters: Option<Arc<RapidDashMap<RateLimitKey, Arc<RateLimitValue>>>>,
         stats: Option<Arc<AclStatsCounters>>,
     ) -> Self {
-        let (inbound_rules, outbound_rules, forward_rules) = Self::build_rules(&acl_config);
-        let (default_inbound_action, default_outbound_action, default_forward_action) =
-            Self::build_default_actions(&acl_config);
-        let tasks = JoinSet::new();
-
-        let mut processor = Self {
-            inbound_rules,
-            outbound_rules,
-            forward_rules,
-
-            default_inbound_action,
-            default_outbound_action,
-            default_forward_action,
-
-            default_rule_stats: Arc::default(),
-            conn_track: conn_track.unwrap_or_else(|| Arc::new(ConnTrackTable::default())),
-            rate_limiters: rate_limiters.unwrap_or_default(),
-            rule_cache: Arc::default(), // 新处理器使用空缓存。
-            rule_cache_len: Arc::new(AtomicUsize::new(0)),
-            cache_max_size: 1024,
-            cache_cleanup_interval: Duration::from_secs(20),
-            cache_origin: Instant::now(),
-            stats: stats.unwrap_or_default(),
-            tasks,
-        };
-
+        let mut processor = Self::from_parts(
+            Self::build_rules(&acl_config),
+            Self::build_default_actions(&acl_config),
+            conn_track,
+            rate_limiters,
+            stats,
+        );
         processor.start_cache_cleanup_task();
         processor
     }
 
     #[inline]
     pub(super) fn now_ms(&self) -> u64 {
-        self.cache_origin.elapsed().as_millis() as u64
+        self.cache_clock.now_ms()
     }
 
     fn build_default_actions(acl_config: &Acl) -> (Action, Action, Action) {
-        let default_inbound_action = acl_config
-            .acl_v1
-            .as_ref()
-            .and_then(|v1| {
-                v1.chains
-                    .iter()
-                    .find(|c| c.enabled && c.chain_type == ChainType::Inbound as i32)
-            })
-            .map(|c| c.default_action())
-            .unwrap_or(Action::Allow);
-
-        let default_outbound_action = acl_config
-            .acl_v1
-            .as_ref()
-            .and_then(|v1| {
-                v1.chains
-                    .iter()
-                    .find(|c| c.enabled && c.chain_type == ChainType::Outbound as i32)
-            })
-            .map(|c| c.default_action())
-            .unwrap_or(Action::Allow);
-
-        let default_forward_action = acl_config
-            .acl_v1
-            .as_ref()
-            .and_then(|v1| {
-                v1.chains
-                    .iter()
-                    .find(|c| c.enabled && c.chain_type == ChainType::Forward as i32)
-            })
-            .map(|c| c.default_action())
-            .unwrap_or(Action::Allow);
-
+        let (mut inbound, mut outbound, mut forward) = (None, None, None);
+        if let Some(v1) = acl_config.acl_v1.as_ref() {
+            for chain in v1.chains.iter().filter(|c| c.enabled) {
+                let slot = match ChainType::try_from(chain.chain_type) {
+                    Ok(ChainType::Inbound) => &mut inbound,
+                    Ok(ChainType::Outbound) => &mut outbound,
+                    Ok(ChainType::Forward) => &mut forward,
+                    _ => continue,
+                };
+                slot.get_or_insert_with(|| chain.default_action());
+            }
+        }
         (
-            default_inbound_action,
-            default_outbound_action,
-            default_forward_action,
+            inbound.unwrap_or(Action::Allow),
+            outbound.unwrap_or(Action::Allow),
+            forward.unwrap_or(Action::Allow),
         )
     }
 
@@ -232,7 +210,7 @@ impl AclProcessor {
         let rule_cache_len = self.rule_cache_len.clone();
         let cache_max_size = self.cache_max_size;
         let cleanup_interval = self.cache_cleanup_interval;
-        let cache_origin = self.cache_origin;
+        let cache_clock = self.cache_clock;
         let conn_track = self.conn_track.clone();
 
         self.tasks.spawn(async move {
@@ -240,12 +218,12 @@ impl AclProcessor {
             let cleanup_interval_ms = cleanup_interval.as_millis() as u64;
             loop {
                 interval.tick().await;
-                let now_ms = cache_origin.elapsed().as_millis() as u64;
+                let now_ms = cache_clock.now_ms();
                 Self::cleanup_cache(&rule_cache, &rule_cache_len, cache_max_size, now_ms);
                 rule_cache.shrink_to_fit();
 
                 rate_limiters.retain(|_, v| {
-                    now_ms.saturating_sub(v.last_update_ms.load(Relaxed)) < cleanup_interval_ms
+                    now_ms.saturating_sub(v.last_update_ms.load()) < cleanup_interval_ms
                 });
                 rate_limiters.shrink_to_fit();
 
@@ -263,9 +241,7 @@ impl AclProcessor {
     ) {
         // 移除最近 15 秒未访问的条目。
         const CACHE_TTL_MS: u64 = 15_000;
-        cache.retain(|_, entry| {
-            now_ms.saturating_sub(entry.last_access_ms.load(Relaxed)) < CACHE_TTL_MS
-        });
+        cache.retain(|_, entry| now_ms.saturating_sub(entry.last_access_ms.load()) < CACHE_TTL_MS);
 
         let current_size = cache.len();
         if current_size <= max_size {
@@ -276,12 +252,7 @@ impl AclProcessor {
         // 后台任务中按最近访问时间淘汰最旧的条目。
         let mut entries: Vec<(AclCacheKey, u64)> = cache
             .iter()
-            .map(|entry| {
-                (
-                    entry.key().clone(),
-                    entry.value().last_access_ms.load(Relaxed),
-                )
-            })
+            .map(|entry| (entry.key().clone(), entry.value().last_access_ms.load()))
             .collect();
 
         entries.sort_by_key(|(_, last_access_ms)| *last_access_ms);
@@ -306,7 +277,7 @@ impl AclProcessor {
         cache_entry: &AclCacheEntry,
         now_ms: u64,
     ) -> AclResult {
-        for rate_limiter in &cache_entry.rate_limiters {
+        if let Some(rate_limiter) = &cache_entry.rate_limiter {
             rate_limiter.touch(now_ms);
             if !rate_limiter.token_bucket.try_consume(1) {
                 return AclResult {
@@ -374,19 +345,17 @@ impl AclProcessor {
             Arc::clone(matched_rule.map_or(&self.default_rule_stats, |r| &r.rule_stats));
 
         if let Some(rule) = matched_rule {
-            let mut rate_limiters = Vec::new();
+            let mut rate_limiter = None;
             // 已配置限速时获取或创建限速桶并检查剩余令牌。
             if rule.rate_limit > 0 {
                 let rule_key = RateLimitKey::new(chain_type, rule.priority);
-                let rate_limiter = self.get_or_create_rate_limiter(
+                let limiter = self.get_or_create_rate_limiter(
                     &rule_key,
                     rule.rate_limit,
                     rule.burst_limit,
                     now_ms,
                 );
-                let allowed = rate_limiter.token_bucket.try_consume(1);
-                rate_limiters.push(rate_limiter);
-                if !allowed {
+                if !limiter.token_bucket.try_consume(1) {
                     // 超过速率上限，丢弃此包。
                     return AclResult {
                         action: Action::Drop,
@@ -395,6 +364,7 @@ impl AclProcessor {
                         log_context: Some(AclLogContext::RateLimitDrop),
                     };
                 }
+                rate_limiter = Some(limiter);
             }
 
             let (matched_rule_id, conn_track_key, acl_result) =
@@ -437,9 +407,9 @@ impl AclProcessor {
                 cache_key,
                 AclCacheEntry {
                     matched_rule: matched_rule_id,
-                    last_access_ms: AtomicU64::new(now_ms),
+                    last_access_ms: AtomicTimestampMs::new(now_ms),
                     conn_track_key,
-                    rate_limiters,
+                    rate_limiter,
                     acl_result: acl_result.clone(),
                     rule_stats,
                 },
@@ -478,9 +448,9 @@ impl AclProcessor {
             cache_key,
             AclCacheEntry {
                 matched_rule: RuleId::Default,
-                last_access_ms: AtomicU64::new(now_ms),
+                last_access_ms: AtomicTimestampMs::new(now_ms),
                 conn_track_key: None,
-                rate_limiters: Vec::new(),
+                rate_limiter: None,
                 acl_result: acl_result.clone(),
                 rule_stats,
             },

@@ -265,6 +265,18 @@ fn portal_client_packet_requires_its_assigned_source() {
     assert!(!has_ipv4_source(&[0u8; 8], assigned));
 }
 
+fn portal_labels(client_name: &str) -> LabelSet {
+    LabelSet::new()
+        .with_label_type(LabelType::NetworkName("portal-test".to_owned()))
+        .with_label_type(LabelType::VpnPortalClient(client_name.to_owned()))
+}
+
+fn portal_metric(stats: &StatsManager, name: MetricName, client_name: &str) -> Option<u64> {
+    stats
+        .get_metric(name, &portal_labels(client_name))
+        .map(|metric| metric.value)
+}
+
 #[tokio::test]
 async fn portal_client_traffic_accumulates_across_sessions() {
     let stats = StatsManager::new();
@@ -277,36 +289,21 @@ async fn portal_client_traffic_accumulates_across_sessions() {
     reconnected.record_upload(20);
     reconnected.record_download(30);
 
-    let labels = LabelSet::new()
-        .with_label_type(LabelType::NetworkName("portal-test".to_owned()))
-        .with_label_type(LabelType::VpnPortalClient("client-a".to_owned()));
     assert_eq!(
-        stats
-            .get_metric(MetricName::VpnPortalClientBytesTx, &labels)
-            .unwrap()
-            .value,
-        100
+        portal_metric(&stats, MetricName::VpnPortalClientBytesTx, "client-a"),
+        Some(100)
     );
     assert_eq!(
-        stats
-            .get_metric(MetricName::VpnPortalClientPacketsTx, &labels)
-            .unwrap()
-            .value,
-        2
+        portal_metric(&stats, MetricName::VpnPortalClientPacketsTx, "client-a"),
+        Some(2)
     );
     assert_eq!(
-        stats
-            .get_metric(MetricName::VpnPortalClientBytesRx, &labels)
-            .unwrap()
-            .value,
-        150
+        portal_metric(&stats, MetricName::VpnPortalClientBytesRx, "client-a"),
+        Some(150)
     );
     assert_eq!(
-        stats
-            .get_metric(MetricName::VpnPortalClientPacketsRx, &labels)
-            .unwrap()
-            .value,
-        2
+        portal_metric(&stats, MetricName::VpnPortalClientPacketsRx, "client-a"),
+        Some(2)
     );
     assert!(stats.export_prometheus().contains(
         "vpn_portal_client_bytes_tx{network_name=\"portal-test\",vpn_portal_client=\"client-a\"} 100"
@@ -457,68 +454,126 @@ fn portal_session_debug_redacts_identity_private_key() {
     assert!(!rendered.contains(&format!("{identity_private_key:?}")));
 }
 
+struct SessionHarness {
+    peer_manager: Arc<PeerManagerCore>,
+    statuses: Arc<RwLock<BTreeMap<String, ClientStatus>>>,
+    to_runtime: mpsc::Sender<Vec<u8>>,
+    from_runtime: Option<mpsc::Receiver<Vec<u8>>>,
+    endpoint_sender: tokio::sync::watch::Sender<String>,
+    cancel: CancellationToken,
+    events: Arc<RecordingEvents>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SessionHarness {
+    async fn start(
+        peer_manager: Arc<PeerManagerCore>,
+        virtual_ip: Ipv4Addr,
+        identity_private_key: [u8; 32],
+        input_capacity: usize,
+    ) -> Self {
+        let config = PortalRuntimeConfig {
+            clients: vec![client("alice", virtual_ip, &["ops"])],
+        };
+        let statuses = Arc::new(RwLock::new(BTreeMap::from([(
+            "alice".to_owned(),
+            ClientStatus::default(),
+        )])));
+        let session_locks = Arc::new(RwLock::new(BTreeMap::from([(
+            "alice".to_owned(),
+            Arc::new(Mutex::new(())),
+        )])));
+        let (to_runtime, from_client) = mpsc::channel(input_capacity);
+        let (to_client, from_runtime) = mpsc::channel(1);
+        let (endpoint_sender, endpoint) = tokio::sync::watch::channel("portal://alice".to_owned());
+        let session = PortalSession {
+            client_name: "alice".to_owned(),
+            endpoint,
+            identity_private_key,
+            from_client,
+            to_client,
+        };
+        let cancel = CancellationToken::new();
+        let events = Arc::new(RecordingEvents::default());
+        let task = tokio::spawn(PortalModule::run_session(
+            session,
+            "portal://listener".parse().unwrap(),
+            Arc::new(PortalSessions {
+                network: peer_manager.clone(),
+                config: Arc::new(StdRwLock::new(config)),
+                statuses: statuses.clone(),
+                session_locks,
+                traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
+                events: events.clone(),
+                cancel: cancel.clone(),
+            }),
+        ));
+        Self {
+            peer_manager,
+            statuses,
+            to_runtime,
+            from_runtime: Some(from_runtime),
+            endpoint_sender,
+            cancel,
+            events,
+            task,
+        }
+    }
+
+    async fn alice_status(&self) -> ClientStatus {
+        self.statuses.read().await.get("alice").cloned().unwrap()
+    }
+
+    async fn wait_status<T>(
+        &self,
+        timeout_msg: &str,
+        mut pred: impl FnMut(&ClientStatus) -> Option<T>,
+    ) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let status = self.alice_status().await;
+                if let Some(value) = pred(&status) {
+                    return value;
+                }
+                assert!(
+                    !self.task.is_finished(),
+                    "portal session ended before {timeout_msg}: {:?}",
+                    status.error
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(timeout_msg)
+    }
+
+    fn metric(&self, name: MetricName) -> Option<u64> {
+        portal_metric(&self.peer_manager.stats_manager(), name, "alice")
+    }
+}
+
 #[tokio::test]
 async fn portal_session_publishes_virtual_ip_before_first_client_packet() {
     let (peer_manager, _) = network_runtime();
     peer_manager.run().await.unwrap();
     let virtual_ip = Ipv4Addr::new(10, 82, 0, 2);
-    let config = PortalRuntimeConfig {
-        clients: vec![client("alice", virtual_ip, &["ops"])],
-    };
-    let statuses = Arc::new(RwLock::new(BTreeMap::from([(
-        "alice".to_owned(),
-        ClientStatus::default(),
-    )])));
-    let session_locks = Arc::new(RwLock::new(BTreeMap::from([(
-        "alice".to_owned(),
-        Arc::new(Mutex::new(())),
-    )])));
-    let (to_runtime, from_client) = mpsc::channel(1);
-    let (to_client, mut from_runtime) = mpsc::channel(1);
-    let (endpoint_sender, endpoint) = tokio::sync::watch::channel("portal://alice".to_owned());
-    let session = PortalSession {
-        client_name: "alice".to_owned(),
-        endpoint,
-        identity_private_key: [173u8; 32],
-        from_client,
-        to_client,
-    };
-    let cancel = CancellationToken::new();
-    let task = tokio::spawn(PortalModule::run_session(
-        session,
-        "portal://listener".parse().unwrap(),
-        Arc::new(PortalSessions {
-            network: peer_manager.clone(),
-            config: Arc::new(StdRwLock::new(config)),
-            statuses: statuses.clone(),
-            session_locks,
-            traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
-            events: Arc::new(()),
-            cancel,
-        }),
-    ));
+    let mut harness = SessionHarness::start(peer_manager.clone(), virtual_ip, [173u8; 32], 1).await;
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let status = statuses.read().await.get("alice").cloned().unwrap();
-            if status.state == PortalClientState::Online && status.tunnel_ip == Some(virtual_ip) {
-                return;
-            }
-            assert_ne!(
-                status.state,
-                PortalClientState::Error,
-                "portal session failed before publishing virtual IP: {:?}",
-                status.error
-            );
-            assert!(
-                !task.is_finished(),
-                "portal session ended before publishing virtual IP"
-            );
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("configured virtual IP was not published before the first client packet");
+    harness
+        .wait_status(
+            "configured virtual IP was not published before the first client packet",
+            |status| {
+                assert_ne!(
+                    status.state,
+                    PortalClientState::Error,
+                    "portal session failed before publishing virtual IP: {:?}",
+                    status.error
+                );
+                (status.state == PortalClientState::Online && status.tunnel_ip == Some(virtual_ip))
+                    .then_some(())
+            },
+        )
+        .await;
 
     let mesh_packet = raw_ipv4(Ipv4Addr::new(10, 82, 0, 1), virtual_ip);
     let outbound = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -530,9 +585,11 @@ async fn portal_session_publishes_virtual_ip_before_first_client_packet() {
                     false,
                 )
                 .await;
-            if let Ok(Some(packet)) =
-                tokio::time::timeout(std::time::Duration::from_millis(20), from_runtime.recv())
-                    .await
+            if let Ok(Some(packet)) = tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                harness.from_runtime.as_mut().unwrap().recv(),
+            )
+            .await
             {
                 break packet;
             }
@@ -541,41 +598,29 @@ async fn portal_session_publishes_virtual_ip_before_first_client_packet() {
     .await
     .expect("mesh packet was not delivered before the first client packet");
     assert_eq!(&outbound[16..20], virtual_ip.octets().as_slice());
-    let labels = LabelSet::new()
-        .with_label_type(LabelType::NetworkName("portal-test".to_owned()))
-        .with_label_type(LabelType::VpnPortalClient("alice".to_owned()));
     assert!(
-        peer_manager
-            .stats_manager()
-            .get_metric(MetricName::VpnPortalClientBytesRx, &labels)
-            .is_some_and(|metric| metric.value >= mesh_packet.len() as u64)
+        harness
+            .metric(MetricName::VpnPortalClientBytesRx)
+            .is_some_and(|v| v >= mesh_packet.len() as u64)
     );
     assert!(
-        peer_manager
-            .stats_manager()
-            .get_metric(MetricName::VpnPortalClientPacketsRx, &labels)
-            .is_some_and(|metric| metric.value >= 1)
+        harness
+            .metric(MetricName::VpnPortalClientPacketsRx)
+            .is_some_and(|v| v >= 1)
     );
 
-    endpoint_sender.send("portal://roamed".to_owned()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let status = statuses.read().await.get("alice").cloned().unwrap();
-            if status.endpoint.as_deref() == Some("portal://roamed") {
-                return;
-            }
-            assert!(
-                !task.is_finished(),
-                "portal session ended before publishing the roamed endpoint"
-            );
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("roamed endpoint was not published");
+    harness
+        .endpoint_sender
+        .send("portal://roamed".to_owned())
+        .unwrap();
+    harness
+        .wait_status("roamed endpoint was not published", |status| {
+            (status.endpoint.as_deref() == Some("portal://roamed")).then_some(())
+        })
+        .await;
 
-    drop(to_runtime);
-    task.await.unwrap();
+    drop(harness.to_runtime);
+    (&mut harness.task).await.unwrap();
     peer_manager.clear_resources().await;
 }
 
@@ -583,80 +628,40 @@ async fn portal_session_publishes_virtual_ip_before_first_client_packet() {
 async fn portal_session_cancellation_runs_complete_cleanup() {
     let (peer_manager, _) = secure_network_runtime();
     peer_manager.run().await.unwrap();
-    let config = PortalRuntimeConfig {
-        clients: vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
-    };
-    let statuses = Arc::new(RwLock::new(BTreeMap::from([(
-        "alice".to_owned(),
-        ClientStatus::default(),
-    )])));
-    let session_locks = Arc::new(RwLock::new(BTreeMap::from([(
-        "alice".to_owned(),
-        Arc::new(Mutex::new(())),
-    )])));
-    let (_to_runtime, from_client) = mpsc::channel(1);
-    let (to_client, _from_runtime) = mpsc::channel(1);
-    let (_endpoint_sender, endpoint) = tokio::sync::watch::channel("portal://alice".to_owned());
     let identity_private_key = [174u8; 32];
     let identity_public_key =
         *PublicKey::from(&StaticSecret::from(identity_private_key)).as_bytes();
-    let session = PortalSession {
-        client_name: "alice".to_owned(),
-        endpoint,
+    let mut harness = SessionHarness::start(
+        peer_manager.clone(),
+        Ipv4Addr::new(10, 82, 0, 2),
         identity_private_key,
-        from_client,
-        to_client,
-    };
-    let cancel = CancellationToken::new();
-    let events = Arc::new(RecordingEvents::default());
-    let mut task = tokio::spawn(PortalModule::run_session(
-        session,
-        "portal://listener".parse().unwrap(),
-        Arc::new(PortalSessions {
-            network: peer_manager.clone(),
-            config: Arc::new(StdRwLock::new(config)),
-            statuses: statuses.clone(),
-            session_locks,
-            traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
-            events: events.clone(),
-            cancel: cancel.clone(),
-        }),
-    ));
+        1,
+    )
+    .await;
 
-    let attached_peer_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let status = statuses.read().await.get("alice").cloned().unwrap();
-            if status.state == PortalClientState::Online {
-                return status.peer_id.unwrap();
-            }
-            assert!(
-                !task.is_finished(),
-                "portal session ended before becoming online: {:?}",
-                status.error
-            );
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("portal session did not become online");
+    let attached_peer_id = harness
+        .wait_status("portal session did not become online", |status| {
+            (status.state == PortalClientState::Online).then(|| status.peer_id.unwrap())
+        })
+        .await;
     assert!(
         peer_manager
             .credential_manager()
             .is_pubkey_trusted(&identity_public_key)
     );
 
-    cancel.cancel();
-    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+    harness.cancel.cancel();
+    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut harness.task)
         .await
         .is_err()
     {
-        task.abort();
-        let _ = task.await;
+        harness.task.abort();
+        let _ = harness.task.await;
         peer_manager.clear_resources().await;
         panic!("portal session did not stop after cancellation");
     }
 
-    let status = statuses.read().await.get("alice").cloned().unwrap();
+    let status = harness.alice_status().await;
     assert_eq!(status.state, PortalClientState::Offline);
     assert!(status.peer_id.is_none());
     assert!(status.tunnel_ip.is_none());
@@ -671,7 +676,7 @@ async fn portal_session_cancellation_runs_complete_cleanup() {
             .is_pubkey_trusted(&identity_public_key)
     );
     {
-        let events = events.0.lock().unwrap();
+        let events = harness.events.0.lock().unwrap();
         assert_eq!(
             events
                 .iter()
@@ -736,60 +741,24 @@ async fn check_portal_session_queue_full(close_output: bool) {
         .add_packet_process_pipeline(Box::new(ingress.clone()))
         .await;
     let virtual_ip = Ipv4Addr::new(10, 82, 0, 2);
-    let config = PortalRuntimeConfig {
-        clients: vec![client("alice", virtual_ip, &["ops"])],
-    };
-    let statuses = Arc::new(RwLock::new(BTreeMap::from([(
-        "alice".to_owned(),
-        ClientStatus::default(),
-    )])));
-    let session_locks = Arc::new(RwLock::new(BTreeMap::from([(
-        "alice".to_owned(),
-        Arc::new(Mutex::new(())),
-    )])));
-    let (to_runtime, from_client) = mpsc::channel(1024);
-    let (to_client, mut from_runtime) = mpsc::channel(1);
-    let (_endpoint_sender, endpoint) = tokio::sync::watch::channel("portal://alice".to_owned());
-    let session = PortalSession {
-        client_name: "alice".to_owned(),
-        endpoint,
-        identity_private_key: [175u8; 32],
-        from_client,
-        to_client,
-    };
-    let events = Arc::new(RecordingEvents::default());
-    let task = tokio::spawn(PortalModule::run_session(
-        session,
-        "portal://listener".parse().unwrap(),
-        Arc::new(PortalSessions {
-            network: peer_manager.clone(),
-            config: Arc::new(StdRwLock::new(config)),
-            statuses: statuses.clone(),
-            session_locks,
-            traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
-            events: events.clone(),
-            cancel: CancellationToken::new(),
-        }),
-    ));
+    let mut harness =
+        SessionHarness::start(peer_manager.clone(), virtual_ip, [175u8; 32], 1024).await;
 
     let client_packet = raw_ipv4(virtual_ip, Ipv4Addr::new(10, 82, 0, 1));
-    to_runtime.send(client_packet.clone()).await.unwrap();
-    let attached_peer_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let status = statuses.read().await.get("alice").cloned().unwrap();
-            if status.state == PortalClientState::Online && status.tunnel_ip == Some(virtual_ip) {
-                return status.peer_id.unwrap();
-            }
-            assert!(
-                !task.is_finished(),
-                "portal session ended before publishing its virtual address: {:?}",
-                status.error
-            );
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("portal session did not publish its virtual address");
+    harness
+        .to_runtime
+        .send(client_packet.clone())
+        .await
+        .unwrap();
+    let attached_peer_id = harness
+        .wait_status(
+            "portal session did not publish its virtual address",
+            |status| {
+                (status.state == PortalClientState::Online && status.tunnel_ip == Some(virtual_ip))
+                    .then(|| status.peer_id.unwrap())
+            },
+        )
+        .await;
 
     // 阻塞实际组网入口，使环形缓冲区、接收通道和节点连接队列逐个填满。
     let mut submitted = 1u64;
@@ -804,20 +773,24 @@ async fn check_portal_session_queue_full(close_output: bool) {
             {
                 break;
             }
-            to_runtime.send(client_packet.clone()).await.unwrap();
+            harness
+                .to_runtime
+                .send(client_packet.clone())
+                .await
+                .unwrap();
             submitted += 1;
         }
     })
     .await
     .expect("client packet did not reach the mesh");
-    for _ in 0..to_runtime.capacity() {
-        to_runtime.try_send(client_packet.clone()).unwrap();
+    for _ in 0..harness.to_runtime.capacity() {
+        harness.to_runtime.try_send(client_packet.clone()).unwrap();
         submitted += 1;
     }
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while to_runtime.capacity() != to_runtime.max_capacity() {
+        while harness.to_runtime.capacity() != harness.to_runtime.max_capacity() {
             assert!(
-                !to_runtime.is_closed(),
+                !harness.to_runtime.is_closed(),
                 "queue full closed the portal session"
             );
             tokio::task::yield_now().await;
@@ -826,21 +799,16 @@ async fn check_portal_session_queue_full(close_output: bool) {
     .await
     .expect("portal stopped consuming client packets on queue full");
     assert!(
-        !to_runtime.is_closed(),
+        !harness.to_runtime.is_closed(),
         "queue full closed the portal session"
     );
-    let status = statuses.read().await.get("alice").cloned().unwrap();
+    let status = harness.alice_status().await;
     assert_eq!(status.state, PortalClientState::Online);
     assert_eq!(status.peer_id, Some(attached_peer_id));
     assert_eq!(status.generation, 1);
-    let labels = LabelSet::new()
-        .with_label_type(LabelType::NetworkName("portal-test".to_owned()))
-        .with_label_type(LabelType::VpnPortalClient("alice".to_owned()));
-    let admitted = peer_manager
-        .stats_manager()
-        .get_metric(MetricName::VpnPortalClientPacketsTx, &labels)
-        .unwrap()
-        .value;
+    let admitted = harness
+        .metric(MetricName::VpnPortalClientPacketsTx)
+        .unwrap();
     assert!(
         admitted < submitted,
         "the burst did not cause queue rejection"
@@ -851,7 +819,7 @@ async fn check_portal_session_queue_full(close_output: bool) {
     recovered[24..].copy_from_slice(b"done");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            to_runtime.send(recovered.clone()).await.unwrap();
+            harness.to_runtime.send(recovered.clone()).await.unwrap();
             if tokio::time::timeout(
                 std::time::Duration::from_millis(20),
                 ingress.recovered.notified(),
@@ -876,9 +844,11 @@ async fn check_portal_session_queue_full(close_output: bool) {
                 )
                 .await
                 .unwrap();
-            if let Ok(Some(packet)) =
-                tokio::time::timeout(std::time::Duration::from_millis(20), from_runtime.recv())
-                    .await
+            if let Ok(Some(packet)) = tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                harness.from_runtime.as_mut().unwrap().recv(),
+            )
+            .await
             {
                 assert_eq!(packet, mesh_packet);
                 break;
@@ -887,22 +857,20 @@ async fn check_portal_session_queue_full(close_output: bool) {
     })
     .await
     .expect("same portal client could not receive after queue full");
-    let admitted = peer_manager
-        .stats_manager()
-        .get_metric(MetricName::VpnPortalClientPacketsTx, &labels)
-        .unwrap()
-        .value;
+    let admitted = harness
+        .metric(MetricName::VpnPortalClientPacketsTx)
+        .unwrap();
 
     if close_output {
-        drop(from_runtime);
+        harness.from_runtime.take();
     } else {
         // 包使用获分配的源地址，可通过入口检查；错误的总长度会使 AttachedPeerRuntime::send_packet 失败。
         let mut invalid = client_packet.clone();
         invalid[2..4].copy_from_slice(&0u16.to_be_bytes());
-        to_runtime.send(invalid).await.unwrap();
+        harness.to_runtime.send(invalid).await.unwrap();
     }
     if tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !task.is_finished() {
+        while !harness.task.is_finished() {
             if close_output {
                 let _ = peer_manager
                     .send_msg_by_ip(
@@ -918,31 +886,23 @@ async fn check_portal_session_queue_full(close_output: bool) {
     .await
     .is_err()
     {
-        task.abort();
-        let _ = task.await;
+        harness.task.abort();
+        let _ = harness.task.await;
         peer_manager.clear_resources().await;
         panic!("portal session did not stop after a fatal I/O error");
     }
-    task.await.unwrap();
+    (&mut harness.task).await.unwrap();
 
     assert_eq!(
-        peer_manager
-            .stats_manager()
-            .get_metric(MetricName::VpnPortalClientBytesTx, &labels)
-            .unwrap()
-            .value,
-        admitted * client_packet.len() as u64
+        harness.metric(MetricName::VpnPortalClientBytesTx),
+        Some(admitted * client_packet.len() as u64)
     );
     assert_eq!(
-        peer_manager
-            .stats_manager()
-            .get_metric(MetricName::VpnPortalClientPacketsTx, &labels)
-            .unwrap()
-            .value,
-        admitted
+        harness.metric(MetricName::VpnPortalClientPacketsTx),
+        Some(admitted)
     );
 
-    let status = statuses.read().await.get("alice").cloned().unwrap();
+    let status = harness.alice_status().await;
     assert_eq!(status.state, PortalClientState::Offline);
     assert!(status.peer_id.is_none());
     assert!(
@@ -951,7 +911,8 @@ async fn check_portal_session_queue_full(close_output: bool) {
             .has_direct_attached_peer(attached_peer_id)
     );
     assert_eq!(
-        events
+        harness
+            .events
             .0
             .lock()
             .unwrap()

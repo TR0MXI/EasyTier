@@ -94,7 +94,6 @@ enum HandshakeRole<'a> {
 
 /// Noise 握手协商结果。
 #[derive(Debug)]
-#[allow(dead_code)]
 struct NoiseHandshakeResult {
     peer_id: PeerId,
     session: Arc<PeerSession>,

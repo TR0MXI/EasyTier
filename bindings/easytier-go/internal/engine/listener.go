@@ -3,22 +3,12 @@ package engine
 import (
 	"context"
 	"net"
-	"net/netip"
-	"sync"
-	"sync/atomic"
 
 	"github.com/easytier/easytier/easytier-go/internal/coreabi"
 )
 
 type streamListener struct {
-	instance *Instance
-	resource coreabi.ResourceID
-	local    netip.AddrPort
-
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeDone chan struct{}
-	closeErr  error
+	dataPlaneResource
 }
 
 func (listener *streamListener) Accept() (net.Conn, error) {
@@ -45,18 +35,6 @@ func (listener *streamListener) Accept() (net.Conn, error) {
 	return newStreamConn(listener.instance, result), nil
 }
 
-func (listener *streamListener) Close() error {
-	listener.closeOnce.Do(func() {
-		listener.closed.Store(true)
-		listener.closeErr = listener.instance.closeDataPlaneResource(
-			listener.resource,
-		)
-		close(listener.closeDone)
-	})
-	<-listener.closeDone
-	return listener.closeErr
-}
-
 func (listener *streamListener) Addr() net.Addr {
 	return net.TCPAddrFromAddrPort(listener.local)
 }
@@ -76,9 +54,6 @@ func (instance *Instance) Listen(port uint16) (net.Listener, error) {
 		return nil, err
 	}
 	return &streamListener{
-		instance:  instance,
-		resource:  result.Resource,
-		local:     result.Local,
-		closeDone: make(chan struct{}),
+		dataPlaneResource: newDataPlaneResource(instance, result),
 	}, nil
 }

@@ -274,7 +274,7 @@ impl PeerPacketRouter {
                 || packet_type == PacketType::KcpSrc as u8
                 || packet_type == PacketType::KcpDst as u8
             {
-                let _ = self.encoding.encode(&mut ret).await;
+                let _ = self.encoding.encode(&mut ret);
             }
 
             let encoded_len = ret.batch_buf_len() as u64;

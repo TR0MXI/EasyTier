@@ -87,6 +87,102 @@ pub(crate) fn default_host_aead_factory() -> Option<&'static dyn HostAeadFactory
     DEFAULT_HOST_AEAD_FACTORY.get().map(Arc::as_ref)
 }
 
+#[cfg(any(
+    feature = "aes-gcm",
+    feature = "chacha20",
+    feature = "openssl-crypto",
+    feature = "ring-crypto"
+))]
+#[inline]
+pub(super) fn aead_decrypt_packet(
+    packet: &mut ZCPacket,
+    open: impl FnOnce(&crate::packet::StandardAeadTail, &mut [u8], usize) -> Result<usize, Error>,
+) -> Result<(), Error> {
+    use crate::packet::StandardAeadTail;
+    use zerocopy::FromBytes as _;
+
+    let header = packet
+        .peer_manager_header()
+        .ok_or(Error::PacketTooShort(packet.buf_len()))?;
+    if !header.is_encrypted() {
+        return Ok(());
+    }
+
+    let payload_len = packet.payload().len();
+    if payload_len < StandardAeadTail::SIZE {
+        return Err(Error::PacketTooShort(payload_len));
+    }
+
+    let text_len = payload_len - StandardAeadTail::SIZE;
+    let tail = StandardAeadTail::ref_from_suffix(packet.payload())
+        .expect("payload length verified >= StandardAeadTail::SIZE")
+        .1
+        .clone();
+
+    let written = open(&tail, packet.mut_payload(), text_len)?;
+
+    packet
+        .mut_peer_manager_header()
+        .expect("peer manager header verified on entry")
+        .set_encrypted(false);
+    let old_len = packet.buf_len();
+    packet
+        .mut_inner()
+        .truncate(old_len - (payload_len - written));
+    Ok(())
+}
+
+#[cfg(any(
+    feature = "aes-gcm",
+    feature = "chacha20",
+    feature = "openssl-crypto",
+    feature = "ring-crypto"
+))]
+#[inline]
+pub(super) fn aead_encrypt_packet(
+    packet: &mut ZCPacket,
+    nonce: Option<&[u8]>,
+    seal: impl FnOnce(
+        &[u8; crate::packet::StandardAeadTail::NONCE_SIZE],
+        &mut [u8],
+    ) -> Result<[u8; crate::packet::StandardAeadTail::TAG_SIZE], Error>,
+) -> Result<(), Error> {
+    use crate::packet::StandardAeadTail;
+    use rand::Rng as _;
+    use zerocopy::IntoBytes as _;
+
+    let header = packet
+        .peer_manager_header()
+        .ok_or(Error::PacketTooShort(packet.buf_len()))?;
+    if header.is_encrypted() {
+        tracing::warn!(?packet, "packet is already encrypted");
+        return Ok(());
+    }
+
+    let nonce_bytes = match nonce {
+        Some(n) => <[u8; StandardAeadTail::NONCE_SIZE]>::try_from(n)
+            .map_err(|_| Error::EncryptionFailed)?,
+        None => {
+            let mut n = [0u8; StandardAeadTail::NONCE_SIZE];
+            rand::rng().fill_bytes(&mut n);
+            n
+        }
+    };
+
+    let tag = seal(&nonce_bytes, packet.mut_payload())?;
+    let tail = StandardAeadTail {
+        tag,
+        nonce: nonce_bytes,
+    };
+
+    packet
+        .mut_peer_manager_header()
+        .expect("peer manager header verified on entry")
+        .set_encrypted(true);
+    packet.mut_inner().extend_from_slice(tail.as_bytes());
+    Ok(())
+}
+
 pub struct NullCipher;
 
 struct UnsupportedCipher {
@@ -377,8 +473,47 @@ pub fn create_encryptor(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "chacha20",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
+    pub(super) fn assert_encryptor_round_trip(cipher: &dyn Encryptor, plaintext: &[u8]) {
+        use crate::packet::StandardAeadTail;
+        use zerocopy::FromBytes as _;
+
+        let mut packet = ZCPacket::new_with_payload(plaintext);
+        packet.fill_peer_manager_hdr(1, 2, 1);
+        cipher.encrypt(&mut packet).unwrap();
+        assert_eq!(
+            packet.payload().len(),
+            plaintext.len() + StandardAeadTail::SIZE
+        );
+        assert!(packet.peer_manager_header().unwrap().is_encrypted());
+        cipher.decrypt(&mut packet).unwrap();
+        assert_eq!(packet.payload(), plaintext);
+        assert!(!packet.peer_manager_header().unwrap().is_encrypted());
+
+        let nonce = [3u8; StandardAeadTail::NONCE_SIZE];
+        let mut p1 = ZCPacket::new_with_payload(plaintext);
+        p1.fill_peer_manager_hdr(1, 2, 1);
+        cipher.encrypt_with_nonce(&mut p1, Some(&nonce)).unwrap();
+
+        let mut p2 = ZCPacket::new_with_payload(plaintext);
+        p2.fill_peer_manager_hdr(1, 2, 1);
+        cipher.encrypt_with_nonce(&mut p2, Some(&nonce)).unwrap();
+
+        assert_eq!(p1.payload(), p2.payload());
+        let tail = StandardAeadTail::ref_from_suffix(p1.payload()).unwrap().1;
+        assert_eq!(tail.nonce, nonce);
+        cipher.decrypt(&mut p1).unwrap();
+        assert_eq!(p1.payload(), plaintext);
+        assert!(!p1.peer_manager_header().unwrap().is_encrypted());
+    }
 
     #[cfg(any(
         all(

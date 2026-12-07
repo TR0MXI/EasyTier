@@ -10,13 +10,12 @@ use hickory_proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordSet, RecordType, RrKey};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
-use once_cell::sync::Lazy;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use uuid::Uuid;
@@ -55,15 +54,14 @@ struct DnsCatalog {
     record_count: usize,
 }
 
-static DNS_CATALOG: Lazy<RwLock<Arc<DnsCatalog>>> =
-    Lazy::new(|| RwLock::new(Arc::new(DnsCatalog::default())));
+static DNS_CATALOG: LazyLock<RwLock<Arc<DnsCatalog>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(DnsCatalog::default())));
 static QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
 static HIT_COUNT: AtomicU64 = AtomicU64::new(0);
-static CUSTOM_UPSTREAM_SERVERS: Lazy<RwLock<Vec<SocketAddr>>> =
-    Lazy::new(|| RwLock::new(Vec::new()));
-static PACKET_REGISTRATIONS: Lazy<Mutex<HashMap<Uuid, MagicDnsResolverRegistration>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-static REFRESH_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+static CUSTOM_UPSTREAM_SERVERS: RwLock<Vec<SocketAddr>> = RwLock::new(Vec::new());
+static PACKET_REGISTRATIONS: LazyLock<Mutex<HashMap<Uuid, MagicDnsResolverRegistration>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn parse_dns_server_addr(raw: &str) -> Option<SocketAddr> {
     let trimmed = raw.trim();

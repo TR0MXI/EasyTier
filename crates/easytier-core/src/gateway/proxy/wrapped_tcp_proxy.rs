@@ -211,7 +211,6 @@ where
 mod tests {
     use super::*;
     use crate::gateway::proxy::cidr_table::{ProxyCidrRule, ProxyCidrSnapshot};
-    use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
 
     struct TestDestinationRuntime {
         local_ip: IpAddr,
@@ -322,33 +321,7 @@ mod tests {
     }
 
     fn build_tcp_packet(src: SocketAddrV4, dst: SocketAddrV4, syn: bool, ack: bool) -> ZCPacket {
-        let mut raw = vec![0; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::TCP_HEADER_LEN];
-        {
-            let mut ipv4 = Ipv4Packet::new_unchecked(&mut raw);
-            ipv4.set_version(4);
-            ipv4.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8);
-            ipv4.set_total_len(
-                (smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::TCP_HEADER_LEN) as u16,
-            );
-            ipv4.set_hop_limit(64);
-            ipv4.set_next_header(IpProtocol::Tcp);
-            ipv4.set_src_addr(*src.ip());
-            ipv4.set_dst_addr(*dst.ip());
-            ipv4.fill_checksum();
-        }
-        {
-            let mut tcp = TcpPacket::new_unchecked(&mut raw[smoltcp::wire::IPV4_HEADER_LEN..]);
-            tcp.set_src_port(src.port());
-            tcp.set_dst_port(dst.port());
-            tcp.set_header_len(smoltcp::wire::TCP_HEADER_LEN as u8);
-            tcp.set_syn(syn);
-            tcp.set_ack(ack);
-            tcp.fill_checksum(&IpAddress::Ipv4(*src.ip()), &IpAddress::Ipv4(*dst.ip()));
-        }
-
-        let mut packet = ZCPacket::new_with_payload(&raw);
-        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        packet
+        crate::gateway::proxy::build_test_tcp_packet(src, dst, syn, ack)
     }
 
     fn context(transport: WrappedTcpProxyTransport) -> WrappedTcpProxyNicContext {

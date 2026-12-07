@@ -4,7 +4,6 @@ mod rpc;
 mod tests;
 
 use std::{
-    fmt,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -79,17 +78,6 @@ struct MetricKey {
 impl MetricKey {
     fn new(name: MetricName, labels: LabelSet) -> Self {
         Self { name, labels }
-    }
-}
-
-impl fmt::Display for MetricKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let label_str = self.labels.to_key();
-        if label_str.is_empty() {
-            f.write_str(self.name.to_string().as_str())
-        } else {
-            f.write_str(format!("{}[{}]", self.name, label_str).as_str())
-        }
     }
 }
 

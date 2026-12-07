@@ -161,32 +161,12 @@ fn is_foreign_network_info_newer(
     )
 }
 
-#[allow(deprecated)]
 fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
     RoutePeerInfo {
-        peer_id: 0,
         inst_id: Some(uuid::Uuid::nil().into()),
-        cost: 0,
-        ipv4_addr: None,
-        proxy_cidrs: Vec::new(),
-        hostname: None,
-        udp_nat_type: 0,
-        tcp_nat_type: 0,
-        // 取得节点、连接或外部网络记录的锁后再写时间戳，防止新记录的时间早于遍历游标。
-        last_update: None,
-        version: 0,
         easytier_version,
-        feature_flag: None,
-        peer_route_id: 0,
         network_length: 24,
-        ipv6_addr: None,
-        groups: Vec::new(),
-
-        quic_port: None,
-        noise_static_pubkey: Vec::new(),
-        trusted_credential_pubkeys: Vec::new(),
-        ipv6_public_addr_prefix: None,
-        ipv6_public_addr_lease: None,
+        ..Default::default()
     }
 }
 

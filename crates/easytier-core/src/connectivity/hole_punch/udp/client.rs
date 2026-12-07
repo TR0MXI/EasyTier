@@ -132,17 +132,38 @@ where
     }));
 
     // 连接期间由会话层收包。即使实际源地址与 STUN 候选不同，监听器仍可直接回复 SYN 的来源。
+    connect_with_punch_probes(
+        runtime.as_ref(),
+        local_socket,
+        remote_mapped_addr,
+        &punch_packet,
+        false,
+    )
+    .await
+}
+
+async fn connect_with_punch_probes<R>(
+    runtime: &R,
+    local_socket: Arc<R::Socket>,
+    remote_mapped_addr: SocketAddr,
+    punch_packet: &[u8],
+    send_before_attempt: bool,
+) -> UdpHolePunchClientResult<Option<UdpPunchSocket>>
+where
+    R: UdpHolePunchRuntime,
+{
     for _ in 0..2 {
+        if send_before_attempt {
+            // 对端可能仍在接收原始打洞包；在其切换为会话监听器之前继续探测。
+            send_from_local(local_socket.as_ref(), punch_packet, remote_mapped_addr).await?;
+        }
         let connect = runtime.connect_with_socket(local_socket.clone(), remote_mapped_addr);
         tokio::pin!(connect);
         loop {
             tokio::select! {
                 result = &mut connect => {
                     match result {
-                        Ok(socket) => {
-                            tracing::info!(?socket, "hole punched");
-                            return Ok(Some(socket));
-                        }
+                        Ok(socket) => return Ok(Some(socket)),
                         Err(e) if e.is::<UdpSessionSetupError>() => return Err(e.into()),
                         Err(e) => {
                             tracing::error!(?e, "failed to connect with socket");
@@ -151,12 +172,11 @@ where
                     }
                 }
                 _ = crate::foundation::time::sleep(std::time::Duration::from_millis(200)) => {
-                    send_from_local(local_socket.as_ref(), &punch_packet, remote_mapped_addr).await?;
+                    send_from_local(local_socket.as_ref(), punch_packet, remote_mapped_addr).await?;
                 }
             }
         }
     }
-
     Ok(None)
 }
 
@@ -562,31 +582,22 @@ where
                 "got punched socket in both easy sym"
             );
 
-            for _ in 0..2 {
-                // 对端可能仍在接收原始打洞包；在其切换为会话监听器之前继续探测。
-                send_from_local(socket.socket.as_ref(), &punch_packet, remote_mapped_addr).await?;
-                let connect = self
-                    .runtime
-                    .connect_with_socket(socket.socket.clone(), remote_mapped_addr);
-                tokio::pin!(connect);
-                loop {
-                    tokio::select! {
-                        result = &mut connect => {
-                            match result {
-                                Ok(socket) => return Ok(Some(socket)),
-                                Err(e) if e.is::<UdpSessionSetupError>() => {
-                                    tracing::warn!(%e, "discarding punched UDP socket");
-                                    continue 'candidates;
-                                }
-                                Err(e) => tracing::error!(?e, "failed to connect with socket"),
-                            }
-                            break;
-                        }
-                        _ = crate::foundation::time::sleep(std::time::Duration::from_millis(200)) => {
-                            send_from_local(socket.socket.as_ref(), &punch_packet, remote_mapped_addr).await?;
-                        }
-                    }
+            match connect_with_punch_probes(
+                self.runtime.as_ref(),
+                socket.socket.clone(),
+                remote_mapped_addr,
+                &punch_packet,
+                true,
+            )
+            .await
+            {
+                Ok(Some(connected)) => return Ok(Some(connected)),
+                Ok(None) => {}
+                Err(UdpHolePunchClientError::Other(e)) if e.is::<UdpSessionSetupError>() => {
+                    tracing::warn!(%e, "discarding punched UDP socket");
+                    continue 'candidates;
                 }
+                Err(e) => return Err(e),
             }
             udp_array.add_new_socket(socket.socket).await?;
         }

@@ -187,7 +187,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<H> UdpProxyPolicy for CoreProxyRuntime<H>
 where
     H: DirectConnectorHost,

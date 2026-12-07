@@ -702,10 +702,6 @@ impl NetworkOptions {
             return false;
         };
 
-        if source == ConfigFileSource::ConfigDir {
-            return cfg.get_network_identity().network_name == *network_name;
-        }
-
         cfg.get_network_identity().network_name == *network_name
     }
 

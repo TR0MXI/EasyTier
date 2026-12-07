@@ -1,4 +1,3 @@
-use atomic_shim::AtomicU64;
 use parking_lot::Mutex;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,7 +6,10 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use crate::foundation::{RapidDashMap, time::Instant};
+use crate::foundation::{
+    RapidDashMap,
+    time::{AtomicTimestampMs, CoarseClock},
+};
 use arc_swap::ArcSwap;
 use easytier_proto::acl::{Acl, AclStats, Action, ChainType, Protocol};
 use tokio_util::task::AbortOnDropHandle;
@@ -97,13 +99,12 @@ impl OutboundAllowRecord {
 pub struct AclFilter {
     // 使用 ArcSwap 在热加载期间原子替换处理器。
     acl_processor: ArcSwap<AclProcessor>,
-    acl_enabled: Arc<AtomicBool>,
+    acl_enabled: AtomicBool,
 
     // 跟踪已放行的出站包，以便放行对应入站响应。
-    outbound_allow_records: Arc<RapidDashMap<OutboundAllowRecord, AtomicU64>>,
+    outbound_allow_records: Arc<RapidDashMap<OutboundAllowRecord, AtomicTimestampMs>>,
     outbound_allow_len: Arc<AtomicUsize>,
-    origin: Instant,
-    #[allow(dead_code)]
+    clock: CoarseClock,
     clean_task: Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
@@ -117,17 +118,17 @@ impl AclFilter {
     pub fn new() -> Self {
         Self {
             acl_processor: ArcSwap::from(Arc::new(AclProcessor::new_disabled(None))),
-            acl_enabled: Arc::new(AtomicBool::new(false)),
+            acl_enabled: AtomicBool::new(false),
             outbound_allow_records: Arc::default(),
             outbound_allow_len: Arc::new(AtomicUsize::new(0)),
-            origin: Instant::now(),
+            clock: CoarseClock::new(),
             clean_task: Mutex::new(None),
         }
     }
 
     #[inline]
     fn now_ms(&self) -> u64 {
-        self.origin.elapsed().as_millis() as u64
+        self.clock.now_ms()
     }
 
     fn start_cleanup_task_if_needed(&self) {
@@ -140,14 +141,12 @@ impl AclFilter {
         }
         let records = self.outbound_allow_records.clone();
         let len = self.outbound_allow_len.clone();
-        let origin = self.origin;
+        let clock = self.clock;
         *guard = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
-                let now_ms = origin.elapsed().as_millis() as u64;
-                records.retain(|_, v| {
-                    now_ms.saturating_sub(v.load(Ordering::Relaxed)) < OUTBOUND_ALLOW_TTL_MS
-                });
+                let now_ms = clock.now_ms();
+                records.retain(|_, v| now_ms.saturating_sub(v.load()) < OUTBOUND_ALLOW_TTL_MS);
                 len.store(records.len(), Ordering::Relaxed);
                 records.shrink_to_fit();
             }
@@ -358,7 +357,10 @@ impl AclFilter {
             return true;
         }
 
-        if packet.peer_manager_header().unwrap().packet_type != PacketType::Data as u8 {
+        let Some(pm_header) = packet.peer_manager_header() else {
+            return true;
+        };
+        if pm_header.packet_type != PacketType::Data as u8 {
             return true;
         }
 
@@ -390,15 +392,12 @@ impl AclFilter {
                     let record = OutboundAllowRecord::new_from_outbound_packet(&packet_info);
                     let now_ms = self.now_ms();
                     if let Some(existing) = self.outbound_allow_records.get(&record) {
-                        let prev = existing.value().load(Ordering::Relaxed);
-                        if now_ms.saturating_sub(prev) >= OUTBOUND_ALLOW_REFRESH_MS {
-                            existing.value().store(now_ms, Ordering::Relaxed);
-                        }
+                        existing.value().touch(now_ms, OUTBOUND_ALLOW_REFRESH_MS);
                     } else if self.outbound_allow_len.load(Ordering::Relaxed)
                         < DEFAULT_MAX_OUTBOUND_ALLOW_RECORDS
                         && self
                             .outbound_allow_records
-                            .insert(record, AtomicU64::new(now_ms))
+                            .insert(record, AtomicTimestampMs::new(now_ms))
                             .is_none()
                     {
                         self.outbound_allow_len.fetch_add(1, Ordering::Relaxed);
@@ -411,11 +410,9 @@ impl AclFilter {
                     let record = OutboundAllowRecord::new_from_inbound_packet(&packet_info);
                     if let Some(entry) = self.outbound_allow_records.get(&record) {
                         let now_ms = self.now_ms();
-                        let prev = entry.value().load(Ordering::Relaxed);
+                        let prev = entry.value().load();
                         if now_ms.saturating_sub(prev) < OUTBOUND_ALLOW_TTL_MS {
-                            if now_ms.saturating_sub(prev) >= OUTBOUND_ALLOW_REFRESH_MS {
-                                entry.value().store(now_ms, Ordering::Relaxed);
-                            }
+                            entry.value().touch(now_ms, OUTBOUND_ALLOW_REFRESH_MS);
                             tracing::trace!(
                                 "ACL: Allowing {:?} packet from {} to {} because of existing allow record, chain_type: {:?}",
                                 packet_info.protocol,
@@ -886,7 +883,7 @@ mod tests {
                 dst_port: Some(80),
                 protocol: Protocol::Tcp,
             },
-            super::AtomicU64::new(0),
+            super::AtomicTimestampMs::new(0),
         );
         assert_eq!(filter.outbound_allow_records.len(), 1);
 
@@ -903,7 +900,7 @@ mod tests {
                 dst_port: Some(443),
                 protocol: Protocol::Tcp,
             },
-            super::AtomicU64::new(0),
+            super::AtomicTimestampMs::new(0),
         );
         assert_eq!(filter.outbound_allow_records.len(), 1);
 

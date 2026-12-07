@@ -298,7 +298,6 @@ async-trait.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 moka = { version = "0.12.16", features = ["future"] }
-pin-project-lite.workspace = true
 
 atomic_refcell = "0.1.14"
 atomic-write-file = { version = "0.3.1", optional = true }
@@ -358,9 +357,6 @@ uuid = {
     "v5",
   ]
 }
-
-# for ring tunnel
-once_cell.workspace = true
 
 anyhow.workspace = true
 # for rpc

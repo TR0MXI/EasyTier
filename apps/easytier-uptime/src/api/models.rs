@@ -25,15 +25,6 @@ impl<T> ApiResponse<T> {
         }
     }
 
-    pub fn error(error: String) -> Self {
-        Self {
-            success: false,
-            data: None,
-            error: Some(error),
-            message: None,
-        }
-    }
-
     pub fn message(message: String) -> Self {
         Self {
             success: true,
@@ -123,6 +114,26 @@ pub struct CreateNodeRequest {
 
     #[validate(email)]
     pub mail: Option<String>,
+}
+
+#[cfg(test)]
+impl CreateNodeRequest {
+    pub fn test_fixture(name: &str, host: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            host: host.to_string(),
+            port: 11010,
+            protocol: "tcp".to_string(),
+            description: None,
+            max_connections: 100,
+            allow_relay: false,
+            network_name: "net".to_string(),
+            network_secret: Some("sec".to_string()),
+            qq_number: None,
+            wechat: None,
+            mail: Some("ops@example.com".to_string()),
+        }
+    }
 }
 
 // 自定义验证函数：确保至少填写一种联系方式
@@ -220,43 +231,33 @@ pub struct NodeResponse {
 
 impl From<entity::shared_nodes::Model> for NodeResponse {
     fn from(node: entity::shared_nodes::Model) -> Self {
+        let address = format!("{}://{}:{}", node.protocol, node.host, node.port);
+        let usage_percentage =
+            node.current_connections as f64 / node.max_connections as f64 * 100.0;
+        let non_empty = |s: String| (!s.is_empty()).then_some(s);
         Self {
             id: node.id,
-            name: node.name.clone(),
-            host: node.host.clone(),
+            name: node.name,
+            host: node.host,
             port: node.port,
-            protocol: node.protocol.clone(),
-            version: Some(node.version.clone()),
-            description: Some(node.description.clone()),
+            protocol: node.protocol,
+            version: Some(node.version),
+            description: Some(node.description),
             max_connections: node.max_connections,
             current_connections: node.current_connections,
             is_active: node.is_active,
             is_approved: node.is_approved,
             allow_relay: node.allow_relay,
-            network_name: Some(node.network_name.clone()),
-            network_secret: Some(node.network_secret.clone()),
+            network_name: Some(node.network_name),
+            network_secret: Some(node.network_secret),
             created_at: node.created_at.into(),
             updated_at: node.updated_at.into(),
-            address: format!("{}://{}:{}", node.protocol, node.host, node.port),
-            usage_percentage: node.current_connections as f64 / node.max_connections as f64 * 100.0,
+            address,
+            usage_percentage,
             health: NodeHealthSnapshot::default(),
-
-            // 联系方式字段
-            qq_number: if node.qq_number.is_empty() {
-                None
-            } else {
-                Some(node.qq_number)
-            },
-            wechat: if node.wechat.is_empty() {
-                None
-            } else {
-                Some(node.wechat)
-            },
-            mail: if node.mail.is_empty() {
-                None
-            } else {
-                Some(node.mail)
-            },
+            qq_number: non_empty(node.qq_number),
+            wechat: non_empty(node.wechat),
+            mail: non_empty(node.mail),
             tags: Vec::new(),
         }
     }
@@ -313,11 +314,6 @@ pub struct AdminLoginRequest {
 pub struct AdminLoginResponse {
     pub token: String,
     pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApproveNodeRequest {
-    pub approved: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

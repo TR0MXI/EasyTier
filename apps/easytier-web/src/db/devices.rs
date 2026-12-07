@@ -99,6 +99,7 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    #[cfg(test)]
     pub async fn is_device_blocked(
         &self,
         (user_id, machine_id): (UserIdInDb, Uuid),

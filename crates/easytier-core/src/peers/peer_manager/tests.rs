@@ -1501,32 +1501,6 @@ fn attached_ingress_and_destination_bypass_relay_disable() {
     ));
 }
 
-fn route_with_ipv4(
-    peer_id: u32,
-    ipv4_addr: Option<std::net::Ipv4Addr>,
-) -> crate::proto::core_peer::peer::Route {
-    crate::proto::core_peer::peer::Route {
-        peer_id,
-        ipv4_addr: ipv4_addr.map(|addr| cidr::Ipv4Inet::new(addr, 24).unwrap().into()),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn ipv4_broadcast_peer_selection_skips_peers_without_ipv4() {
-    let routes = vec![
-        route_with_ipv4(1, Some(std::net::Ipv4Addr::new(10, 126, 126, 1))),
-        route_with_ipv4(2, None),
-        route_with_ipv4(3, Some(std::net::Ipv4Addr::new(10, 126, 126, 3))),
-        route_with_ipv4(4, None),
-    ];
-
-    assert_eq!(
-        PeerPacketIo::select_ipv4_broadcast_peers(&routes, 3),
-        vec![1]
-    );
-}
-
 #[tokio::test]
 #[ignore = "release performance baseline"]
 async fn bench_inbound_pipeline() {

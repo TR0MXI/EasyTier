@@ -215,15 +215,7 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> PeerPacketFilter
     }
 
     fn should_skip_peer_packet(&self, packet: &ZCPacket) -> bool {
-        let Some(hdr) = packet.peer_manager_header() else {
-            return true;
-        };
-        if hdr.packet_type != crate::packet::PacketType::Data as u8 || hdr.is_no_proxy() {
-            return true;
-        }
-        let payload = packet.payload();
-        // 快速过滤非 IPv4 或非 UDP 载荷，避免为 TCP/ICMP 等包装箱异步 Future。
-        payload.len() < 20 || (payload[0] >> 4) != 4 || payload[9] != 17
+        super::should_skip_ipv4_proxy_packet(packet, 17)
     }
 
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {

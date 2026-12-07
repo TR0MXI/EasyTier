@@ -41,6 +41,20 @@ use crate::webhook::SharedWebhookConfig;
 #[folder = "frontend/dist/"]
 struct Assets;
 
+pub struct RestfulServerConfig {
+    pub bind_addr: SocketAddr,
+    pub client_mgr: Arc<ClientManager>,
+    pub central_service: Arc<CentralNetworkService>,
+    pub db: Db,
+    pub web_router: Option<Router>,
+    pub feature_flags: Arc<FeatureFlags>,
+    pub oidc_config: oidc::OidcConfig,
+    pub webhook_config: SharedWebhookConfig,
+    pub config_server_protocol: String,
+    pub config_server_port: u16,
+    pub config_server_host: Option<String>,
+}
+
 pub struct RestfulServer {
     bind_addr: SocketAddr,
     client_mgr: Arc<ClientManager>,
@@ -54,6 +68,7 @@ pub struct RestfulServer {
     config_server_host: Option<String>,
     db: Db,
     oidc_config: oidc::OidcConfig,
+    #[cfg(feature = "embed")]
     web_router: Option<Router>,
 }
 
@@ -127,17 +142,17 @@ pub fn other_error<T: ToString>(error_message: T) -> Error {
     }
 }
 
+async fn authed_user(auth_session: &AuthSession) -> Result<users::User, HttpHandleError> {
+    auth_session.user().await.ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(other_error("No user id found")),
+        )
+    })
+}
+
 async fn authed_user_id(auth_session: &AuthSession) -> Result<UserIdInDb, HttpHandleError> {
-    auth_session
-        .user()
-        .await
-        .map(|user| user.id())
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(other_error("No user id found")),
-            )
-        })
+    authed_user(auth_session).await.map(|user| user.id())
 }
 
 pub fn convert_db_error(e: DbErr) -> HttpHandleError {
@@ -148,36 +163,28 @@ pub fn convert_db_error(e: DbErr) -> HttpHandleError {
 }
 
 impl RestfulServer {
-    #[allow(clippy::too_many_arguments)]
-    pub async fn new(
-        bind_addr: SocketAddr,
-        client_mgr: Arc<ClientManager>,
-        central_service: Arc<CentralNetworkService>,
-        db: Db,
-        web_router: Option<Router>,
-        feature_flags: Arc<FeatureFlags>,
-        oidc_config: oidc::OidcConfig,
-        webhook_config: SharedWebhookConfig,
-        config_server_protocol: String,
-        config_server_port: u16,
-        config_server_host: Option<String>,
-    ) -> anyhow::Result<Self> {
-        assert!(client_mgr.is_running());
+    pub async fn new(config: RestfulServerConfig) -> anyhow::Result<Self> {
+        assert!(config.client_mgr.is_running());
+
+        #[cfg(not(feature = "embed"))]
+        let _ = config.web_router;
 
         Ok(RestfulServer {
-            bind_addr,
-            client_mgr,
-            central_service,
-            feature_flags,
-            webhook_config,
-            config_server_protocol,
-            config_server_port,
-            config_server_host: config_server_host
+            bind_addr: config.bind_addr,
+            client_mgr: config.client_mgr,
+            central_service: config.central_service,
+            feature_flags: config.feature_flags,
+            webhook_config: config.webhook_config,
+            config_server_protocol: config.config_server_protocol,
+            config_server_port: config.config_server_port,
+            config_server_host: config
+                .config_server_host
                 .map(|host| host.trim().to_string())
                 .filter(|host| !host.is_empty()),
-            db,
-            oidc_config,
-            web_router,
+            db: config.db,
+            oidc_config: config.oidc_config,
+            #[cfg(feature = "embed")]
+            web_router: config.web_router,
         })
     }
 
@@ -185,10 +192,8 @@ impl RestfulServer {
         auth_session: AuthSession,
         State(client_mgr): AppState,
     ) -> Result<Json<ListSessionJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user().await else {
-            return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
-        };
-        let ret = client_mgr.list_sessions_by_user_id(user.id()).await;
+        let user_id = authed_user_id(&auth_session).await?;
+        let ret = client_mgr.list_sessions_by_user_id(user_id).await;
         Ok(ListSessionJsonResp(ret).into())
     }
 
@@ -198,16 +203,14 @@ impl RestfulServer {
         Extension(config): Extension<ConsoleInfoConfig>,
         Extension(service): Extension<Arc<CentralNetworkService>>,
     ) -> Result<Json<GetSummaryJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user().await else {
-            return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
-        };
+        let user_id = authed_user_id(&auth_session).await?;
 
         let device_count = if config.webhook_auth {
-            client_mgr.list_machine_by_user_id(user.id()).await.len()
+            client_mgr.list_machine_by_user_id(user_id).await.len()
         } else {
             service
                 .db
-                .list_devices(user.id())
+                .list_devices(user_id)
                 .await
                 .map_err(convert_db_error)?
                 .len()
@@ -223,9 +226,7 @@ impl RestfulServer {
         auth_session: AuthSession,
         Extension(config): Extension<ConsoleInfoConfig>,
     ) -> Result<Json<GetConsoleInfoJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user().await else {
-            return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
-        };
+        let user = authed_user(&auth_session).await?;
 
         Ok(GetConsoleInfoJsonResp {
             username: user.db_user.username,

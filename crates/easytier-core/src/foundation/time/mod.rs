@@ -39,3 +39,55 @@ pub fn unix_timestamp() -> u64 {
 pub fn unix_timestamp_millis() -> u64 {
     u64::try_from(unix_elapsed().as_millis()).unwrap_or(u64::MAX)
 }
+
+/// 相对创建时刻的单调毫秒时钟，用于热路径粗粒度超时与活跃时间统计。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CoarseClock {
+    origin: Instant,
+}
+
+impl Default for CoarseClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoarseClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn now_ms(&self) -> u64 {
+        Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+}
+
+/// 惰性刷新的原子毫秒时间戳，仅在距上次写入超过给定间隔时更新，减少热路径缓存行写脏。
+#[derive(Debug)]
+pub(crate) struct AtomicTimestampMs(atomic_shim::AtomicU64);
+
+impl AtomicTimestampMs {
+    #[inline]
+    pub(crate) fn new(now_ms: u64) -> Self {
+        Self(atomic_shim::AtomicU64::new(now_ms))
+    }
+
+    #[inline]
+    pub(crate) fn load(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn touch(&self, now_ms: u64, min_interval_ms: u64) {
+        let prev = self.load();
+        if now_ms.saturating_sub(prev) >= min_interval_ms {
+            self.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}

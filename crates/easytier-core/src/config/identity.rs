@@ -17,6 +17,7 @@ pub struct NetworkIdentity {
     /// 用于认证同一网络节点的共享密钥。
     pub network_secret: Option<String>,
     /// 已计算的共享密钥摘要。
+    #[serde(skip)]
     pub network_secret_digest: Option<NetworkSecretDigest>,
 }
 

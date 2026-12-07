@@ -30,26 +30,23 @@ const CONE_RPC_TIMEOUT_MS: i32 = 4000;
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
 const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
 
-fn cone_controller() -> BaseController {
+fn controller_with_timeout(timeout_ms: i32) -> BaseController {
     BaseController {
-        timeout_ms: CONE_RPC_TIMEOUT_MS,
+        timeout_ms,
         ..Default::default()
     }
+}
+
+fn cone_controller() -> BaseController {
+    controller_with_timeout(CONE_RPC_TIMEOUT_MS)
 }
 
 fn symmetric_controller() -> BaseController {
-    BaseController {
-        timeout_ms: SYMMETRIC_RPC_TIMEOUT_MS,
-        trace_id: 0,
-        ..Default::default()
-    }
+    controller_with_timeout(SYMMETRIC_RPC_TIMEOUT_MS)
 }
 
 fn both_easy_symmetric_controller() -> BaseController {
-    BaseController {
-        timeout_ms: BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS,
-        ..Default::default()
-    }
+    controller_with_timeout(BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS)
 }
 
 fn select_listener_request_to_rpc(request: SelectPunchListener) -> SelectPunchListenerRequest {

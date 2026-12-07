@@ -2,11 +2,11 @@ use std::{io, net::IpAddr, task::Poll};
 
 use crate::{
     imports::{
-        HOST_PENDING, cancel_operation, start_dns_resolve, start_dns_srv, start_dns_txt,
-        take_dns_resolve, take_dns_srv, take_dns_txt,
+        cancel_operation, start_dns_resolve, start_dns_srv, start_dns_txt, take_dns_resolve,
+        take_dns_srv, take_dns_txt,
     },
     wire::{
-        common::host_error,
+        common::status,
         dns::{decode_addresses, decode_srv, decode_txt, encode_query},
     },
 };
@@ -52,7 +52,7 @@ impl HostDnsIo for WasiHostDnsIo {
     }
 
     fn cancel_operation(&self, operation: HostOperationId) -> io::Result<()> {
-        host_status("cancel_operation", unsafe { cancel_operation(operation.0) })
+        status("cancel_operation", unsafe { cancel_operation(operation.0) })
     }
 }
 
@@ -65,7 +65,7 @@ fn submit_query(
     let encoded = encode_query(query)?;
     let length = u32::try_from(encoded.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS query is too long"))?;
-    host_status(name, unsafe {
+    status(name, unsafe {
         submit(operation.0, encoded.as_ptr() as u32, length)
     })
 }
@@ -76,43 +76,9 @@ fn take_result<T>(
     take: unsafe extern "C" fn(u64, u32, u32) -> i32,
     decode: fn(&[u8]) -> io::Result<T>,
 ) -> Poll<io::Result<T>> {
-    let required = unsafe { take(operation.0, 0, 0) };
-    if required == HOST_PENDING {
-        return Poll::Pending;
-    }
-    if required <= 0 {
-        return Poll::Ready(Err(host_error(name, required)));
-    }
-    let required = usize::try_from(required).expect("positive i32 fits usize");
-    if required > MAX_DNS_RESULT_LEN {
-        cancel_probed_result(operation);
-        return Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("host {name} result exceeds {MAX_DNS_RESULT_LEN} bytes"),
-        )));
-    }
-    let mut encoded = vec![0_u8; required];
-    let capacity = u32::try_from(required).expect("DNS result limit fits u32");
-    let copied = unsafe { take(operation.0, encoded.as_mut_ptr() as u32, capacity) };
-    if copied != i32::try_from(required).expect("positive DNS result length fits i32") {
-        cancel_probed_result(operation);
-        return Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("host {name} changed result length from {required} to {copied}"),
-        )));
-    }
-    Poll::Ready(decode(&encoded))
-}
-
-fn cancel_probed_result(operation: HostOperationId) {
-    // 探测大小不会消耗宿主状态。第二次取结果可能在返回非法状态前已经消费资源；尽力回收所有权时仍须保留原始协议错误。
-    let _ = unsafe { cancel_operation(operation.0) };
-}
-
-fn host_status(name: &'static str, result: i32) -> io::Result<()> {
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(host_error(name, result))
+    match super::take_host_bytes(name, operation, MAX_DNS_RESULT_LEN, take) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Ok(encoded)) => Poll::Ready(decode(&encoded)),
+        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
     }
 }

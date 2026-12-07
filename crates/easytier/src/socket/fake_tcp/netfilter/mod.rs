@@ -1,5 +1,11 @@
 pub mod pnet;
 
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "macos-ne"))
+))]
+mod bpf_common;
+
 use std::{io, net::SocketAddr, sync::Arc};
 
 cfg_select! {

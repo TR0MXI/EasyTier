@@ -12,7 +12,6 @@ use futures::future::BoxFuture;
 use crate::config::PeerId;
 use crate::foundation::small_map_shard_amount;
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
-use crate::foundation::time::Instant;
 use crate::packet::traffic::{TrafficKind, traffic_kind};
 use crate::packet::{PacketType, ZCPacket};
 use crate::peers::util::shrink_dashmap;
@@ -91,7 +90,7 @@ pub struct LogicalTrafficMetrics {
     label_kind: InstanceLabelKind,
     total: TrafficCounters,
     per_peer: DashMap<PeerId, CachedPeerTrafficCounters>,
-    origin: Instant,
+    clock: crate::foundation::time::CoarseClock,
     unknown_retry_cooldown_ms: u64,
 }
 
@@ -118,7 +117,7 @@ impl LogicalTrafficMetrics {
             instance_packets_metric,
             label_kind,
             per_peer: DashMap::with_shard_amount(small_map_shard_amount()),
-            origin: Instant::now(),
+            clock: crate::foundation::time::CoarseClock::new(),
             unknown_retry_cooldown_ms: DEFAULT_UNKNOWN_RETRY_COOLDOWN_MS,
         }
     }
@@ -131,10 +130,7 @@ impl LogicalTrafficMetrics {
 
     #[inline]
     fn now_ms(&self) -> u64 {
-        Instant::now()
-            .saturating_duration_since(self.origin)
-            .as_millis()
-            .min(u64::MAX as u128) as u64
+        self.clock.now_ms()
     }
 
     pub async fn record_with_resolver<F, Fut>(&self, peer_id: PeerId, bytes: u64, resolver: F)

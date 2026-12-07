@@ -512,29 +512,16 @@ where
 
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
         self.start_stun_routine();
-        let mut servers = self
+        let cached = self
             .tcp_nat_test_result
             .read()
             .clone()
             .map(|result| result.collect_available_stun_server())
             .unwrap_or_default();
-        if servers.is_empty() {
-            let mut resolver = HostResolverIter::new(
-                self.dns.clone(),
-                self.tcp_socket_context
-                    .clone()
-                    .with_ip_version(IpVersion::V4),
-                self.tcp_stun_servers.read().clone(),
-                2,
-                false,
-            );
-            while let Some(addr) = resolver.next().await {
-                servers.push(addr);
-                if servers.len() >= 2 {
-                    break;
-                }
-            }
-        }
+        let configured = self.tcp_stun_servers.read().clone();
+        let servers = self
+            .resolve_probe_servers(cached, &self.tcp_socket_context, configured)
+            .await;
 
         for server in servers {
             match tcp_bind_request(
@@ -572,29 +559,16 @@ where
         socket: Arc<<R as VirtualUdpSocketFactory>::Socket>,
     ) -> anyhow::Result<SocketAddr> {
         self.start_stun_routine();
-        let mut servers = self
+        let cached = self
             .udp_nat_test_result
             .read()
             .clone()
             .map(|result| result.collect_available_stun_server())
             .unwrap_or_default();
-        if servers.is_empty() {
-            let mut resolver = HostResolverIter::new(
-                self.dns.clone(),
-                self.udp_socket_context
-                    .clone()
-                    .with_ip_version(IpVersion::V4),
-                self.stun_servers.read().clone(),
-                2,
-                false,
-            );
-            while let Some(addr) = resolver.next().await {
-                servers.push(addr);
-                if servers.len() >= 2 {
-                    break;
-                }
-            }
-        }
+        let configured = self.stun_servers.read().clone();
+        let servers = self
+            .resolve_probe_servers(cached, &self.udp_socket_context, configured)
+            .await;
 
         for server in servers {
             match udp_bind_request(socket.clone(), server).await {
@@ -607,6 +581,36 @@ where
             }
         }
         anyhow::bail!("no UDP STUN mapping found")
+    }
+}
+
+impl<R, D> StunInfoCollector<R, D>
+where
+    R: StunSocketRuntime,
+    D: StunDnsRuntime + ?Sized,
+{
+    async fn resolve_probe_servers(
+        &self,
+        mut servers: Vec<SocketAddr>,
+        socket_context: &SocketContext,
+        fallback_hosts: Vec<String>,
+    ) -> Vec<SocketAddr> {
+        if servers.is_empty() {
+            let mut resolver = HostResolverIter::new(
+                self.dns.clone(),
+                socket_context.clone().with_ip_version(IpVersion::V4),
+                fallback_hosts,
+                2,
+                false,
+            );
+            while let Some(addr) = resolver.next().await {
+                servers.push(addr);
+                if servers.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        servers
     }
 }
 

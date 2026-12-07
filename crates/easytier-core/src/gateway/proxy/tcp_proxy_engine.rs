@@ -28,6 +28,18 @@ fn fold_ones_complement(mut sum: u32) -> u16 {
     sum as u16
 }
 
+#[inline]
+fn ipv4_checksum_delta(old: u32, new: u32) -> u32 {
+    if old == new {
+        0
+    } else {
+        u32::from(!(old >> 16) as u16)
+            + u32::from(!(old as u16))
+            + u32::from((new >> 16) as u16)
+            + u32::from(new as u16)
+    }
+}
+
 /// RFC 1624 增量校验和：仅按变更后的 IPv4 源/目地址 O(1) 更新 IPv4 首部校验和。
 #[inline]
 fn incremental_ipv4_checksum(
@@ -44,19 +56,9 @@ fn incremental_ipv4_checksum(
     if old_src == new_src && old_dst == new_dst {
         return old_csum;
     }
-    let mut sum = u32::from(!old_csum);
-    if old_src != new_src {
-        sum += u32::from(!(old_src >> 16) as u16)
-            + u32::from(!(old_src as u16))
-            + u32::from((new_src >> 16) as u16)
-            + u32::from(new_src as u16);
-    }
-    if old_dst != new_dst {
-        sum += u32::from(!(old_dst >> 16) as u16)
-            + u32::from(!(old_dst as u16))
-            + u32::from((new_dst >> 16) as u16)
-            + u32::from(new_dst as u16);
-    }
+    let sum = u32::from(!old_csum)
+        + ipv4_checksum_delta(old_src, new_src)
+        + ipv4_checksum_delta(old_dst, new_dst);
     !fold_ones_complement(sum)
 }
 
@@ -85,19 +87,9 @@ fn incremental_tcp_checksum(
     {
         return old_csum;
     }
-    let mut sum = u32::from(!old_csum);
-    if old_src_ip != new_src_ip {
-        sum += u32::from(!(old_src_ip >> 16) as u16)
-            + u32::from(!(old_src_ip as u16))
-            + u32::from((new_src_ip >> 16) as u16)
-            + u32::from(new_src_ip as u16);
-    }
-    if old_dst_ip != new_dst_ip {
-        sum += u32::from(!(old_dst_ip >> 16) as u16)
-            + u32::from(!(old_dst_ip as u16))
-            + u32::from((new_dst_ip >> 16) as u16)
-            + u32::from(new_dst_ip as u16);
-    }
+    let mut sum = u32::from(!old_csum)
+        + ipv4_checksum_delta(old_src_ip, new_src_ip)
+        + ipv4_checksum_delta(old_dst_ip, new_dst_ip);
     if old_src_port != new_src_port {
         sum += u32::from(!old_src_port) + u32::from(new_src_port);
     }
@@ -768,33 +760,7 @@ mod tests {
     use smoltcp::wire::{IpAddress, TcpPacket};
 
     fn build_tcp_packet(src: SocketAddrV4, dst: SocketAddrV4, syn: bool, ack: bool) -> ZCPacket {
-        let mut raw = vec![0; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::TCP_HEADER_LEN];
-        {
-            let mut ipv4 = Ipv4Packet::new_unchecked(&mut raw);
-            ipv4.set_version(4);
-            ipv4.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8);
-            ipv4.set_total_len(
-                (smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::TCP_HEADER_LEN) as u16,
-            );
-            ipv4.set_hop_limit(64);
-            ipv4.set_next_header(IpProtocol::Tcp);
-            ipv4.set_src_addr(*src.ip());
-            ipv4.set_dst_addr(*dst.ip());
-            ipv4.fill_checksum();
-        }
-        {
-            let mut tcp = TcpPacket::new_unchecked(&mut raw[smoltcp::wire::IPV4_HEADER_LEN..]);
-            tcp.set_src_port(src.port());
-            tcp.set_dst_port(dst.port());
-            tcp.set_header_len(smoltcp::wire::TCP_HEADER_LEN as u8);
-            tcp.set_syn(syn);
-            tcp.set_ack(ack);
-            tcp.fill_checksum(&IpAddress::Ipv4(*src.ip()), &IpAddress::Ipv4(*dst.ip()));
-        }
-
-        let mut packet = ZCPacket::new_with_payload(&raw);
-        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        packet
+        crate::gateway::proxy::build_test_tcp_packet(src, dst, syn, ack)
     }
 
     fn tcp_engine() -> TcpProxyEngine {

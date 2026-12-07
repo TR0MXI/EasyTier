@@ -1,12 +1,17 @@
 use std::ops::{Div, Mul};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum_extra::extract::Query;
+use chrono::{Duration, Utc};
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, IntoActiveModel, ModelTrait, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TryIntoModel,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, TryIntoModel,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use validator::Validate;
 
 use crate::api::{
@@ -14,11 +19,9 @@ use crate::api::{
     models::*,
 };
 use crate::config::SecurityConfig;
-use crate::db::entity::{self, health_records, shared_nodes};
+use crate::db::entity;
 use crate::db::{Db, operations::*};
 use crate::health_checker_manager::HealthCheckerManager;
-use axum_extra::extract::Query;
-use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -31,6 +34,38 @@ pub async fn health_check() -> Json<ApiResponse<String>> {
     Json(ApiResponse::message("Service is healthy".to_string()))
 }
 
+fn apply_common_node_filters(
+    mut query: Select<entity::shared_nodes::Entity>,
+    is_active: Option<bool>,
+    protocol: Option<String>,
+    search: Option<String>,
+) -> Select<entity::shared_nodes::Entity> {
+    if let Some(is_active) = is_active {
+        query = query.filter(entity::shared_nodes::Column::IsActive.eq(is_active));
+    }
+    if let Some(protocol) = protocol {
+        query = query.filter(entity::shared_nodes::Column::Protocol.eq(protocol));
+    }
+    if let Some(search) = search {
+        query = query.filter(
+            Condition::any()
+                .add(entity::shared_nodes::Column::Name.contains(&search))
+                .add(entity::shared_nodes::Column::Host.contains(&search))
+                .add(entity::shared_nodes::Column::Description.contains(&search)),
+        );
+    }
+    query
+}
+
+async fn attach_node_tags(db: &Db, responses: &mut [NodeResponse]) -> ApiResult<()> {
+    let ids: Vec<i32> = responses.iter().map(|n| n.id).collect();
+    let tags_map = NodeOperations::get_nodes_tags_map(db, &ids).await?;
+    for n in responses {
+        n.tags = tags_map.get(&n.id).cloned().unwrap_or_default();
+    }
+    Ok(())
+}
+
 pub async fn get_nodes(
     State(app_state): State<AppState>,
     Query(pagination): Query<PaginationParams>,
@@ -38,27 +73,14 @@ pub async fn get_nodes(
 ) -> ApiResult<Json<ApiResponse<PaginatedResponse<NodeResponse>>>> {
     let (page, per_page, offset) = pagination.resolve(20)?;
 
-    let mut query = entity::shared_nodes::Entity::find();
-
     // 普通用户只能看到已审核的节点
-    query = query.filter(entity::shared_nodes::Column::IsApproved.eq(true));
-
-    if let Some(is_active) = filters.is_active {
-        query = query.filter(entity::shared_nodes::Column::IsActive.eq(is_active));
-    }
-
-    if let Some(protocol) = filters.protocol {
-        query = query.filter(entity::shared_nodes::Column::Protocol.eq(protocol));
-    }
-
-    if let Some(search) = filters.search {
-        query = query.filter(
-            sea_orm::Condition::any()
-                .add(entity::shared_nodes::Column::Name.contains(&search))
-                .add(entity::shared_nodes::Column::Host.contains(&search))
-                .add(entity::shared_nodes::Column::Description.contains(&search)),
-        );
-    }
+    let mut query = apply_common_node_filters(
+        entity::shared_nodes::Entity::find()
+            .filter(entity::shared_nodes::Column::IsApproved.eq(true)),
+        filters.is_active,
+        filters.protocol,
+        filters.search,
+    );
 
     // 标签过滤（支持单标签与多标签 OR）
     if !filters.tags.is_empty() {
@@ -83,23 +105,13 @@ pub async fn get_nodes(
         .await?;
 
     let mut node_responses: Vec<NodeResponse> = nodes.into_iter().map(NodeResponse::from).collect();
+    attach_node_tags(&app_state.db, &mut node_responses).await?;
 
-    // 补充标签
-    let ids: Vec<i32> = node_responses.iter().map(|n| n.id).collect();
-    let tags_map = NodeOperations::get_nodes_tags_map(&app_state.db, &ids).await?;
-    for n in &mut node_responses {
-        n.tags = tags_map.get(&n.id).cloned().unwrap_or_default();
-    }
-
-    // 为每个节点添加健康状态信息
-    for node_response in &mut node_responses {
-        node_response.health = app_state
+    // 为每个节点添加健康状态信息并隐藏敏感信息
+    for node in &mut node_responses {
+        node.health = app_state
             .health_checker_manager
-            .node_health_snapshot(node_response.id);
-    }
-
-    // remove sensitive information
-    node_responses.iter_mut().for_each(|node| {
+            .node_health_snapshot(node.id);
         node.network_name = None;
         node.network_secret = None;
 
@@ -115,7 +127,7 @@ pub async fn get_nodes(
         node.wechat = None;
         node.qq_number = None;
         node.mail = None;
-    });
+    }
 
     let response = PaginatedResponse::new(node_responses, total, page, per_page);
     Ok(Json(ApiResponse::success(response)))
@@ -146,20 +158,6 @@ pub async fn test_connection(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     Ok(Json(ApiResponse::success(NodeResponse::from(node))))
-}
-
-pub async fn get_node(
-    State(app_state): State<AppState>,
-    Path(id): Path<i32>,
-) -> ApiResult<Json<ApiResponse<NodeResponse>>> {
-    let node = NodeOperations::get_node_by_id(&app_state.db, id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Node with id {} not found", id)))?;
-
-    let mut resp = NodeResponse::from(node);
-    resp.tags = NodeOperations::get_node_tags(&app_state.db, resp.id).await?;
-
-    Ok(Json(ApiResponse::success(resp)))
 }
 
 pub async fn get_node_health(
@@ -237,18 +235,7 @@ pub struct HealthStatsParams {
     pub hours: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct InstanceFilterParams {
-    pub node_id: Option<i32>,
-    pub status: Option<String>,
-}
-
 // 管理员相关处理器
-use axum::http::{HeaderMap, StatusCode};
-use chrono::{Duration, Utc};
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use serde::Serialize;
-
 #[derive(Debug, Serialize, Deserialize)]
 struct AdminClaims {
     sub: String,
@@ -309,27 +296,15 @@ pub async fn admin_get_nodes(
 
     let (page, per_page, offset) = pagination.resolve(200)?;
 
-    let mut query = entity::shared_nodes::Entity::find();
-
-    if let Some(is_active) = filters.is_active {
-        query = query.filter(entity::shared_nodes::Column::IsActive.eq(is_active));
-    }
+    let mut query = apply_common_node_filters(
+        entity::shared_nodes::Entity::find(),
+        filters.is_active,
+        filters.protocol,
+        filters.search,
+    );
 
     if let Some(is_approved) = filters.is_approved {
         query = query.filter(entity::shared_nodes::Column::IsApproved.eq(is_approved));
-    }
-
-    if let Some(protocol) = filters.protocol {
-        query = query.filter(entity::shared_nodes::Column::Protocol.eq(protocol));
-    }
-
-    if let Some(search) = filters.search {
-        query = query.filter(
-            sea_orm::Condition::any()
-                .add(entity::shared_nodes::Column::Name.contains(&search))
-                .add(entity::shared_nodes::Column::Host.contains(&search))
-                .add(entity::shared_nodes::Column::Description.contains(&search)),
-        );
     }
 
     // 标签过滤（支持单标签与多标签 OR）
@@ -374,24 +349,19 @@ pub async fn admin_get_nodes(
         .await?;
 
     let mut node_responses: Vec<NodeResponse> = nodes.into_iter().map(NodeResponse::from).collect();
-
-    // 补充标签
-    let ids: Vec<i32> = node_responses.iter().map(|n| n.id).collect();
-    let tags_map = NodeOperations::get_nodes_tags_map(&app_state.db, &ids).await?;
-    for n in &mut node_responses {
-        n.tags = tags_map.get(&n.id).cloned().unwrap_or_default();
-    }
+    attach_node_tags(&app_state.db, &mut node_responses).await?;
 
     let response = PaginatedResponse::new(node_responses, total, page, per_page);
     Ok(Json(ApiResponse::success(response)))
 }
 
-pub async fn admin_approve_node(
-    State(app_state): State<AppState>,
-    Path(id): Path<i32>,
-    headers: HeaderMap,
+async fn set_node_approval(
+    app_state: &AppState,
+    id: i32,
+    headers: &HeaderMap,
+    approved: bool,
 ) -> ApiResult<Json<ApiResponse<NodeResponse>>> {
-    verify_admin_token(&headers, &app_state.security.jwt_secret)?;
+    verify_admin_token(headers, &app_state.security.jwt_secret)?;
 
     let node = entity::shared_nodes::Entity::find_by_id(id)
         .one(app_state.db.orm_db())
@@ -399,7 +369,7 @@ pub async fn admin_approve_node(
         .ok_or_else(|| ApiError::NotFound("Node not found".to_string()))?;
 
     let mut active_model = node.into_active_model();
-    active_model.is_approved = sea_orm::Set(true);
+    active_model.is_approved = Set(approved);
 
     let updated_node = entity::shared_nodes::Entity::update(active_model)
         .exec(app_state.db.orm_db())
@@ -411,6 +381,14 @@ pub async fn admin_approve_node(
     Ok(Json(ApiResponse::success(resp)))
 }
 
+pub async fn admin_approve_node(
+    State(app_state): State<AppState>,
+    Path(id): Path<i32>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ApiResponse<NodeResponse>>> {
+    set_node_approval(&app_state, id, &headers, true).await
+}
+
 pub async fn admin_update_node(
     State(app_state): State<AppState>,
     Path(id): Path<i32>,
@@ -420,7 +398,7 @@ pub async fn admin_update_node(
     verify_admin_token(&headers, &app_state.security.jwt_secret)?;
     request.validate()?;
 
-    let mut node = NodeOperations::get_node_by_id(&app_state.db, id)
+    let node = NodeOperations::get_node_by_id(&app_state.db, id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Node with id {} not found", id)))?;
 
@@ -468,11 +446,10 @@ pub async fn admin_update_node(
 
     node.updated_at = Set(chrono::Utc::now().fixed_offset());
 
-    tracing::info!("updated node: {:?}", node);
-
     let updated_node = entity::shared_nodes::Entity::update(node)
         .exec(app_state.db.orm_db())
         .await?;
+    tracing::info!(node_id = updated_node.id, "updated node");
 
     // 更新标签
     if let Some(tags) = request.tags {
@@ -490,24 +467,7 @@ pub async fn admin_revoke_approval(
     Path(id): Path<i32>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ApiResponse<NodeResponse>>> {
-    verify_admin_token(&headers, &app_state.security.jwt_secret)?;
-
-    let node = entity::shared_nodes::Entity::find_by_id(id)
-        .one(app_state.db.orm_db())
-        .await?
-        .ok_or_else(|| ApiError::NotFound("Node not found".to_string()))?;
-
-    let mut active_model = node.into_active_model();
-    active_model.is_approved = sea_orm::Set(false);
-
-    let updated_node = entity::shared_nodes::Entity::update(active_model)
-        .exec(app_state.db.orm_db())
-        .await?;
-
-    let mut resp = NodeResponse::from(updated_node);
-    resp.tags = NodeOperations::get_node_tags(&app_state.db, resp.id).await?;
-
-    Ok(Json(ApiResponse::success(resp)))
+    set_node_approval(&app_state, id, &headers, false).await
 }
 
 pub async fn admin_delete_node(
@@ -575,20 +535,7 @@ mod tests {
         let db = Db::memory_db().await;
         let node = NodeOperations::create_node(
             &db,
-            CreateNodeRequest {
-                name: "API Node".to_string(),
-                host: "api.example.com".to_string(),
-                port: 11010,
-                protocol: "tcp".to_string(),
-                description: None,
-                max_connections: 100,
-                allow_relay: false,
-                network_name: "net".to_string(),
-                network_secret: Some("sec".to_string()),
-                qq_number: None,
-                wechat: None,
-                mail: Some("ops@example.com".to_string()),
-            },
+            CreateNodeRequest::test_fixture("API Node", "api.example.com"),
         )
         .await
         .unwrap();
@@ -620,7 +567,6 @@ mod tests {
             db: db.clone(),
             security: Arc::new(SecurityConfig {
                 enable_compression: false,
-                secret_key: "s".to_string(),
                 jwt_secret: "j".to_string(),
                 admin_password: "p".to_string(),
             }),

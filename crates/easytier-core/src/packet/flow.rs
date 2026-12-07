@@ -190,7 +190,6 @@ mod tests {
         let compressor = DefaultCompressor::new();
         compressor
             .compress(&mut packet, CompressorAlgo::ZstdDefault)
-            .await
             .unwrap();
         assert!(packet.peer_manager_header().unwrap().is_compressed());
         let encryptor = crate::tunnel::encrypt::create_encryptor("aes-gcm", [1; 16], [2; 32]);

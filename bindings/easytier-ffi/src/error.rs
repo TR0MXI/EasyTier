@@ -31,8 +31,9 @@ fn thread_local_error_msg() -> Option<String> {
     })
 }
 
-pub(crate) unsafe fn get_error_msg(out: *mut *const c_char) {
-    let msg = match (
+/// Return the last FFI or config-server callback error message for the calling thread.
+pub fn last_error_message() -> Option<String> {
+    match (
         thread_local_error_msg(),
         crate::config_server::last_callback_error(),
     ) {
@@ -45,8 +46,11 @@ pub(crate) unsafe fn get_error_msg(out: *mut *const c_char) {
             Some(format!("config server callback error: {}", callback_error))
         }
         (None, None) => None,
-    };
-    let cstr = msg.and_then(|msg| CString::new(msg).ok());
+    }
+}
+
+pub(crate) unsafe fn get_error_msg(out: *mut *const c_char) {
+    let cstr = last_error_message().and_then(|msg| CString::new(msg).ok());
     unsafe {
         *out = match cstr {
             Some(s) => s.into_raw() as *const c_char,

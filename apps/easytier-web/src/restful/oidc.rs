@@ -182,10 +182,6 @@ impl OidcOptions {
 #[derive(Clone)]
 pub struct OidcConfig {
     pub enabled: bool,
-    pub provider_metadata: Option<Arc<CoreProviderMetadata>>,
-    pub client_id: String,
-    pub client_secret: Option<String>,
-    pub redirect_url: Option<RedirectUrl>,
     pub username_claim: String,
     pub scopes: Vec<String>,
     extra_audiences: Vec<String>,
@@ -199,10 +195,6 @@ impl OidcConfig {
     pub fn disabled() -> Self {
         Self {
             enabled: false,
-            provider_metadata: None,
-            client_id: String::new(),
-            client_secret: None,
-            redirect_url: None,
             username_claim: "preferred_username".to_string(),
             scopes: DEFAULT_OIDC_SCOPES
                 .iter()
@@ -260,26 +252,18 @@ impl OidcConfig {
         let redirect_url = oidc_redirect_url
             .ok_or_else(|| anyhow::anyhow!("--oidc-redirect-url is required when using OIDC authentication. The redirect URL must match exactly what is registered with your Identity Provider. Example: --oidc-redirect-url http://your-domain.com:11211/api/v1/auth/oidc/callback"))?;
 
-        let provider_metadata = Arc::new(provider_metadata);
         let redirect_url = RedirectUrl::new(redirect_url)?;
-        let client_secret = oidc_client_secret;
-
-        let cached_client = {
-            let c = AppClient::from_provider_metadata(
-                provider_metadata.as_ref().clone(),
-                ClientId::new(client_id.clone()),
-                client_secret.as_ref().map(|s| ClientSecret::new(s.clone())),
+        let cached_client = Arc::new(
+            AppClient::from_provider_metadata(
+                provider_metadata,
+                ClientId::new(client_id),
+                oidc_client_secret.map(ClientSecret::new),
             )
-            .set_redirect_uri(redirect_url.clone());
-            Arc::new(c)
-        };
+            .set_redirect_uri(redirect_url),
+        );
 
         Ok(Self {
             enabled: true,
-            provider_metadata: Some(provider_metadata),
-            client_id,
-            client_secret,
-            redirect_url: Some(redirect_url),
             username_claim: oidc_username_claim,
             scopes: normalize_oidc_scopes(&oidc_scopes),
             extra_audiences: oidc_extra_audiences,

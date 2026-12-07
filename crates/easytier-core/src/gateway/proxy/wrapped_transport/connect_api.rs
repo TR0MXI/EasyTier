@@ -13,10 +13,7 @@ impl WrappedTransportPacketPlane {
         state: &WrappedTransportPacketState,
         transport: WrappedTransportKind,
     ) -> bool {
-        match transport {
-            WrappedTransportKind::Kcp => state.kcp_source_connect_ready,
-            WrappedTransportKind::Quic => state.quic_source_connect_ready,
-        }
+        state.source(transport).connect_ready
     }
 }
 

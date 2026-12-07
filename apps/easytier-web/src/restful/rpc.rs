@@ -6,7 +6,6 @@ use axum::{
     http::StatusCode,
     routing::post,
 };
-use axum_login::AuthUser as _;
 use easytier::proto::{
     api::{
         config::{ConfigRpc, GetConfigRequest, PatchConfigRequest},
@@ -26,7 +25,7 @@ use crate::{
     db::{CentralOwnedRuntimeConfig, UserIdInDb},
 };
 
-use super::{AppState, HttpHandleError, other_error};
+use super::{AppState, HttpHandleError, authed_user_id, other_error};
 
 #[derive(Debug, serde::Deserialize)]
 pub struct ProxyRpcRequest {
@@ -350,11 +349,7 @@ pub async fn handle_proxy_rpc(
     Path(machine_id): Path<uuid::Uuid>,
     Json(mut req): Json<ProxyRpcRequest>,
 ) -> Result<Json<serde_json::Value>, HttpHandleError> {
-    let user_id = auth_session
-        .user()
-        .await
-        .ok_or((StatusCode::UNAUTHORIZED, other_error("Unauthorized").into()))?
-        .id();
+    let user_id = authed_user_id(&auth_session).await?;
 
     let _mutation = if proxy_rpc_mutates_runtime_config(&req.service_name, &req.method_name) {
         Some(network_service.lock_mutations().await)

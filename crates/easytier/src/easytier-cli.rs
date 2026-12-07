@@ -78,7 +78,7 @@ use easytier::{
             SecureAuthLevel,
         },
         rpc::standalone::{RuntimeRpcClient, runtime_rpc_client},
-        rpc_types::{controller::BaseController, error::Error as RpcError},
+        rpc_types::{__rt::RpcClientFactory, controller::BaseController, error::Error as RpcError},
     },
     tunnel::TunnelScheme,
     utils::{PeerRoutePair, string::cost_to_str},
@@ -1308,13 +1308,7 @@ fn format_proxy_cidrs(value: &str) -> String {
 }
 
 #[derive(serde::Serialize)]
-struct PeerListData {
-    node_info: NodeInfo,
-    peer_routes: Vec<PeerRoutePair>,
-}
-
-#[derive(serde::Serialize)]
-struct RouteListData {
+struct PeerRouteListData {
     node_info: NodeInfo,
     peer_routes: Vec<PeerRoutePair>,
 }
@@ -1362,16 +1356,24 @@ impl<'a> CommandHandler<'a> {
         println!("== {} ==", target.label());
     }
 
-    async fn get_manage_client(
+    async fn scoped_client<F: RpcClientFactory>(
         &self,
-    ) -> Result<Box<dyn WebClientService<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
+        domain: &str,
+        name: &str,
+    ) -> Result<F::ClientImpl, Error> {
+        self.client
             .lock()
             .await
-            .scoped_client::<WebClientServiceClientFactory<BaseController>>("".to_string())
+            .scoped_client::<F>(domain.to_string())
             .await
-            .with_context(|| "failed to get manage client")?)
+            .with_context(|| format!("failed to get {name} client"))
+    }
+
+    async fn get_manage_client(
+        &self,
+    ) -> Result<Box<dyn WebClientService<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<WebClientServiceClientFactory<BaseController>>("", "manage")
+            .await
     }
 
     async fn fanout_targets(&self) -> Result<Option<Vec<InstanceTarget>>, Error> {
@@ -1515,147 +1517,111 @@ impl<'a> CommandHandler<'a> {
 
     async fn get_peer_manager_client(
         &self,
-    ) -> Result<Box<dyn PeerManageRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn PeerManageRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<PeerManageRpcClientFactory<BaseController>>("", "peer manager")
             .await
-            .scoped_client::<PeerManageRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get peer manager client")?)
     }
 
     async fn get_connector_manager_client(
         &self,
-    ) -> Result<Box<dyn ConnectorManageRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
-            .await
-            .scoped_client::<ConnectorManageRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get connector manager client")?)
+    ) -> Result<Box<dyn ConnectorManageRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<ConnectorManageRpcClientFactory<BaseController>>(
+            "",
+            "connector manager",
+        )
+        .await
     }
 
     async fn get_mapped_listener_manager_client(
         &self,
-    ) -> Result<Box<dyn MappedListenerManageRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
-            .await
-            .scoped_client::<MappedListenerManageRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get mapped listener manager client")?)
+    ) -> Result<Box<dyn MappedListenerManageRpc<Controller = BaseController> + Send + Sync>, Error>
+    {
+        self.scoped_client::<MappedListenerManageRpcClientFactory<BaseController>>(
+            "",
+            "mapped listener manager",
+        )
+        .await
     }
 
     async fn get_peer_center_client(
         &self,
-    ) -> Result<Box<dyn PeerCenterRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn PeerCenterRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<PeerCenterRpcClientFactory<BaseController>>("", "peer center")
             .await
-            .scoped_client::<PeerCenterRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get peer center client")?)
     }
 
     async fn get_vpn_portal_client(
         &self,
-    ) -> Result<Box<dyn VpnPortalRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn VpnPortalRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<VpnPortalRpcClientFactory<BaseController>>("", "vpn portal")
             .await
-            .scoped_client::<VpnPortalRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get vpn portal client")?)
     }
 
     async fn get_acl_manager_client(
         &self,
-    ) -> Result<Box<dyn AclManageRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn AclManageRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<AclManageRpcClientFactory<BaseController>>("", "acl manager")
             .await
-            .scoped_client::<AclManageRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get acl manager client")?)
     }
 
     async fn get_tcp_proxy_client(
         &self,
         transport_type: &str,
-    ) -> Result<Box<dyn TcpProxyRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn TcpProxyRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<TcpProxyRpcClientFactory<BaseController>>(transport_type, "tcp proxy")
             .await
-            .scoped_client::<TcpProxyRpcClientFactory<BaseController>>(transport_type.to_string())
-            .await
-            .with_context(|| "failed to get vpn portal client")?)
     }
 
     async fn get_port_forward_manager_client(
         &self,
-    ) -> Result<Box<dyn PortForwardManageRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
-            .await
-            .scoped_client::<PortForwardManageRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get port forward manager client")?)
+    ) -> Result<Box<dyn PortForwardManageRpc<Controller = BaseController> + Send + Sync>, Error>
+    {
+        self.scoped_client::<PortForwardManageRpcClientFactory<BaseController>>(
+            "",
+            "port forward manager",
+        )
+        .await
     }
 
     async fn get_stats_client(
         &self,
-    ) -> Result<Box<dyn StatsRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn StatsRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<StatsRpcClientFactory<BaseController>>("", "stats")
             .await
-            .scoped_client::<StatsRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get stats client")?)
     }
 
     async fn get_logger_client(
         &self,
-    ) -> Result<Box<dyn LoggerRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn LoggerRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<LoggerRpcClientFactory<BaseController>>("", "logger")
             .await
-            .scoped_client::<LoggerRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get logger client")?)
     }
 
     async fn get_config_client(
         &self,
-    ) -> Result<Box<dyn ConfigRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn ConfigRpc<Controller = BaseController> + Send + Sync>, Error> {
+        self.scoped_client::<ConfigRpcClientFactory<BaseController>>("", "config")
             .await
-            .scoped_client::<ConfigRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get config client")?)
     }
 
     async fn get_credential_client(
         &self,
-    ) -> Result<Box<dyn CredentialManageRpc<Controller = BaseController>>, Error> {
-        Ok(self
-            .client
-            .lock()
+    ) -> Result<Box<dyn CredentialManageRpc<Controller = BaseController> + Send + Sync>, Error>
+    {
+        self.scoped_client::<CredentialManageRpcClientFactory<BaseController>>("", "credential")
             .await
-            .scoped_client::<CredentialManageRpcClientFactory<BaseController>>("".to_string())
-            .await
-            .with_context(|| "failed to get credential client")?)
+    }
+
+    async fn patch_config(&self, patch: InstanceConfigPatch) -> Result<(), Error> {
+        let client = self.get_config_client().await?;
+        let request = PatchConfigRequest {
+            instance: Some(self.instance_selector.clone()),
+            patch: Some(patch),
+        };
+        let _response = client
+            .patch_config(BaseController::default(), request)
+            .await?;
+        Ok(())
     }
 
     async fn list_peers(&self) -> Result<ListPeerResponse, Error> {
@@ -1698,8 +1664,8 @@ impl<'a> CommandHandler<'a> {
             .ok_or(anyhow::anyhow!("node info not found"))
     }
 
-    async fn fetch_peer_list_data(&self) -> Result<PeerListData, Error> {
-        Ok(PeerListData {
+    async fn fetch_peer_route_list_data(&self) -> Result<PeerRouteListData, Error> {
+        Ok(PeerRouteListData {
             node_info: self.fetch_node_info().await?,
             peer_routes: self.list_peer_route_pair().await?,
         })
@@ -1749,13 +1715,6 @@ impl<'a> CommandHandler<'a> {
             )
             .await?
             .foreign_networks)
-    }
-
-    async fn fetch_route_list_data(&self) -> Result<RouteListData, Error> {
-        Ok(RouteListData {
-            node_info: self.fetch_node_info().await?,
-            peer_routes: self.list_peer_route_pair().await?,
-        })
     }
 
     async fn fetch_local_public_ipv6_info(&self) -> Result<ListPublicIpv6InfoResponse, Error> {
@@ -2007,21 +1966,14 @@ impl<'a> CommandHandler<'a> {
                 ));
             }
         };
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                connectors: vec![UrlPatch {
-                    action: action.into(),
-                    url: Some(url.into()),
-                }],
-                ..Default::default()
-            }),
-        };
-        let _response = client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+        self.patch_config(InstanceConfigPatch {
+            connectors: vec![UrlPatch {
+                action: action.into(),
+                url: Some(url.into()),
+            }],
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_connector_modify(
@@ -2121,7 +2073,7 @@ impl<'a> CommandHandler<'a> {
             }
         }
 
-        let build_items = |data: &PeerListData| {
+        let build_items = |data: &PeerRouteListData| {
             let mut items = Vec::with_capacity(data.peer_routes.len() + 1);
             items.push(PeerTableItem::from(data.node_info.clone()));
             items.extend(data.peer_routes.iter().cloned().map(Into::into));
@@ -2163,7 +2115,7 @@ impl<'a> CommandHandler<'a> {
         };
 
         let results = self
-            .collect_instance_results(|handler| Box::pin(handler.fetch_peer_list_data()))
+            .collect_instance_results(|handler| Box::pin(handler.fetch_peer_route_list_data()))
             .await?;
 
         if self.verbose {
@@ -2460,7 +2412,7 @@ impl<'a> CommandHandler<'a> {
             version: String,
         }
 
-        let build_items = |data: &RouteListData| {
+        let build_items = |data: &PeerRouteListData| {
             let mut items = vec![RouteTableItem {
                 ipv4: data.node_info.ipv4_addr.clone(),
                 hostname: data.node_info.hostname.clone(),
@@ -2550,7 +2502,7 @@ impl<'a> CommandHandler<'a> {
         };
 
         let results = self
-            .collect_instance_results(|handler| Box::pin(handler.fetch_route_list_data()))
+            .collect_instance_results(|handler| Box::pin(handler.fetch_peer_route_list_data()))
             .await?;
 
         if self.verbose {
@@ -2621,21 +2573,14 @@ impl<'a> CommandHandler<'a> {
     async fn apply_acl_set(&self, acl: Acl) -> Result<(), Error> {
         // tcp_whitelist/udp_whitelist are separate config knobs that remain in
         // effect alongside the ACL; updating them is out of scope for `acl set`.
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                acl: Some(AclPatch {
-                    acl: Some(acl),
-                    ..Default::default()
-                }),
+        self.patch_config(InstanceConfigPatch {
+            acl: Some(AclPatch {
+                acl: Some(acl),
                 ..Default::default()
             }),
-        };
-        let _response = client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_acl_set(&self, raw: &str) -> Result<(), Error> {
@@ -2766,21 +2711,14 @@ impl<'a> CommandHandler<'a> {
         action: ConfigPatchAction,
     ) -> Result<(), Error> {
         let url = Self::mapped_listener_validate_url(url)?;
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                mapped_listeners: vec![UrlPatch {
-                    action: action.into(),
-                    url: Some(url.into()),
-                }],
-                ..Default::default()
-            }),
-        };
-        let _response = client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+        self.patch_config(InstanceConfigPatch {
+            mapped_listeners: vec![UrlPatch {
+                action: action.into(),
+                url: Some(url.into()),
+            }],
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_mapped_listener_modify(
@@ -2815,25 +2753,18 @@ impl<'a> CommandHandler<'a> {
             _ => return Err(anyhow::anyhow!("Protocol must be 'tcp' or 'udp'")),
         };
 
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                port_forwards: vec![PortForwardPatch {
-                    action: action.into(),
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(bind_addr.into()),
-                        dst_addr: dst_addr.map(Into::into),
-                        socket_type: socket_type.into(),
-                    }),
-                }],
-                ..Default::default()
-            }),
-        };
-
-        client
-            .patch_config(BaseController::default(), request)
-            .await?;
+        self.patch_config(InstanceConfigPatch {
+            port_forwards: vec![PortForwardPatch {
+                action: action.into(),
+                cfg: Some(PortForwardConfigPb {
+                    bind_addr: Some(bind_addr.into()),
+                    dst_addr: dst_addr.map(Into::into),
+                    socket_type: socket_type.into(),
+                }),
+            }],
+            ..Default::default()
+        })
+        .await?;
         println!(
             "Port forward rule {}: {} {}",
             action.as_str_name().to_lowercase(),
@@ -2911,6 +2842,22 @@ impl<'a> CommandHandler<'a> {
         })
     }
 
+    async fn apply_whitelist_patch(
+        &self,
+        patches: Vec<StringPatch>,
+        is_tcp: bool,
+    ) -> Result<(), Error> {
+        self.patch_config(InstanceConfigPatch {
+            acl: Some(AclPatch {
+                tcp_whitelist: if is_tcp { patches.clone() } else { vec![] },
+                udp_whitelist: if is_tcp { vec![] } else { patches },
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+    }
+
     async fn apply_whitelist_set(&self, ports: &str, is_tcp: bool) -> Result<(), Error> {
         let mut whitelist = Self::parse_port_list(ports)?
             .into_iter()
@@ -2923,97 +2870,39 @@ impl<'a> CommandHandler<'a> {
             0,
             StringPatch {
                 action: ConfigPatchAction::Clear.into(),
-                value: "".to_string(),
+                value: String::new(),
             },
         );
-        let client = self.get_config_client().await?;
-
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                acl: Some(AclPatch {
-                    tcp_whitelist: if is_tcp { whitelist.clone() } else { vec![] },
-                    udp_whitelist: if is_tcp { vec![] } else { whitelist },
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        };
-
-        client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+        self.apply_whitelist_patch(whitelist, is_tcp).await
     }
 
-    async fn handle_whitelist_set_tcp(&self, ports: &str) -> Result<(), Error> {
+    async fn handle_whitelist_set(&self, ports: &str, is_tcp: bool) -> Result<(), Error> {
         let ports = ports.to_string();
         self.apply_to_instances(|handler| {
             let ports = ports.clone();
-            Box::pin(async move { handler.apply_whitelist_set(&ports, true).await })
+            Box::pin(async move { handler.apply_whitelist_set(&ports, is_tcp).await })
         })
         .await?;
-        println!("TCP whitelist updated: {}", ports);
+        println!(
+            "{} whitelist updated: {}",
+            if is_tcp { "TCP" } else { "UDP" },
+            ports
+        );
         Ok(())
     }
 
-    async fn handle_whitelist_set_udp(&self, ports: &str) -> Result<(), Error> {
-        let ports = ports.to_string();
+    async fn handle_whitelist_clear(&self, is_tcp: bool) -> Result<(), Error> {
         self.apply_to_instances(|handler| {
-            let ports = ports.clone();
-            Box::pin(async move { handler.apply_whitelist_set(&ports, false).await })
+            Box::pin(handler.apply_whitelist_patch(
+                vec![StringPatch {
+                    action: ConfigPatchAction::Clear.into(),
+                    value: String::new(),
+                }],
+                is_tcp,
+            ))
         })
         .await?;
-        println!("UDP whitelist updated: {}", ports);
-        Ok(())
-    }
-
-    async fn apply_whitelist_clear(&self, is_tcp: bool) -> Result<(), Error> {
-        let client = self.get_config_client().await?;
-
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                acl: Some(AclPatch {
-                    tcp_whitelist: if is_tcp {
-                        vec![StringPatch {
-                            action: ConfigPatchAction::Clear.into(),
-                            value: "".to_string(),
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    udp_whitelist: if is_tcp {
-                        vec![]
-                    } else {
-                        vec![StringPatch {
-                            action: ConfigPatchAction::Clear.into(),
-                            value: "".to_string(),
-                        }]
-                    },
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        };
-
-        client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
-    }
-
-    async fn handle_whitelist_clear_tcp(&self) -> Result<(), Error> {
-        self.apply_to_instances(|handler| Box::pin(handler.apply_whitelist_clear(true)))
-            .await?;
-        println!("TCP whitelist cleared");
-        Ok(())
-    }
-
-    async fn handle_whitelist_clear_udp(&self) -> Result<(), Error> {
-        self.apply_to_instances(|handler| Box::pin(handler.apply_whitelist_clear(false)))
-            .await?;
-        println!("UDP whitelist cleared");
+        println!("{} whitelist cleared", if is_tcp { "TCP" } else { "UDP" });
         Ok(())
     }
 
@@ -3335,18 +3224,11 @@ impl<'a> CommandHandler<'a> {
         &self,
         patch: VpnPortalClientPatch,
     ) -> Result<(), Error> {
-        let client = self.get_config_client().await?;
-        let request = PatchConfigRequest {
-            instance: Some(self.instance_selector.clone()),
-            patch: Some(InstanceConfigPatch {
-                vpn_portal_clients: vec![patch],
-                ..Default::default()
-            }),
-        };
-        let _response = client
-            .patch_config(BaseController::default(), request)
-            .await?;
-        Ok(())
+        self.patch_config(InstanceConfigPatch {
+            vpn_portal_clients: vec![patch],
+            ..Default::default()
+        })
+        .await
     }
 
     async fn handle_vpn_portal_add_client(
@@ -4240,16 +4122,16 @@ async fn main() -> Result<(), Error> {
         },
         SubCommand::Whitelist(whitelist_args) => match &whitelist_args.sub_command {
             Some(WhitelistSubCommand::SetTcp { ports }) => {
-                handler.handle_whitelist_set_tcp(ports).await?;
+                handler.handle_whitelist_set(ports, true).await?;
             }
             Some(WhitelistSubCommand::SetUdp { ports }) => {
-                handler.handle_whitelist_set_udp(ports).await?;
+                handler.handle_whitelist_set(ports, false).await?;
             }
             Some(WhitelistSubCommand::ClearTcp) => {
-                handler.handle_whitelist_clear_tcp().await?;
+                handler.handle_whitelist_clear(true).await?;
             }
             Some(WhitelistSubCommand::ClearUdp) => {
-                handler.handle_whitelist_clear_udp().await?;
+                handler.handle_whitelist_clear(false).await?;
             }
             Some(WhitelistSubCommand::Show) | None => {
                 handler.handle_whitelist_show().await?;

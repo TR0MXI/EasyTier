@@ -1,7 +1,6 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
-use crate::foundation::time::Instant;
-use atomic_shim::AtomicU64;
+use crate::foundation::time::{AtomicTimestampMs, CoarseClock, Duration, Instant, timeout};
 use dashmap::DashMap;
 use prost::Message;
 use snow::params::NoiseParams;
@@ -10,7 +9,6 @@ use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use crate::{
     config::PeerId,
     foundation::small_map_shard_amount,
-    foundation::time::{Duration, timeout},
     packet::{PacketType, ZCPacket},
     peers::{
         conn::peer_session::{
@@ -35,7 +33,7 @@ const MAX_PENDING_PACKETS_PER_PEER: usize = 32;
 const STATE_TOUCH_INTERVAL_MS: u64 = 1_000;
 
 pub struct RelayPeerState {
-    pub last_active_ms: AtomicU64,
+    pub(crate) last_active_ms: AtomicTimestampMs,
     pub failure_count: u32,
     pub next_retry_at: Option<Instant>,
 }
@@ -43,7 +41,7 @@ pub struct RelayPeerState {
 impl RelayPeerState {
     fn new(now_ms: u64) -> Self {
         Self {
-            last_active_ms: AtomicU64::new(now_ms),
+            last_active_ms: AtomicTimestampMs::new(now_ms),
             failure_count: 0,
             next_retry_at: None,
         }
@@ -51,15 +49,12 @@ impl RelayPeerState {
 
     #[inline]
     fn touch(&self, now_ms: u64) {
-        let prev = self.last_active_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) >= STATE_TOUCH_INTERVAL_MS {
-            self.last_active_ms.store(now_ms, Ordering::Relaxed);
-        }
+        self.last_active_ms.touch(now_ms, STATE_TOUCH_INTERVAL_MS);
     }
 
     #[inline]
     fn last_active_ms(&self) -> u64 {
-        self.last_active_ms.load(Ordering::Relaxed)
+        self.last_active_ms.load()
     }
 }
 
@@ -73,7 +68,7 @@ pub struct RelayPeerMap {
     pending_handshakes: DashMap<PeerId, oneshot::Sender<ZCPacket>>,
     handshake_locks: DashMap<PeerId, Arc<Mutex<()>>>,
     pub(crate) pending_packets: DashMap<PeerId, Vec<(ZCPacket, NextHopPolicy)>>,
-    origin: Instant,
+    clock: CoarseClock,
 
     is_secure_mode_enabled: bool,
 }
@@ -114,17 +109,14 @@ impl RelayPeerMap {
             pending_handshakes: DashMap::with_shard_amount(small_map_shard_amount()),
             handshake_locks: DashMap::with_shard_amount(small_map_shard_amount()),
             pending_packets: DashMap::with_shard_amount(small_map_shard_amount()),
-            origin: Instant::now(),
+            clock: CoarseClock::new(),
             is_secure_mode_enabled,
         })
     }
 
     #[inline]
     fn now_ms(&self) -> u64 {
-        Instant::now()
-            .saturating_duration_since(self.origin)
-            .as_millis()
-            .min(u64::MAX as u128) as u64
+        self.clock.now_ms()
     }
 
     #[inline]
@@ -442,27 +434,12 @@ impl RelayPeerMap {
 
         let action = PeerConnSessionActionPb::try_from(msg2_pb.action)
             .map_err(|_| Error::RouteError(Some("invalid session action".to_string())))?;
-        let session_action = match action {
-            PeerConnSessionActionPb::Join => PeerSessionAction::Join,
-            PeerConnSessionActionPb::Sync => PeerSessionAction::Sync,
-            PeerConnSessionActionPb::Create => PeerSessionAction::Create,
-        };
-        let remote_static_key = if remote_static.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&remote_static);
-            Some(key)
-        } else {
-            None
-        };
+        let session_action = PeerSessionAction::from(action);
+        let remote_static_key = <[u8; 32]>::try_from(remote_static.as_slice()).ok();
         let root_key_bytes = msg2_pb
             .root_key_32
             .as_deref()
-            .filter(|v| v.len() == 32)
-            .map(|v| {
-                let mut key_bytes = [0u8; 32];
-                key_bytes.copy_from_slice(v);
-                key_bytes
-            });
+            .and_then(|v| <[u8; 32]>::try_from(v).ok());
         let algo = self.context.settings.flags().encryption_algorithm;
         let session = self
             .peer_session_store
@@ -604,13 +581,7 @@ impl RelayPeerMap {
             .get_remote_static()
             .map(|x: &[u8]| x.to_vec())
             .unwrap_or_default();
-        let remote_static_key = if remote_static.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&remote_static);
-            Some(key)
-        } else {
-            None
-        };
+        let remote_static_key = <[u8; 32]>::try_from(remote_static.as_slice()).ok();
 
         // 校验发起方的静态公钥与路由信息中预期的公钥一致。
         let expected_pubkey = self.get_remote_static_pubkey(remote_peer_id).await?;
@@ -637,11 +608,7 @@ impl RelayPeerMap {
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
         let msg2_pb = RelayNoiseMsg2Pb {
-            action: match upsert.action {
-                PeerSessionAction::Join => PeerConnSessionActionPb::Join as i32,
-                PeerSessionAction::Sync => PeerConnSessionActionPb::Sync as i32,
-                PeerSessionAction::Create => PeerConnSessionActionPb::Create as i32,
-            },
+            action: PeerConnSessionActionPb::from(upsert.action) as i32,
             b_session_generation: upsert.session_generation,
             root_key_32: upsert.root_key.map(|k| k.to_vec()),
             initial_epoch: upsert.initial_epoch,

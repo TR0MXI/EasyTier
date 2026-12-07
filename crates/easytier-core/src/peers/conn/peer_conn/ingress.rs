@@ -91,43 +91,38 @@ fn rate_limited_stream(
     })
 }
 
+trait PacketConsumer {
+    fn consume_packet(&mut self, packet: ZCPacket) -> impl Future<Output = Result<(), End>>;
+}
+
+impl PacketConsumer for PacketDispatch {
+    fn consume_packet(&mut self, packet: ZCPacket) -> impl Future<Output = Result<(), End>> {
+        self.consume(packet)
+    }
+}
+
 pub(super) async fn run(
     stream: impl Stream<Item = StreamItem> + Send,
     limiter: Option<ArcByteLimiter>,
-    mut dispatch: PacketDispatch,
+    dispatch: PacketDispatch,
+) -> Result<(), TunnelError> {
+    let result = run_loop(stream, limiter, dispatch).await;
+    if let Err(error) = &result {
+        tracing::error!(?error, "peer conn recv error");
+    }
+    result
+}
+
+async fn run_loop(
+    stream: impl Stream<Item = StreamItem> + Send,
+    limiter: Option<ArcByteLimiter>,
+    mut consumer: impl PacketConsumer,
 ) -> Result<(), TunnelError> {
     let mut stream = pin!(rate_limited_stream(stream, limiter));
     while let Some(item) = stream.next().await {
         // 完成当前交付再读取下一项，包括下一项是流错误的情况。
         let outcome = match item {
-            Ok(packet) => dispatch.consume(packet).await,
-            Err(error) => Err(End::from(error)),
-        };
-        match outcome {
-            Ok(()) => {}
-            Err(End::Stop) => return Ok(()),
-            Err(End::Tunnel(error)) => {
-                tracing::error!(?error, "peer conn recv error");
-                return Err(error);
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-async fn run_with_consumer<F>(
-    stream: impl Stream<Item = StreamItem> + Send,
-    limiter: Option<ArcByteLimiter>,
-    mut consume: F,
-) -> Result<(), TunnelError>
-where
-    F: AsyncFnMut(ZCPacket) -> Result<(), End>,
-{
-    let mut stream = pin!(rate_limited_stream(stream, limiter));
-    while let Some(item) = stream.next().await {
-        let outcome = match item {
-            Ok(packet) => consume(packet).await,
+            Ok(packet) => consumer.consume_packet(packet).await,
             Err(error) => Err(End::from(error)),
         };
         match outcome {
@@ -137,6 +132,24 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+async fn run_with_consumer<F>(
+    stream: impl Stream<Item = StreamItem> + Send,
+    limiter: Option<ArcByteLimiter>,
+    consume: F,
+) -> Result<(), TunnelError>
+where
+    F: AsyncFnMut(ZCPacket) -> Result<(), End>,
+{
+    struct FnConsumer<F>(F);
+    impl<F: AsyncFnMut(ZCPacket) -> Result<(), End>> PacketConsumer for FnConsumer<F> {
+        async fn consume_packet(&mut self, packet: ZCPacket) -> Result<(), End> {
+            (self.0)(packet).await
+        }
+    }
+    run_loop(stream, limiter, FnConsumer(consume)).await
 }
 
 #[cfg(test)]

@@ -10,7 +10,11 @@ use std::{
 use atomic_shim::AtomicU64;
 use easytier_proto::acl::*;
 
-use crate::foundation::{RapidDashMap, time::Instant, token_bucket::TokenBucket};
+use crate::foundation::{
+    RapidDashMap,
+    time::{AtomicTimestampMs, CoarseClock},
+    token_bucket::TokenBucket,
+};
 
 /// 连接跟踪表默认容量上限。
 pub(crate) const DEFAULT_MAX_CONN_TRACK: usize = 65_536;
@@ -36,23 +40,21 @@ impl RateLimitKey {
 /// 带粗粒度单调时间戳的限速器记录。
 pub struct RateLimitValue {
     pub token_bucket: Arc<TokenBucket>,
-    pub last_update_ms: AtomicU64,
+    pub(crate) last_update_ms: AtomicTimestampMs,
 }
 
 impl RateLimitValue {
     pub fn new(burst: u64, rate: u64, now_ms: u64) -> Self {
         Self {
             token_bucket: TokenBucket::new(burst, rate),
-            last_update_ms: AtomicU64::new(now_ms),
+            last_update_ms: AtomicTimestampMs::new(now_ms),
         }
     }
 
     #[inline]
     pub fn touch(&self, now_ms: u64) {
-        let prev = self.last_update_ms.load(Relaxed);
-        if now_ms.saturating_sub(prev) >= TIMESTAMP_REFRESH_INTERVAL_MS {
-            self.last_update_ms.store(now_ms, Relaxed);
-        }
+        self.last_update_ms
+            .touch(now_ms, TIMESTAMP_REFRESH_INTERVAL_MS);
     }
 }
 
@@ -81,14 +83,10 @@ impl ConnTrackKey {
 
 /// 单条连接跟踪状态，热路径更新全部通过原子字段在共享读锁下完成。
 pub struct TrackedConn {
-    src_ip: IpAddr,
-    dst_ip: IpAddr,
-    src_port: u16,
-    dst_port: u16,
-    protocol: i32,
+    key: ConnTrackKey,
     created_at_unix: u64,
     created_at_ms: u64,
-    last_seen_ms: AtomicU64,
+    last_seen_ms: AtomicTimestampMs,
     packet_count: AtomicU64,
     byte_count: AtomicU64,
     state: AtomicI32,
@@ -98,14 +96,10 @@ impl TrackedConn {
     fn new(key: ConnTrackKey, now_ms: u64, packet_size: usize) -> Self {
         let created_at_unix = crate::foundation::time::unix_timestamp();
         Self {
-            src_ip: key.src_ip,
-            dst_ip: key.dst_ip,
-            src_port: key.src_port,
-            dst_port: key.dst_port,
-            protocol: key.protocol,
+            key,
             created_at_unix,
             created_at_ms: now_ms,
-            last_seen_ms: AtomicU64::new(now_ms),
+            last_seen_ms: AtomicTimestampMs::new(now_ms),
             packet_count: AtomicU64::new(1),
             byte_count: AtomicU64::new(packet_size as u64),
             state: AtomicI32::new(ConnState::New as i32),
@@ -119,19 +113,17 @@ impl TrackedConn {
         if self.state.load(Relaxed) != ConnState::Established as i32 {
             self.state.store(ConnState::Established as i32, Relaxed);
         }
-        let prev = self.last_seen_ms.load(Relaxed);
-        if now_ms.saturating_sub(prev) >= TIMESTAMP_REFRESH_INTERVAL_MS {
-            self.last_seen_ms.store(now_ms, Relaxed);
-        }
+        self.last_seen_ms
+            .touch(now_ms, TIMESTAMP_REFRESH_INTERVAL_MS);
     }
 
     pub fn to_proto_entry(&self) -> ConnTrackEntry {
-        let last_seen_ms = self.last_seen_ms.load(Relaxed);
+        let last_seen_ms = self.last_seen_ms.load();
         let elapsed_secs = last_seen_ms.saturating_sub(self.created_at_ms) / 1_000;
         ConnTrackEntry {
-            src_addr: Some(SocketAddr::new(self.src_ip, self.src_port).into()),
-            dst_addr: Some(SocketAddr::new(self.dst_ip, self.dst_port).into()),
-            protocol: self.protocol,
+            src_addr: Some(SocketAddr::new(self.key.src_ip, self.key.src_port).into()),
+            dst_addr: Some(SocketAddr::new(self.key.dst_ip, self.key.dst_port).into()),
+            protocol: self.key.protocol,
             state: self.state.load(Relaxed),
             created_at: self.created_at_unix,
             last_seen: self.created_at_unix.saturating_add(elapsed_secs),
@@ -146,7 +138,7 @@ pub struct ConnTrackTable {
     entries: RapidDashMap<ConnTrackKey, TrackedConn>,
     len: AtomicUsize,
     max_entries: usize,
-    origin: Instant,
+    clock: CoarseClock,
 }
 
 impl Default for ConnTrackTable {
@@ -161,19 +153,13 @@ impl ConnTrackTable {
             entries: RapidDashMap::default(),
             len: AtomicUsize::new(0),
             max_entries,
-            origin: Instant::now(),
+            clock: CoarseClock::new(),
         }
     }
 
     #[inline]
     pub fn now_ms(&self) -> u64 {
-        self.origin.elapsed().as_millis() as u64
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
+        self.clock.now_ms()
     }
 
     /// 更新或新建连接跟踪状态。
@@ -203,9 +189,8 @@ impl ConnTrackTable {
     pub fn cleanup_expired(&self, timeout_secs: u64) {
         let now_ms = self.now_ms();
         let timeout_ms = timeout_secs.saturating_mul(1_000);
-        self.entries.retain(|_, entry| {
-            now_ms.saturating_sub(entry.last_seen_ms.load(Relaxed)) <= timeout_ms
-        });
+        self.entries
+            .retain(|_, entry| now_ms.saturating_sub(entry.last_seen_ms.load()) <= timeout_ms);
         self.len.store(self.entries.len(), Relaxed);
         self.entries.shrink_to_fit();
     }
@@ -227,18 +212,13 @@ pub enum RuleId {
 }
 
 impl RuleId {
-    /// 按需构造文本形式的规则描述。
-    pub fn to_string_cached(&self) -> String {
-        match self {
-            RuleId::Priority(p) => p.to_string(),
-            RuleId::Stateful(p) => format!("stateful-{}", p),
-            RuleId::Default => "default".to_string(),
-        }
-    }
-
     /// 获取用于热路径日志的字符串表示。
     pub fn as_str(&self) -> String {
-        self.to_string_cached()
+        match self {
+            RuleId::Priority(p) => p.to_string(),
+            RuleId::Stateful(p) => format!("stateful-{p}"),
+            RuleId::Default => "default".to_string(),
+        }
     }
 }
 
@@ -317,10 +297,10 @@ impl AclCacheKey {
 // 带粗粒度访问时间戳与直接限速器引用的缓存项，命中时无需持写锁或二次查表。
 pub(crate) struct AclCacheEntry {
     pub matched_rule: RuleId,
-    pub last_access_ms: AtomicU64,
+    pub last_access_ms: AtomicTimestampMs,
     // 记录匹配规则是否需要执行有状态连接跟踪。
     pub conn_track_key: Option<ConnTrackKey>,
-    pub rate_limiters: Vec<Arc<RateLimitValue>>,
+    pub rate_limiter: Option<Arc<RateLimitValue>>,
     pub acl_result: AclResult,
     pub(super) rule_stats: Arc<RuleCounters>,
 }
@@ -328,10 +308,8 @@ pub(crate) struct AclCacheEntry {
 impl AclCacheEntry {
     #[inline]
     pub(crate) fn touch(&self, now_ms: u64) {
-        let prev = self.last_access_ms.load(Relaxed);
-        if now_ms.saturating_sub(prev) >= TIMESTAMP_REFRESH_INTERVAL_MS {
-            self.last_access_ms.store(now_ms, Relaxed);
-        }
+        self.last_access_ms
+            .touch(now_ms, TIMESTAMP_REFRESH_INTERVAL_MS);
     }
 }
 
@@ -425,14 +403,6 @@ impl AclStatsCounters {
     #[inline]
     pub fn get(&self, key: AclStatKey) -> u64 {
         self.counters[key as usize].load(Relaxed)
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.counters
-            .iter()
-            .filter(|counter| counter.load(Relaxed) > 0)
-            .count()
     }
 
     pub fn to_map(&self) -> HashMap<String, u64> {

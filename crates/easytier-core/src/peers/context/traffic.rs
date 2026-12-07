@@ -106,26 +106,30 @@ impl PeerRateLimits for PeerTrafficLimiters {
 }
 
 impl PeerTraffic {
-    pub(crate) fn record_control_tx(&self, network_name: &str, bytes: u64) {
+    fn with_control_counters(
+        &self,
+        network_name: &str,
+        record: impl FnOnce(&ControlTrafficCounters),
+    ) {
         if let Some(counters) = self.control_counters.get(network_name) {
+            record(counters.value());
+        } else {
+            record(&self.get_or_create_control_counters(network_name));
+        }
+    }
+
+    pub(crate) fn record_control_tx(&self, network_name: &str, bytes: u64) {
+        self.with_control_counters(network_name, |counters| {
             counters.tx_bytes.add(bytes);
             counters.tx_packets.inc();
-            return;
-        }
-        let counters = self.get_or_create_control_counters(network_name);
-        counters.tx_bytes.add(bytes);
-        counters.tx_packets.inc();
+        });
     }
 
     pub(crate) fn record_control_rx(&self, network_name: &str, bytes: u64) {
-        if let Some(counters) = self.control_counters.get(network_name) {
+        self.with_control_counters(network_name, |counters| {
             counters.rx_bytes.add(bytes);
             counters.rx_packets.inc();
-            return;
-        }
-        let counters = self.get_or_create_control_counters(network_name);
-        counters.rx_bytes.add(bytes);
-        counters.rx_packets.inc();
+        });
     }
 
     fn get_or_create_control_counters(&self, network_name: &str) -> ControlTrafficCounters {

@@ -113,7 +113,6 @@ bon.workspace = true
 bytecodec.workspace = true
 bytes.workspace = true
 chacha20poly1305 = { version = "0.11.0", optional = true }
-chrono = { workspace = true, features = ["clock"] }
 cidr = { workspace = true, features = ["serde"] }
 crossbeam-utils.workspace = true
 dashmap.workspace = true
@@ -136,7 +135,6 @@ petgraph = "0.8.3"
 pin-project-lite.workspace = true
 prefix-trie = { version = "0.10.2", features = ["cidr"] }
 prost.workspace = true
-prost-types.workspace = true
 rand.workspace = true
 rapidhash = "4.5.1"
 reed-solomon-erasure = "6.0.0"

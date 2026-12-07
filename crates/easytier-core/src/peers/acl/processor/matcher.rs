@@ -7,43 +7,29 @@ use super::{
     RateLimitValue, RuleCounters,
 };
 
+fn ip_matches_ranges(ranges: &[cidr::IpCidr], ip: IpAddr) -> bool {
+    ranges.is_empty()
+        || ranges.iter().any(|cidr| match (cidr, ip) {
+            (cidr::IpCidr::V4(v4_cidr), IpAddr::V4(v4_addr)) => v4_cidr.contains(&v4_addr),
+            (cidr::IpCidr::V6(v6_cidr), IpAddr::V6(v6_addr)) => v6_cidr.contains(&v6_addr),
+            _ => false,
+        })
+}
+
+fn groups_match(allowed: &std::collections::HashSet<String>, packet_groups: &[String]) -> bool {
+    allowed.is_empty() || packet_groups.iter().any(|group| allowed.contains(group))
+}
+
 impl AclProcessor {
     pub(super) fn rule_matches(&self, rule: &FastLookupRule, packet_info: &PacketInfo) -> bool {
-        // 检查协议。
         if rule.protocol != Protocol::Any && rule.protocol as i32 != packet_info.protocol as i32 {
             return false;
         }
-
-        // 检查源地址。
-        if !rule.src_ip_ranges.is_empty() {
-            let matches = rule
-                .src_ip_ranges
-                .iter()
-                .any(|cidr| match (cidr, packet_info.src_ip) {
-                    (cidr::IpCidr::V4(v4_cidr), IpAddr::V4(v4_addr)) => v4_cidr.contains(&v4_addr),
-                    (cidr::IpCidr::V6(v6_cidr), IpAddr::V6(v6_addr)) => v6_cidr.contains(&v6_addr),
-                    _ => false,
-                });
-            if !matches {
-                return false;
-            }
+        if !ip_matches_ranges(&rule.src_ip_ranges, packet_info.src_ip)
+            || !ip_matches_ranges(&rule.dst_ip_ranges, packet_info.dst_ip)
+        {
+            return false;
         }
-
-        // 检查目标地址。
-        if !rule.dst_ip_ranges.is_empty() {
-            let matches = rule
-                .dst_ip_ranges
-                .iter()
-                .any(|cidr| match (cidr, packet_info.dst_ip) {
-                    (cidr::IpCidr::V4(v4_cidr), IpAddr::V4(v4_addr)) => v4_cidr.contains(&v4_addr),
-                    (cidr::IpCidr::V6(v6_cidr), IpAddr::V6(v6_addr)) => v6_cidr.contains(&v6_addr),
-                    _ => false,
-                });
-            if !matches {
-                return false;
-            }
-        }
-
         if let (Some(port), Some(ranges)) = (packet_info.src_port, &rule.src_port_ranges)
             && !ranges.iter().any(|range| range.contains(port))
         {
@@ -54,30 +40,8 @@ impl AclProcessor {
         {
             return false;
         }
-
-        // 检查来源组。
-        if !rule.source_groups.is_empty() {
-            let matches = packet_info
-                .src_groups
-                .iter()
-                .any(|group| rule.source_groups.contains(group));
-            if !matches {
-                return false;
-            }
-        }
-
-        // 检查目标组。
-        if !rule.destination_groups.is_empty() {
-            let matches = packet_info
-                .dst_groups
-                .iter()
-                .any(|group| rule.destination_groups.contains(group));
-            if !matches {
-                return false;
-            }
-        }
-
-        true
+        groups_match(&rule.source_groups, &packet_info.src_groups)
+            && groups_match(&rule.destination_groups, &packet_info.dst_groups)
     }
 
     /// 检查有状态规则需要的连接状态。

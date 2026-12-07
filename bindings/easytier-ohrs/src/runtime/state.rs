@@ -1,11 +1,11 @@
-use easytier::proto::{api, common};
+use easytier::proto::api;
 use serde::Serialize;
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use url::Url;
 
-static ATTACHED_TUN_INSTANCE_IDS: once_cell::sync::Lazy<Mutex<HashSet<String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
+static ATTACHED_TUN_INSTANCE_IDS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub fn mark_tun_attached(instance_id: &str) {
     if let Ok(mut guard) = ATTACHED_TUN_INSTANCE_IDS.lock() {
@@ -136,19 +136,7 @@ pub struct RuntimeAggregateState {
     pub running_instance_count: i32,
 }
 
-fn stringify_ipv4_inet(value: Option<common::Ipv4Inet>) -> Option<String> {
-    value.map(|v| v.to_string())
-}
-
-fn stringify_ipv6_inet(value: Option<common::Ipv6Inet>) -> Option<String> {
-    value.map(|v| v.to_string())
-}
-
-fn stringify_url(value: Option<common::Url>) -> Option<String> {
-    value.map(|v| v.to_string())
-}
-
-fn stringify_uuid(value: Option<common::Uuid>) -> Option<String> {
+fn opt_to_string<T: ToString>(value: Option<T>) -> Option<String> {
     value.map(|v| v.to_string())
 }
 
@@ -282,14 +270,6 @@ fn configured_peer_views(endpoints: &[String]) -> Vec<PeerInfo> {
         .collect()
 }
 
-fn optional_u32_to_i64(value: Option<u32>) -> Option<i64> {
-    value.map(|v| v as i64)
-}
-
-fn optional_i32_to_i64(value: Option<i32>) -> Option<i64> {
-    value.map(|v| v as i64)
-}
-
 fn route_to_view(route: api::instance::Route) -> RouteView {
     let stun = route.stun_info;
     let feature_flag = route.feature_flag;
@@ -301,13 +281,17 @@ fn route_to_view(route: api::instance::Route) -> RouteView {
             .as_ref()
             .and_then(|inet| inet.address.as_ref())
             .map(|addr| addr.to_string()),
-        ipv4_cidr: stringify_ipv4_inet(route.ipv4_addr),
-        ipv6_cidr: stringify_ipv6_inet(route.ipv6_addr),
+        ipv4_cidr: opt_to_string(route.ipv4_addr),
+        ipv6_cidr: opt_to_string(route.ipv6_addr),
         proxy_cidrs: route.proxy_cidrs,
-        next_hop_peer_id: optional_u32_to_i64(route.next_hop_peer_id_latency_first)
+        next_hop_peer_id: route
+            .next_hop_peer_id_latency_first
+            .map(i64::from)
             .or(Some(route.next_hop_peer_id as i64)),
         cost: Some(route.cost),
-        path_latency: optional_i32_to_i64(route.path_latency_latency_first)
+        path_latency: route
+            .path_latency_latency_first
+            .map(i64::from)
             .or(Some(route.path_latency as i64)),
         udp_nat_type: stun.as_ref().map(|info| info.udp_nat_type),
         tcp_nat_type: stun.as_ref().map(|info| info.tcp_nat_type),
@@ -335,15 +319,15 @@ pub fn peer_conn_to_view(conn: api::instance::PeerConnInfo) -> PeerConnInfo {
         local_addr: conn
             .tunnel
             .as_ref()
-            .and_then(|t| stringify_url(t.local_addr.clone())),
+            .and_then(|t| opt_to_string(t.local_addr.clone())),
         remote_addr: conn
             .tunnel
             .as_ref()
-            .and_then(|t| stringify_url(t.remote_addr.clone())),
+            .and_then(|t| opt_to_string(t.remote_addr.clone())),
         resolved_remote_addr: conn
             .tunnel
             .as_ref()
-            .and_then(|t| stringify_url(t.resolved_remote_addr.clone())),
+            .and_then(|t| opt_to_string(t.resolved_remote_addr.clone())),
         stats,
         loss_rate: Some(conn.loss_rate as f64),
         is_client: conn.is_client,
@@ -357,7 +341,7 @@ pub fn peer_conn_to_view(conn: api::instance::PeerConnInfo) -> PeerConnInfo {
 fn peer_to_view(peer: api::instance::PeerInfo) -> PeerInfo {
     PeerInfo {
         peer_id: peer.peer_id as i64,
-        default_conn_id: stringify_uuid(peer.default_conn_id),
+        default_conn_id: opt_to_string(peer.default_conn_id),
         directly_connected_conns: peer
             .directly_connected_conns
             .into_iter()
@@ -375,7 +359,7 @@ fn my_node_info_to_view(info: api::manage::MyNodeInfo) -> MyNodeInfo {
             .as_ref()
             .and_then(|inet| inet.address.as_ref())
             .map(|addr| addr.to_string()),
-        virtual_ipv4_cidr: stringify_ipv4_inet(info.virtual_ipv4),
+        virtual_ipv4_cidr: opt_to_string(info.virtual_ipv4),
         hostname: (!info.hostname.is_empty()).then_some(info.hostname),
         version: (!info.version.is_empty()).then_some(info.version),
         peer_id: Some(info.peer_id as i64),

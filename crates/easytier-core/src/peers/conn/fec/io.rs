@@ -258,25 +258,14 @@ impl<S: Stream<Item = StreamItem>> Stream for ReceiveFrames<S> {
         if phase == super::Phase::Closed {
             return Poll::Ready(None);
         }
-        if phase == super::Phase::Disabled {
-            let Some(item) = futures::ready!(this.input.poll_next(cx)) else {
-                fec.close();
+        if phase != super::Phase::Disabled {
+            fec.reader_wake.register(cx.waker());
+            if fec.closed() {
                 return Poll::Ready(None);
-            };
-            return Poll::Ready(Some(item.map(|packet| {
-                if wire::classify(&packet) == wire::FrameKind::Plain {
-                    Some(packet)
-                } else {
-                    fec.receive(packet, Instant::now())
-                }
-            })));
-        }
-        fec.reader_wake.register(cx.waker());
-        if fec.closed() {
-            return Poll::Ready(None);
-        }
-        if let Some(packet) = fec.take_received(Instant::now()) {
-            return Poll::Ready(Some(Ok(Some(packet))));
+            }
+            if let Some(packet) = fec.take_received(Instant::now()) {
+                return Poll::Ready(Some(Ok(Some(packet))));
+            }
         }
         let Some(item) = futures::ready!(this.input.poll_next(cx)) else {
             fec.close();

@@ -37,20 +37,40 @@ use super::{
 };
 
 #[derive(Default)]
+pub(super) struct TransportSourceState {
+    pub(super) connect_ready: bool,
+    pub(super) started: bool,
+    pub(super) guard: Option<PipelineRegistrationGuard>,
+}
+
+#[derive(Default)]
 pub(super) struct WrappedTransportPacketState {
-    pub(super) kcp_source_connect_ready: bool,
-    pub(super) quic_source_connect_ready: bool,
-    pub(super) kcp_source_started: bool,
-    pub(super) quic_source_started: bool,
+    pub(super) kcp: TransportSourceState,
+    pub(super) quic: TransportSourceState,
     pub(super) destination_started: bool,
-    pub(super) kcp_source_guard: Option<PipelineRegistrationGuard>,
-    pub(super) quic_source_guard: Option<PipelineRegistrationGuard>,
     destination_ingresses: WrappedTransportDestinationIngresses,
 }
 
 impl WrappedTransportPacketState {
+    pub(super) fn source(&self, transport: WrappedTransportKind) -> &TransportSourceState {
+        match transport {
+            WrappedTransportKind::Kcp => &self.kcp,
+            WrappedTransportKind::Quic => &self.quic,
+        }
+    }
+
+    pub(super) fn source_mut(
+        &mut self,
+        transport: WrappedTransportKind,
+    ) -> &mut TransportSourceState {
+        match transport {
+            WrappedTransportKind::Kcp => &mut self.kcp,
+            WrappedTransportKind::Quic => &mut self.quic,
+        }
+    }
+
     fn has_partial_start(&self) -> bool {
-        self.kcp_source_started || self.quic_source_started || self.destination_started
+        self.kcp.started || self.quic.started || self.destination_started
     }
 }
 
@@ -316,8 +336,18 @@ impl WrappedTransportPacketPlane {
     }
 
     pub(super) fn clear_connect_ready(&self, state: &mut WrappedTransportPacketState) {
-        state.kcp_source_connect_ready = false;
-        state.quic_source_connect_ready = false;
+        state.kcp.connect_ready = false;
+        state.quic.connect_ready = false;
+    }
+
+    fn source_lifecycle(
+        &self,
+        transport: WrappedTransportKind,
+    ) -> Option<&Arc<dyn WrappedTransportSourceLifecycle>> {
+        match transport {
+            WrappedTransportKind::Kcp => self.kcp_source.as_ref(),
+            WrappedTransportKind::Quic => self.quic_source.as_ref(),
+        }
     }
 
     pub(super) async fn stop_source(
@@ -325,26 +355,15 @@ impl WrappedTransportPacketPlane {
         state: &mut WrappedTransportPacketState,
         transport: WrappedTransportKind,
     ) {
-        let (source, started, guard) = match transport {
-            WrappedTransportKind::Kcp => (
-                &self.kcp_source,
-                &mut state.kcp_source_started,
-                &mut state.kcp_source_guard,
-            ),
-            WrappedTransportKind::Quic => (
-                &self.quic_source,
-                &mut state.quic_source_started,
-                &mut state.quic_source_guard,
-            ),
-        };
-        if let Some(guard) = guard.take() {
+        let src_state = state.source_mut(transport);
+        if let Some(guard) = src_state.guard.take() {
             guard.close();
         }
-        if *started {
-            if let Some(source) = source {
+        if src_state.started {
+            if let Some(source) = self.source_lifecycle(transport) {
                 source.stop().await;
             }
-            *started = false;
+            src_state.started = false;
         }
     }
 
@@ -411,23 +430,12 @@ impl WrappedTransportPacketPlane {
         if !directions.source {
             return Ok(());
         }
-        let (source, started, guard) = match transport {
-            WrappedTransportKind::Kcp => (
-                &self.kcp_source,
-                &mut state.kcp_source_started,
-                &mut state.kcp_source_guard,
-            ),
-            WrappedTransportKind::Quic => (
-                &self.quic_source,
-                &mut state.quic_source_started,
-                &mut state.quic_source_guard,
-            ),
-        };
-        let Some(source) = source else {
+        let Some(source) = self.source_lifecycle(transport) else {
             return Ok(());
         };
-        *started = true;
-        *guard = Some(source.clone().start().await?);
+        let src_state = state.source_mut(transport);
+        src_state.started = true;
+        src_state.guard = Some(source.clone().start().await?);
         Ok(())
     }
 
@@ -437,12 +445,8 @@ impl WrappedTransportPacketPlane {
         transport: WrappedTransportKind,
         directions: WrappedTransportDirections,
     ) {
-        if !directions.source {
-            return;
-        }
-        match transport {
-            WrappedTransportKind::Kcp => state.kcp_source_connect_ready = true,
-            WrappedTransportKind::Quic => state.quic_source_connect_ready = true,
+        if directions.source {
+            state.source_mut(transport).connect_ready = true;
         }
     }
 

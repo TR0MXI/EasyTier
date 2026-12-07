@@ -76,7 +76,7 @@ pub(crate) fn start_config_server_client_jni(
 
     let callback_fn = callback::callback_fn(&callback_ref);
     let user_data = callback::user_data(&callback_ref);
-    let result = unsafe {
+    let result = error::check_ffi_status(env, unsafe {
         start_config_server_client(
             config_server_url.as_ptr(),
             hostname
@@ -88,11 +88,8 @@ pub(crate) fn start_config_server_client_jni(
             callback_fn,
             user_data,
         )
-    };
+    });
     if result != 0 {
-        if let Some(error_msg) = error::get_last_error() {
-            error::throw_exception(env, &error_msg);
-        }
         return result;
     }
 
@@ -102,13 +99,7 @@ pub(crate) fn start_config_server_client_jni(
 
 pub(crate) fn stop_config_server_client_jni(mut env: JNIEnv, _class: JClass) -> jint {
     if in_config_server_callback() {
-        let result = stop_config_server_client();
-        if result != 0
-            && let Some(error_msg) = error::get_last_error()
-        {
-            error::throw_exception(&mut env, &error_msg);
-        }
-        return result;
+        return error::check_ffi_status(&mut env, stop_config_server_client());
     }
 
     let mut callback_guard = match callback::lock_callback_storage() {
@@ -119,11 +110,8 @@ pub(crate) fn stop_config_server_client_jni(mut env: JNIEnv, _class: JClass) -> 
         }
     };
 
-    let result = stop_config_server_client();
+    let result = error::check_ffi_status(&mut env, stop_config_server_client());
     if result != 0 {
-        if let Some(error_msg) = error::get_last_error() {
-            error::throw_exception(&mut env, &error_msg);
-        }
         return result;
     }
 

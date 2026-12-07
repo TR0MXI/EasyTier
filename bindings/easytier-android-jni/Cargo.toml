@@ -14,5 +14,4 @@ easytier-ffi.workspace = true
 # JNI 0.22 changes native entry points to EnvUnowned and Env.
 jni = "0.21.1"
 log.workspace = true
-once_cell.workspace = true
 serde_json.workspace = true

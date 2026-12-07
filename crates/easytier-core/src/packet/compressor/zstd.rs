@@ -69,7 +69,7 @@ pub(super) fn compress_to_scratch(
     _data: &[u8],
     compress_algo: CompressorAlgo,
 ) -> anyhow::Result<usize> {
-    Err(super::super::CompressionUnavailableError(compress_algo).into())
+    unavailable(compress_algo)
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -84,11 +84,7 @@ pub(super) fn decompress_into(
     expected_len: usize,
     out: &mut [u8],
 ) -> anyhow::Result<usize> {
-    let limit = super::decompressed_size_limit(data.len());
-    anyhow::ensure!(
-        expected_len <= limit,
-        "Declared decompressed length {expected_len} exceeds limit {limit}"
-    );
+    super::ensure_declared_decompressed_len(data.len(), expected_len)?;
     DCTX.with_borrow_mut(|dctx| {
         dctx.decompress_to_buffer(data, out).with_context(|| {
             format!(
@@ -106,24 +102,13 @@ pub(super) fn decompress_into(
     _expected_len: usize,
     _out: &mut [u8],
 ) -> anyhow::Result<usize> {
-    Err(super::super::CompressionUnavailableError(compress_algo).into())
+    unavailable(compress_algo)
 }
 
 #[cfg(feature = "zstd")]
-pub(super) fn decompress(
-    data: &[u8],
-    compress_algo: CompressorAlgo,
-    expected_len: Option<usize>,
-) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
     DCTX.with_borrow_mut(|dctx| {
         let limit = super::decompressed_size_limit(data.len());
-        if let Some(len) = expected_len {
-            anyhow::ensure!(
-                len <= limit,
-                "Declared decompressed length {len} exceeds limit {limit}"
-            );
-            return Ok(dctx.decompress(data, len)?);
-        }
 
         // 原始 RPC 载荷不含记录原始长度的节点首部。
         for capacity in [2, 4, 8, 16]
@@ -145,15 +130,11 @@ pub(super) fn decompress(
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(super) fn decompress(
-    _data: &[u8],
-    compress_algo: CompressorAlgo,
-    _expected_len: Option<usize>,
-) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decompress(_data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
     unavailable(compress_algo)
 }
 
 #[cfg(not(feature = "zstd"))]
-fn unavailable(compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
+fn unavailable<T>(compress_algo: CompressorAlgo) -> anyhow::Result<T> {
     Err(super::super::CompressionUnavailableError(compress_algo).into())
 }

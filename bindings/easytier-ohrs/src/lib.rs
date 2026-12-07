@@ -56,8 +56,8 @@ use std::format;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-static WEB_CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<String, ManagedWebClient>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+static WEB_CLIENTS: std::sync::LazyLock<Mutex<HashMap<String, ManagedWebClient>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 const PRO_CONFIG_SERVER_CLIENT_ID: &str = "__easytier_pro_config_server_client__";
 
 #[derive(Default)]
@@ -183,6 +183,49 @@ fn stop_web_client(config_id: &str) -> bool {
         })
 }
 
+fn start_web_client(
+    client_key: &str,
+    url: &str,
+    machine_id_opts: MachineIdOptions,
+    hostname: Option<String>,
+    secure_mode: bool,
+    label: &str,
+) -> bool {
+    let hooks = Arc::new(TrackedWebClientHooks::default());
+    let client = match ASYNC_RUNTIME.block_on(run_web_client(
+        url,
+        machine_id_opts,
+        hostname,
+        secure_mode,
+        INSTANCE_MANAGER.clone(),
+        Some(hooks.clone()),
+    )) {
+        Ok(client) => client,
+        Err(err) => {
+            ohrs_log_error!("[Rust] start {} failed {}", label, err);
+            return false;
+        }
+    };
+
+    match WEB_CLIENTS.lock() {
+        Ok(mut guard) => {
+            guard.insert(
+                client_key.to_string(),
+                ManagedWebClient {
+                    _client: client,
+                    hooks,
+                },
+            );
+            tun_watcher::bump_policy_revision();
+            true
+        }
+        Err(err) => {
+            ohrs_log_error!("[Rust] store {} failed {}", label, err);
+            false
+        }
+    }
+}
+
 fn run_config_server_instance(config_id: &str, config: &NetworkConfig) -> bool {
     if !INSTANCE_MANAGER.instance_ids().is_empty() {
         ohrs_log_error!("[Rust] there is a running instance!");
@@ -193,48 +236,16 @@ fn run_config_server_instance(config_id: &str, config: &NetworkConfig) -> bool {
         ohrs_log_error!("[Rust] public_server_url missing for config server mode");
         return false;
     };
-    let hooks = Arc::new(TrackedWebClientHooks::default());
-    let secure_mode = config
-        .secure_mode
-        .as_ref()
-        .map(|mode| mode.enabled)
-        .unwrap_or(false);
-    let hostname = config.hostname.clone();
+    let secure_mode = config.secure_mode.as_ref().is_some_and(|mode| mode.enabled);
 
-    let client = ASYNC_RUNTIME.block_on(run_web_client(
+    start_web_client(
+        config_id,
         &config_server_url,
         MachineIdOptions::default(),
-        hostname,
+        config.hostname.clone(),
         secure_mode,
-        INSTANCE_MANAGER.clone(),
-        Some(hooks.clone()),
-    ));
-
-    let client = match client {
-        Ok(client) => client,
-        Err(err) => {
-            ohrs_log_error!("[Rust] start config server failed {}", err);
-            return false;
-        }
-    };
-
-    match WEB_CLIENTS.lock() {
-        Ok(mut guard) => {
-            guard.insert(
-                config_id.to_string(),
-                ManagedWebClient {
-                    _client: client,
-                    hooks,
-                },
-            );
-            tun_watcher::bump_policy_revision();
-            true
-        }
-        Err(err) => {
-            ohrs_log_error!("[Rust] store config server client failed {}", err);
-            false
-        }
-    }
+        "config server",
+    )
 }
 
 fn run_config_server_client(
@@ -250,46 +261,19 @@ fn run_config_server_client(
     }
 
     let _ = stop_web_client(PRO_CONFIG_SERVER_CLIENT_ID);
-    let hooks = Arc::new(TrackedWebClientHooks::default());
-
     let machine_id_opts = MachineIdOptions {
         explicit_machine_id: machine_id.filter(|value| !value.trim().is_empty()),
         state_dir: None,
     };
-    let client = ASYNC_RUNTIME.block_on(run_web_client(
+
+    start_web_client(
+        PRO_CONFIG_SERVER_CLIENT_ID,
         trimmed_url,
         machine_id_opts,
         hostname.filter(|value| !value.trim().is_empty()),
         secure_mode,
-        INSTANCE_MANAGER.clone(),
-        Some(hooks.clone()),
-    ));
-
-    let client = match client {
-        Ok(client) => client,
-        Err(err) => {
-            ohrs_log_error!("[Rust] start pro config server client failed {}", err);
-            return false;
-        }
-    };
-
-    match WEB_CLIENTS.lock() {
-        Ok(mut guard) => {
-            guard.insert(
-                PRO_CONFIG_SERVER_CLIENT_ID.to_string(),
-                ManagedWebClient {
-                    _client: client,
-                    hooks,
-                },
-            );
-            tun_watcher::bump_policy_revision();
-            true
-        }
-        Err(err) => {
-            ohrs_log_error!("[Rust] store pro config server client failed {}", err);
-            false
-        }
-    }
+        "pro config server client",
+    )
 }
 
 fn pro_config_server_client_connected() -> bool {

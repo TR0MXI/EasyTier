@@ -38,49 +38,7 @@ pub trait LoggingConfigLoader {
     fn get_console_logger_config(&self) -> ConsoleLoggerConfig;
 }
 
-use super::NetworkSecretDigest;
-
-/// TOML 中保存的网络名称和认证信息。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct NetworkIdentity {
-    /// 节点所属的网络名称。
-    pub network_name: String,
-    /// 用户配置的网络共享密钥。
-    pub network_secret: Option<String>,
-    /// 运行期间计算的网络密钥摘要。
-    #[serde(skip)]
-    pub network_secret_digest: Option<NetworkSecretDigest>,
-}
-
-impl From<super::NetworkIdentity> for NetworkIdentity {
-    fn from(value: super::NetworkIdentity) -> Self {
-        Self {
-            network_name: value.network_name,
-            network_secret: value.network_secret,
-            network_secret_digest: value.network_secret_digest,
-        }
-    }
-}
-
-impl From<&NetworkIdentity> for super::NetworkIdentity {
-    fn from(value: &NetworkIdentity) -> Self {
-        Self {
-            network_name: value.network_name.clone(),
-            network_secret: value.network_secret.clone(),
-            network_secret_digest: value.network_secret_digest,
-        }
-    }
-}
-
-impl From<NetworkIdentity> for super::NetworkIdentity {
-    fn from(value: NetworkIdentity) -> Self {
-        Self {
-            network_name: value.network_name,
-            network_secret: value.network_secret,
-            network_secret_digest: value.network_secret_digest,
-        }
-    }
-}
+pub use super::NetworkIdentity;
 
 /// 标识网络配置的管理来源。
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
@@ -118,38 +76,6 @@ impl std::str::FromStr for ConfigSource {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 struct ConfigSourceConfig {
     source: ConfigSource,
-}
-
-impl PartialEq for NetworkIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        super::NetworkIdentity::from(self) == super::NetworkIdentity::from(other)
-    }
-}
-
-impl Eq for NetworkIdentity {}
-
-impl std::hash::Hash for NetworkIdentity {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&super::NetworkIdentity::from(self), state);
-    }
-}
-
-impl NetworkIdentity {
-    /// 用网络名称和共享密钥创建身份。
-    pub fn new(network_name: String, network_secret: String) -> Self {
-        super::NetworkIdentity::new(network_name, network_secret).into()
-    }
-
-    /// 创建凭证节点的网络身份。节点凭网络名称标识所属网络，使用凭证密钥对完成认证。
-    pub fn new_credential(network_name: String) -> Self {
-        super::NetworkIdentity::new_credential(network_name).into()
-    }
-}
-
-impl Default for NetworkIdentity {
-    fn default() -> Self {
-        super::NetworkIdentity::default().into()
-    }
 }
 
 /// 待拨号的对端地址和可选公钥。

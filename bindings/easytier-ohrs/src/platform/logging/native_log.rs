@@ -40,28 +40,28 @@ pub fn init_tracing_subscriber() {
     });
 }
 
-fn tracing_callback(event: &Event, fields: HashMap<String, String>) {
+fn tracing_level_code(level: Level) -> i32 {
+    match level {
+        Level::TRACE => 2,
+        Level::DEBUG => 3,
+        Level::INFO => 4,
+        Level::WARN => 6,
+        Level::ERROR => 5,
+    }
+}
+
+fn tracing_callback(event: &Event, level: i32, fields: HashMap<String, String>) {
     let metadata = event.metadata();
     let loc = metadata
         .target()
         .split("::")
         .last()
         .unwrap_or(metadata.target());
-    let level = match *metadata.level() {
-        Level::TRACE => 2,
-        Level::DEBUG => 3,
-        Level::INFO => 4,
-        Level::WARN => 6,
-        Level::ERROR => 5,
-    };
-    if !log_manager::core_log_enabled(level) {
-        return;
-    }
     let values = fields.values().cloned().collect::<Vec<_>>().join(" ");
     log_manager::record_core_log(level, &format!("Rust:{}", loc), &values);
 }
 
-type Callback = Box<dyn Fn(&Event, HashMap<String, String>) + Send + Sync>;
+type Callback = Box<dyn Fn(&Event, i32, HashMap<String, String>) + Send + Sync>;
 
 struct CallbackLayer {
     callback: Callback,
@@ -69,13 +69,7 @@ struct CallbackLayer {
 
 impl<S: Subscriber> Layer<S> for CallbackLayer {
     fn on_event(&self, event: &Event, _ctx: Context<S>) {
-        let level = match *event.metadata().level() {
-            Level::TRACE => 2,
-            Level::DEBUG => 3,
-            Level::INFO => 4,
-            Level::WARN => 6,
-            Level::ERROR => 5,
-        };
+        let level = tracing_level_code(*event.metadata().level());
         if !log_manager::core_log_enabled(level) {
             return;
         }
@@ -83,7 +77,7 @@ impl<S: Subscriber> Layer<S> for CallbackLayer {
         let mut fields = HashMap::new();
         let mut visitor = FieldCollector(&mut fields);
         event.record(&mut visitor);
-        (self.callback)(event, fields);
+        (self.callback)(event, level, fields);
     }
 }
 

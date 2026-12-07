@@ -10,7 +10,7 @@ use super::session::{
 };
 
 // use this to maintain Storage
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StorageToken {
     pub token: String,
     pub client_url: url::Url,
@@ -64,10 +64,7 @@ impl StorageInner {
                 clients.get(&stoken.machine_id).map(|client| {
                     client.authorized
                         && client.session_epoch == session_epoch
-                        && client.storage_token.token == stoken.token
-                        && client.storage_token.client_url == stoken.client_url
-                        && client.storage_token.user_id == stoken.user_id
-                        && client.storage_token.machine_id == stoken.machine_id
+                        && client.storage_token == *stoken
                 })
             })
             .unwrap_or(false)
@@ -147,11 +144,12 @@ impl Storage {
             .map(|entry| entry.state.clone())
     }
 
-    pub(super) fn record_full_managed_config_change(
+    fn record_managed_config_change(
         &self,
         user_id: UserIdInDb,
         machine_id: uuid::Uuid,
-        config_revision: Option<&str>,
+        target_revision: Option<&str>,
+        hint: ManagedConfigReconcileHint,
     ) -> bool {
         let Some(state) = self.current_managed_runtime_state(user_id, machine_id) else {
             return false;
@@ -160,19 +158,30 @@ impl Storage {
         // Unrevisioned legacy updates carry no revision to compare against,
         // so they always invalidate: record the hint and bump the epoch that
         // fences in-flight reconcile rounds.
-        let target_already_applied = config_revision
+        let target_already_applied = target_revision
             .is_some_and(|revision| state.applied_config_revision.as_deref() == Some(revision));
         if target_already_applied && state.pending_managed_config_reconcile.is_none() {
             return false;
         }
         if !target_already_applied {
-            record_managed_config_reconcile_hint(
-                &mut state.pending_managed_config_reconcile,
-                ManagedConfigReconcileHint::Full,
-            );
+            record_managed_config_reconcile_hint(&mut state.pending_managed_config_reconcile, hint);
         }
         state.runtime_config_epoch = state.runtime_config_epoch.wrapping_add(1);
         true
+    }
+
+    pub(super) fn record_full_managed_config_change(
+        &self,
+        user_id: UserIdInDb,
+        machine_id: uuid::Uuid,
+        config_revision: Option<&str>,
+    ) -> bool {
+        self.record_managed_config_change(
+            user_id,
+            machine_id,
+            config_revision,
+            ManagedConfigReconcileHint::Full,
+        )
     }
 
     pub(super) fn record_patch_managed_config_change(
@@ -181,27 +190,17 @@ impl Storage {
         machine_id: uuid::Uuid,
         change: ManagedConfigPersistedChange,
     ) -> bool {
-        let Some(state) = self.current_managed_runtime_state(user_id, machine_id) else {
-            return false;
-        };
-        let mut state = state.lock().expect("managed runtime state lock poisoned");
-        let target_already_applied =
-            state.applied_config_revision.as_deref() == Some(change.target_revision.as_str());
-        if target_already_applied && state.pending_managed_config_reconcile.is_none() {
-            return false;
-        }
-        if !target_already_applied {
-            record_managed_config_reconcile_hint(
-                &mut state.pending_managed_config_reconcile,
-                ManagedConfigReconcileHint::Dirty {
-                    expected_revision: change.expected_revision,
-                    target_revision: change.target_revision,
-                    instance_ids: change.dirty_instance_ids,
-                },
-            );
-        }
-        state.runtime_config_epoch = state.runtime_config_epoch.wrapping_add(1);
-        true
+        let target_revision = change.target_revision.clone();
+        self.record_managed_config_change(
+            user_id,
+            machine_id,
+            Some(target_revision.as_str()),
+            ManagedConfigReconcileHint::Dirty {
+                expected_revision: change.expected_revision,
+                target_revision: change.target_revision,
+                instance_ids: change.dirty_instance_ids,
+            },
+        )
     }
 
     pub(super) fn invalidate_managed_runtime_state(
@@ -213,12 +212,7 @@ impl Storage {
             return false;
         };
         let mut state = state.lock().expect("managed runtime state lock poisoned");
-        state.applied_config_revision = None;
-        state.applied_config_revision_known = true;
-        state.known_runtime_base_revision = None;
-        state.pending_managed_config_reconcile = Some(ManagedConfigReconcileHint::Full);
-        state.runtime_config_epoch = state.runtime_config_epoch.wrapping_add(1);
-        state.runtime_config_cache_epoch = state.runtime_config_cache_epoch.wrapping_add(1);
+        state.invalidate_full();
         true
     }
 
@@ -300,6 +294,7 @@ impl Storage {
         Self::update_client_info_map(&inner, &client_info);
     }
 
+    #[cfg(test)]
     pub fn remove_client(&self, stoken: &StorageToken) {
         let _ = self.remove_session_client(stoken, 0);
     }
@@ -367,6 +362,7 @@ impl Storage {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn list_clients(&self) -> Vec<StorageToken> {
         self.list_clients_with_auth(true)
     }

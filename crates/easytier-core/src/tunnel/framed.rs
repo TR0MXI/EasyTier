@@ -1,12 +1,10 @@
 use std::{
     any::Any,
-    collections::VecDeque,
-    io::IoSlice,
     pin::Pin,
     task::{Poll, ready},
 };
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::{Sink, Stream};
 use pin_project_lite::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -17,7 +15,7 @@ use crate::{
     packet::{
         PEER_MANAGER_HEADER_SIZE, TCP_TUNNEL_HEADER_SIZE, TCPTunnelHeader, ZCPacket, ZCPacketType,
     },
-    tunnel::{SinkError, SinkItem, StreamItem, TunnelError},
+    tunnel::{SinkError, SinkItem, StreamItem, TunnelError, buf::BufList},
 };
 
 /// TCP 隧道缓冲分配使用的参考帧长。
@@ -156,91 +154,12 @@ impl ZCPacketToBytes for TcpZCPacketToBytes {
     }
 }
 
-struct SendBufs {
-    bufs: VecDeque<Bytes>,
-}
-
-impl SendBufs {
-    fn new() -> Self {
-        Self {
-            bufs: VecDeque::new(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.bufs.len()
-    }
-
-    fn push(&mut self, buf: Bytes) {
-        debug_assert!(buf.has_remaining());
-        self.bufs.push_back(buf);
-    }
-}
-
-impl Buf for SendBufs {
-    fn remaining(&self) -> usize {
-        self.bufs.iter().map(Buf::remaining).sum()
-    }
-
-    fn chunk(&self) -> &[u8] {
-        self.bufs.front().map(Buf::chunk).unwrap_or_default()
-    }
-
-    fn advance(&mut self, mut cnt: usize) {
-        while cnt > 0 {
-            let Some(front) = self.bufs.front_mut() else {
-                return;
-            };
-            let rem = front.remaining();
-            if rem > cnt {
-                front.advance(cnt);
-                return;
-            }
-            front.advance(rem);
-            cnt -= rem;
-            self.bufs.pop_front();
-        }
-    }
-
-    fn chunks_vectored<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
-        if dst.is_empty() {
-            return 0;
-        }
-
-        let mut count = 0;
-        for buf in &self.bufs {
-            count += buf.chunks_vectored(&mut dst[count..]);
-            if count == dst.len() {
-                break;
-            }
-        }
-        count
-    }
-
-    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
-        match self.bufs.front_mut() {
-            Some(front) if front.remaining() == len => {
-                let bytes = front.copy_to_bytes(len);
-                self.bufs.pop_front();
-                bytes
-            }
-            Some(front) if front.remaining() > len => front.copy_to_bytes(len),
-            _ => {
-                assert!(len <= self.remaining(), "len greater than remaining");
-                let mut bytes = BytesMut::with_capacity(len);
-                bytes.put(self.take(len));
-                bytes.freeze()
-            }
-        }
-    }
-}
-
 pin_project! {
     /// 编码节点包并将完整帧写入异步字节流。
     pub struct FramedWriter<W, C> {
         #[pin]
         writer: W,
-        sending_bufs: SendBufs,
+        sending_bufs: BufList<Bytes>,
         _associate_data: Option<Box<dyn Any + Send + 'static>>,
         converter: C,
     }
@@ -265,7 +184,7 @@ impl<W> FramedWriter<W, TcpZCPacketToBytes> {
     ) -> Self {
         Self {
             writer,
-            sending_bufs: SendBufs::new(),
+            sending_bufs: BufList::new(),
             _associate_data: associate_data,
             converter: TcpZCPacketToBytes,
         }
@@ -286,7 +205,7 @@ impl<W, C: ZCPacketToBytes + Send + 'static> FramedWriter<W, C> {
     ) -> Self {
         Self {
             writer,
-            sending_bufs: SendBufs::new(),
+            sending_bufs: BufList::new(),
             _associate_data: associate_data,
             converter,
         }
@@ -354,6 +273,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::io::IoSlice;
+
+    use bytes::BufMut;
+
     use super::*;
 
     #[test]
@@ -372,7 +295,7 @@ mod tests {
 
     #[test]
     fn send_bufs_exposes_all_queued_buffers_for_vectored_write() {
-        let mut bufs = SendBufs::new();
+        let mut bufs = BufList::new();
         bufs.push(Bytes::from_static(b"abc"));
         bufs.push(Bytes::from_static(b"defg"));
 

@@ -272,43 +272,32 @@ impl PeerMap {
     }
 
     pub fn get_peer_id_by_ipv4(&self, ipv4: &Ipv4Addr) -> Option<PeerId> {
-        let routes = self.routes.load();
-        for route in routes.iter() {
-            let peer_id = route.get_peer_id_by_ipv4(ipv4);
-            if peer_id.is_some() {
-                return peer_id;
-            }
-        }
-        None
+        self.routes
+            .load()
+            .iter()
+            .find_map(|route| route.get_peer_id_by_ipv4(ipv4))
     }
 
     pub fn get_peer_id_by_ipv6(&self, ipv6: &Ipv6Addr) -> Option<PeerId> {
-        let routes = self.routes.load();
-        for route in routes.iter() {
-            let peer_id = route.get_peer_id_by_ipv6(ipv6);
-            if peer_id.is_some() {
-                return peer_id;
-            }
-        }
-        None
+        self.routes
+            .load()
+            .iter()
+            .find_map(|route| route.get_peer_id_by_ipv6(ipv6))
     }
 
     pub fn is_public_server(&self, peer_id: PeerId) -> Option<bool> {
-        let routes = self.routes.load();
-        for route in routes.iter() {
-            if let Some(is_public) = route.is_public_server(peer_id) {
-                return Some(is_public);
-            }
-        }
-        None
+        self.routes
+            .load()
+            .iter()
+            .find_map(|route| route.is_public_server(peer_id))
     }
 
     pub fn list_broadcast_peer_ids(&self, ipv4_only: bool) -> Vec<PeerId> {
-        let routes = self.routes.load();
-        if let Some(route) = routes.first() {
-            return route.list_broadcast_peer_ids(ipv4_only);
-        }
-        Vec::new()
+        self.routes
+            .load()
+            .first()
+            .map(|route| route.list_broadcast_peer_ids(ipv4_only))
+            .unwrap_or_default()
     }
 
     pub async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
@@ -326,14 +315,10 @@ impl PeerMap {
         network_name: &str,
         foreign_my_peer_id: PeerId,
     ) -> Option<PeerId> {
-        let routes = self.routes.load();
-        for route in routes.iter() {
-            let origin_peer_id = route.get_origin_my_peer_id(network_name, foreign_my_peer_id);
-            if origin_peer_id.is_some() {
-                return origin_peer_id;
-            }
-        }
-        None
+        self.routes
+            .load()
+            .iter()
+            .find_map(|route| route.get_origin_my_peer_id(network_name, foreign_my_peer_id))
     }
 
     pub fn is_empty(&self) -> bool {

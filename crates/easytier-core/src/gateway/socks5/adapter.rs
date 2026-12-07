@@ -30,8 +30,8 @@ use crate::{
 };
 
 use super::{
-    AcceptAuthentication, AsyncTcpConnector, Config, HostSocks5ServerRuntime, Result, Socks5Socket,
-    SocksError, codec::ReplyError,
+    AsyncTcpConnector, HostSocks5ServerRuntime, Result, Socks5Config, Socks5Socket, SocksError,
+    codec::ReplyError,
 };
 
 struct Socks5DataPlaneConnector<H>
@@ -83,20 +83,12 @@ fn map_data_plane_error(error: DataPlaneError) -> SocksError {
     }
 }
 
-fn default_socks5_config() -> Arc<Config<AcceptAuthentication>> {
-    let mut config = Config::<AcceptAuthentication>::default();
-    config.set_request_timeout(10);
-    config.set_skip_auth(false);
-    config.set_allow_no_auth(true);
-    Arc::new(config)
-}
-
 async fn handle_socks5_stream<H, S>(
     stream: S,
-    config: Arc<Config<AcceptAuthentication>>,
+    config: Socks5Config,
     data_plane: Arc<DataPlaneRuntime<H>>,
     source_addr: SocketAddr,
-    command_runtime: Arc<HostSocks5ServerRuntime<H>>,
+    command_runtime: Arc<HostSocks5ServerRuntime>,
 ) where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
     S: VirtualTcpSocket,
@@ -121,7 +113,7 @@ where
     data_plane: Arc<DataPlaneRuntime<H>>,
     host: Arc<H>,
     socket_context: SocketContext,
-    command_runtime: Arc<HostSocks5ServerRuntime<H>>,
+    command_runtime: Arc<HostSocks5ServerRuntime>,
     consumer_lease: Mutex<Option<DataPlaneConsumerLease>>,
     tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
 }
@@ -142,9 +134,9 @@ where
             started: AtomicBool::new(false),
             runtime_config,
             data_plane,
-            host: host.clone(),
+            host,
             socket_context: socket_context.clone(),
-            command_runtime: Arc::new(HostSocks5ServerRuntime::new(host, dns, socket_context)),
+            command_runtime: Arc::new(HostSocks5ServerRuntime::new(dns, socket_context)),
             consumer_lease: Mutex::new(None),
             tasks: Arc::new(parking_lot::Mutex::new(JoinSet::new())),
         })
@@ -168,7 +160,7 @@ where
         ));
         let data_plane = self.data_plane.clone();
         let command_runtime = self.command_runtime.clone();
-        let socks5_config = default_socks5_config();
+        let socks5_config = Socks5Config::default();
         let session_tasks = self.tasks.clone();
         self.tasks.lock().spawn(async move {
             loop {
@@ -177,7 +169,7 @@ where
                         tracing::info!(?source_addr, "accepted a SOCKS5 connection");
                         session_tasks.lock().spawn(handle_socks5_stream(
                             socket,
-                            socks5_config.clone(),
+                            socks5_config,
                             data_plane.clone(),
                             source_addr,
                             command_runtime.clone(),

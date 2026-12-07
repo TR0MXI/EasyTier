@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use crate::foundation::time::Instant;
 use anyhow::Context as _;
 use bytecodec::{DecodeExt as _, EncodeExt as _};
 use rand::seq::IteratorRandom as _;
@@ -176,16 +175,16 @@ pub(super) struct BindRequestResponse {
     pub(super) stun_server_addr: SocketAddr,
     pub(super) recv_from_addr: SocketAddr,
     pub(super) mapped_socket_addr: Option<SocketAddr>,
-    #[allow(dead_code)]
-    changed_socket_addr: Option<SocketAddr>,
-    #[allow(dead_code)]
-    change_ip: bool,
-    #[allow(dead_code)]
-    change_port: bool,
     real_ip_changed: bool,
     real_port_changed: bool,
-    #[allow(dead_code)]
-    latency_us: u32,
+}
+
+fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
+    message.attributes().find_map(|attribute| match attribute {
+        Attribute::MappedAddress(addr) => Some(addr.address()),
+        Attribute::XorMappedAddress(addr) => Some(addr.address()),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -262,14 +261,6 @@ where
         anyhow::bail!("timed out waiting for STUN response")
     }
 
-    fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
-        message.attributes().find_map(|attribute| match attribute {
-            Attribute::MappedAddress(addr) => Some(addr.address()),
-            Attribute::XorMappedAddress(addr) => Some(addr.address()),
-            _ => None,
-        })
-    }
-
     fn extract_changed_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
         message.attributes().find_map(|attribute| match attribute {
             Attribute::OtherAddress(addr) => Some(addr.address()),
@@ -299,20 +290,15 @@ where
             self.socket.send_to(&bytes, stun_host).await?;
         }
 
-        let now = Instant::now();
         let (message, recv_addr) = self.wait_stun_response(&tids, &stun_host).await?;
         let changed_socket_addr = Self::extract_changed_addr(&message);
         let response = BindRequestResponse {
             local_addr: self.socket.local_addr()?,
             stun_server_addr: stun_host,
             recv_from_addr: recv_addr,
-            mapped_socket_addr: Self::extract_mapped_addr(&message),
-            changed_socket_addr,
-            change_ip,
-            change_port,
+            mapped_socket_addr: extract_mapped_addr(&message),
             real_ip_changed: stun_host.ip() != recv_addr.ip(),
             real_port_changed: stun_host.port() != recv_addr.port(),
-            latency_us: now.elapsed().as_micros() as u32,
         };
 
         tracing::trace!(
@@ -756,14 +742,6 @@ where
         }
     }
 
-    fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
-        message.attributes().find_map(|attribute| match attribute {
-            Attribute::MappedAddress(addr) => Some(addr.address()),
-            Attribute::XorMappedAddress(addr) => Some(addr.address()),
-            _ => None,
-        })
-    }
-
     fn message_size_from_header(header: &[u8; 20]) -> anyhow::Result<usize> {
         if (header[0] & 0b1100_0000) != 0 {
             anyhow::bail!("invalid stun message type")
@@ -845,7 +823,6 @@ where
             .with_context(|| "encode tcp stun message")?;
         crate::foundation::time::timeout(self.io_timeout, stream.write_all(&bytes)).await??;
 
-        let now = Instant::now();
         let message = Self::tcp_read_stun_message(&mut stream, self.io_timeout).await?;
         if message.class() != MessageClass::SuccessResponse
             || message.method() != BINDING
@@ -858,13 +835,9 @@ where
             local_addr,
             stun_server_addr: stun_host,
             recv_from_addr: stun_host,
-            mapped_socket_addr: Self::extract_mapped_addr(&message),
-            changed_socket_addr: None,
-            change_ip: false,
-            change_port: false,
+            mapped_socket_addr: extract_mapped_addr(&message),
             real_ip_changed: false,
             real_port_changed: false,
-            latency_us: now.elapsed().as_micros() as u32,
         })
     }
 }

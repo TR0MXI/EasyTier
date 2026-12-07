@@ -44,6 +44,7 @@ mod types;
 mod tests;
 
 pub use config_server::{in_config_server_callback, validate_config_server_client_options};
+pub use error::last_error_message;
 pub use types::{
     ConfigServerEventCallback, DataPlaneCompletion, DataPlaneSocketAddr, KeyValuePair,
 };

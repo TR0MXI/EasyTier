@@ -29,15 +29,11 @@ pub(super) fn decompress(
     compress_algo: CompressorAlgo,
     expected_len: Option<usize>,
 ) -> anyhow::Result<Vec<u8>> {
-    let limit = super::decompressed_size_limit(data.len());
     let max_size = if let Some(len) = expected_len {
-        anyhow::ensure!(
-            len <= limit,
-            "Declared decompressed length {len} exceeds limit {limit}"
-        );
+        super::ensure_declared_decompressed_len(data.len(), len)?;
         len
     } else {
-        limit
+        super::decompressed_size_limit(data.len())
     };
     lzokay_native::decompress_all_bounded(data, max_size).with_context(|| {
         format!(

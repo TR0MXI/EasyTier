@@ -22,28 +22,22 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    pub host: String,
-    pub port: u16,
     pub addr: SocketAddr,
 }
 
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
     pub path: PathBuf,
-    pub max_connections: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct HealthCheckConfig {
     pub interval: Duration,
-    pub timeout_seconds: u64,
-    pub max_retries: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct SecurityConfig {
     pub enable_compression: bool,
-    pub secret_key: String,
     pub jwt_secret: String,
     pub admin_password: String,
 }
@@ -123,17 +117,12 @@ impl AppConfig {
             .unwrap_or(8080);
         let server_config = ServerConfig {
             addr: SocketAddr::new(host.parse::<IpAddr>().expect("invalid SERVER_HOST"), port),
-            host,
-            port,
         };
 
         let database_config = DatabaseConfig {
             path: PathBuf::from(
                 env::var("DATABASE_PATH").unwrap_or_else(|_| "uptime.db".to_string()),
             ),
-            max_connections: env::var("DATABASE_MAX_CONNECTIONS")
-                .map(|s| s.parse().unwrap_or(10))
-                .unwrap_or(10),
         };
 
         let seconds = env_or("HEALTH_CHECK_INTERVAL", "30")?
@@ -144,15 +133,7 @@ impl AppConfig {
             Instant::now().checked_add(interval).is_some(),
             "HEALTH_CHECK_INTERVAL exceeds the timer range"
         );
-        let health_check_config = HealthCheckConfig {
-            interval,
-            timeout_seconds: env::var("HEALTH_CHECK_TIMEOUT")
-                .map(|s| s.parse().unwrap_or(10))
-                .unwrap_or(10),
-            max_retries: env::var("HEALTH_CHECK_RETRIES")
-                .map(|s| s.parse().unwrap_or(3))
-                .unwrap_or(3),
-        };
+        let health_check_config = HealthCheckConfig { interval };
 
         let log_level = env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
         let logging_config = LoggingConfig {
@@ -170,7 +151,6 @@ impl AppConfig {
             enable_compression: env::var("ENABLE_COMPRESSION")
                 .map(|s| s.parse().unwrap_or(true))
                 .unwrap_or(true),
-            secret_key: env::var("SECRET_KEY").unwrap_or_else(|_| "default-secret-key".to_string()),
             jwt_secret: env::var("JWT_SECRET").unwrap_or_else(|_| "default-jwt-secret".to_string()),
             admin_password: env::var("ADMIN_PASSWORD").unwrap_or_else(|_| "admin123".to_string()),
         };
@@ -183,13 +163,5 @@ impl AppConfig {
             cors: cors_from_env()?,
             security: security_config,
         })
-    }
-
-    pub fn is_development(&self) -> bool {
-        env::var("NODE_ENV").unwrap_or_else(|_| "development".to_string()) == "development"
-    }
-
-    pub fn is_production(&self) -> bool {
-        env::var("NODE_ENV").unwrap_or_else(|_| "development".to_string()) == "production"
     }
 }

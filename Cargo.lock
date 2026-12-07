@@ -2764,11 +2764,9 @@ dependencies = [
  "netlink-sys 0.9.0",
  "network-interface",
  "nix 0.32.0",
- "once_cell",
  "parking_lot 0.13.0",
  "paste",
  "percent-encoding",
- "pin-project-lite",
  "pnet_datalink",
  "prost",
  "prost-types",
@@ -2833,7 +2831,6 @@ dependencies = [
  "easytier-ffi",
  "jni 0.21.1",
  "log",
- "once_cell",
  "serde_json",
 ]
 
@@ -2855,7 +2852,6 @@ dependencies = [
  "bytecodec",
  "bytes",
  "chacha20poly1305 0.11.0",
- "chrono",
  "cidr",
  "crossbeam-utils",
  "dashmap",
@@ -2882,7 +2878,6 @@ dependencies = [
  "prefix-trie 0.10.2",
  "prost",
  "prost-reflect",
- "prost-types",
  "rand 0.10.4",
  "rapidhash",
  "reed-solomon-erasure",
@@ -2940,7 +2935,6 @@ dependencies = [
  "easytier-core",
  "easytier-management",
  "log",
- "once_cell",
  "serde_json",
  "thunk-rs",
  "tokio",
@@ -2953,12 +2947,10 @@ version = "2.7.2"
 dependencies = [
  "anyhow",
  "async-trait",
- "dashmap",
  "easytier",
  "easytier-core",
  "easytier-management",
  "libc",
- "once_cell",
  "security-framework-sys",
  "serde",
  "serde_json",
@@ -2982,7 +2974,6 @@ dependencies = [
 name = "easytier-ios"
 version = "0.1.0"
 dependencies = [
- "easytier-core",
  "easytier-ffi",
  "serde_json",
  "tracing",
@@ -3029,7 +3020,6 @@ dependencies = [
 name = "easytier-ohrs"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64 0.23.1",
  "easytier",
@@ -3042,7 +3032,6 @@ dependencies = [
  "napi-build-ohos",
  "napi-derive-ohos",
  "napi-ohos",
- "once_cell",
  "prost-reflect",
  "serde",
  "serde_json",
@@ -3130,7 +3119,6 @@ dependencies = [
  "tokio-util",
  "tower-http 0.7.1",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
  "validator",

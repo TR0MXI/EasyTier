@@ -1,17 +1,13 @@
 use parking_lot::RwLock;
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 
-use crate::foundation::time::Instant;
+use crate::foundation::time::{AtomicTimestampMs, CoarseClock};
 use crate::peers::util::shrink_dashmap;
 use crate::tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSession};
 use crate::{config::PeerId, packet::ZCPacket};
@@ -33,6 +29,26 @@ pub enum PeerSessionAction {
     Join,
     Sync,
     Create,
+}
+
+impl From<crate::proto::peer_rpc::PeerConnSessionActionPb> for PeerSessionAction {
+    fn from(action: crate::proto::peer_rpc::PeerConnSessionActionPb) -> Self {
+        match action {
+            crate::proto::peer_rpc::PeerConnSessionActionPb::Join => Self::Join,
+            crate::proto::peer_rpc::PeerConnSessionActionPb::Sync => Self::Sync,
+            crate::proto::peer_rpc::PeerConnSessionActionPb::Create => Self::Create,
+        }
+    }
+}
+
+impl From<PeerSessionAction> for crate::proto::peer_rpc::PeerConnSessionActionPb {
+    fn from(action: PeerSessionAction) -> Self {
+        match action {
+            PeerSessionAction::Join => Self::Join,
+            PeerSessionAction::Sync => Self::Sync,
+            PeerSessionAction::Create => Self::Create,
+        }
+    }
 }
 
 #[derive(PartialEq, Clone, Eq, Debug)]
@@ -108,7 +124,7 @@ impl Hash for dyn SessionKeyLookup + '_ {
 #[derive(Clone)]
 pub struct PeerSessionStore {
     sessions: Arc<DashMap<SessionKey, PeerSessionEntry>>,
-    origin: Instant,
+    clock: CoarseClock,
 }
 
 pub(crate) struct NegotiatedPeerSession {
@@ -123,23 +139,20 @@ pub(crate) struct NegotiatedPeerSession {
 
 struct PeerSessionEntry {
     session: Arc<PeerSession>,
-    last_used_ms: AtomicU64,
+    last_used_ms: AtomicTimestampMs,
 }
 
 impl PeerSessionEntry {
     fn new(session: Arc<PeerSession>, now_ms: u64) -> Self {
         Self {
             session,
-            last_used_ms: AtomicU64::new(now_ms),
+            last_used_ms: AtomicTimestampMs::new(now_ms),
         }
     }
 
     #[inline]
     fn touch(&self, now_ms: u64) {
-        let prev = self.last_used_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) >= SESSION_TOUCH_INTERVAL_MS {
-            self.last_used_ms.store(now_ms, Ordering::Relaxed);
-        }
+        self.last_used_ms.touch(now_ms, SESSION_TOUCH_INTERVAL_MS);
     }
 }
 
@@ -147,7 +160,7 @@ impl Default for PeerSessionStore {
     fn default() -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
-            origin: Instant::now(),
+            clock: CoarseClock::new(),
         }
     }
 }
@@ -159,10 +172,7 @@ impl PeerSessionStore {
 
     #[inline]
     fn now_ms(&self) -> u64 {
-        Instant::now()
-            .saturating_duration_since(self.origin)
-            .as_millis()
-            .min(u64::MAX as u128) as u64
+        self.clock.now_ms()
     }
 
     pub fn get(&self, key: &SessionKey) -> Option<Arc<PeerSession>> {
@@ -197,8 +207,7 @@ impl PeerSessionStore {
             entry.session.is_valid()
                 && (Arc::strong_count(&entry.session) > 1
                     || (!idle.is_zero()
-                        && now_ms.saturating_sub(entry.last_used_ms.load(Ordering::Relaxed))
-                            < idle_ms))
+                        && now_ms.saturating_sub(entry.last_used_ms.load()) < idle_ms))
         });
         shrink_dashmap(&self.sessions, None);
     }
@@ -348,7 +357,6 @@ pub struct PeerSession {
     peer_id: PeerId,
     peer_static_pubkey: RwLock<Option<[u8; 32]>>,
     datagram: SecureDatagramSession,
-    invalidated: AtomicBool,
 }
 
 impl std::fmt::Debug for PeerSession {
@@ -392,18 +400,16 @@ impl PeerSession {
                 send_cipher_algorithm,
                 recv_cipher_algorithm,
             ),
-            invalidated: AtomicBool::new(false),
         }
     }
 
     #[cfg(test)]
     pub fn invalidate(&self) {
-        self.invalidated.store(true, Ordering::Relaxed);
         self.datagram.invalidate();
     }
 
     pub fn is_valid(&self) -> bool {
-        !self.invalidated.load(Ordering::Relaxed) && self.datagram.is_valid()
+        self.datagram.is_valid()
     }
 
     pub fn session_generation(&self) -> u32 {
@@ -481,9 +487,6 @@ impl PeerSession {
         receiver_peer_id: PeerId,
         pkt: &mut ZCPacket,
     ) -> Result<(), anyhow::Error> {
-        if !self.is_valid() {
-            return Err(anyhow!("session invalidated"));
-        }
         self.datagram
             .encrypt_payload(Self::dir_for_sender(sender_peer_id, receiver_peer_id), pkt)
     }
@@ -494,9 +497,6 @@ impl PeerSession {
         receiver_peer_id: PeerId,
         ciphertext_with_tail: &mut ZCPacket,
     ) -> Result<(), anyhow::Error> {
-        if !self.is_valid() {
-            return Err(anyhow!("session invalidated"));
-        }
         self.datagram.decrypt_payload(
             Self::dir_for_sender(sender_peer_id, receiver_peer_id),
             ciphertext_with_tail,
@@ -671,22 +671,12 @@ mod tests {
             None,
         ));
         store.insert_session(key.clone(), session);
-        let last_used_ms = store
-            .sessions
-            .get(&key)
-            .unwrap()
-            .last_used_ms
-            .load(Ordering::Relaxed);
+        let last_used_ms = store.sessions.get(&key).unwrap().last_used_ms.load();
 
         assert!(store.contains_valid(&key));
 
         assert_eq!(
-            store
-                .sessions
-                .get(&key)
-                .unwrap()
-                .last_used_ms
-                .load(Ordering::Relaxed),
+            store.sessions.get(&key).unwrap().last_used_ms.load(),
             last_used_ms
         );
     }

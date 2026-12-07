@@ -6,6 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+#[cfg(test)]
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -43,6 +44,7 @@ pub struct TokenBucket {
     config: BucketConfig,
     #[cfg(any(test, feature = "test-utils"))]
     metered_bytes: AtomicU64,
+    #[cfg(test)]
     stop_notifier: Notify,
     stopped: AtomicBool,
 }
@@ -95,6 +97,7 @@ impl TokenBucket {
             config,
             #[cfg(any(test, feature = "test-utils"))]
             metered_bytes: AtomicU64::new(0),
+            #[cfg(test)]
             stop_notifier: Notify::new(),
             stopped: AtomicBool::new(false),
         })
@@ -125,9 +128,6 @@ impl TokenBucket {
     /// 尝试扣除令牌；成功返回真，令牌不足返回假。超过桶容量的单包按整桶扣费，桶满时仍可通过。因此连续超大包的有效速率最高可达标称速率乘以包长与桶容量之比。
     #[inline]
     pub fn try_consume(&self, tokens: u64) -> bool {
-        if self.stopped.load(Ordering::Acquire) {
-            return true;
-        }
         self.try_consume_at(tokens, Instant::now()).is_ok()
     }
 
@@ -218,6 +218,7 @@ impl TokenBucket {
 
     async fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        #[cfg(test)]
         self.stop_notifier.notify_waiters();
     }
 }

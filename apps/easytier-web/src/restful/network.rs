@@ -21,7 +21,8 @@ use crate::db::UserIdInDb;
 
 use super::users::AuthSession;
 use super::{
-    AppState, AppStateInner, Error, HttpHandleError, RpcError, convert_db_error, other_error,
+    AppState, AppStateInner, Error, HttpHandleError, RpcError, authed_user_id, convert_db_error,
+    other_error,
 };
 
 const MAX_MANAGED_CONFIG_REQUEST_BODY_SIZE: usize = 32 * 1024 * 1024;
@@ -125,11 +126,6 @@ struct UpdateNetworkStateJsonReq {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct GetNetworkMetasJsonReq {
     instance_ids: Vec<uuid::Uuid>,
-}
-
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
-struct RemoveNetworkJsonReq {
-    inst_ids: Vec<uuid::Uuid>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -247,10 +243,49 @@ impl NetworkApi {
         )
     }
 
-    async fn get_user_id(
-        auth_session: &AuthSession,
-    ) -> Result<UserIdInDb, (StatusCode, Json<Error>)> {
-        super::authed_user_id(auth_session).await
+    async fn run_with_revision_invalidation<T, F, Fut>(
+        client_mgr: &AppStateInner,
+        user_id: UserIdInDb,
+        machine_id: uuid::Uuid,
+        op: F,
+    ) -> Result<T, HttpHandleError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RemoteClientError<DbErr>>>,
+    {
+        client_mgr
+            .invalidate_applied_config_revision(user_id, machine_id)
+            .await;
+        let result = op().await;
+        client_mgr
+            .invalidate_applied_config_revision(user_id, machine_id)
+            .await;
+        result.map_err(convert_error)
+    }
+
+    async fn run_direct_mutation<T, F, Fut>(
+        client_mgr: &AppStateInner,
+        network_service: &CentralNetworkService,
+        user_id: UserIdInDb,
+        machine_id: uuid::Uuid,
+        instance_id: uuid::Uuid,
+        network_name: Option<&str>,
+        op: F,
+    ) -> Result<T, HttpHandleError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RemoteClientError<DbErr>>>,
+    {
+        let _mutation = network_service.lock_mutations().await;
+        ensure_direct_mutation_allowed(
+            network_service,
+            user_id,
+            machine_id,
+            instance_id,
+            network_name,
+        )
+        .await?;
+        Self::run_with_revision_invalidation(client_mgr, user_id, machine_id, op).await
     }
 
     async fn handle_validate_config(
@@ -261,7 +296,7 @@ impl NetworkApi {
     ) -> Result<Json<ValidateConfigResponse>, HttpHandleError> {
         Ok(client_mgr
             .handle_validate_config(
-                (Self::get_user_id(&auth_session).await?, machine_id),
+                (authed_user_id(&auth_session).await?, machine_id),
                 payload.config,
             )
             .await
@@ -276,7 +311,7 @@ impl NetworkApi {
         Path(machine_id): Path<uuid::Uuid>,
         Json(mut payload): Json<RunNetworkJsonReq>,
     ) -> Result<Json<Void>, HttpHandleError> {
-        let user_id = Self::get_user_id(&auth_session).await?;
+        let user_id = authed_user_id(&auth_session).await?;
         let instance_id = match payload.config.instance_id.as_deref() {
             Some(raw) => uuid::Uuid::parse_str(raw).map_err(|error| {
                 (
@@ -287,30 +322,24 @@ impl NetworkApi {
             None => uuid::Uuid::new_v4(),
         };
         payload.config.instance_id = Some(instance_id.to_string());
-        let _mutation = network_service.lock_mutations().await;
-        ensure_direct_mutation_allowed(
+        let network_name = payload.config.network_name.clone();
+        Self::run_direct_mutation(
+            &client_mgr,
             &network_service,
             user_id,
             machine_id,
             instance_id,
-            payload.config.network_name.as_deref(),
+            network_name.as_deref(),
+            || {
+                client_mgr.handle_run_network_instance_with_source(
+                    (user_id, machine_id),
+                    payload.config,
+                    payload.save,
+                    RuntimeConfigSource::Web,
+                )
+            },
         )
         .await?;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        let result = client_mgr
-            .handle_run_network_instance_with_source(
-                (user_id, machine_id),
-                payload.config,
-                payload.save,
-                RuntimeConfigSource::Web,
-            )
-            .await;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        result.map_err(convert_error)?;
         Ok(Void::default().into())
     }
 
@@ -321,7 +350,7 @@ impl NetworkApi {
     ) -> Result<Json<CollectNetworkInfoResponse>, HttpHandleError> {
         Ok(client_mgr
             .handle_collect_network_info(
-                (Self::get_user_id(&auth_session).await?, machine_id),
+                (authed_user_id(&auth_session).await?, machine_id),
                 Some(vec![inst_id]),
             )
             .await
@@ -337,7 +366,7 @@ impl NetworkApi {
     ) -> Result<Json<CollectNetworkInfoResponse>, HttpHandleError> {
         Ok(client_mgr
             .handle_collect_network_info(
-                (Self::get_user_id(&auth_session).await?, machine_id),
+                (authed_user_id(&auth_session).await?, machine_id),
                 payload.inst_ids,
             )
             .await
@@ -351,7 +380,7 @@ impl NetworkApi {
         Path(machine_id): Path<uuid::Uuid>,
     ) -> Result<Json<ListNetworkInstanceIdsJsonResp>, HttpHandleError> {
         Ok(client_mgr
-            .handle_list_network_instance_ids((Self::get_user_id(&auth_session).await?, machine_id))
+            .handle_list_network_instance_ids((authed_user_id(&auth_session).await?, machine_id))
             .await
             .map_err(convert_error)?
             .into())
@@ -363,20 +392,17 @@ impl NetworkApi {
         Extension(network_service): Extension<Arc<CentralNetworkService>>,
         Path((machine_id, inst_id)): Path<(uuid::Uuid, uuid::Uuid)>,
     ) -> Result<(), HttpHandleError> {
-        let user_id = Self::get_user_id(&auth_session).await?;
-        let _mutation = network_service.lock_mutations().await;
-        ensure_direct_mutation_allowed(&network_service, user_id, machine_id, inst_id, None)
-            .await?;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        let result = client_mgr
-            .handle_remove_network_instances((user_id, machine_id), vec![inst_id])
-            .await;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        result.map_err(convert_error)?;
+        let user_id = authed_user_id(&auth_session).await?;
+        Self::run_direct_mutation(
+            &client_mgr,
+            &network_service,
+            user_id,
+            machine_id,
+            inst_id,
+            None,
+            || client_mgr.handle_remove_network_instances((user_id, machine_id), vec![inst_id]),
+        )
+        .await?;
         Ok(())
     }
 
@@ -388,7 +414,7 @@ impl NetworkApi {
     ) -> Result<StatusCode, HttpHandleError> {
         let deleted = network_service
             .delete_device(
-                Self::get_user_id(&auth_session).await?,
+                authed_user_id(&auth_session).await?,
                 machine_id,
                 params.block.unwrap_or(false),
             )
@@ -421,7 +447,7 @@ impl NetworkApi {
         }
         let updated = network_service
             .db
-            .set_device_alias((Self::get_user_id(&auth_session).await?, machine_id), alias)
+            .set_device_alias((authed_user_id(&auth_session).await?, machine_id), alias)
             .await
             .map_err(convert_db_error)?;
         if !updated {
@@ -439,7 +465,7 @@ impl NetworkApi {
     ) -> Result<Json<ListBlockedDevicesJsonResp>, HttpHandleError> {
         let blocked = network_service
             .db
-            .list_blocked_devices(Self::get_user_id(&auth_session).await?)
+            .list_blocked_devices(authed_user_id(&auth_session).await?)
             .await
             .map_err(convert_db_error)?
             .into_iter()
@@ -455,7 +481,7 @@ impl NetworkApi {
     ) -> Result<StatusCode, HttpHandleError> {
         network_service
             .db
-            .unblock_device((Self::get_user_id(&auth_session).await?, machine_id))
+            .unblock_device((authed_user_id(&auth_session).await?, machine_id))
             .await
             .map_err(convert_db_error)?;
         Ok(StatusCode::NO_CONTENT)
@@ -467,7 +493,7 @@ impl NetworkApi {
         Extension(config): Extension<super::ConsoleInfoConfig>,
         Extension(network_service): Extension<Arc<CentralNetworkService>>,
     ) -> Result<Json<ListMachineJsonResp>, HttpHandleError> {
-        let user_id = Self::get_user_id(&auth_session).await?;
+        let user_id = authed_user_id(&auth_session).await?;
         if config.webhook_auth {
             let client_urls = client_mgr.list_machine_by_user_id(user_id).await;
             let mut machines = Vec::with_capacity(client_urls.len());
@@ -573,20 +599,23 @@ impl NetworkApi {
             ));
         };
 
-        let user_id = Self::get_user_id(&auth_session).await?;
-        let _mutation = network_service.lock_mutations().await;
-        ensure_direct_mutation_allowed(&network_service, user_id, machine_id, inst_id, None)
-            .await?;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        let result = client_mgr
-            .handle_update_network_state((user_id, machine_id), inst_id, payload.disabled)
-            .await;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        result.map_err(convert_error)?;
+        let user_id = authed_user_id(&auth_session).await?;
+        Self::run_direct_mutation(
+            &client_mgr,
+            &network_service,
+            user_id,
+            machine_id,
+            inst_id,
+            None,
+            || {
+                client_mgr.handle_update_network_state(
+                    (user_id, machine_id),
+                    inst_id,
+                    payload.disabled,
+                )
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -599,7 +628,7 @@ impl NetworkApi {
         Ok(Json(
             client_mgr
                 .handle_get_network_metas(
-                    (Self::get_user_id(&auth_session).await?, machine_id),
+                    (authed_user_id(&auth_session).await?, machine_id),
                     payload.instance_ids,
                 )
                 .await
@@ -620,31 +649,25 @@ impl NetworkApi {
                 other_error("Instance ID mismatch".to_string()).into(),
             ));
         }
-        let user_id = Self::get_user_id(&auth_session).await?;
-        let _mutation = network_service.lock_mutations().await;
-        ensure_direct_mutation_allowed(
+        let user_id = authed_user_id(&auth_session).await?;
+        let network_name = payload.config.network_name.clone();
+        Self::run_direct_mutation(
+            &client_mgr,
             &network_service,
             user_id,
             machine_id,
             inst_id,
-            payload.config.network_name.as_deref(),
+            network_name.as_deref(),
+            || {
+                client_mgr.handle_save_network_config_with_source(
+                    (user_id, machine_id),
+                    inst_id,
+                    payload.config,
+                    RuntimeConfigSource::Web,
+                )
+            },
         )
         .await?;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        let result = client_mgr
-            .handle_save_network_config_with_source(
-                (user_id, machine_id),
-                inst_id,
-                payload.config,
-                RuntimeConfigSource::Web,
-            )
-            .await;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        result.map_err(convert_error)?;
         Ok(())
     }
 
@@ -654,10 +677,7 @@ impl NetworkApi {
         Path((machine_id, inst_id)): Path<(uuid::Uuid, uuid::Uuid)>,
     ) -> Result<Json<NetworkConfig>, HttpHandleError> {
         Ok(client_mgr
-            .handle_get_network_config(
-                (Self::get_user_id(&auth_session).await?, machine_id),
-                inst_id,
-            )
+            .handle_get_network_config((authed_user_id(&auth_session).await?, machine_id), inst_id)
             .await
             .map_err(convert_error)?
             .into())
@@ -670,20 +690,23 @@ impl NetworkApi {
         Path((machine_id, inst_id)): Path<(uuid::Uuid, uuid::Uuid)>,
         Json(payload): Json<PatchVpnPortalClientsJsonReq>,
     ) -> Result<(), HttpHandleError> {
-        let user_id = Self::get_user_id(&auth_session).await?;
-        let _mutation = network_service.lock_mutations().await;
-        ensure_direct_mutation_allowed(&network_service, user_id, machine_id, inst_id, None)
-            .await?;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        let result = client_mgr
-            .handle_patch_vpn_portal_clients((user_id, machine_id), inst_id, payload.patches)
-            .await;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        result.map_err(convert_error)
+        let user_id = authed_user_id(&auth_session).await?;
+        Self::run_direct_mutation(
+            &client_mgr,
+            &network_service,
+            user_id,
+            machine_id,
+            inst_id,
+            None,
+            || {
+                client_mgr.handle_patch_vpn_portal_clients(
+                    (user_id, machine_id),
+                    inst_id,
+                    payload.patches,
+                )
+            },
+        )
+        .await
     }
 
     // --- Token-authenticated machine-scoped handlers (no AuthSession) ---
@@ -697,21 +720,15 @@ impl NetworkApi {
             .source
             .and_then(config_source_from_rpc)
             .unwrap_or(RuntimeConfigSource::Web);
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        let result = client_mgr
-            .handle_run_network_instance_with_source(
+        Self::run_with_revision_invalidation(&client_mgr, user_id, machine_id, || {
+            client_mgr.handle_run_network_instance_with_source(
                 (user_id, machine_id),
                 payload.config,
                 payload.save,
                 source,
             )
-            .await;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        result.map_err(convert_error)?;
+        })
+        .await?;
         Ok(Void::default().into())
     }
 
@@ -719,16 +736,10 @@ impl NetworkApi {
         State(client_mgr): AppState,
         Path((user_id, machine_id, inst_id)): Path<(UserIdInDb, uuid::Uuid, uuid::Uuid)>,
     ) -> Result<(), HttpHandleError> {
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        let result = client_mgr
-            .handle_remove_network_instances((user_id, machine_id), vec![inst_id])
-            .await;
-        client_mgr
-            .invalidate_applied_config_revision(user_id, machine_id)
-            .await;
-        result.map_err(convert_error)?;
+        Self::run_with_revision_invalidation(&client_mgr, user_id, machine_id, || {
+            client_mgr.handle_remove_network_instances((user_id, machine_id), vec![inst_id])
+        })
+        .await?;
         Ok(())
     }
 
@@ -1054,12 +1065,9 @@ mod tests {
             .route(
                 "/views",
                 get(move |auth: AuthSession| async move {
-                    auth.login(&super::super::users::User {
-                        db_user,
-                        tokens: vec![],
-                    })
-                    .await
-                    .unwrap();
+                    auth.login(&super::super::users::User { db_user })
+                        .await
+                        .unwrap();
                     let config = super::super::ConsoleInfoConfig {
                         config_server_protocol: "tcp".into(),
                         config_server_port: 22020,

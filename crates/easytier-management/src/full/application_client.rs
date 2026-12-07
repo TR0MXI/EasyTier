@@ -183,14 +183,17 @@ impl ApplicationStorage {
         }
     }
 
+    fn stored_configs(&self) -> Vec<StoredConfig> {
+        self.network_configs
+            .iter()
+            .map(|entry| entry.value().clone().into_stored())
+            .collect()
+    }
+
     fn persist_intent(&self) -> anyhow::Result<()> {
         let _mutation = self.mutation.lock().unwrap();
         if let Some(repository) = &self.repository {
-            let configs: Vec<_> = self
-                .network_configs
-                .iter()
-                .map(|v| v.value().clone().into_stored())
-                .collect();
+            let configs = self.stored_configs();
             let desired: Vec<_> = self
                 .desired_networks
                 .iter()
@@ -239,12 +242,7 @@ impl ApplicationStorage {
     }
 
     fn save_configs<H: ManagementHost>(&self, app: &H) -> anyhow::Result<()> {
-        let configs = self
-            .network_configs
-            .iter()
-            .map(|entry| entry.value().clone().into_stored())
-            .collect::<Vec<_>>();
-        app.emit("save_configs", configs)?;
+        app.emit("save_configs", self.stored_configs())?;
         Ok(())
     }
 
@@ -509,6 +507,33 @@ impl<H: ManagementHost> ApplicationClient<H> {
         }
     }
 
+    async fn start_configured_instance(
+        &self,
+        app: &H,
+        toml: &TomlConfig,
+        config: NetworkConfig,
+        source: PersistedConfigSource,
+        inst_id: Option<Uuid>,
+        overwrite: bool,
+    ) -> Result<OperationOutcome, String> {
+        self.pre_run_network_instance_hook(app, toml, source)
+            .await?;
+        self.storage.desired_networks.insert(toml.get_id());
+        let request = RunNetworkInstanceRequest {
+            inst_id: inst_id.map(Into::into),
+            config: Some(config),
+            overwrite,
+            source: config_source_to_rpc(source.to_runtime_source()),
+        };
+        match self.control.start(request).await {
+            Ok(id) => self.post_run_network_instance_hook(app, &id).await,
+            Err(error) => {
+                self.reconcile_after_rpc_error(app).await;
+                Err(error.to_string())
+            }
+        }
+    }
+
     /// 根据配置启动网络实例。
     pub async fn run_network(
         &self,
@@ -530,22 +555,8 @@ impl<H: ManagementHost> ApplicationClient<H> {
             }
         }
         let toml = TomlConfig::try_from(&config).map_err(|e| e.to_string())?;
-        self.pre_run_network_instance_hook(app, &toml, source)
-            .await?;
-        self.storage.desired_networks.insert(toml.get_id());
-        let request = RunNetworkInstanceRequest {
-            inst_id: Some(toml.get_id().into()),
-            config: Some(config),
-            overwrite: true,
-            source: config_source_to_rpc(source.to_runtime_source()),
-        };
-        match self.control.start(request).await {
-            Ok(id) => self.post_run_network_instance_hook(app, &id).await,
-            Err(error) => {
-                self.reconcile_after_rpc_error(app).await;
-                Err(error.to_string())
-            }
-        }
+        self.start_configured_instance(app, &toml, config, source, Some(toml.get_id()), true)
+            .await
     }
 
     async fn stop_confirmed(
@@ -751,21 +762,12 @@ impl<H: ManagementHost> ApplicationClient<H> {
         Ok(())
     }
 
-    fn get_logger_rpc_client(
-        &self,
-    ) -> Option<Box<dyn LoggerRpc<Controller = BaseController> + Send>> {
-        Some(
-            self.rpc_manager
-                .rpc_client()
-                .scoped_client::<LoggerRpcClientFactory<BaseController>>(1, 1, "".to_string()),
-        )
-    }
-
     /// 更新运行时日志级别。
     pub async fn set_logging_level(&self, level: String) -> Result<(), anyhow::Error> {
         let logger_rpc = self
-            .get_logger_rpc_client()
-            .ok_or_else(|| anyhow::anyhow!("Logger RPC client not available"))?;
+            .rpc_manager
+            .rpc_client()
+            .scoped_client::<LoggerRpcClientFactory<BaseController>>(1, 1, String::new());
         logger_rpc
             .set_logger_config(
                 BaseController::default(),
@@ -831,27 +833,7 @@ impl<H: ManagementHost> ApplicationClient<H> {
                     continue;
                 };
                 let toml_config = TomlConfig::try_from(&config)?;
-                self.pre_run_network_instance_hook(&app, &toml_config, source)
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                self.storage.desired_networks.insert(uuid);
-                let result = self
-                    .control
-                    .start(RunNetworkInstanceRequest {
-                        inst_id: None,
-                        config: Some(config),
-                        overwrite: false,
-                        source: config_source_to_rpc(source.to_runtime_source()),
-                    })
-                    .await;
-                let running_id = match result {
-                    Ok(id) => id,
-                    Err(error) => {
-                        self.reconcile_after_rpc_error(&app).await;
-                        return Err(error);
-                    }
-                };
-                self.post_run_network_instance_hook(&app, &running_id)
+                self.start_configured_instance(&app, &toml_config, config, source, None, false)
                     .await
                     .map_err(|e| anyhow::anyhow!(e))?;
             }

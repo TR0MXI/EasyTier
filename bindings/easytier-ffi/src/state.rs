@@ -45,7 +45,7 @@ impl FfiContext {
     }
 }
 
-static FFI_CONTEXT: once_cell::sync::Lazy<FfiContext> = once_cell::sync::Lazy::new(FfiContext::new);
+static FFI_CONTEXT: std::sync::LazyLock<FfiContext> = std::sync::LazyLock::new(FfiContext::new);
 
 pub(crate) fn ffi_context() -> &'static FfiContext {
     &FFI_CONTEXT

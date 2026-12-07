@@ -126,7 +126,6 @@ struct State {
     encode_kcp: bool,
     encode_quic: bool,
     stats: PeerConnFecStats,
-    metrics: Option<PeerConnFecMetrics>,
 }
 
 impl State {
@@ -191,7 +190,6 @@ impl PeerConnFec {
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
                 stats: PeerConnFecStats::default(),
-                metrics: metrics.clone(),
             }),
             phase_flags: AtomicU8::new(initial_flags),
             tx_stats: AtomicTxStats::default(),
@@ -352,7 +350,7 @@ impl PeerConnFec {
         }
         let previous = state.rx_deadline();
         let result = match state.phase {
-            Phase::Active => Self::decode(&mut state, packet, now),
+            Phase::Active => Self::decode(&mut state, self.metrics.as_ref(), packet, now),
             Phase::Waiting => {
                 // 数据报可能早于最后的握手包到达，暂存于有界队列，并继续放行握手和控制包。
                 if packet.tunnel_payload().len()
@@ -377,7 +375,12 @@ impl PeerConnFec {
         result
     }
 
-    fn decode(state: &mut State, packet: ZCPacket, now: Instant) -> Option<ZCPacket> {
+    fn decode(
+        state: &mut State,
+        metrics: Option<&PeerConnFecMetrics>,
+        packet: ZCPacket,
+        now: Instant,
+    ) -> Option<ZCPacket> {
         let rx = state.rx.as_mut()?;
         rx.decoder.expire(now);
         if wire::classify(&packet) == wire::FrameKind::Source {
@@ -386,7 +389,7 @@ impl PeerConnFec {
                 return None;
             };
             state.stats.rx_sources += 1;
-            if let Some(metrics) = &state.metrics {
+            if let Some(metrics) = metrics {
                 metrics.rx_sources.inc();
                 metrics
                     .rx_source_bytes
@@ -406,7 +409,7 @@ impl PeerConnFec {
                 return None;
             };
             state.stats.rx_repairs += 1;
-            if let Some(metrics) = &state.metrics {
+            if let Some(metrics) = metrics {
                 metrics.rx_repairs.inc();
                 metrics
                     .rx_repair_bytes
@@ -431,7 +434,7 @@ impl PeerConnFec {
                 };
                 if rx.delivered.insert(id) {
                     state.stats.recovered += 1;
-                    if let Some(metrics) = &state.metrics {
+                    if let Some(metrics) = &self.metrics {
                         metrics.recovered.inc();
                     }
                     return Some(packet);
@@ -442,7 +445,7 @@ impl PeerConnFec {
                 continue;
             }
             // 帧到达时，写入端已有的截止时间已覆盖其等待期。
-            if let Some(packet) = Self::decode(&mut state, packet, at) {
+            if let Some(packet) = Self::decode(&mut state, self.metrics.as_ref(), packet, at) {
                 return Some(packet);
             }
         }

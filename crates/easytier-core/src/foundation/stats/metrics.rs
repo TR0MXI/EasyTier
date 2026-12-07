@@ -263,22 +263,22 @@ pub enum LabelType {
 
 impl fmt::Display for LabelType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}=", self.key())?;
         match self {
-            LabelType::NetworkName(name) => write!(f, "network_name={}", name),
-            LabelType::ToInstanceId(id) => write!(f, "to_instance_id={}", id),
-            LabelType::FromInstanceId(id) => write!(f, "from_instance_id={}", id),
-            LabelType::SrcPeerId(id) => write!(f, "src_peer_id={}", id),
-            LabelType::DstPeerId(id) => write!(f, "dst_peer_id={}", id),
-            LabelType::ServiceName(name) => write!(f, "service_name={}", name),
-            LabelType::MethodName(name) => write!(f, "method_name={}", name),
-            LabelType::Protocol(proto) => write!(f, "protocol={}", proto),
-            LabelType::Direction(dir) => write!(f, "direction={}", dir),
-            LabelType::CompressionAlgo(algo) => write!(f, "compression_algo={}", algo),
-            LabelType::ErrorType(err) => write!(f, "error_type={}", err),
-            LabelType::Status(status) => write!(f, "status={}", status),
-            LabelType::DstIp(ip) => write!(f, "dst_ip={}", ip),
-            LabelType::MappedDstIp(ip) => write!(f, "mapped_dst_ip={}", ip),
-            LabelType::VpnPortalClient(client) => write!(f, "vpn_portal_client={}", client),
+            LabelType::SrcPeerId(id) | LabelType::DstPeerId(id) => write!(f, "{id}"),
+            LabelType::NetworkName(s)
+            | LabelType::ToInstanceId(s)
+            | LabelType::FromInstanceId(s)
+            | LabelType::ServiceName(s)
+            | LabelType::MethodName(s)
+            | LabelType::Protocol(s)
+            | LabelType::Direction(s)
+            | LabelType::CompressionAlgo(s)
+            | LabelType::ErrorType(s)
+            | LabelType::Status(s)
+            | LabelType::DstIp(s)
+            | LabelType::MappedDstIp(s)
+            | LabelType::VpnPortalClient(s) => f.write_str(s),
         }
     }
 }
@@ -308,21 +308,20 @@ impl LabelType {
     /// 返回标签值的字符串表示。
     pub fn value(&self) -> String {
         match self {
-            LabelType::NetworkName(name) => name.clone(),
-            LabelType::ToInstanceId(id) => id.clone(),
-            LabelType::FromInstanceId(id) => id.clone(),
-            LabelType::SrcPeerId(id) => id.to_string(),
-            LabelType::DstPeerId(id) => id.to_string(),
-            LabelType::ServiceName(name) => name.clone(),
-            LabelType::MethodName(name) => name.clone(),
-            LabelType::Protocol(proto) => proto.clone(),
-            LabelType::Direction(dir) => dir.clone(),
-            LabelType::CompressionAlgo(algo) => algo.clone(),
-            LabelType::ErrorType(err) => err.clone(),
-            LabelType::Status(status) => status.clone(),
-            LabelType::DstIp(ip) => ip.clone(),
-            LabelType::MappedDstIp(ip) => ip.clone(),
-            LabelType::VpnPortalClient(client) => client.clone(),
+            LabelType::SrcPeerId(id) | LabelType::DstPeerId(id) => id.to_string(),
+            LabelType::NetworkName(s)
+            | LabelType::ToInstanceId(s)
+            | LabelType::FromInstanceId(s)
+            | LabelType::ServiceName(s)
+            | LabelType::MethodName(s)
+            | LabelType::Protocol(s)
+            | LabelType::Direction(s)
+            | LabelType::CompressionAlgo(s)
+            | LabelType::ErrorType(s)
+            | LabelType::Status(s)
+            | LabelType::DstIp(s)
+            | LabelType::MappedDstIp(s)
+            | LabelType::VpnPortalClient(s) => s.clone(),
         }
     }
 }

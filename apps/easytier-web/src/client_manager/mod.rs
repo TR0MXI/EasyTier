@@ -270,6 +270,7 @@ impl ClientManager {
         self.listeners_cnt.load(Ordering::Relaxed) > 0
     }
 
+    #[cfg(test)]
     pub async fn list_sessions(&self) -> Vec<StorageToken> {
         self.storage.list_clients()
     }
@@ -442,6 +443,7 @@ impl ClientManager {
         s.data().read().await.location().cloned()
     }
 
+    #[cfg(test)]
     fn db(&self) -> &Db {
         self.storage.db()
     }

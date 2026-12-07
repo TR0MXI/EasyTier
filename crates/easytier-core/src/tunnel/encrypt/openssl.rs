@@ -1,12 +1,10 @@
 use std::cell::RefCell;
 
 use openssl::symm::{Cipher, Crypter, Mode};
-use rand::Rng as _;
-use zerocopy::{FromBytes as _, FromZeros as _, IntoBytes as _};
 
 use crate::packet::{StandardAeadTail, ZCPacket};
 
-use super::{Encryptor, Error};
+use super::{Encryptor, Error, aead_decrypt_packet, aead_encrypt_packet};
 
 thread_local! {
     static OPENSSL_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -52,54 +50,42 @@ impl OpenSslCipher {
     }
 }
 
+fn crypt_in_place(
+    crypter: &mut Crypter,
+    block_size: usize,
+    buf: &mut [u8],
+    make_err: impl Fn() -> Error,
+) -> Result<usize, Error> {
+    let needed = buf.len() + block_size;
+    OPENSSL_SCRATCH.with_borrow_mut(|output| {
+        if output.len() < needed {
+            output.resize(needed, 0);
+        }
+        let mut written = crypter.update(buf, output).map_err(|_| make_err())?;
+        written += crypter
+            .finalize(&mut output[written..])
+            .map_err(|_| make_err())?;
+        buf[..written].copy_from_slice(&output[..written]);
+        Ok(written)
+    })
+}
+
 impl Encryptor for OpenSslCipher {
     fn decrypt(&self, packet: &mut ZCPacket) -> Result<(), Error> {
-        let header = packet
-            .peer_manager_header()
-            .ok_or(Error::PacketTooShort(packet.buf_len()))?;
-        if !header.is_encrypted() {
-            return Ok(());
-        }
-
-        let payload_len = packet.payload().len();
-        if payload_len < StandardAeadTail::SIZE {
-            return Err(Error::PacketTooShort(payload_len));
-        }
-
-        let (cipher, key) = self.cipher_and_key();
-        let tail = StandardAeadTail::ref_from_suffix(packet.payload())
-            .expect("payload length verified >= StandardAeadTail::SIZE")
-            .1;
-        let mut decrypter = Crypter::new(cipher, Mode::Decrypt, key, Some(&tail.nonce))
-            .map_err(|_| Error::DecryptionFailed)?;
-        decrypter
-            .set_tag(&tail.tag)
-            .map_err(|_| Error::DecryptionFailed)?;
-
-        let text_len = payload_len - StandardAeadTail::SIZE;
-        let needed = text_len + cipher.block_size();
-        let written = OPENSSL_SCRATCH.with_borrow_mut(|output| -> Result<usize, Error> {
-            if output.len() < needed {
-                output.resize(needed, 0);
-            }
-            let mut written = decrypter
-                .update(&packet.payload()[..text_len], output)
+        aead_decrypt_packet(packet, |tail, payload, text_len| {
+            let (cipher, key) = self.cipher_and_key();
+            let mut decrypter = Crypter::new(cipher, Mode::Decrypt, key, Some(&tail.nonce))
                 .map_err(|_| Error::DecryptionFailed)?;
-            written += decrypter
-                .finalize(&mut output[written..])
+            decrypter
+                .set_tag(&tail.tag)
                 .map_err(|_| Error::DecryptionFailed)?;
-            packet.mut_payload()[..written].copy_from_slice(&output[..written]);
-            Ok(written)
-        })?;
-        packet
-            .mut_peer_manager_header()
-            .expect("peer manager header verified on entry")
-            .set_encrypted(false);
-        let old_len = packet.buf_len();
-        packet
-            .mut_inner()
-            .truncate(old_len - (payload_len - written));
-        Ok(())
+            crypt_in_place(
+                &mut decrypter,
+                cipher.block_size(),
+                &mut payload[..text_len],
+                || Error::DecryptionFailed,
+            )
+        })
     }
 
     fn encrypt(&self, packet: &mut ZCPacket) -> Result<(), Error> {
@@ -107,76 +93,40 @@ impl Encryptor for OpenSslCipher {
     }
 
     fn encrypt_with_nonce(&self, packet: &mut ZCPacket, nonce: Option<&[u8]>) -> Result<(), Error> {
-        let header = packet
-            .peer_manager_header()
-            .ok_or(Error::PacketTooShort(packet.buf_len()))?;
-        if header.is_encrypted() {
-            tracing::warn!(?packet, "packet is already encrypted");
-            return Ok(());
-        }
-
-        let (cipher, key) = self.cipher_and_key();
-        let mut tail = StandardAeadTail::new_zeroed();
-        match nonce {
-            Some(nonce) => {
-                tail.nonce = nonce.try_into().map_err(|_| Error::EncryptionFailed)?;
-            }
-            None => rand::rng().fill_bytes(&mut tail.nonce),
-        }
-
-        let mut encrypter = Crypter::new(cipher, Mode::Encrypt, key, Some(&tail.nonce))
-            .map_err(|_| Error::EncryptionFailed)?;
-        let payload_len = packet.payload().len();
-        let needed = payload_len + cipher.block_size();
-        OPENSSL_SCRATCH.with_borrow_mut(|output| -> Result<(), Error> {
-            if output.len() < needed {
-                output.resize(needed, 0);
-            }
-            let mut written = encrypter
-                .update(packet.payload(), output)
+        aead_encrypt_packet(packet, nonce, |nonce_bytes, payload| {
+            let (cipher, key) = self.cipher_and_key();
+            let mut encrypter = Crypter::new(cipher, Mode::Encrypt, key, Some(nonce_bytes))
                 .map_err(|_| Error::EncryptionFailed)?;
-            written += encrypter
-                .finalize(&mut output[written..])
+            crypt_in_place(&mut encrypter, cipher.block_size(), payload, || {
+                Error::EncryptionFailed
+            })?;
+            let mut tag = [0u8; StandardAeadTail::TAG_SIZE];
+            encrypter
+                .get_tag(&mut tag)
                 .map_err(|_| Error::EncryptionFailed)?;
-            packet.mut_payload()[..written].copy_from_slice(&output[..written]);
-            Ok(())
-        })?;
-        encrypter
-            .get_tag(&mut tail.tag)
-            .map_err(|_| Error::EncryptionFailed)?;
-
-        packet
-            .mut_peer_manager_header()
-            .expect("peer manager header verified on entry")
-            .set_encrypted(true);
-        packet.mut_inner().extend_from_slice(tail.as_bytes());
-        Ok(())
+            Ok(tag)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn round_trip(cipher: OpenSslCipher) {
-        let plaintext = b"openssl accelerated packet";
-        let mut packet = ZCPacket::new_with_payload(plaintext);
-        packet.fill_peer_manager_hdr(1, 2, 1);
-
-        cipher
-            .encrypt_with_nonce(&mut packet, Some(&[3; StandardAeadTail::NONCE_SIZE]))
-            .unwrap();
-        assert!(packet.peer_manager_header().unwrap().is_encrypted());
-
-        cipher.decrypt(&mut packet).unwrap();
-        assert_eq!(packet.payload(), plaintext);
-        assert!(!packet.peer_manager_header().unwrap().is_encrypted());
-    }
+    use super::OpenSslCipher;
+    use crate::tunnel::encrypt::tests::assert_encryptor_round_trip;
 
     #[test]
     fn openssl_algorithms_round_trip() {
-        round_trip(OpenSslCipher::new_aes128_gcm([1; 16]));
-        round_trip(OpenSslCipher::new_aes256_gcm([2; 32]));
-        round_trip(OpenSslCipher::new_chacha20([3; 32]));
+        assert_encryptor_round_trip(
+            &OpenSslCipher::new_aes128_gcm([1; 16]),
+            b"openssl accelerated packet",
+        );
+        assert_encryptor_round_trip(
+            &OpenSslCipher::new_aes256_gcm([2; 32]),
+            b"openssl accelerated packet",
+        );
+        assert_encryptor_round_trip(
+            &OpenSslCipher::new_chacha20([3; 32]),
+            b"openssl accelerated packet",
+        );
     }
 }

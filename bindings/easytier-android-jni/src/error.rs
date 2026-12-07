@@ -1,16 +1,10 @@
-use std::{
-    ffi::{CStr, c_char},
-    ptr,
-    sync::Mutex,
-};
+use std::{ptr, sync::Mutex};
 
-use easytier_ffi::{free_string, get_error_msg};
 use jni::JNIEnv;
 use jni::objects::JClass;
-use jni::sys::jstring;
-use once_cell::sync::Lazy;
+use jni::sys::{jint, jstring};
 
-static JNI_CALLBACK_ERROR: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+static JNI_CALLBACK_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 pub(crate) fn set_callback_error(error: String) {
     log::error!("{}", error);
@@ -32,23 +26,8 @@ fn take_callback_error() -> Option<String> {
         .and_then(|mut guard| guard.take())
 }
 
-fn get_ffi_last_error() -> Option<String> {
-    unsafe {
-        let mut error_ptr: *const c_char = ptr::null();
-        get_error_msg(&mut error_ptr);
-        if error_ptr.is_null() {
-            None
-        } else {
-            let error_cstr = CStr::from_ptr(error_ptr);
-            let error_str = error_cstr.to_string_lossy().into_owned();
-            free_string(error_ptr);
-            Some(error_str)
-        }
-    }
-}
-
 pub(crate) fn get_last_error() -> Option<String> {
-    match (get_ffi_last_error(), take_callback_error()) {
+    match (easytier_ffi::last_error_message(), take_callback_error()) {
         (Some(ffi_error), Some(callback_error)) => Some(format!(
             "{}; config server callback error: {}",
             ffi_error, callback_error
@@ -61,6 +40,15 @@ pub(crate) fn get_last_error() -> Option<String> {
 
 pub(crate) fn throw_exception(env: &mut JNIEnv, message: &str) {
     let _ = env.throw_new("java/lang/RuntimeException", message);
+}
+
+pub(crate) fn check_ffi_status(env: &mut JNIEnv, result: jint) -> jint {
+    if result != 0
+        && let Some(error) = get_last_error()
+    {
+        throw_exception(env, &error);
+    }
+    result
 }
 
 pub(crate) fn get_last_error_jni(env: JNIEnv, _class: JClass) -> jstring {

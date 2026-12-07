@@ -16,14 +16,10 @@ import (
 
 const maxDataPlaneTransfer = 1024 * 1024
 
-type streamConn struct {
+type dataPlaneResource struct {
 	instance *Instance
 	resource coreabi.ResourceID
 	local    netip.AddrPort
-	peer     netip.AddrPort
-
-	readMu  sync.Mutex
-	writeMu sync.Mutex
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -31,16 +27,68 @@ type streamConn struct {
 	closeErr  error
 }
 
+func newDataPlaneResource(
+	instance *Instance,
+	result coreabi.OperationResult,
+) dataPlaneResource {
+	return dataPlaneResource{
+		instance:  instance,
+		resource:  result.Resource,
+		local:     result.Local,
+		closeDone: make(chan struct{}),
+	}
+}
+
+func (r *dataPlaneResource) Close() error {
+	r.closeOnce.Do(func() {
+		r.closed.Store(true)
+		r.closeErr = r.instance.closeDataPlaneResource(r.resource)
+		close(r.closeDone)
+	})
+	<-r.closeDone
+	return r.closeErr
+}
+
+type deadlinedResource struct {
+	dataPlaneResource
+}
+
+func (r *deadlinedResource) setDeadline(flags coreabi.DeadlineDirection, deadline time.Time) error {
+	if r.closed.Load() {
+		return net.ErrClosed
+	}
+	return r.instance.setDataPlaneResourceDeadline(r.resource, flags, deadline)
+}
+
+func (r *deadlinedResource) SetDeadline(deadline time.Time) error {
+	return r.setDeadline(coreabi.DeadlineRead|coreabi.DeadlineWrite, deadline)
+}
+
+func (r *deadlinedResource) SetReadDeadline(deadline time.Time) error {
+	return r.setDeadline(coreabi.DeadlineRead, deadline)
+}
+
+func (r *deadlinedResource) SetWriteDeadline(deadline time.Time) error {
+	return r.setDeadline(coreabi.DeadlineWrite, deadline)
+}
+
+type streamConn struct {
+	deadlinedResource
+	peer netip.AddrPort
+
+	readMu  sync.Mutex
+	writeMu sync.Mutex
+}
+
 func newStreamConn(
 	instance *Instance,
 	result coreabi.OperationResult,
 ) *streamConn {
 	return &streamConn{
-		instance:  instance,
-		resource:  result.Resource,
-		local:     result.Local,
-		peer:      result.Peer,
-		closeDone: make(chan struct{}),
+		deadlinedResource: deadlinedResource{
+			dataPlaneResource: newDataPlaneResource(instance, result),
+		},
+		peer: result.Peer,
 	}
 }
 
@@ -122,55 +170,12 @@ func (conn *streamConn) Write(buffer []byte) (int, error) {
 	return written, nil
 }
 
-func (conn *streamConn) Close() error {
-	conn.closeOnce.Do(func() {
-		conn.closed.Store(true)
-		conn.closeErr = conn.instance.closeDataPlaneResource(conn.resource)
-		close(conn.closeDone)
-	})
-	<-conn.closeDone
-	return conn.closeErr
-}
-
 func (conn *streamConn) LocalAddr() net.Addr {
 	return net.TCPAddrFromAddrPort(conn.local)
 }
 
 func (conn *streamConn) RemoteAddr() net.Addr {
 	return net.TCPAddrFromAddrPort(conn.peer)
-}
-
-func (conn *streamConn) SetDeadline(deadline time.Time) error {
-	if conn.closed.Load() {
-		return net.ErrClosed
-	}
-	return conn.instance.setDataPlaneResourceDeadline(
-		conn.resource,
-		coreabi.DeadlineRead|coreabi.DeadlineWrite,
-		deadline,
-	)
-}
-
-func (conn *streamConn) SetReadDeadline(deadline time.Time) error {
-	if conn.closed.Load() {
-		return net.ErrClosed
-	}
-	return conn.instance.setDataPlaneResourceDeadline(
-		conn.resource,
-		coreabi.DeadlineRead,
-		deadline,
-	)
-}
-
-func (conn *streamConn) SetWriteDeadline(deadline time.Time) error {
-	if conn.closed.Load() {
-		return net.ErrClosed
-	}
-	return conn.instance.setDataPlaneResourceDeadline(
-		conn.resource,
-		coreabi.DeadlineWrite,
-		deadline,
-	)
 }
 
 func normalizeDeadlineError(err error) error {

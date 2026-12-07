@@ -32,9 +32,6 @@ easytier-core = { workspace = true, default-features = true }
 easytier-management = { workspace = true, features = ["management", "proxy-packet"] }
 tokio = { workspace = true, default-features = true, features = ["full"] }
 
-dashmap.workspace = true
-once_cell.workspace = true
-
 tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-os = "2.4.0"
 tauri-plugin-process = "2.4.0"

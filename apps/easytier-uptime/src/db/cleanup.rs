@@ -45,11 +45,6 @@ impl CleanupManager {
         }
     }
 
-    /// 使用默认配置创建清理管理器
-    pub fn with_default_config(db: Db) -> Self {
-        Self::new(db, CleanupConfig::default())
-    }
-
     /// 启动自动清理任务
     pub async fn start_auto_cleanup(&self) -> anyhow::Result<()> {
         if self.config.auto_cleanup_enabled {
@@ -77,41 +72,27 @@ impl CleanupManager {
         Ok(())
     }
 
-    /// 停止自动清理任务
-    pub fn stop_auto_cleanup(&self) {
-        self.running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-
     /// 执行一次完整的清理操作
     pub async fn perform_cleanup(db: &Db, config: &CleanupConfig) -> anyhow::Result<CleanupResult> {
-        let mut result = CleanupResult::default();
-
-        // 清理旧的健康记录
-        let health_cleanup_result =
+        let old_health_records_cleaned =
             Self::cleanup_old_health_records(db, config.health_record_retention_days).await?;
-        result.old_health_records_cleaned = health_cleanup_result.records_removed;
-
-        // 清理过量的健康记录
-        let excess_cleanup_result =
+        let excess_health_records_cleaned =
             Self::cleanup_excess_health_records(db, config.max_health_records_per_node).await?;
-        result.excess_health_records_cleaned = excess_cleanup_result.records_removed;
+        let (vacuum_performed, analyze_performed) = Self::perform_database_maintenance(db).await?;
 
-        // 数据库维护
-        let maintenance_result = Self::perform_database_maintenance(db).await?;
-        result.vacuum_performed = maintenance_result.vacuum_performed;
-        result.analyze_performed = maintenance_result.analyze_performed;
-
+        let result = CleanupResult {
+            old_health_records_cleaned,
+            excess_health_records_cleaned,
+            vacuum_performed,
+            analyze_performed,
+        };
         info!("Cleanup completed: {:?}", result);
 
         Ok(result)
     }
 
     /// 清理旧的健康记录
-    async fn cleanup_old_health_records(
-        db: &Db,
-        days: i64,
-    ) -> anyhow::Result<CleanupHealthRecordsResult> {
+    async fn cleanup_old_health_records(db: &Db, days: i64) -> anyhow::Result<u64> {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).fixed_offset();
 
         let result = health_records::Entity::delete_many()
@@ -128,14 +109,11 @@ impl CleanupManager {
             );
         }
 
-        Ok(CleanupHealthRecordsResult { records_removed })
+        Ok(records_removed)
     }
 
     /// 清理过量的健康记录
-    async fn cleanup_excess_health_records(
-        db: &Db,
-        max_records: u64,
-    ) -> anyhow::Result<CleanupExcessRecordsResult> {
+    async fn cleanup_excess_health_records(db: &Db, max_records: u64) -> anyhow::Result<u64> {
         // 获取所有节点
         let nodes = shared_nodes::Entity::find().all(db.orm_db()).await?;
 
@@ -186,13 +164,11 @@ impl CleanupManager {
             );
         }
 
-        Ok(CleanupExcessRecordsResult {
-            records_removed: total_removed,
-        })
+        Ok(total_removed)
     }
 
     /// 执行数据库维护操作
-    async fn perform_database_maintenance(db: &Db) -> anyhow::Result<DatabaseMaintenanceResult> {
+    async fn perform_database_maintenance(db: &Db) -> anyhow::Result<(bool, bool)> {
         let mut vacuum_performed = false;
         let mut analyze_performed = false;
 
@@ -215,7 +191,7 @@ impl CleanupManager {
         }
 
         // 执行 VACUUM（仅在需要时）
-        if vacuum_performed || analyze_performed {
+        if analyze_performed {
             match db
                 .orm_db()
                 .execute_raw(Statement::from_string(
@@ -234,38 +210,7 @@ impl CleanupManager {
             }
         }
 
-        Ok(DatabaseMaintenanceResult {
-            vacuum_performed,
-            analyze_performed,
-        })
-    }
-
-    /// 获取数据库统计信息
-    pub async fn get_database_stats(db: &Db) -> anyhow::Result<DatabaseStats> {
-        let total_nodes = shared_nodes::Entity::find().count(db.orm_db()).await?;
-
-        let total_health_records = health_records::Entity::find().count(db.orm_db()).await?;
-
-        let active_nodes = shared_nodes::Entity::find()
-            .filter(shared_nodes::Column::IsActive.eq(true))
-            .count(db.orm_db())
-            .await?;
-
-        Ok(DatabaseStats {
-            total_nodes,
-            active_nodes,
-            total_health_records,
-        })
-    }
-
-    /// 获取清理配置
-    pub fn get_config(&self) -> &CleanupConfig {
-        &self.config
-    }
-
-    /// 更新清理配置
-    pub fn update_config(&mut self, config: CleanupConfig) {
-        self.config = config;
+        Ok((vacuum_performed, analyze_performed))
     }
 }
 
@@ -273,43 +218,9 @@ impl CleanupManager {
 #[derive(Default, Debug, Clone, serde::Serialize)]
 pub struct CleanupResult {
     pub old_health_records_cleaned: u64,
-    pub old_instances_cleaned: u64,
     pub excess_health_records_cleaned: u64,
     pub vacuum_performed: bool,
     pub analyze_performed: bool,
-}
-
-/// 健康记录清理结果
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct CleanupHealthRecordsResult {
-    pub records_removed: u64,
-}
-
-/// 停止实例清理结果
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct CleanupStoppedInstancesResult {
-    pub instances_removed: u64,
-}
-
-/// 过量记录清理结果
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct CleanupExcessRecordsResult {
-    pub records_removed: u64,
-}
-
-/// 数据库维护结果
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct DatabaseMaintenanceResult {
-    pub vacuum_performed: bool,
-    pub analyze_performed: bool,
-}
-
-/// 数据库统计信息
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct DatabaseStats {
-    pub total_nodes: u64,
-    pub active_nodes: u64,
-    pub total_health_records: u64,
 }
 
 #[cfg(test)]
@@ -320,41 +231,15 @@ mod tests {
     #[tokio::test]
     async fn test_cleanup_manager() {
         let db = Db::memory_db().await;
-        let cleanup_manager = CleanupManager::with_default_config(db.clone());
-
-        // 测试获取配置
-        let config = cleanup_manager.get_config();
+        let config = CleanupConfig::default();
         assert_eq!(config.health_record_retention_days, 30);
 
-        // 测试清理操作
-        let result = CleanupManager::perform_cleanup(&db, config).await.unwrap();
-        println!("Cleanup result: {:?}", result);
+        let result = CleanupManager::perform_cleanup(&db, &config).await.unwrap();
+        assert_eq!(result.old_health_records_cleaned, 0);
+        assert_eq!(result.excess_health_records_cleaned, 0);
 
-        // 测试获取统计信息
-        let stats = CleanupManager::get_database_stats(&db).await.unwrap();
-        println!("Database stats: {:?}", stats);
-    }
-
-    #[tokio::test]
-    async fn test_cleanup_config() {
-        let config = CleanupConfig {
-            health_record_retention_days: 7,
-            max_health_records_per_node: 500,
-            cleanup_interval_seconds: 1800,
-            auto_cleanup_enabled: false,
-        };
-
-        let db = Db::memory_db().await;
-        let mut cleanup_manager = CleanupManager::new(db, config.clone());
-
-        assert_eq!(cleanup_manager.get_config().health_record_retention_days, 7);
-
-        // 测试更新配置
-        let new_config = CleanupConfig::default();
-        cleanup_manager.update_config(new_config);
-        assert_eq!(
-            cleanup_manager.get_config().health_record_retention_days,
-            30
-        );
+        let stats = db.get_database_stats().await.unwrap();
+        assert_eq!(stats.total_nodes, 0);
+        assert_eq!(stats.total_health_records, 0);
     }
 }

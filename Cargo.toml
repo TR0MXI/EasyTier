@@ -67,7 +67,6 @@ indoc = "2.0.8"
 jemalloc-sys = { package = "tikv-jemalloc-sys", version = "0.7.1" }
 log = "0.4.35"
 mimalloc = "0.1.52"
-once_cell = "1.21.4"
 optionize = "0.6.0"
 # Pin PR #103 until a release fixes destruction of maps sharing a collector.
 papaya = { git = "https://github.com/ibraheemdev/papaya.git", rev = "1d914b94d846da6185380b814d09758624fd9f7e" }

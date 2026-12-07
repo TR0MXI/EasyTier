@@ -90,17 +90,6 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
             });
         }
 
-        let service = Arc::downgrade(self);
-        self.tasks.lock().spawn(async move {
-            loop {
-                crate::foundation::time::sleep(Duration::from_secs(1)).await;
-                let Some(service) = service.upgrade() else {
-                    break;
-                };
-                service.engine.remove_expired_fragments();
-            }
-        });
-
         let guard = self
             .packets
             .register_peer_filter(Arc::new(IcmpProxyServiceFilter {
@@ -115,6 +104,7 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
                 let Some(service) = service.upgrade() else {
                     break;
                 };
+                service.engine.remove_expired_fragments();
                 service
                     .engine
                     .remove_expired_entries(Duration::from_secs(20));
@@ -260,15 +250,7 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> PeerPacketFilter
     }
 
     fn should_skip_peer_packet(&self, packet: &ZCPacket) -> bool {
-        let Some(hdr) = packet.peer_manager_header() else {
-            return true;
-        };
-        if hdr.packet_type != crate::packet::PacketType::Data as u8 || hdr.is_no_proxy() {
-            return true;
-        }
-        let payload = packet.payload();
-        // 快速过滤非 IPv4 或非 ICMP 载荷，避免为 TCP/UDP 包装箱异步 Future。
-        payload.len() < 20 || (payload[0] >> 4) != 4 || payload[9] != 1
+        super::should_skip_ipv4_proxy_packet(packet, 1)
     }
 
     async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {

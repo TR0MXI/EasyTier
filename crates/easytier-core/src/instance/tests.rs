@@ -440,6 +440,80 @@ mod portable_runtime {
         Ok(CoreInstance::new(config, test_adapters(None))?)
     }
 
+    #[derive(Default)]
+    struct TestRuntimeHost {
+        handle: Option<tokio::runtime::Handle>,
+        fail_prepare: bool,
+        block_prepare: bool,
+        prepare_started: Notify,
+        prepare_release: Notify,
+        shutdown_calls: AtomicUsize,
+        shutdown_requested: AtomicBool,
+    }
+
+    impl TestRuntimeHost {
+        fn with_handle(handle: tokio::runtime::Handle) -> Self {
+            Self {
+                handle: Some(handle),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl InstanceRuntimeHost for TestRuntimeHost {
+        fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+            self.handle.clone()
+        }
+
+        async fn prepare(
+            &self,
+            _packet_plane: Arc<CorePacketPlane>,
+        ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
+            if let Some(handle) = &self.handle {
+                assert_eq!(tokio::runtime::Handle::current().id(), handle.id());
+            }
+            self.prepare_started.notify_one();
+            if self.fail_prepare {
+                anyhow::bail!("host prepare failed");
+            }
+            if self.block_prepare {
+                self.prepare_release.notified().await;
+            }
+            Ok(None)
+        }
+
+        async fn shutdown(&self) {
+            if let Some(handle) = &self.handle {
+                assert_eq!(tokio::runtime::Handle::current().id(), handle.id());
+            }
+            self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn request_shutdown(&self) {
+            self.shutdown_requested.store(true, Ordering::Release);
+        }
+    }
+
+    fn build_instance_with_runtime_host(
+        name: &str,
+        runtime_host: Arc<dyn InstanceRuntimeHost>,
+    ) -> Arc<CoreInstance<TestHost>> {
+        let mut adapters = test_adapters(None);
+        adapters.instance_runtime = runtime_host;
+        CoreInstance::new(test_config(name), adapters).unwrap()
+    }
+
+    async fn wait_until_stopped(instance: &CoreInstance<TestHost>, msg: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while instance.state() != CoreInstanceState::Stopped {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect(msg);
+    }
+
     #[tokio::test]
     async fn instance_lifecycle_returns_structured_instance_errors() {
         let instance = build_instance(test_config("structured-errors")).unwrap();
@@ -1403,61 +1477,22 @@ virtual_ip = "10.82.0.2/24"
 
     #[tokio::test]
     async fn dropping_core_instance_requests_host_shutdown() {
-        struct DropAwareRuntimeHost(Arc<AtomicBool>);
-
-        #[async_trait]
-        impl InstanceRuntimeHost for DropAwareRuntimeHost {
-            async fn prepare(
-                &self,
-                _packet_plane: Arc<CorePacketPlane>,
-            ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
-                Ok(None)
-            }
-
-            async fn shutdown(&self) {}
-
-            fn request_shutdown(&self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-
-        let shutdown_requested = Arc::new(AtomicBool::new(false));
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let mut adapters = adapters(None, Arc::new(packet_sink));
-        adapters.instance_runtime = Arc::new(DropAwareRuntimeHost(shutdown_requested.clone()));
-        let instance = CoreInstance::new(test_config("drop-cleanup"), adapters).unwrap();
+        let runtime_host = Arc::new(TestRuntimeHost::default());
+        let instance = build_instance_with_runtime_host("drop-cleanup", runtime_host.clone());
 
         drop(instance);
 
-        assert!(shutdown_requested.load(Ordering::Acquire));
+        assert!(runtime_host.shutdown_requested.load(Ordering::Acquire));
     }
 
     #[tokio::test]
     async fn host_prepare_failure_runs_unified_cleanup() {
-        #[derive(Default)]
-        struct FailingRuntimeHost {
-            shutdown_calls: AtomicUsize,
-        }
-
-        #[async_trait]
-        impl InstanceRuntimeHost for FailingRuntimeHost {
-            async fn prepare(
-                &self,
-                _packet_plane: Arc<CorePacketPlane>,
-            ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
-                anyhow::bail!("host prepare failed")
-            }
-
-            async fn shutdown(&self) {
-                self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let runtime_host = Arc::new(FailingRuntimeHost::default());
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let mut adapters = adapters(None, Arc::new(packet_sink));
-        adapters.instance_runtime = runtime_host.clone();
-        let instance = CoreInstance::new(test_config("host-prepare-failure"), adapters).unwrap();
+        let runtime_host = Arc::new(TestRuntimeHost {
+            fail_prepare: true,
+            ..Default::default()
+        });
+        let instance =
+            build_instance_with_runtime_host("host-prepare-failure", runtime_host.clone());
 
         let error = instance.start().await.unwrap_err();
 
@@ -1549,34 +1584,12 @@ virtual_ip = "10.82.0.2/24"
 
     #[tokio::test]
     async fn aborting_host_prepare_runs_unified_cleanup() {
-        #[derive(Default)]
-        struct BlockingPrepareRuntimeHost {
-            prepare_started: Notify,
-            prepare_release: Notify,
-            shutdown_calls: AtomicUsize,
-        }
-
-        #[async_trait]
-        impl InstanceRuntimeHost for BlockingPrepareRuntimeHost {
-            async fn prepare(
-                &self,
-                _packet_plane: Arc<CorePacketPlane>,
-            ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
-                self.prepare_started.notify_one();
-                self.prepare_release.notified().await;
-                Ok(None)
-            }
-
-            async fn shutdown(&self) {
-                self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let runtime_host = Arc::new(BlockingPrepareRuntimeHost::default());
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let mut adapters = adapters(None, Arc::new(packet_sink));
-        adapters.instance_runtime = runtime_host.clone();
-        let instance = CoreInstance::new(test_config("aborted-host-prepare"), adapters).unwrap();
+        let runtime_host = Arc::new(TestRuntimeHost {
+            block_prepare: true,
+            ..Default::default()
+        });
+        let instance =
+            build_instance_with_runtime_host("aborted-host-prepare", runtime_host.clone());
         let start = tokio::spawn({
             let instance = instance.clone();
             async move { instance.start().await }
@@ -1585,13 +1598,7 @@ virtual_ip = "10.82.0.2/24"
 
         start.abort();
         assert!(start.await.unwrap_err().is_cancelled());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while instance.state() != CoreInstanceState::Stopped {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("aborted Host prepare should stop the instance");
+        wait_until_stopped(&instance, "aborted Host prepare should stop the instance").await;
 
         assert!(!instance.is_ready());
         assert_eq!(runtime_host.shutdown_calls.load(Ordering::Relaxed), 1);
@@ -1599,37 +1606,6 @@ virtual_ip = "10.82.0.2/24"
 
     #[test]
     fn host_executor_routes_lifecycle_and_cancelled_start() {
-        struct ExecutorRuntimeHost {
-            handle: tokio::runtime::Handle,
-            block_prepare: bool,
-            prepare_started: Notify,
-            shutdown_calls: AtomicUsize,
-        }
-
-        #[async_trait]
-        impl InstanceRuntimeHost for ExecutorRuntimeHost {
-            fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
-                Some(self.handle.clone())
-            }
-
-            async fn prepare(
-                &self,
-                _packet_plane: Arc<CorePacketPlane>,
-            ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
-                assert_eq!(tokio::runtime::Handle::current().id(), self.handle.id());
-                self.prepare_started.notify_one();
-                if self.block_prepare {
-                    std::future::pending::<()>().await;
-                }
-                Ok(None)
-            }
-
-            async fn shutdown(&self) {
-                assert_eq!(tokio::runtime::Handle::current().id(), self.handle.id());
-                self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
         for block_prepare in [false, true] {
             let executor = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -1640,18 +1616,13 @@ virtual_ip = "10.82.0.2/24"
                 .enable_all()
                 .build()
                 .unwrap();
-            let runtime_host = Arc::new(ExecutorRuntimeHost {
-                handle: executor.handle().clone(),
+            let runtime_host = Arc::new(TestRuntimeHost {
                 block_prepare,
-                prepare_started: Notify::new(),
-                shutdown_calls: AtomicUsize::new(0),
+                ..TestRuntimeHost::with_handle(executor.handle().clone())
             });
             let instance = {
                 let _runtime = executor.enter();
-                let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-                let mut adapters = adapters(None, Arc::new(packet_sink));
-                adapters.instance_runtime = runtime_host.clone();
-                CoreInstance::new(test_config("host-executor"), adapters).unwrap()
+                build_instance_with_runtime_host("host-executor", runtime_host.clone())
             };
             caller.block_on(async {
                 if block_prepare {
@@ -1672,13 +1643,11 @@ virtual_ip = "10.82.0.2/24"
                     assert_eq!(instance.state(), CoreInstanceState::Running);
                     instance.stop().await;
                 }
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while instance.state() != CoreInstanceState::Stopped {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                })
-                .await
-                .expect("lifecycle cleanup must complete on the Host executor");
+                wait_until_stopped(
+                    &instance,
+                    "lifecycle cleanup must complete on the Host executor",
+                )
+                .await;
                 assert_eq!(runtime_host.shutdown_calls.load(Ordering::Relaxed), 1);
             });
         }
@@ -1686,44 +1655,14 @@ virtual_ip = "10.82.0.2/24"
 
     #[test]
     fn cancelled_stop_before_executor_poll_still_finishes_cleanup() {
-        struct ExecutorRuntimeHost {
-            handle: tokio::runtime::Handle,
-            shutdown_calls: AtomicUsize,
-        }
-
-        #[async_trait]
-        impl InstanceRuntimeHost for ExecutorRuntimeHost {
-            fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
-                Some(self.handle.clone())
-            }
-
-            async fn prepare(
-                &self,
-                _packet_plane: Arc<CorePacketPlane>,
-            ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
-                Ok(None)
-            }
-
-            async fn shutdown(&self) {
-                assert_eq!(tokio::runtime::Handle::current().id(), self.handle.id());
-                self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let runtime_host = Arc::new(ExecutorRuntimeHost {
-            handle: executor.handle().clone(),
-            shutdown_calls: AtomicUsize::new(0),
-        });
+        let runtime_host = Arc::new(TestRuntimeHost::with_handle(executor.handle().clone()));
         let instance = {
             let _runtime = executor.enter();
-            let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-            let mut adapters = adapters(None, Arc::new(packet_sink));
-            adapters.instance_runtime = runtime_host.clone();
-            CoreInstance::new(test_config("cancel-stop-before-poll"), adapters).unwrap()
+            build_instance_with_runtime_host("cancel-stop-before-poll", runtime_host.clone())
         };
         executor.block_on(instance.start()).unwrap();
         assert_eq!(instance.state(), CoreInstanceState::Running);
@@ -1740,15 +1679,10 @@ virtual_ip = "10.82.0.2/24"
         });
         drop(caller);
 
-        executor.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while instance.state() != CoreInstanceState::Stopped {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("cancelled stop must still finish on the instance executor");
-        });
+        executor.block_on(wait_until_stopped(
+            &instance,
+            "cancelled stop must still finish on the instance executor",
+        ));
         assert_eq!(runtime_host.shutdown_calls.load(Ordering::Relaxed), 1);
     }
 
@@ -3114,24 +3048,6 @@ virtual_ip = "10.82.0.2/24"
 
         #[test]
         fn dynamic_proxy_start_uses_instance_executor_after_caller_runtime_exits() {
-            struct ExecutorRuntimeHost(tokio::runtime::Handle);
-
-            #[async_trait]
-            impl InstanceRuntimeHost for ExecutorRuntimeHost {
-                fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
-                    Some(self.0.clone())
-                }
-
-                async fn prepare(
-                    &self,
-                    _packet_plane: Arc<CorePacketPlane>,
-                ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
-                    Ok(None)
-                }
-
-                async fn shutdown(&self) {}
-            }
-
             let executor = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -3149,7 +3065,7 @@ virtual_ip = "10.82.0.2/24"
                 let (packet_sink, _packets) = tokio::sync::mpsc::channel(16);
                 let mut adapters = adapters_with_host(host.clone(), None, Arc::new(packet_sink));
                 adapters.instance_runtime =
-                    Arc::new(ExecutorRuntimeHost(executor.handle().clone()));
+                    Arc::new(TestRuntimeHost::with_handle(executor.handle().clone()));
                 CoreInstance::new(config, adapters).unwrap()
             };
             caller.block_on(async {

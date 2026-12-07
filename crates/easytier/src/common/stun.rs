@@ -109,10 +109,7 @@ pub fn runtime_stun_info_collector(socket_context: SocketContext) -> StunInfoCol
 
 #[cfg(test)]
 fn unix_timestamp() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    easytier_core::foundation::time::unix_timestamp() as i64
 }
 
 #[cfg(test)]

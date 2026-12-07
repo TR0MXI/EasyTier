@@ -53,14 +53,12 @@ use tauri::{AppHandle, Emitter, Manager as _};
 #[cfg(not(target_os = "android"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-static INSTANCE_MANAGER: once_cell::sync::Lazy<RwLock<Option<Arc<NativeInstanceManager>>>> =
-    once_cell::sync::Lazy::new(|| RwLock::new(None));
+static INSTANCE_MANAGER: RwLock<Option<Arc<NativeInstanceManager>>> = RwLock::const_new(None);
 
-static RPC_RING_UUID: once_cell::sync::Lazy<uuid::Uuid> =
-    once_cell::sync::Lazy::new(uuid::Uuid::new_v4);
+static RPC_RING_UUID: std::sync::LazyLock<uuid::Uuid> =
+    std::sync::LazyLock::new(uuid::Uuid::new_v4);
 
-static CLIENT_MANAGER: once_cell::sync::Lazy<RwLock<Option<manager::GUIClientManager>>> =
-    once_cell::sync::Lazy::new(|| RwLock::new(None));
+static CLIENT_MANAGER: RwLock<Option<manager::GUIClientManager>> = RwLock::const_new(None);
 
 type BoxedTunnelListener = Box<dyn SocketListener<Accepted = Box<dyn Tunnel>>>;
 
@@ -75,11 +73,9 @@ struct RpcServer {
     _server: ApiRpcServer<BoxedTunnelListener>,
     bind_url: Option<url::Url>,
 }
-static RPC_SERVER: once_cell::sync::Lazy<Mutex<Option<RpcServer>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(None));
+static RPC_SERVER: Mutex<Option<RpcServer>> = Mutex::const_new(None);
 
-static WEB_CLIENT: once_cell::sync::Lazy<RwLock<Option<WebClient>>> =
-    once_cell::sync::Lazy::new(|| RwLock::new(None));
+static WEB_CLIENT: RwLock<Option<WebClient>> = RwLock::const_new(None);
 
 macro_rules! get_client_manager {
     () => {{
@@ -387,22 +383,23 @@ fn init_service() -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "android"))]
+fn ensure_service_dir(path_str: &str, field_name: &str) -> Result<(), String> {
+    let path = std::path::Path::new(path_str);
+    if !path.exists() {
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    } else if !path.is_dir() {
+        return Err(format!("{field_name} exists but is not a directory"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 fn init_service(opts: Option<service::ServiceOptions>) -> Result<(), String> {
     match opts {
         Some(args) => {
-            let path = std::path::Path::new(&args.config_dir);
-            if !path.exists() {
-                std::fs::create_dir_all(&args.config_dir).map_err(|e| e.to_string())?;
-            } else if !path.is_dir() {
-                return Err("config_dir exists but is not a directory".to_string());
-            }
-            let path = std::path::Path::new(&args.file_log_dir);
-            if !path.exists() {
-                std::fs::create_dir_all(&args.file_log_dir).map_err(|e| e.to_string())?;
-            } else if !path.is_dir() {
-                return Err("file_log_dir exists but is not a directory".to_string());
-            }
+            ensure_service_dir(&args.config_dir, "config_dir")?;
+            ensure_service_dir(&args.file_log_dir, "file_log_dir")?;
 
             service::install(args).map_err(|e| format!("{:#}", e))?;
         }

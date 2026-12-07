@@ -859,7 +859,9 @@ pub(super) fn close_udp_session<K: Eq + std::hash::Hash>(
     let _ = close.send(true);
 }
 
-pub(super) fn close_all_udp_sessions(sessions: &UdpSessionRegistry) {
+pub(super) fn close_all_udp_sessions<K: Eq + std::hash::Hash>(
+    sessions: &DashMap<K, UdpSessionRegistryEntry>,
+) {
     let close_senders = sessions
         .iter()
         .map(|entry| entry.value().close.clone())
@@ -868,19 +870,6 @@ pub(super) fn close_all_udp_sessions(sessions: &UdpSessionRegistry) {
         let _ = close.send(true);
     }
     sessions.clear();
-}
-
-pub(super) fn close_all_classified_udp_sessions(
-    classified_sessions: &ClassifiedUdpSessionRegistry,
-) {
-    let close_senders = classified_sessions
-        .iter()
-        .map(|entry| entry.value().close.clone())
-        .collect::<Vec<_>>();
-    for close in close_senders {
-        let _ = close.send(true);
-    }
-    classified_sessions.clear();
 }
 
 fn ring_socket_error_to_io(error: crate::socket::ring::RingSocketError) -> io::Error {

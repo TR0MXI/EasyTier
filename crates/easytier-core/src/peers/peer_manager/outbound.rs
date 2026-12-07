@@ -60,8 +60,7 @@ use super::{
     pipeline::{self, NicPacketPipeline},
     should_mark_recent_traffic_for_fanout,
 };
-#[cfg(test)]
-use crate::proto::core_peer::peer::Route as CoreRoute;
+use crate::peers::route::NextHopPolicy;
 use crate::{
     config::{PeerId, peers::HostRoutingPolicy},
     packet::{CompressorAlgo, PacketType, ZCPacket, compressor::DefaultCompressor},
@@ -86,11 +85,10 @@ pub(super) struct PeerPacketEncoding {
 }
 
 impl PeerPacketEncoding {
-    pub(super) async fn encode(&self, msg: &mut ZCPacket) -> Result<(), Error> {
+    pub(super) fn encode(&self, msg: &mut ZCPacket) -> Result<(), Error> {
         let compressor = DefaultCompressor {};
         compressor
             .compress(msg, self.data_compress_algo)
-            .await
             .with_context(|| "compress failed")?;
         if !self.is_secure_mode_enabled {
             self.encryptor
@@ -317,6 +315,17 @@ impl PeerPacketIo {
         .await
     }
 
+    fn encode_packet_with_metrics(&self, msg: &mut ZCPacket) -> Result<(), Error> {
+        self.counters
+            .compress_tx_bytes_before
+            .add(msg.buf_len() as u64);
+        self.encoding.encode(msg)?;
+        self.counters
+            .compress_tx_bytes_after
+            .add(msg.buf_len() as u64);
+        Ok(())
+    }
+
     pub async fn send_msg_for_proxy(
         &self,
         mut msg: ZCPacket,
@@ -326,19 +335,14 @@ impl PeerPacketIo {
         self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
 
-        if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
+        if msg
+            .peer_manager_header()
+            .is_some_and(|h| h.packet_type == PacketType::Data as u8)
+        {
             msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
         }
 
-        self.counters
-            .compress_tx_bytes_before
-            .add(msg.buf_len() as u64);
-
-        self.encoding.encode(&mut msg).await?;
-
-        self.counters
-            .compress_tx_bytes_after
-            .add(msg.buf_len() as u64);
+        self.encode_packet_with_metrics(&mut msg)?;
 
         let msg_len = msg.buf_len() as u64;
         let result = send_msg_internal(
@@ -381,19 +385,6 @@ impl PeerPacketIo {
             .unwrap_or(64);
         let ipv6_inet = cidr::Ipv6Inet::new(*ipv6_addr, network_length).unwrap();
         ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
-    }
-
-    #[cfg(test)]
-    pub(super) fn select_ipv4_broadcast_peers<'a>(
-        routes: impl IntoIterator<Item = &'a CoreRoute>,
-        my_peer_id: PeerId,
-    ) -> Vec<PeerId> {
-        routes
-            .into_iter()
-            .filter_map(|route| {
-                (route.peer_id != my_peer_id && route.ipv4_addr.is_some()).then_some(route.peer_id)
-            })
-            .collect()
     }
 
     fn resolve_dst_peers_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (DstPeers, bool) {
@@ -541,15 +532,7 @@ impl PeerPacketIo {
             return Ok(());
         }
 
-        self.counters
-            .compress_tx_bytes_before
-            .add(msg.buf_len() as u64);
-
-        self.encoding.encode(&mut msg).await?;
-
-        self.counters
-            .compress_tx_bytes_after
-            .add(msg.buf_len() as u64);
+        self.encode_packet_with_metrics(&mut msg)?;
 
         msg.mut_peer_manager_header()
             .expect("peer manager header verified on entry")
@@ -655,17 +638,25 @@ pub(crate) async fn send_msg_internal(
     };
     let is_forwarded = !peers.is_self(hdr.from_peer_id.get());
     let send_result = async {
-        if let Some(gateway) = latency_first_gateway {
-            if !relay_peer_map.is_secure_mode_enabled() || is_forwarded {
-                if peers.has_peer(gateway) {
-                    return peers.send_msg_directly(msg, gateway).await;
-                } else if foreign_network_client.has_next_hop(gateway) {
-                    return foreign_network_client.send_msg(msg, gateway).await;
-                }
-            } else if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
-                return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
+        let msg = if let Some(gateway) = latency_first_gateway {
+            match try_send_via_gateway(
+                peers,
+                foreign_network_client,
+                relay_peer_map,
+                msg,
+                gateway,
+                dst_peer_id,
+                policy.clone(),
+                is_forwarded,
+            )
+            .await
+            {
+                Ok(res) => return res,
+                Err(msg) => msg,
             }
-        }
+        } else {
+            msg
+        };
         let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
             match peer.try_send_msg(msg).await? {
                 None => return Ok(()),
@@ -682,12 +673,20 @@ pub(crate) async fn send_msg_internal(
         } else if foreign_network_client.has_next_hop(dst_peer_id) {
             foreign_network_client.send_msg(msg, dst_peer_id).await
         } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()) {
-            if !relay_peer_map.is_secure_mode_enabled() || is_forwarded {
-                if peers.has_peer(gateway) {
-                    peers.send_msg_directly(msg, gateway).await
-                } else if foreign_network_client.has_next_hop(gateway) {
-                    foreign_network_client.send_msg(msg, gateway).await
-                } else {
+            match try_send_via_gateway(
+                peers,
+                foreign_network_client,
+                relay_peer_map,
+                msg,
+                gateway,
+                dst_peer_id,
+                policy,
+                is_forwarded,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
                     tracing::warn!(
                         ?gateway,
                         ?dst_peer_id,
@@ -695,15 +694,6 @@ pub(crate) async fn send_msg_internal(
                     );
                     Err(Error::RouteError(None))
                 }
-            } else if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
-                relay_peer_map.send_msg(msg, dst_peer_id, policy).await
-            } else {
-                tracing::warn!(
-                    ?gateway,
-                    ?dst_peer_id,
-                    "cannot send msg to peer through gateway"
-                );
-                Err(Error::RouteError(None))
             }
         } else {
             tracing::debug!(?dst_peer_id, "no gateway for peer");
@@ -721,6 +711,29 @@ pub(crate) async fn send_msg_internal(
     }
 
     send_result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_send_via_gateway(
+    peers: &PeerMap,
+    foreign_network_client: &Arc<ForeignNetworkClient>,
+    relay_peer_map: &Arc<RelayPeerMap>,
+    msg: ZCPacket,
+    gateway: PeerId,
+    dst_peer_id: PeerId,
+    policy: NextHopPolicy,
+    is_forwarded: bool,
+) -> Result<Result<(), Error>, ZCPacket> {
+    if !relay_peer_map.is_secure_mode_enabled() || is_forwarded {
+        if peers.has_peer(gateway) {
+            return Ok(peers.send_msg_directly(msg, gateway).await);
+        } else if foreign_network_client.has_next_hop(gateway) {
+            return Ok(foreign_network_client.send_msg(msg, gateway).await);
+        }
+    } else if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
+        return Ok(relay_peer_map.send_msg(msg, dst_peer_id, policy).await);
+    }
+    Err(msg)
 }
 
 impl PeerManagerCore {

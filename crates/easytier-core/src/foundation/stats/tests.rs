@@ -236,33 +236,6 @@ async fn test_metrics_by_prefix() {
 }
 
 #[tokio::test]
-async fn test_cleanup_mechanism() {
-    let stats = StatsManager::new();
-
-    // 创建一些计数器
-    let counter1 = stats.get_simple_counter(MetricName::PeerRpcClientTx);
-    counter1.set(10);
-
-    let labels = LabelSet::new().with_label("test", "value");
-    let counter2 = stats.get_counter(MetricName::TrafficBytesTx, labels);
-    counter2.set(20);
-
-    // 验证计数器存在
-    assert_eq!(stats.metric_count(), 2);
-
-    // 注意：实际的清理测试需要等待3分钟，这在单元测试中不现实
-    // 这里我们只验证清理机制的基本结构是否正确
-    // 清理逻辑在后台线程中运行，会自动删除超过3分钟未更新的条目
-
-    // 验证计数器仍然可以正常工作
-    counter1.inc();
-    assert_eq!(counter1.get(), 11);
-
-    counter2.add(5);
-    assert_eq!(counter2.get(), 25);
-}
-
-#[tokio::test]
 async fn test_cleanup_keeps_metrics_with_live_handles() {
     let stats = StatsManager::new();
     stats.stop_cleanup_task().await;
@@ -297,28 +270,6 @@ async fn test_cleanup_retains_recently_updated_metrics_for_three_epochs() {
 
     cleanup_metrics(&stats.counters, METRIC_RETENTION_EPOCHS + 1);
     assert_eq!(stats.metric_count(), 0);
-}
-
-#[tokio::test]
-async fn test_prometheus_export_format() {
-    let stats_manager = StatsManager::new();
-
-    let counter = stats_manager.get_counter(
-        MetricName::PeerRpcClientTx,
-        LabelSet::new()
-            .with_label_type(LabelType::SrcPeerId(123))
-            .with_label_type(LabelType::ServiceName("test".to_string())),
-    );
-    counter.add(42);
-
-    let prometheus_text = stats_manager.export_prometheus();
-
-    println!("{}", prometheus_text);
-
-    assert!(prometheus_text.contains("peer_rpc_client_tx"));
-    assert!(prometheus_text.contains("42"));
-    assert!(prometheus_text.contains("src_peer_id=\"123\""));
-    assert!(prometheus_text.contains("service_name=\"test\""));
 }
 
 #[test]
