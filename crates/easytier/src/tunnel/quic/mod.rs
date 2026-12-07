@@ -365,63 +365,102 @@ pub const QUIC_VERSION_ETQ1: u32 = 0x45545131;
 
 pub const QUIC_TUNNEL_MAX_UDP_PAYLOAD: u16 = 1452;
 
-pub fn transport_config() -> Arc<TransportConfig> {
-    transport_config_with_max_mtu(QUIC_TUNNEL_MAX_UDP_PAYLOAD)
+/// Single-stream receive window kept below `quinn-proto`'s hard `MAX_CHUNKS`
+/// (1024) reassembly gap cap: at `1200 B` minimum QUIC datagrams, 1 MiB holds
+/// at most ~873 full packets in flight per stream, preventing scattered drops
+/// or AQM pacing from tearing down the connection with
+/// `INTERNAL_ERROR("too many gaps in stream buffer")`.
+const QUIC_STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
+const QUIC_CONN_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+enum QuicTransportProfile {
+    /// Direct OS UDP tunnel (`quic://`): supports kernel GSO and DPLPMTUD.
+    DirectUdp { max_udp_payload_size: u16 },
+    /// Overlay-encapsulated `quic_proxy` over an abstract socket: no kernel GSO
+    /// and bounded by the overlay MTU, so keep single-packet pacing and fixed
+    /// 1200-byte MTU without inner DPLPMTUD probes.
+    OverlayProxy,
 }
 
-pub(crate) fn transport_config_with_max_mtu(max_udp_payload_size: u16) -> Arc<TransportConfig> {
-    let max_mtu = max_udp_payload_size.max(1200);
-    let mut mtu_discovery = MtuDiscoveryConfig::default();
-    mtu_discovery.upper_bound(max_mtu);
-
+fn build_transport_config(profile: QuicTransportProfile) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
 
     config
         .max_concurrent_bidi_streams(2048u32.into())
         .max_concurrent_uni_streams(0u8.into())
-        .stream_receive_window((4 * 1024 * 1024u32).into())
-        .receive_window((16 * 1024 * 1024u32).into())
-        .send_window(16 * 1024 * 1024)
+        .stream_receive_window(QUIC_STREAM_RECEIVE_WINDOW.into())
+        .receive_window(QUIC_CONN_RECEIVE_WINDOW.into())
+        .send_window(QUIC_SEND_WINDOW)
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .initial_mtu(1200)
         .min_mtu(1200)
-        .mtu_discovery_config(Some(mtu_discovery))
         .packet_threshold(4)
         .ack_frequency_config(Some(AckFrequencyConfig::default()))
-        .enable_segmentation_offload(true)
         .congestion_controller_factory(Arc::new(BbrConfig::default()));
+
+    match profile {
+        QuicTransportProfile::DirectUdp {
+            max_udp_payload_size,
+        } => {
+            let max_mtu = max_udp_payload_size.max(1200);
+            let mut mtu_discovery = MtuDiscoveryConfig::default();
+            mtu_discovery.upper_bound(max_mtu);
+            config
+                .mtu_discovery_config(Some(mtu_discovery))
+                .enable_segmentation_offload(true);
+        }
+        QuicTransportProfile::OverlayProxy => {
+            config
+                .mtu_discovery_config(None)
+                .enable_segmentation_offload(false);
+        }
+    }
 
     Arc::new(config)
 }
 
-pub fn server_config() -> ServerConfig {
-    server_config_with_max_mtu(QUIC_TUNNEL_MAX_UDP_PAYLOAD)
+pub fn transport_config() -> Arc<TransportConfig> {
+    build_transport_config(QuicTransportProfile::DirectUdp {
+        max_udp_payload_size: QUIC_TUNNEL_MAX_UDP_PAYLOAD,
+    })
 }
 
-pub(crate) fn server_config_with_max_mtu(max_udp_payload_size: u16) -> ServerConfig {
+pub fn server_config() -> ServerConfig {
     let mut config = ServerConfig::with_crypto(Arc::new(crypto::CryptoConfig));
-    config.transport_config(transport_config_with_max_mtu(max_udp_payload_size));
+    config.transport_config(transport_config());
+    config
+}
+
+pub(crate) fn proxy_server_config() -> ServerConfig {
+    let mut config = ServerConfig::with_crypto(Arc::new(crypto::CryptoConfig));
+    config.transport_config(build_transport_config(QuicTransportProfile::OverlayProxy));
     config
 }
 
 pub fn client_config() -> ClientConfig {
-    client_config_with_max_mtu(QUIC_TUNNEL_MAX_UDP_PAYLOAD)
+    let mut config = ClientConfig::new(Arc::new(crypto::CryptoConfig));
+    config.transport_config(transport_config());
+    config
 }
 
-pub(crate) fn client_config_with_max_mtu(max_udp_payload_size: u16) -> ClientConfig {
+pub(crate) fn proxy_client_config() -> ClientConfig {
     let mut config = ClientConfig::new(Arc::new(crypto::CryptoConfig));
-    config.transport_config(transport_config_with_max_mtu(max_udp_payload_size));
+    config.transport_config(build_transport_config(QuicTransportProfile::OverlayProxy));
     config
 }
 
 /// Client config negotiating [`QUIC_VERSION_ETQ1`], the first choice of
 /// dialers that support the fallback (see [`connect_with_etq1`]).
 pub fn etq1_client_config() -> ClientConfig {
-    etq1_client_config_with_max_mtu(QUIC_TUNNEL_MAX_UDP_PAYLOAD)
+    let mut config = client_config();
+    config.version(QUIC_VERSION_ETQ1);
+    config
 }
 
-pub(crate) fn etq1_client_config_with_max_mtu(max_udp_payload_size: u16) -> ClientConfig {
-    let mut config = client_config_with_max_mtu(max_udp_payload_size);
+pub(crate) fn proxy_etq1_client_config() -> ClientConfig {
+    let mut config = proxy_client_config();
     config.version(QUIC_VERSION_ETQ1);
     config
 }

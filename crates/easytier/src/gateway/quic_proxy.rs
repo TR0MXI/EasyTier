@@ -1,8 +1,8 @@
 use super::hedge::{ErrorCollection, HedgeExt};
 use crate::proto::peer_rpc::KcpConnData as QuicConnData;
 use crate::tunnel::quic::{
-    QUIC_VERSION_ETQ1, client_config_with_max_mtu, endpoint_config_with_max_udp_payload,
-    etq1_client_config_with_max_mtu, server_config_with_max_mtu,
+    QUIC_VERSION_ETQ1, endpoint_config_with_max_udp_payload, proxy_client_config,
+    proxy_etq1_client_config, proxy_server_config,
 };
 use anyhow::{Context, Error, anyhow, ensure};
 use arc_swap::ArcSwapOption;
@@ -294,7 +294,6 @@ struct NatDstQuicConnector {
     /// negotiation and are dialed with legacy version 1 until the entry
     /// expires.
     legacy_version_peers: Arc<ExpiringSet<PeerId>>,
-    max_udp_payload_size: u16,
 }
 
 impl NatDstQuicConnector {
@@ -305,16 +304,15 @@ impl NatDstQuicConnector {
     ) -> impl Future<Output = Result<Connection, ErrorCollection<anyhow::Error>>> + '_ {
         let endpoint = self.endpoint.clone();
         let legacy_version_peers = self.legacy_version_peers.clone();
-        let max_udp_payload_size = self.max_udp_payload_size;
         (0..5)
             .map(move |_| {
                 let endpoint = endpoint.clone();
                 let legacy_version_peers = legacy_version_peers.clone();
                 async move {
                     let config = if version == QUIC_VERSION_ETQ1 {
-                        etq1_client_config_with_max_mtu(max_udp_payload_size)
+                        proxy_etq1_client_config()
                     } else {
-                        client_config_with_max_mtu(max_udp_payload_size)
+                        proxy_client_config()
                     };
                     let ret = endpoint
                         .connect_with(
@@ -770,7 +768,7 @@ impl QuicProxy {
             .ok_or_else(|| anyhow!("no async runtime available for QUIC proxy"))?;
         let mut endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config_with_max_udp_payload(vec![QUIC_VERSION_ETQ1, 1], max_udp_payload_size),
-            Some(server_config_with_max_mtu(max_udp_payload_size)),
+            Some(proxy_server_config()),
             Arc::new(socket),
             runtime,
         )
@@ -778,7 +776,7 @@ impl QuicProxy {
         // Default stays on legacy version 1; ETQ1 is negotiated per attempt in
         // NatDstQuicConnector so that peers which only speak version 1 keep
         // working.
-        endpoint.set_default_client_config(client_config_with_max_mtu(max_udp_payload_size));
+        endpoint.set_default_client_config(proxy_client_config());
         self.endpoint = Some(endpoint.clone());
 
         self.tasks.spawn(
@@ -802,7 +800,6 @@ impl QuicProxy {
                     .time_to_idle(Duration::from_secs(600)) // cf. quinn transport config (max_idle_timeout)
                     .build(),
                 legacy_version_peers: Arc::new(ExpiringSet::default()),
-                max_udp_payload_size,
             });
         }
 
@@ -1747,5 +1744,108 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(len, 5);
         assert_eq!(&storage[..5], b"hello");
+    }
+
+    #[tokio::test]
+    async fn proxy_stream_survives_heavy_scattered_drops_without_gap_overflow() -> anyhow::Result<()>
+    {
+        let addr_a: SocketAddr = "127.0.0.1:5100".parse()?;
+        let addr_b: SocketAddr = "127.0.0.1:5101".parse()?;
+
+        let (tx_a_out, mut rx_a_out) = channel::<QuicPacket<QuicSegments>>(8192);
+        let (tx_b_in, rx_b_in) = channel::<QuicPacket>(8192);
+        let (tx_b_out, rx_b_out) = channel::<QuicPacket<QuicSegments>>(8192);
+        let (tx_a_in, rx_a_in) = channel::<QuicPacket>(8192);
+
+        // Drop 10% of data-plane packets in a scattered pattern after handshake
+        // to create dense non-contiguous stream gaps that previously tripped
+        // quinn-proto's MAX_CHUNKS (1024) guard under a 4 MiB single-stream window.
+        tokio::spawn(async move {
+            let mut seq: u64 = 0;
+            let header_len = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+            while let Some(packet) = rx_a_out.recv().await {
+                for mut payload in packet.payload.into_segments() {
+                    payload.advance(header_len);
+                    seq += 1;
+                    if seq > 20 && seq.is_multiple_of(10) {
+                        continue;
+                    }
+                    if tx_b_in
+                        .send(QuicPacket::new(addr_a, payload, packet.ecn))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+        forward(rx_b_out, tx_a_in, addr_b);
+
+        let socket_client = Arc::new(QuicSocket {
+            addr: addr_a,
+            rx: AtomicRefCell::new(rx_a_in),
+            tx: tx_a_out,
+        });
+        let socket_server = Arc::new(QuicSocket {
+            addr: addr_b,
+            rx: AtomicRefCell::new(rx_b_in),
+            tx: tx_b_out,
+        });
+
+        let ep_cfg = endpoint_config_with_max_udp_payload(vec![QUIC_VERSION_ETQ1, 1], 1352);
+        let mut client_endpoint = Endpoint::new_with_abstract_socket(
+            ep_cfg.clone(),
+            Some(proxy_server_config()),
+            socket_client,
+            default_runtime().expect("tokio runtime"),
+        )?;
+        client_endpoint.set_default_client_config(proxy_etq1_client_config());
+
+        let server_endpoint = Endpoint::new_with_abstract_socket(
+            ep_cfg,
+            Some(proxy_server_config()),
+            socket_server,
+            default_runtime().expect("tokio runtime"),
+        )?;
+
+        const TOTAL_BYTES: usize = 4 * 1024 * 1024;
+        let server_task = tokio::spawn(async move {
+            let incoming = server_endpoint
+                .accept()
+                .await
+                .ok_or_else(|| anyhow!("missing incoming connection"))?;
+            let conn = incoming.await?;
+            let (_send, mut recv) = conn.accept_bi().await?;
+            let mut received = 0usize;
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Some(n) = recv.read(&mut buf).await? {
+                received += n;
+            }
+            let close_reason = conn.close_reason();
+            Ok::<(usize, Option<ConnectionError>), anyhow::Error>((received, close_reason))
+        });
+
+        let conn = client_endpoint.connect(addr_b, "localhost")?.await?;
+        let (mut send, _recv) = conn.open_bi().await?;
+        let chunk = vec![0x5au8; 64 * 1024];
+        let mut remaining = TOTAL_BYTES;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            send.write_all(&chunk[..n]).await?;
+            remaining -= n;
+        }
+        send.finish()?;
+
+        let (received, server_close_reason) = timeout(Duration::from_secs(15), server_task)
+            .await
+            .context("server read timed out under scattered drops")???;
+        assert_eq!(received, TOTAL_BYTES);
+        assert!(
+            server_close_reason.is_none(),
+            "unexpected server close reason: {server_close_reason:?}"
+        );
+        conn.close(0u32.into(), b"done");
+        Ok(())
     }
 }
