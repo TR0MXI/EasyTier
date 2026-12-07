@@ -38,6 +38,10 @@ const MIN_QUEUE_DELAY_US: u32 = 50_000;
 const ACTIVE_SINGLE_CONN_MAX_PING_INTERVAL: Duration = Duration::from_secs(6);
 const RECENT_PROBE_RING_SIZE: usize = 3;
 const SHORT_LOSS_WINDOW_SIZE: usize = 20;
+/// 高丢包断连后重建直连时所需的连续健康探测次数（试用期按 500ms 探测，正常恢复约 5s 转正）。
+pub(crate) const FLAP_PROBATION_PROBES: u32 = 10;
+const PROBATION_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+const PROBATION_CLEAN_LOSS_BPS: u32 = 500; // 5%
 
 /// 固定长度 20 样本短窗丢包统计（启动阶段分母下限为 20，避免首包偶发丢失即报告 100% 丢包）。
 struct ShortLossWindow {
@@ -192,10 +196,11 @@ impl PingIntervalController {
         &mut self,
         fast_ping: &AtomicBool,
         data_active: &AtomicBool,
+        in_probation: bool,
         base_max_interval: Duration,
     ) {
         let effective_max_interval = || {
-            if fast_ping.load(Ordering::Relaxed) {
+            if fast_ping.load(Ordering::Relaxed) || in_probation {
                 Duration::from_secs(1)
             } else if data_active.load(Ordering::Relaxed) {
                 base_max_interval.min(ACTIVE_SINGLE_CONN_MAX_PING_INTERVAL)
@@ -211,9 +216,21 @@ impl PingIntervalController {
             return;
         };
 
+        if in_probation {
+            if let Some(remaining) = PROBATION_PROBE_INTERVAL.checked_sub(last_send.elapsed()) {
+                crate::foundation::time::sleep(remaining).await;
+            }
+            self.backoff_idx = 0;
+            self.last_throughput = (*self.throughput).clone();
+            self.last_send_instant = Some(Instant::now());
+            return;
+        }
+
         loop {
             self.max_interval = effective_max_interval();
+            let active = data_active.load(Ordering::Relaxed);
             let target_interval = if fast_ping.load(Ordering::Relaxed)
+                || in_probation
                 || self.loss_counter.load(Ordering::Relaxed) > 0
                 || (self.tx_increase() && !self.rx_increase())
             {
@@ -225,7 +242,13 @@ impl PingIntervalController {
             let elapsed = last_send.elapsed();
             if elapsed < target_interval {
                 let remaining = target_interval - elapsed;
-                crate::foundation::time::sleep(remaining.min(Duration::from_secs(2))).await;
+                // 有活跃数据流时以 1s 粒度醒来检查单向发包无回包（黑洞），空闲连接维持 2s 粒度。
+                let chunk = if active {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(2)
+                };
+                crate::foundation::time::sleep(remaining.min(chunk)).await;
             }
 
             let elapsed_secs = last_send.elapsed().as_secs();
@@ -305,16 +328,23 @@ impl PeerConnPinger {
         packet
     }
 
-    fn adaptive_timeout(&self) -> Duration {
+    fn adaptive_timeout(&self, consec_losses: u32) -> Duration {
         let srtt = self.link_quality.srtt_us();
+        // 正常稳态（尚未丢包）保持 2s–4s 宽松超时，避免偶发抖动误判；
+        // 已发生连续超时后再收紧确认下限到 1s–3s，把静默黑洞断连耗时从 ~10s 压到 ~6s。
+        let (min_timeout, max_timeout) = if consec_losses > 0 {
+            (Duration::from_secs(1), Duration::from_secs(3))
+        } else {
+            (Duration::from_secs(2), Duration::from_secs(4))
+        };
         if srtt == 0 {
-            return Duration::from_secs(2);
+            return min_timeout;
         }
         let rttvar = self.link_quality.rttvar_us();
         let timeout_us = u64::from(srtt)
             .saturating_mul(4)
             .saturating_add(u64::from(rttvar).saturating_mul(4));
-        Duration::from_micros(timeout_us).clamp(Duration::from_secs(2), Duration::from_secs(4))
+        Duration::from_micros(timeout_us).clamp(min_timeout, max_timeout)
     }
 
     fn parse_pong_seq(packet: &ZCPacket) -> Option<u32> {
@@ -372,6 +402,7 @@ impl PeerConnPinger {
         recent_probes: &mut VecDeque<(u32, Instant)>,
         seq: u32,
         liveness_token: Option<u8>,
+        consec_losses: u32,
     ) -> Result<PingResponse, Error> {
         let now = Instant::now();
         if recent_probes.len() >= RECENT_PROBE_RING_SIZE {
@@ -416,7 +447,7 @@ impl PeerConnPinger {
                 }
             }
         };
-        let resp = timeout(self.adaptive_timeout(), async {
+        let resp = timeout(self.adaptive_timeout(consec_losses), async {
             if let Some(token) = liveness_token {
                 tokio::select! {
                     ret = wait_for_pong => ret,
@@ -459,7 +490,12 @@ impl PeerConnPinger {
         let mut recent_probes = VecDeque::with_capacity(RECENT_PROBE_RING_SIZE);
         loop {
             controller
-                .wait_next_ping(&self.fast_ping, &self.data_active, self.max_interval)
+                .wait_next_ping(
+                    &self.fast_ping,
+                    &self.data_active,
+                    self.link_quality.in_probation(),
+                    self.max_interval,
+                )
                 .await;
             self.drain_stale_pongs(&mut receiver, &mut recent_probes, &mut queue_delay_estimate);
             tracing::debug!(
@@ -468,11 +504,18 @@ impl PeerConnPinger {
                 my_node_id,
             );
 
-            let liveness_token = (loss_counter.load(Ordering::Relaxed) > 0)
+            let prev_losses = loss_counter.load(Ordering::Relaxed);
+            let liveness_token = (prev_losses > 0)
                 .then(|| self.liveness.start_probe())
                 .flatten();
             let ret = self
-                .do_pingpong_once(&mut receiver, &mut recent_probes, req_seq, liveness_token)
+                .do_pingpong_once(
+                    &mut receiver,
+                    &mut recent_probes,
+                    req_seq,
+                    liveness_token,
+                    prev_losses,
+                )
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
@@ -490,10 +533,14 @@ impl PeerConnPinger {
                 loss_rate_stats_1.record_latency(0);
                 short_loss_stats.record(false);
                 loss_counter.store(0, Ordering::Relaxed);
+                self.link_quality
+                    .on_probation_pong(short_loss_stats.loss_bps(), PROBATION_CLEAN_LOSS_BPS);
             } else {
                 loss_rate_stats_1.record_latency(1);
                 short_loss_stats.record(true);
                 loss_counter.fetch_add(1, Ordering::Relaxed);
+                self.link_quality
+                    .reset_probation_if_active(FLAP_PROBATION_PROBES);
             }
 
             let consec_losses = loss_counter.load(Ordering::Relaxed);
@@ -604,7 +651,7 @@ mod tests {
             data_active: Arc::default(),
         };
         let mut recent_probes = VecDeque::new();
-        let probe = pinger.do_pingpong_once(&mut receiver, &mut recent_probes, 1, None);
+        let probe = pinger.do_pingpong_once(&mut receiver, &mut recent_probes, 1, None, 0);
         tokio::pin!(probe);
         assert!(
             timeout(Duration::from_millis(50), &mut probe)
@@ -833,7 +880,7 @@ mod tests {
             .send((pong10.clone(), t0 + Duration::from_millis(25)))
             .unwrap();
         let resp = pinger
-            .do_pingpong_once(&mut receiver, &mut recent_probes, 10, None)
+            .do_pingpong_once(&mut receiver, &mut recent_probes, 10, None, 0)
             .await
             .unwrap();
         assert!(matches!(resp, PingResponse::Pong(25_000)));
@@ -850,7 +897,7 @@ mod tests {
             .send((pong11, t1 + Duration::from_millis(30)))
             .unwrap();
         let resp = pinger
-            .do_pingpong_once(&mut receiver, &mut recent_probes, 11, None)
+            .do_pingpong_once(&mut receiver, &mut recent_probes, 11, None, 0)
             .await
             .unwrap();
         assert!(matches!(resp, PingResponse::Pong(30_000)));
@@ -867,5 +914,8 @@ mod tests {
         pinger.drain_stale_pongs(&mut receiver, &mut recent_probes, &mut qde);
         assert!(recent_probes.is_empty());
         assert_eq!(pinger.link_quality.srtt_us(), 18_000);
+        // 正常稳态保持 2s 下限，发生连续丢包后收紧至 1s 下限。
+        assert_eq!(pinger.adaptive_timeout(0), Duration::from_secs(2));
+        assert_eq!(pinger.adaptive_timeout(1), Duration::from_secs(1));
     }
 }

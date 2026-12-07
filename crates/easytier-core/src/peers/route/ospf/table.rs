@@ -30,8 +30,9 @@ use crate::{
     },
 };
 
-// 两条受惩罚的边相加可能超过 u32 的范围。
-const AVOID_RELAY_COST: u64 = i32::MAX as u64;
+// 退化/单向边在 LeastHop 下施加的额外跳数惩罚：高于正常多跳中继路径，
+// 但仍低于 AVOID_RELAY 惩罚，且单路径场景下依然保持可达。
+const DEGRADED_EDGE_HOP_PENALTY: u64 = 16;
 
 #[derive(Debug, Clone)]
 pub(super) struct OspfPeerInfo {
@@ -97,11 +98,19 @@ impl<'a> OspfRouteSnapshotLookup<'a> {
     }
 }
 
-type PeerGraph = Graph<PeerId, u64, Directed>;
+#[derive(Copy, Clone, Debug)]
+struct EdgeWeight {
+    latency_ms: u64,
+    degraded: bool,
+    avoid_relay: bool,
+}
+
+type PeerGraph = Graph<PeerId, EdgeWeight, Directed>;
 type PeerIdToNodeIdxMap = HashMap<PeerId, NodeIndex, RapidRandomState>;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct HopLatencyCost {
+    avoid_relay_edges: u32,
     hop_cost: u64,
     latency_cost: u64,
 }
@@ -112,7 +121,28 @@ impl Add for HopLatencyCost {
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         Self {
+            avoid_relay_edges: self.avoid_relay_edges.saturating_add(rhs.avoid_relay_edges),
             hop_cost: self.hop_cost.saturating_add(rhs.hop_cost),
+            latency_cost: self.latency_cost.saturating_add(rhs.latency_cost),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct LeastCostKey {
+    avoid_relay_edges: u32,
+    degraded_edges: u32,
+    latency_cost: u64,
+}
+
+impl Add for LeastCostKey {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            avoid_relay_edges: self.avoid_relay_edges.saturating_add(rhs.avoid_relay_edges),
+            degraded_edges: self.degraded_edges.saturating_add(rhs.degraded_edges),
             latency_cost: self.latency_cost.saturating_add(rhs.latency_cost),
         }
     }
@@ -132,6 +162,8 @@ struct OspfRouteTableData {
     peer_infos: HashMap<PeerId, Arc<RoutePeerInfo>, RapidRandomState>,
     next_hop_map: NextHopMap,
     suppressed_peer_ids: HashSet<PeerId, RapidRandomState>,
+    /// 本节点直连边处于退化/试用中或单向邻接（半边黑洞）的目标节点集合；健康网络下为空。
+    avoid_direct_peers: HashSet<PeerId, RapidRandomState>,
     ipv4_peer_id_map: HashMap<Ipv4Addr, PeerIdVersion, RapidRandomState>,
     ipv6_peer_id_map: HashMap<Ipv6Addr, PeerIdVersion, RapidRandomState>,
     cidr_peer_id_map: PrefixMap<Ipv4Cidr, PeerIdVersion>,
@@ -187,6 +219,12 @@ impl OspfRouteTable {
     #[inline]
     pub fn topology_peer_reachable(&self, peer_id: PeerId) -> bool {
         self.get_topology_next_hop(peer_id).is_some()
+    }
+
+    #[inline]
+    pub fn should_avoid_direct(&self, peer_id: PeerId) -> bool {
+        let data = self.data.load();
+        !data.avoid_direct_peers.is_empty() && data.avoid_direct_peers.contains(&peer_id)
     }
 
     pub fn get_udp_nat_type(&self, peer_id: PeerId) -> Option<NatType> {
@@ -324,12 +362,25 @@ impl OspfRouteTable {
                     continue;
                 };
 
-                let mut cost = cost_calc.calculate_cost(src_peer_id, dst_peer_id).max(1) as u64;
-                if peer_avoid_relay_data {
-                    cost += AVOID_RELAY_COST;
-                }
+                let latency_ms = cost_calc.calculate_cost(src_peer_id, dst_peer_id).max(1) as u64;
+                // 单向邻接（对端已通告非空邻居表但不包含本端，如半边黑洞中对端先摘除直连）
+                // 或本端实时链路探测已判定退化/试用中：施加惩罚而非删除边，单路径仍保持可达。
+                let asymmetric = lookup
+                    .connected_peers(dst_peer_id)
+                    .is_some_and(|dst_conns| {
+                        !dst_conns.is_empty() && !dst_conns.contains(&src_peer_id)
+                    });
+                let degraded = asymmetric || cost_calc.is_edge_degraded(src_peer_id, dst_peer_id);
 
-                graph.add_edge(src_node_idx, *dst_node_idx, cost);
+                graph.add_edge(
+                    src_node_idx,
+                    *dst_node_idx,
+                    EdgeWeight {
+                        latency_ms,
+                        degraded,
+                        avoid_relay: peer_avoid_relay_data,
+                    },
+                );
             }
         }
 
@@ -344,7 +395,7 @@ impl OspfRouteTable {
         start_node: NodeIndex,
         version: Version,
         label: &str,
-        edge_cost: impl FnMut(petgraph::graph::EdgeReference<'_, u64>) -> K,
+        edge_cost: impl FnMut(petgraph::graph::EdgeReference<'_, EdgeWeight>) -> K,
         latency_of: impl Fn(K) -> u64,
     ) -> NextHopMap
     where
@@ -373,7 +424,7 @@ impl OspfRouteTable {
                 dst_peer_id,
                 OspfNextHopInfo {
                     next_hop_peer_id,
-                    path_latency: (latency_of(cost) % AVOID_RELAY_COST) as i32,
+                    path_latency: latency_of(cost).min(i32::MAX as u64) as i32,
                     path_len,
                 },
             );
@@ -386,7 +437,8 @@ impl OspfRouteTable {
         start_node: NodeIndex,
         version: Version,
     ) -> NextHopMap {
-        // 单遍字典序 Dijkstra：优先最少跳数（同时惩罚避免中继边），同跳数下选最低延迟。
+        // 单遍字典序 Dijkstra：优先避开 avoid_relay，再按跳数（退化/单向边加跳数惩罚），
+        // 同跳数下选最低延迟。
         Self::compute_next_hop_map_with_cost(
             graph,
             start_node,
@@ -394,14 +446,15 @@ impl OspfRouteTable {
             "least-hop",
             |e| {
                 let weight = *e.weight();
-                let hop_cost = if weight >= AVOID_RELAY_COST {
-                    AVOID_RELAY_COST + 1
+                let hop_cost = if weight.degraded {
+                    1 + DEGRADED_EDGE_HOP_PENALTY
                 } else {
                     1
                 };
                 HopLatencyCost {
+                    avoid_relay_edges: u32::from(weight.avoid_relay),
                     hop_cost,
-                    latency_cost: weight,
+                    latency_cost: weight.latency_ms,
                 }
             },
             |cost| cost.latency_cost,
@@ -419,8 +472,15 @@ impl OspfRouteTable {
             start_node,
             version,
             "least-cost",
-            |e| *e.weight(),
-            |cost| cost,
+            |e| {
+                let weight = *e.weight();
+                LeastCostKey {
+                    avoid_relay_edges: u32::from(weight.avoid_relay),
+                    degraded_edges: u32::from(weight.degraded),
+                    latency_cost: weight.latency_ms,
+                }
+            },
+            |cost| cost.latency_cost,
         );
 
         // 1-hop 直连 vs 多跳中继迟滞：避免微小延迟抖动把稳定直连频繁切到多跳中继。
@@ -431,10 +491,12 @@ impl OspfRouteTable {
                 HashMap::with_capacity_and_hasher(16, RapidRandomState::default());
             for edge in graph.edges(start_node) {
                 if let Some(&dst_peer_id) = graph.node_weight(edge.target()) {
-                    // 本地开启 avoid_relay_data 时起点出边统一带有 AVOID_RELAY_COST 偏移，
-                    // 取模还原真实直连延迟，与 `entry.path_latency` 保持同一量纲。
-                    let direct_lat = (*edge.weight() % AVOID_RELAY_COST) as i32;
-                    direct_edges.insert(dst_peer_id, direct_lat);
+                    let weight = *edge.weight();
+                    // 仅对健康直连应用迟滞；退化/单向直连应立即切走。
+                    if !weight.degraded {
+                        let direct_lat = weight.latency_ms.min(i32::MAX as u64) as i32;
+                        direct_edges.insert(dst_peer_id, direct_lat);
+                    }
                 }
             }
 
@@ -465,12 +527,28 @@ impl OspfRouteTable {
         map
     }
 
+    fn collect_avoid_direct_peers(
+        graph: &PeerGraph,
+        start_node: NodeIndex,
+    ) -> HashSet<PeerId, RapidRandomState> {
+        let mut avoid = HashSet::with_hasher(RapidRandomState::default());
+        for edge in graph.edges(start_node) {
+            if edge.weight().degraded
+                && let Some(&dst_peer_id) = graph.node_weight(edge.target())
+            {
+                avoid.insert(dst_peer_id);
+            }
+        }
+        avoid
+    }
+
     fn build_full_data(
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
         lookup: &OspfRouteSnapshotLookup<'_>,
         next_hop_map: NextHopMap,
         suppressed_peer_ids: HashSet<PeerId, RapidRandomState>,
+        avoid_direct_peers: HashSet<PeerId, RapidRandomState>,
     ) -> OspfRouteTableData {
         let version = snapshot.version;
         let local_proxy_cidrs = lookup
@@ -623,6 +701,7 @@ impl OspfRouteTable {
             peer_infos,
             next_hop_map,
             suppressed_peer_ids,
+            avoid_direct_peers,
             ipv4_peer_id_map,
             ipv6_peer_id_map,
             cidr_peer_id_map,
@@ -701,12 +780,14 @@ impl OspfRouteTable {
             Some(&prev_cost_data.next_hop_map),
         );
 
+        let avoid_direct_peers = Self::collect_avoid_direct_peers(&graph, start_node);
         let full_data = Self::build_full_data(
             my_peer_id,
             snapshot,
             &lookup,
             least_hop_map,
             suppressed.clone(),
+            avoid_direct_peers,
         );
         // `route_table_with_cost` 仅用于查询 `LeastCost` 下一跳，无需重复构建节点信息、IP 和 CIDR 索引。
         let cost_only_data = OspfRouteTableData {
@@ -751,8 +832,15 @@ impl OspfRouteTable {
             )
         };
 
-        let full_data =
-            Self::build_full_data(my_peer_id, snapshot, &lookup, next_hop_map, suppressed);
+        let avoid_direct_peers = Self::collect_avoid_direct_peers(&graph, start_node);
+        let full_data = Self::build_full_data(
+            my_peer_id,
+            snapshot,
+            &lookup,
+            next_hop_map,
+            suppressed,
+            avoid_direct_peers,
+        );
         self.publish_data(full_data);
     }
 
@@ -903,6 +991,126 @@ mod tests {
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
         );
+    }
+
+    #[test]
+    fn asymmetric_direct_edge_fails_over_to_relay_but_stays_reachable_alone() {
+        // 场景 1：存在健康中继 3，2 已单向摘除 1（半边黑洞），应立即切至中继 3。
+        let snapshot_with_relay = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3)],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [3]),
+                connected(3, [1, 2]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot_with_relay, policy, &DefaultRouteCostCalculator);
+            assert!(table.should_avoid_direct(2));
+            assert!(!table.should_avoid_direct(3));
+            let next = table.get_next_hop(2).unwrap();
+            assert_eq!(next.next_hop_peer_id, 3);
+            assert_eq!(next.path_len, 2);
+        }
+
+        // 场景 2：无中继可用时，单向边仅降权而非删除，保持可达。
+        let snapshot_alone = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(4)],
+            conn_map: vec![connected(1, [2]), connected(2, [4]), connected(4, [2])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot_alone, policy, &DefaultRouteCostCalculator);
+            let next = table.get_next_hop(2).unwrap();
+            assert_eq!(next.next_hop_peer_id, 2);
+            assert_eq!(next.path_len, 1);
+        }
+    }
+
+    #[test]
+    fn degraded_local_direct_edge_bypasses_hysteresis_while_healthy_high_rtt_stays_direct() {
+        struct CustomCost {
+            direct_latency: i32,
+            relay_leg_latency: i32,
+            direct_degraded: bool,
+        }
+        impl RouteCostCalculatorInterface for CustomCost {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                if (src == 1 && dst == 2) || (src == 2 && dst == 1) {
+                    self.direct_latency
+                } else {
+                    self.relay_leg_latency
+                }
+            }
+            fn is_edge_degraded(&self, src: PeerId, dst: PeerId) -> bool {
+                self.direct_degraded && src == 1 && dst == 2
+            }
+        }
+
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3)],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [1, 3]),
+                connected(3, [1, 2]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        // 健康高延迟直连（550ms，无退化）在 LeastHop 与带迟滞的 LeastCost（中继 500ms）下都保持直连。
+        let healthy_high_rtt_init = CustomCost {
+            direct_latency: 550,
+            relay_leg_latency: 300,
+            direct_degraded: false,
+        };
+        let healthy_high_rtt_relay_500 = CustomCost {
+            direct_latency: 550,
+            relay_leg_latency: 250,
+            direct_degraded: false,
+        };
+        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot, policy.clone(), &healthy_high_rtt_init);
+            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
+
+            let mut next_snapshot = snapshot.clone();
+            next_snapshot.version = 2;
+            table.build_from_snapshot(1, &next_snapshot, policy, &healthy_high_rtt_relay_500);
+            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
+        }
+
+        // 先建立健康直连（10ms），随后直连退化（如高丢包/试用中）：即使直连历史延迟更低且存在迟滞，也应立即切中继 3。
+        let healthy_direct = CustomCost {
+            direct_latency: 10,
+            relay_leg_latency: 15,
+            direct_degraded: false,
+        };
+        let degraded_direct = CustomCost {
+            direct_latency: 10,
+            relay_leg_latency: 15,
+            direct_degraded: true,
+        };
+        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot, policy.clone(), &healthy_direct);
+            assert!(!table.should_avoid_direct(2));
+            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
+
+            let mut next_snapshot = snapshot.clone();
+            next_snapshot.version = 2;
+            table.build_from_snapshot(1, &next_snapshot, policy, &degraded_direct);
+            assert!(table.should_avoid_direct(2));
+            let next = table.get_next_hop(2).unwrap();
+            assert_eq!(next.next_hop_peer_id, 3);
+            assert_eq!(next.path_len, 2);
+            assert_eq!(next.path_latency, 30);
+        }
     }
 
     #[test]

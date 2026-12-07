@@ -382,6 +382,12 @@ impl Route for PeerRoute {
             .map(|x| x.next_hop_peer_id)
     }
 
+    fn should_avoid_direct(&self, dst_peer_id: PeerId) -> bool {
+        self.service_impl
+            .route_table
+            .should_avoid_direct(dst_peer_id)
+    }
+
     async fn list_routes(&self) -> Vec<CoreRouteInfo> {
         self.service_impl
             .route_table

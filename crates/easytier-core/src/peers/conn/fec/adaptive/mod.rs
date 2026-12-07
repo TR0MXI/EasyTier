@@ -13,7 +13,7 @@ use super::{Phase, wire::FeedbackFrame};
 
 const PROBE_DURATION: Duration = Duration::from_secs(2);
 const ASYMMETRIC_PROBE_COOLDOWN: Duration = Duration::from_secs(15);
-const HOLD_DOWN_DURATION: Duration = Duration::from_secs(20);
+const HOLD_DOWN_DURATION: Duration = Duration::from_secs(10);
 const FEEDBACK_STALE_DURATION: Duration = Duration::from_secs(5);
 const RATIO_DECAY_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_ACK_LOOKBACK: u64 = 2048;
@@ -407,6 +407,7 @@ mod tests {
             consecutive_ping_losses: 0,
             short_loss_bps: 0,
             queue_pressure_permille: 0,
+            in_probation: false,
         }
     }
 
@@ -591,6 +592,7 @@ mod tests {
             consecutive_ping_losses: 0,
             short_loss_bps: 2_000,
             queue_pressure_permille: 800,
+            in_probation: false,
         };
         let policy = ctrl.evaluate(t0, congested);
         assert!(policy.repair_ratio_bps <= CONGESTION_CAPPED_RATIO_BPS);

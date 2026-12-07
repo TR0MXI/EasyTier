@@ -37,6 +37,11 @@ type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<RapidDashMap<PeerConnId, ArcPeerConn>>;
 
 const FLOW_MIGRATION_COOLDOWN: Duration = Duration::from_secs(20);
+/// 因连续超时或高丢包断连后，对该对端后续重建直连启用健康考察期的时间窗口。
+pub(super) const FLAP_PROBATION_WINDOW: Duration = Duration::from_secs(60);
+const FLAP_LOSS_THRESHOLD_BPS: u32 = 1_000; // 10%
+
+pub(super) type FlapProbationMap = Arc<RapidDashMap<PeerId, Instant>>;
 
 fn select_best_conn(conns: &ConnMap) -> Option<ArcPeerConn> {
     conns
@@ -81,6 +86,7 @@ impl Peer {
         data_queue: Option<PeerReceiveQueue>,
         events: Arc<dyn CoreEventSink>,
         empty_peer_notify: Option<Arc<tokio::sync::Notify>>,
+        flap_probation: Option<FlapProbationMap>,
     ) -> Self {
         let conns: ConnMap = Arc::new(RapidDashMap::with_hasher_and_shard_amount(
             Default::default(),
@@ -135,6 +141,17 @@ impl Peer {
                             };
 
                             if let Some((_, conn)) = removed_conn {
+                                if let Some(probation_map) = &flap_probation {
+                                    let snap = conn.link_quality_snapshot();
+                                    if !snap.is_healthy()
+                                        || snap.short_loss_bps >= FLAP_LOSS_THRESHOLD_BPS
+                                    {
+                                        probation_map.insert(
+                                            peer_node_id,
+                                            Instant::now() + FLAP_PROBATION_WINDOW,
+                                        );
+                                    }
+                                }
                                 connection_events.emit(CoreEvent::PeerConnRemoved(
                                     conn.get_conn_info(),
                                 ));
@@ -508,6 +525,38 @@ impl Peer {
         self.conns.iter().any(|entry| !entry.value().is_closed())
     }
 
+    /// 是否存在至少一条健康且不在重连考察期的直连（普通健康连接直接命中快路径）。
+    pub(crate) fn has_healthy_ready_conns(&self) -> bool {
+        if self
+            .default_conn
+            .load()
+            .as_ref()
+            .is_some_and(|conn| !conn.is_closed() && conn.link_quality_snapshot().is_ready())
+        {
+            return true;
+        }
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed() && conn.link_quality_snapshot().is_ready()
+        })
+    }
+
+    /// 当存在存活直连但所有连接均处于连续超时或重连考察期时返回 `true`，供 OSPF 降权绕行健康备选路径。
+    pub(crate) fn is_all_conns_degraded(&self) -> bool {
+        let mut has_live = false;
+        for entry in self.conns.iter() {
+            let conn = entry.value();
+            if conn.is_closed() {
+                continue;
+            }
+            has_live = true;
+            if conn.link_quality_snapshot().is_ready() {
+                return false;
+            }
+        }
+        has_live
+    }
+
     pub fn has_directly_connected_conn(&self) -> bool {
         self.conns
             .iter()
@@ -608,7 +657,7 @@ mod tests {
 
     fn new_peer() -> Peer {
         let (sender, _receiver) = packet_recv_chan_with_capacity(128);
-        Peer::new(2, sender, None, Arc::new(()), None)
+        Peer::new(2, sender, None, Arc::new(()), None, None)
     }
 
     #[cfg(not(target_os = "wasi"))]

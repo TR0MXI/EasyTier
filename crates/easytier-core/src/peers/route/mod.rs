@@ -66,6 +66,11 @@ pub trait RouteCostCalculatorInterface: Send + Sync {
         1
     }
 
+    /// 指定有向边是否已知处于劣化状态（连续超时或高丢包重连考察期）。
+    fn is_edge_degraded(&self, _src: PeerId, _dst: PeerId) -> bool {
+        false
+    }
+
     fn need_update(&self) -> bool {
         false
     }
@@ -87,6 +92,10 @@ pub trait Route {
     fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId>;
     fn get_next_hop_with_policy(&self, peer_id: PeerId, _policy: NextHopPolicy) -> Option<PeerId> {
         self.get_next_hop(peer_id)
+    }
+    /// 指示路由表是否已将到 `peer_id` 的直连标记为退化或单向失效（应绕开直连快捷路径优先走路由表）。
+    fn should_avoid_direct(&self, _peer_id: PeerId) -> bool {
+        false
     }
 
     async fn list_routes(&self) -> Vec<CoreRoute>;

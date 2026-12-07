@@ -176,6 +176,10 @@ impl PeerCenterPeerManagerTrait for PeerMapWithPeerRpcManager {
     fn local_direct_cost(&self, dst: PeerId) -> Option<i32> {
         self.peer_map.local_direct_cost(dst)
     }
+
+    fn is_local_direct_degraded(&self, dst: PeerId) -> bool {
+        self.peer_map.is_local_direct_degraded(dst)
+    }
 }
 
 #[derive(Clone, Debug, Default)]

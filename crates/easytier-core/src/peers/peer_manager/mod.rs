@@ -782,6 +782,23 @@ impl PeerCenterPeerManagerTrait for PeerManagerCore {
             (a, b) => a.or(b),
         }
     }
+
+    fn is_local_direct_degraded(&self, dst: PeerId) -> bool {
+        let local_live = self.peers.has_live_peer(dst);
+        let foreign_live = self
+            .foreign_network_client
+            .get_peer_map()
+            .has_live_peer(dst);
+        if !local_live && !foreign_live {
+            return false;
+        }
+        (!local_live || self.peers.is_local_direct_degraded(dst))
+            && (!foreign_live
+                || self
+                    .foreign_network_client
+                    .get_peer_map()
+                    .is_local_direct_degraded(dst))
+    }
 }
 
 pub(crate) fn forwarded_next_hop_policy(

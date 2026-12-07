@@ -50,6 +50,11 @@ pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
         None
     }
 
+    /// 本地直连至 `dst` 的全部存活连接是否均已劣化（连续超时或处于高丢包重连考察期）。
+    fn is_local_direct_degraded(&self, _dst: PeerId) -> bool {
+        false
+    }
+
     /// 返回用于选举中心节点的最小非公共服务器 PeerId；默认回退到 `list_routes`。
     async fn min_non_public_peer_id(&self) -> Option<PeerId> {
         let peers = self.list_routes().await;
@@ -381,7 +386,7 @@ impl PeerCenterInstance {
             global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
 
             global_peer_map_snapshot: Arc<GlobalPeerMap>,
-            cached_local_costs: parking_lot::Mutex<BTreeMap<PeerId, Option<i32>>>,
+            cached_local_costs: parking_lot::Mutex<BTreeMap<PeerId, (Option<i32>, bool)>>,
 
             last_update_time: AtomicCell<Instant>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
@@ -391,7 +396,10 @@ impl PeerCenterInstance {
             fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
                 if src == self.my_peer_id {
                     let local_cost = self.peer_mgr.local_direct_cost(dst);
-                    self.cached_local_costs.lock().insert(dst, local_cost);
+                    let local_degraded = self.peer_mgr.is_local_direct_degraded(dst);
+                    self.cached_local_costs
+                        .lock()
+                        .insert(dst, (local_cost, local_degraded));
                     if let Some(cost) = local_cost {
                         return Some(cost);
                     }
@@ -405,7 +413,11 @@ impl PeerCenterInstance {
 
             fn local_direct_costs_shifted(&self) -> bool {
                 let cached = self.cached_local_costs.lock();
-                for (&dst, &prev_cost) in cached.iter() {
+                for (&dst, &(prev_cost, prev_degraded)) in cached.iter() {
+                    let curr_degraded = self.peer_mgr.is_local_direct_degraded(dst);
+                    if curr_degraded != prev_degraded {
+                        return true;
+                    }
                     let curr_cost = self.peer_mgr.local_direct_cost(dst);
                     match (prev_cost, curr_cost) {
                         (None, None) => {}
@@ -429,6 +441,10 @@ impl PeerCenterInstance {
                     return cost.max(1);
                 }
                 self.directed_cost(dst, src).unwrap_or(500).max(1)
+            }
+
+            fn is_edge_degraded(&self, src: PeerId, dst: PeerId) -> bool {
+                src == self.my_peer_id && self.peer_mgr.is_local_direct_degraded(dst)
             }
 
             fn begin_update(&mut self) {

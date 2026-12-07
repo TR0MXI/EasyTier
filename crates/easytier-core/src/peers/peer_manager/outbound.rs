@@ -639,7 +639,16 @@ pub(crate) async fn send_msg_internal(
     let packet_type = hdr.packet_type;
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
-    let latency_first_gateway = if is_latency_first {
+    let preferred_gateway = if p2p_only {
+        None
+    } else if is_latency_first
+        || peers.should_avoid_direct(dst_peer_id)
+        || peers
+            .get_peer_by_id(dst_peer_id)
+            .is_some_and(|peer| !peer.has_healthy_ready_conns())
+    {
+        // latency-first、OSPF 检测到单向摘除/退化，或本端直连不健康/处于试用期时，
+        // 优先经健康中继转发；健康对称直连仍零开销走下方直连快路径。
         peers
             .get_gateway_peer_id(dst_peer_id, policy.clone())
             .filter(|gateway| *gateway != dst_peer_id)
@@ -648,7 +657,7 @@ pub(crate) async fn send_msg_internal(
     };
     let is_forwarded = !peers.is_self(hdr.from_peer_id.get());
     let send_result = async {
-        let msg = if let Some(gateway) = latency_first_gateway {
+        let msg = if let Some(gateway) = preferred_gateway {
             match try_send_via_gateway(
                 peers,
                 foreign_network_client,

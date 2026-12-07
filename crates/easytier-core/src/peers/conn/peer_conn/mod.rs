@@ -599,6 +599,10 @@ impl PeerConn {
         self.close_event_notifier.clone()
     }
 
+    pub(crate) fn start_probation(&self, probes: u32) {
+        self.link_quality.enter_probation(probes);
+    }
+
     #[cfg(test)]
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
         self.latency_stats.record_latency(latency_us);

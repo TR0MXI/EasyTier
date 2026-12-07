@@ -27,8 +27,13 @@ use crate::{
     tunnel::TunnelError,
 };
 
-use super::{peer::Peer, peer_conn::PeerConn};
+use super::{
+    peer::{FlapProbationMap, Peer},
+    peer_conn::PeerConn,
+    peer_conn_ping::FLAP_PROBATION_PROBES,
+};
 use crate::config::PeerConnId;
+use crate::foundation::{RapidDashMap, time::Instant};
 use crate::peers::{
     PacketRecvChan,
     recv_queue::PeerDataWorkers,
@@ -47,6 +52,7 @@ pub struct PeerMap {
     alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
     empty_peer_notify: Arc<tokio::sync::Notify>,
     local_loopback_permits: Arc<tokio::sync::Semaphore>,
+    flap_probation: FlapProbationMap,
 }
 
 impl PeerMap {
@@ -71,6 +77,10 @@ impl PeerMap {
             alive_client_urls: Arc::new(Mutex::new(HashMap::new())),
             empty_peer_notify: Arc::new(tokio::sync::Notify::new()),
             local_loopback_permits: Arc::new(tokio::sync::Semaphore::new(16)),
+            flap_probation: Arc::new(RapidDashMap::with_hasher_and_shard_amount(
+                Default::default(),
+                small_map_shard_amount(),
+            )),
         }
     }
 
@@ -84,6 +94,14 @@ impl PeerMap {
         peer_conn.set_send_queue_full_counter(self.context.traffic.send_queue_full_counter());
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
+        // 仅对该对端近期因连续超时或高丢包断连后重建的新连接启用考察期；普通健康用户零开销。
+        if let Some(until) = self.flap_probation.get(&peer_id).map(|v| *v) {
+            if Instant::now() < until {
+                peer_conn.start_probation(FLAP_PROBATION_PROBES);
+            } else {
+                self.flap_probation.remove(&peer_id);
+            }
+        }
         let _membership = self.membership.lock();
         if let Some(peer) = self.get_peer_by_id(peer_id) {
             peer.add_peer_conn(peer_conn)?;
@@ -96,6 +114,7 @@ impl PeerMap {
                     .map(|workers| workers.open_queue()),
                 self.context.events.clone(),
                 Some(self.empty_peer_notify.clone()),
+                Some(self.flap_probation.clone()),
             );
             peer.add_peer_conn(peer_conn)?;
             self.peer_map.insert(peer_id, Arc::new(peer));
@@ -233,6 +252,13 @@ impl PeerMap {
         Ok(())
     }
 
+    pub fn should_avoid_direct(&self, dst_peer_id: PeerId) -> bool {
+        self.routes
+            .load()
+            .iter()
+            .any(|route| route.should_avoid_direct(dst_peer_id))
+    }
+
     pub fn get_gateway_peer_id(
         &self,
         dst_peer_id: PeerId,
@@ -243,9 +269,10 @@ impl PeerMap {
         }
 
         if matches!(policy, NextHopPolicy::LeastHop)
+            && !self.should_avoid_direct(dst_peer_id)
             && self
                 .get_peer_by_id(dst_peer_id)
-                .is_some_and(|peer| peer.has_live_conns())
+                .is_some_and(|peer| peer.has_healthy_ready_conns())
         {
             return Some(dst_peer_id);
         }
@@ -476,10 +503,16 @@ impl PeerMap {
         self.my_peer_id
     }
 
-    /// 返回到本地直连对端的实时有效延迟（毫秒，计入丢包与连续超时惩罚）。
+    /// 返回到本地直连对端的实时有效延迟（毫秒，计入丢包、考察期与连续超时惩罚）。
     pub(crate) fn local_direct_cost(&self, dst: PeerId) -> Option<i32> {
         self.get_peer_by_id(dst)
             .and_then(|peer| peer.best_effective_latency_ms())
+    }
+
+    /// 本地直连至 `dst` 的全部存活连接是否均已劣化（连续超时或处于高丢包重连考察期）。
+    pub(crate) fn is_local_direct_degraded(&self, dst: PeerId) -> bool {
+        self.get_peer_by_id(dst)
+            .is_some_and(|peer| peer.is_all_conns_degraded())
     }
 }
 

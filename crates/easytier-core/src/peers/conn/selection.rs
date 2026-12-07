@@ -2,6 +2,10 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// 丢包断连后重建连接的考察期代价惩罚（毫秒），确保在存在健康备选/中转路径时不抢占流量，
+/// 同时在无其它路径时仍可正常通信。
+pub(crate) const PROBATION_PENALTY_MS: u64 = 500;
+
 /// 单条连接的无锁链路质量指标，由 `PeerConnPinger` 更新，供多连接选路与自适应 FEC 共享读取。
 #[derive(Default, Debug)]
 pub(crate) struct LinkQuality {
@@ -10,6 +14,8 @@ pub(crate) struct LinkQuality {
     min_rtt_us: AtomicU32,
     consecutive_ping_losses: AtomicU32,
     short_loss_bps: AtomicU32,
+    /// 剩余健康考察探测次数（正常连接默认为 0，仅在近期高丢包断连后重建时启用）。
+    probation_remaining: AtomicU32,
 }
 
 /// 某一时刻的链路质量只读快照。
@@ -23,6 +29,8 @@ pub(crate) struct LinkQualitySnapshot {
     pub(crate) short_loss_bps: u32,
     /// 发送队列压力千分比 `0..=1000`。
     pub(crate) queue_pressure_permille: u16,
+    /// 是否正处于高丢包重连后的健康考察期。
+    pub(crate) in_probation: bool,
 }
 
 impl LinkQuality {
@@ -61,6 +69,38 @@ impl LinkQuality {
             .store(short_loss_bps.min(10_000), Ordering::Relaxed);
     }
 
+    /// 将连接置入高丢包重连考察期，需连续通过 `required_probes` 次低丢包探测才解除惩罚。
+    pub(crate) fn enter_probation(&self, required_probes: u32) {
+        self.probation_remaining
+            .store(required_probes, Ordering::Release);
+    }
+
+    /// 考察期内收到健康探测回复时递减剩余计数；若短窗丢包仍偏高则暂不毕业。
+    pub(crate) fn on_probation_pong(&self, short_loss_bps: u32, clean_threshold_bps: u32) {
+        if short_loss_bps >= clean_threshold_bps {
+            return;
+        }
+        let _ = self
+            .probation_remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur > 0).then_some(cur - 1)
+            });
+    }
+
+    /// 考察期内再次出现丢包超时时重置剩余探测次数，防止劣质链路偶发成功即抢占健康中转。
+    pub(crate) fn reset_probation_if_active(&self, required_probes: u32) {
+        let _ = self
+            .probation_remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur > 0).then_some(required_probes)
+            });
+    }
+
+    #[inline]
+    pub(crate) fn in_probation(&self) -> bool {
+        self.probation_remaining.load(Ordering::Acquire) > 0
+    }
+
     #[inline]
     pub(crate) fn snapshot(&self, queue_pressure_permille: u16) -> LinkQualitySnapshot {
         let srtt_us = self.srtt_us.load(Ordering::Acquire);
@@ -71,6 +111,7 @@ impl LinkQuality {
             consecutive_ping_losses: self.consecutive_ping_losses.load(Ordering::Relaxed),
             short_loss_bps: self.short_loss_bps.load(Ordering::Relaxed),
             queue_pressure_permille,
+            in_probation: self.in_probation(),
         }
     }
 
@@ -96,6 +137,12 @@ impl LinkQualitySnapshot {
         self.consecutive_ping_losses == 0
     }
 
+    /// 连接健康且已通过考察期（普通新连接始终为 `true`），可安全承载直连快路径流量。
+    #[inline]
+    pub(crate) fn is_ready(self) -> bool {
+        self.is_healthy() && !self.in_probation
+    }
+
     /// 综合考虑 RTT、抖动、短窗丢包与队列压力的有效路径代价（微秒）。
     #[inline]
     pub(crate) fn effective_cost_us(self) -> u64 {
@@ -117,6 +164,9 @@ impl LinkQualitySnapshot {
             return None;
         }
         let mut cost_ms = (self.effective_cost_us() / 1_000).max(1);
+        if self.in_probation {
+            cost_ms = cost_ms.saturating_add(PROBATION_PENALTY_MS);
+        }
         if self.consecutive_ping_losses > 0 {
             cost_ms = cost_ms.saturating_add(u64::from(self.consecutive_ping_losses) * 500);
         }
@@ -125,9 +175,9 @@ impl LinkQualitySnapshot {
 }
 
 /// 连接排序键：
-/// - tier 0：健康且已测得 RTT
-/// - tier 1：健康但未测得 RTT 的普通连接
-/// - tier 2：健康但未测得 RTT 的打洞连接
+/// - tier 0：健康、已通过考察期且已测得 RTT
+/// - tier 1：健康、已通过考察期但未测得 RTT 的普通连接
+/// - tier 2：处于重连考察期的连接，或未测得 RTT 的打洞连接
 /// - tier 3：正在连续丢失 Ping 的劣化/黑洞连接（首包超时即降级）
 #[inline]
 pub(crate) fn conn_selection_key(
@@ -136,6 +186,8 @@ pub(crate) fn conn_selection_key(
 ) -> (u8, u32, u64) {
     let tier = if !snapshot.is_healthy() {
         3
+    } else if snapshot.in_probation {
+        2
     } else if snapshot.is_measured() {
         0
     } else if is_hole_punched {
@@ -168,6 +220,12 @@ pub(crate) fn should_switch_default(
     if !cur.is_healthy() && !cand.is_healthy() {
         return conn_selection_key(cand, cand_punched) < conn_selection_key(cur, cur_punched);
     }
+    if cur.in_probation && !cand.in_probation {
+        return true;
+    }
+    if !cur.in_probation && cand.in_probation {
+        return false;
+    }
     if !cur.is_measured() && cand.is_measured() {
         return true;
     }
@@ -191,7 +249,7 @@ pub(crate) fn should_migrate_flow(
     best: LinkQualitySnapshot,
     cooldown_elapsed: bool,
 ) -> bool {
-    if !best.is_healthy() {
+    if !best.is_ready() {
         return false;
     }
     // 绑定连接首包 Ping 超时即立刻切走，不等 10–14s 断连。
@@ -224,7 +282,41 @@ mod tests {
             consecutive_ping_losses: consec_loss,
             short_loss_bps: loss_bps,
             queue_pressure_permille: 0,
+            in_probation: false,
         }
+    }
+
+    #[test]
+    fn probation_penalizes_flapping_link_until_graduated() {
+        let q = LinkQuality::new();
+        q.record_rtt_sample(1_000, 1_000);
+        // 首样本 rttvar = srtt / 2 = 500us，有效代价 = 1000 + 2 * 500 = 2000us (2ms)。
+        let base_ms = q.snapshot(0).effective_latency_ms().unwrap();
+        assert_eq!(base_ms, 2);
+        assert!(q.snapshot(0).is_ready());
+
+        q.enter_probation(4);
+        assert!(q.in_probation());
+        assert!(!q.snapshot(0).is_ready());
+        assert_eq!(
+            q.snapshot(0).effective_latency_ms(),
+            Some(base_ms + PROBATION_PENALTY_MS as i32)
+        );
+
+        // 连续 3 次健康探测仍在考察期，遇到 1 次超时重置。
+        for _ in 0..3 {
+            q.on_probation_pong(0, 500);
+        }
+        assert!(q.in_probation());
+        q.reset_probation_if_active(4);
+        for _ in 0..3 {
+            q.on_probation_pong(0, 500);
+        }
+        assert!(q.in_probation());
+        q.on_probation_pong(0, 500);
+        assert!(!q.in_probation());
+        assert!(q.snapshot(0).is_ready());
+        assert_eq!(q.snapshot(0).effective_latency_ms(), Some(base_ms));
     }
 
     #[test]
