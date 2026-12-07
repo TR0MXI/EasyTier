@@ -75,12 +75,23 @@ pub enum CompileError {
     UnknownAclGroup(String),
 }
 
+struct CompiledMode {
+    networking_method: NetworkingMethod,
+    public_server_url: Option<String>,
+    peer_urls: Vec<String>,
+}
+
+struct NormalizedCredentials<'a> {
+    intents: Vec<&'a NetworkCredentialIntent>,
+    managed: Vec<ManagedCredentialConfig>,
+}
+
 /// Compile a complete network intent without consulting external state.
 ///
 /// Input order is deliberately normalized. Callers can therefore compare the
 /// result directly when deciding whether materialized desired state changed.
 pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, CompileError> {
-    validate_network(intent)?;
+    let mode = validate_network(intent)?;
 
     let mut members: Vec<&NetworkMemberIntent> = intent.members.iter().collect();
     members.sort_by(|left, right| {
@@ -90,11 +101,12 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
     });
     let credentials = normalized_credentials(&intent.credentials)?;
     let credentials_by_id: HashMap<_, _> = credentials
+        .intents
         .iter()
         .map(|credential| (credential.id.as_str(), *credential))
         .collect();
     validate_members(intent, &members, &credentials_by_id)?;
-    validate_acl(intent.acl_policy.as_ref(), &members, &credentials)?;
+    validate_acl(intent.acl_policy.as_ref(), &members, &credentials.intents)?;
 
     let subnet = intent
         .virtual_cidr
@@ -104,11 +116,6 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
     let addresses = assign_addresses(subnet, &members)?;
     let network_length = subnet.map_or(24, |subnet| i32::from(subnet.network_length()));
     let acl = compile_acl(intent.acl_policy.as_ref(), &members);
-    let (networking_method, public_server_url, peer_urls) = compile_mode(&intent.mode)?;
-    let managed_credentials: Vec<ManagedCredentialConfig> = credentials
-        .iter()
-        .map(|credential| compile_managed_credential(credential))
-        .collect();
 
     let compiled_members = members
         .into_iter()
@@ -128,9 +135,9 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 hostname: member.hostname.clone(),
                 network_name: Some(intent.network_name.clone()),
                 network_secret: (!temporary).then(|| intent.network_secret.clone()),
-                networking_method: Some(networking_method as i32),
-                public_server_url: public_server_url.clone(),
-                peer_urls: peer_urls.clone(),
+                networking_method: Some(mode.networking_method as i32),
+                public_server_url: mode.public_server_url.clone(),
+                peer_urls: mode.peer_urls.clone(),
                 secure_mode: if temporary {
                     Some(SecureModeConfig {
                         enabled: true,
@@ -144,7 +151,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                     })
                 },
                 managed_credentials: if intent.secure_mode && !temporary {
-                    managed_credentials.clone()
+                    credentials.managed.clone()
                 } else {
                     Vec::new()
                 },
@@ -216,7 +223,7 @@ fn apply_member_override(
     merged
 }
 
-fn validate_network(intent: &CentralNetworkIntent) -> Result<(), CompileError> {
+fn validate_network(intent: &CentralNetworkIntent) -> Result<CompiledMode, CompileError> {
     if intent.display_name.trim().is_empty() {
         return Err(CompileError::EmptyDisplayName);
     }
@@ -226,21 +233,18 @@ fn validate_network(intent: &CentralNetworkIntent) -> Result<(), CompileError> {
     if intent.network_secret.is_empty() {
         return Err(CompileError::EmptyNetworkSecret);
     }
-    compile_mode(&intent.mode)?;
-    Ok(())
+    compile_mode(&intent.mode)
 }
 
-fn compile_mode(
-    mode: &NetworkMode,
-) -> Result<(NetworkingMethod, Option<String>, Vec<String>), CompileError> {
+fn compile_mode(mode: &NetworkMode) -> Result<CompiledMode, CompileError> {
     match mode {
         NetworkMode::PublicServer { url } => {
             validate_url(url)?;
-            Ok((
-                NetworkingMethod::PublicServer,
-                Some(url.clone()),
-                Vec::new(),
-            ))
+            Ok(CompiledMode {
+                networking_method: NetworkingMethod::PublicServer,
+                public_server_url: Some(url.clone()),
+                peer_urls: Vec::new(),
+            })
         }
         NetworkMode::Manual { peer_urls } => {
             if peer_urls.is_empty() {
@@ -252,12 +256,24 @@ fn compile_mode(
             let mut peer_urls = peer_urls.clone();
             peer_urls.sort();
             peer_urls.dedup();
-            Ok((NetworkingMethod::Manual, None, peer_urls))
+            Ok(CompiledMode {
+                networking_method: NetworkingMethod::Manual,
+                public_server_url: None,
+                peer_urls,
+            })
         }
-        NetworkMode::Standalone => Ok((NetworkingMethod::Standalone, None, Vec::new())),
+        NetworkMode::Standalone => Ok(CompiledMode {
+            networking_method: NetworkingMethod::Standalone,
+            public_server_url: None,
+            peer_urls: Vec::new(),
+        }),
         NetworkMode::Gateway { peer_url } => {
             validate_url(peer_url)?;
-            Ok((NetworkingMethod::Manual, None, vec![peer_url.clone()]))
+            Ok(CompiledMode {
+                networking_method: NetworkingMethod::Manual,
+                public_server_url: None,
+                peer_urls: vec![peer_url.clone()],
+            })
         }
     }
 }
@@ -269,11 +285,11 @@ fn validate_url(value: &str) -> Result<(), CompileError> {
 
 fn normalized_credentials(
     credentials: &[NetworkCredentialIntent],
-) -> Result<Vec<&NetworkCredentialIntent>, CompileError> {
-    let mut credentials: Vec<_> = credentials.iter().collect();
-    credentials.sort_by(|left, right| left.id.cmp(&right.id));
+) -> Result<NormalizedCredentials<'_>, CompileError> {
+    let mut intents: Vec<_> = credentials.iter().collect();
+    intents.sort_by(|left, right| left.id.cmp(&right.id));
     let mut secrets = HashSet::new();
-    for credential in &credentials {
+    for credential in &intents {
         if credential.secret.is_empty() || credential.secret.trim() != credential.secret {
             return Err(CompileError::InvalidMemberCredential {
                 member_id: Uuid::nil(),
@@ -304,17 +320,17 @@ fn normalized_credentials(
             });
         }
     }
-    let runtime_credentials: Vec<_> = credentials
+    let managed: Vec<_> = intents
         .iter()
         .map(|credential| compile_managed_credential(credential))
         .collect();
-    validate_canonical_managed_credential_set(&runtime_credentials).map_err(|reason| {
+    validate_canonical_managed_credential_set(&managed).map_err(|reason| {
         CompileError::InvalidMemberCredential {
             member_id: Uuid::nil(),
             reason,
         }
     })?;
-    Ok(credentials)
+    Ok(NormalizedCredentials { intents, managed })
 }
 
 fn validate_members(
