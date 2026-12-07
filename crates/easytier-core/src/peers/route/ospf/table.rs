@@ -96,6 +96,13 @@ impl<'a> OspfRouteSnapshotLookup<'a> {
             .map(|x| x.avoid_relay_data)
             .unwrap_or_default()
     }
+
+    fn is_credential_peer(&self, peer_id: PeerId) -> bool {
+        self.peer_info(peer_id)
+            .and_then(|x| x.feature_flag)
+            .map(|x| x.is_credential_peer)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -307,6 +314,29 @@ impl OspfRouteTable {
         peers
     }
 
+    /// 判断 `src -> dst` 的单向邻接是否属于管理员开启 `prefer_peer_relay` 后的合法策略投影：
+    /// 管理员（非凭证节点）会隐藏通往被凭证中继覆盖的凭证叶节点的出边，而叶节点仍通告指向管理员的入边。
+    fn is_peer_relay_projected_asymmetry(
+        lookup: &OspfRouteSnapshotLookup<'_>,
+        suppressed_peer_ids: &BTreeSet<PeerId>,
+        src_peer_id: PeerId,
+        dst_peer_id: PeerId,
+        dst_conns: &BTreeSet<PeerId>,
+    ) -> bool {
+        if !lookup.is_credential_peer(src_peer_id) || lookup.is_credential_peer(dst_peer_id) {
+            return false;
+        }
+        dst_conns.iter().any(|&relay_peer_id| {
+            relay_peer_id != src_peer_id
+                && !suppressed_peer_ids.contains(&relay_peer_id)
+                && lookup.is_credential_peer(relay_peer_id)
+                && !lookup.get_avoid_relay_data(relay_peer_id)
+                && lookup
+                    .connected_peers(relay_peer_id)
+                    .is_some_and(|relay_conns| relay_conns.contains(&src_peer_id))
+        })
+    }
+
     // 返回拓扑图和代表本节点的起点索引。
     fn build_peer_graph_from_snapshot<T: RouteCostCalculatorInterface>(
         my_peer_id: PeerId,
@@ -365,10 +395,19 @@ impl OspfRouteTable {
                 let latency_ms = cost_calc.calculate_cost(src_peer_id, dst_peer_id).max(1) as u64;
                 // 单向邻接（对端已通告非空邻居表但不包含本端，如半边黑洞中对端先摘除直连）
                 // 或本端实时链路探测已判定退化/试用中：施加惩罚而非删除边，单路径仍保持可达。
+                // 排除管理员 `prefer_peer_relay` 策略性隐藏凭证叶节点出边造成的合法单向邻接。
                 let asymmetric = lookup
                     .connected_peers(dst_peer_id)
                     .is_some_and(|dst_conns| {
-                        !dst_conns.is_empty() && !dst_conns.contains(&src_peer_id)
+                        !dst_conns.is_empty()
+                            && !dst_conns.contains(&src_peer_id)
+                            && !Self::is_peer_relay_projected_asymmetry(
+                                lookup,
+                                &snapshot.suppressed_peer_ids,
+                                src_peer_id,
+                                dst_peer_id,
+                                dst_conns,
+                            )
                     });
                 let degraded = asymmetric || cost_calc.is_edge_degraded(src_peer_id, dst_peer_id);
 
@@ -1029,6 +1068,75 @@ mod tests {
             let next = table.get_next_hop(2).unwrap();
             assert_eq!(next.next_hop_peer_id, 2);
             assert_eq!(next.path_len, 1);
+        }
+    }
+
+    #[test]
+    fn peer_relay_projected_asymmetric_edge_is_not_penalized_as_blackhole() {
+        let credential_peer = |peer_id: PeerId| {
+            let mut info = peer(peer_id);
+            info.info.feature_flag = Some(crate::proto::common::PeerFeatureFlag {
+                is_credential_peer: true,
+                ..Default::default()
+            });
+            info
+        };
+
+        // 1=source(cred), 2=admin(non-cred), 3=relay(cred), 4=target(cred)
+        // relay 不再覆盖 target 后，admin 恢复通告 admin->target，但仍因 relay<->source
+        // 隐藏 admin->source；source 应通过 admin 两跳到达 target，而非绕行 relay 三跳。
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![
+                credential_peer(1),
+                peer(2),
+                credential_peer(3),
+                credential_peer(4),
+            ],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [3, 4]),
+                connected(3, [1, 2]),
+                connected(4, [2]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot, policy, &DefaultRouteCostCalculator);
+            assert!(!table.should_avoid_direct(2));
+            let to_target = table.get_next_hop(4).unwrap();
+            assert_eq!(to_target.next_hop_peer_id, 2);
+            assert_eq!(to_target.path_len, 2);
+        }
+
+        // 若 relay 未覆盖 source（即非凭证中继投影，例如非凭证节点 3 中继），
+        // 真实半边黑洞仍应立即惩罚直连并切走。
+        let non_credential_relay_snapshot = OspfRouteSnapshot {
+            peer_infos: vec![credential_peer(1), peer(2), peer(3), credential_peer(4)],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [3, 4]),
+                connected(3, [1, 2]),
+                connected(4, [2]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(
+                1,
+                &non_credential_relay_snapshot,
+                policy,
+                &DefaultRouteCostCalculator,
+            );
+            assert!(table.should_avoid_direct(2));
+            let to_target = table.get_next_hop(4).unwrap();
+            assert_eq!(to_target.next_hop_peer_id, 3);
+            assert_eq!(to_target.path_len, 3);
         }
     }
 

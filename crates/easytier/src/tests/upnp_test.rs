@@ -196,6 +196,18 @@ struct GatewayBackedStunCollector {
     external_ip: Ipv4Addr,
 }
 
+impl GatewayBackedStunCollector {
+    async fn resolve_udp_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
+        if let Some(mapped) =
+            try_query_udp_mapping(self.netns, self.external_ip, self.client_ip, local_port).await?
+        {
+            return Ok(mapped);
+        }
+        // 非 UPnP 映射的临时打洞客户端套接字通过网关 MASQUERADE 出网，在无端口冲突时对外呈现为同端口外部地址。
+        Ok(SocketAddr::new(IpAddr::V4(self.external_ip), local_port))
+    }
+}
+
 #[async_trait::async_trait]
 impl StunInfoProvider for GatewayBackedStunCollector {
     fn get_stun_info(&self) -> StunInfo {
@@ -210,7 +222,7 @@ impl StunInfoProvider for GatewayBackedStunCollector {
     }
 
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
-        Ok(query_udp_mapping(self.netns, self.external_ip, self.client_ip, local_port).await?)
+        self.resolve_udp_mapping(local_port).await
     }
 
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
@@ -227,13 +239,7 @@ impl StunSocketMapper<crate::socket::udp::RuntimeUdpSocket> for GatewayBackedStu
         udp: Arc<crate::socket::udp::RuntimeUdpSocket>,
     ) -> anyhow::Result<SocketAddr> {
         use easytier_core::socket::udp::VirtualUdpSocket as _;
-        Ok(query_udp_mapping(
-            self.netns,
-            self.external_ip,
-            self.client_ip,
-            udp.local_addr()?.port(),
-        )
-        .await?)
+        self.resolve_udp_mapping(udp.local_addr()?.port()).await
     }
 }
 
@@ -620,6 +626,20 @@ fn setup_gateway_iptables_rules_in_netns(
             postrouting_chain_name,
         ],
     )?;
+    run_cmd_in_netns(
+        netns,
+        &iptables,
+        &[
+            "-t",
+            "nat",
+            "-A",
+            "POSTROUTING",
+            "-o",
+            ext_if,
+            "-j",
+            "MASQUERADE",
+        ],
+    )?;
     run_cmd_in_netns(netns, &iptables, &["-t", "mangle", "-N", chain_name])?;
     run_cmd_in_netns(
         netns,
@@ -690,6 +710,20 @@ fn cleanup_gateway_iptables_rules_in_netns(
             ext_if,
             "-j",
             postrouting_chain_name,
+        ],
+    );
+    let _ = run_cmd_in_netns(
+        netns,
+        &iptables,
+        &[
+            "-t",
+            "nat",
+            "-D",
+            "POSTROUTING",
+            "-o",
+            ext_if,
+            "-j",
+            "MASQUERADE",
         ],
     );
     let _ = run_cmd_in_netns(
@@ -866,22 +900,35 @@ async fn query_mappings(
     .map_err(Error::from)
 }
 
+async fn try_query_udp_mapping(
+    query_netns: &'static str,
+    expected_external_ip: Ipv4Addr,
+    client_ip: Ipv4Addr,
+    local_port: u16,
+) -> Result<Option<SocketAddr>, Error> {
+    let entries = query_mappings(query_netns, expected_external_ip).await?;
+    let client_ip = client_ip.to_string();
+    let Some(entry) = entries
+        .into_iter()
+        .find(|entry| entry.internal_client == client_ip && entry.internal_port == local_port)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SocketAddr::new(
+        IpAddr::V4(expected_external_ip),
+        entry.external_port,
+    )))
+}
+
 async fn query_udp_mapping(
     query_netns: &'static str,
     expected_external_ip: Ipv4Addr,
     client_ip: Ipv4Addr,
     local_port: u16,
 ) -> Result<SocketAddr, Error> {
-    let entries = query_mappings(query_netns, expected_external_ip).await?;
-    let client_ip = client_ip.to_string();
-    let entry = entries
-        .into_iter()
-        .find(|entry| entry.internal_client == client_ip && entry.internal_port == local_port)
-        .ok_or_else(|| Error::from(anyhow!("udp mapping not found for local port {local_port}")))?;
-    Ok(SocketAddr::new(
-        IpAddr::V4(expected_external_ip),
-        entry.external_port,
-    ))
+    try_query_udp_mapping(query_netns, expected_external_ip, client_ip, local_port)
+        .await?
+        .ok_or_else(|| Error::from(anyhow!("udp mapping not found for local port {local_port}")))
 }
 
 fn create_test_instance_config(
@@ -895,7 +942,8 @@ fn create_test_instance_config(
     config.set_netns(netns.map(ToOwned::to_owned));
     config.set_ipv4(Some(ipv4.parse().unwrap()));
     config.set_ipv6(Some(ipv6.parse().unwrap()));
-    config.set_listeners(vec!["udp://0.0.0.0:11010".parse().unwrap()]);
+    // 不暴露固定 UDP 监听端口，确保直连只能经由 UPnP 映射的 UDP 打洞监听器建立。
+    config.set_listeners(vec![]);
     config
 }
 
@@ -917,19 +965,33 @@ fn create_test_instance_with_process_runtime(
     Instance::new_with_process_runtime_and_stun_provider(config, process_runtime, stun_collector)
 }
 
-async fn wait_for_port_mapping_event(
+fn drain_port_mapping_events(
     receiver: &mut tokio::sync::broadcast::Receiver<GlobalCtxEvent>,
-) -> GlobalCtxEvent {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match receiver.recv().await.unwrap() {
-                event @ GlobalCtxEvent::ListenerPortMappingEstablished { .. } => return event,
-                _ => continue,
+    expected_external_ip: Ipv4Addr,
+    out: &mut Vec<(u16, SocketAddr)>,
+) {
+    loop {
+        match receiver.try_recv() {
+            Ok(GlobalCtxEvent::ListenerPortMappingEstablished {
+                local_listener,
+                mapped_listener,
+                backend,
+            }) => {
+                assert_eq!(backend, "igd");
+                let local_port = local_listener.port().unwrap();
+                let mapped_port = mapped_listener.port().unwrap();
+                assert_ne!(mapped_port, local_port);
+                let mapped_ip: IpAddr = mapped_listener.host_str().unwrap().parse().unwrap();
+                assert_eq!(mapped_ip, IpAddr::V4(expected_external_ip));
+                out.push((local_port, SocketAddr::new(mapped_ip, mapped_port)));
             }
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
         }
-    })
-    .await
-    .expect("timed out waiting for port mapping event")
+    }
 }
 
 async fn timeout_stage<F, T>(stage: &str, duration: Duration, fut: F) -> T
@@ -941,10 +1003,10 @@ where
         .unwrap_or_else(|_| panic!("timed out at stage: {stage}"))
 }
 
-async fn peer_has_udp_conn_to_remote_addr(
+async fn peer_has_udp_conn_matching(
     core: Arc<crate::instance::composition::NativeCoreInstance>,
     peer_id: u32,
-    expected_remote_addr: SocketAddr,
+    predicate: impl Fn(IpAddr, u16) -> bool,
 ) -> bool {
     let Some(peer) = core
         .diagnostics()
@@ -974,10 +1036,31 @@ async fn peer_has_udp_conn_to_remote_addr(
         let Ok(remote_ip) = host.parse::<IpAddr>() else {
             return false;
         };
+        let Some(remote_port) = remote_addr.port() else {
+            return false;
+        };
 
-        remote_ip == expected_remote_addr.ip()
-            && remote_addr.port() == Some(expected_remote_addr.port())
+        predicate(remote_ip, remote_port)
     })
+}
+
+async fn peer_has_udp_conn_to_remote_addr(
+    core: Arc<crate::instance::composition::NativeCoreInstance>,
+    peer_id: u32,
+    expected_remote_addr: SocketAddr,
+) -> bool {
+    peer_has_udp_conn_matching(core, peer_id, |ip, port| {
+        ip == expected_remote_addr.ip() && port == expected_remote_addr.port()
+    })
+    .await
+}
+
+async fn peer_has_udp_conn_to_remote_ip(
+    core: Arc<crate::instance::composition::NativeCoreInstance>,
+    peer_id: u32,
+    expected_remote_ip: IpAddr,
+) -> bool {
+    peer_has_udp_conn_matching(core, peer_id, |ip, _| ip == expected_remote_ip).await
 }
 
 async fn wait_instance_route(
@@ -1085,90 +1168,23 @@ async fn instances_build_direct_connection_via_upnp_udp_hole_punch() {
     )
     .await;
 
-    let event_a = timeout_stage(
-        "wait_instance_port_mapping_event(a)",
-        Duration::from_secs(15),
-        wait_for_port_mapping_event(&mut event_rx_a),
-    )
-    .await;
-    let event_c = timeout_stage(
-        "wait_instance_port_mapping_event(c)",
-        Duration::from_secs(15),
-        wait_for_port_mapping_event(&mut event_rx_c),
-    )
-    .await;
-
-    let (local_port_a, mapped_port_a) = match event_a {
-        GlobalCtxEvent::ListenerPortMappingEstablished {
-            local_listener,
-            mapped_listener,
-            backend,
-        } => {
-            assert_eq!(backend, "igd");
-            (
-                local_listener.port().unwrap(),
-                mapped_listener.port().unwrap(),
-            )
-        }
-        other => panic!("unexpected instance event for a: {other:?}"),
-    };
-    let (local_port_c, mapped_port_c) = match event_c {
-        GlobalCtxEvent::ListenerPortMappingEstablished {
-            local_listener,
-            mapped_listener,
-            backend,
-        } => {
-            assert_eq!(backend, "igd");
-            (
-                local_listener.port().unwrap(),
-                mapped_listener.port().unwrap(),
-            )
-        }
-        other => panic!("unexpected instance event for c: {other:?}"),
-    };
-
-    assert_ne!(mapped_port_a, local_port_a);
-    assert_ne!(mapped_port_c, local_port_c);
-
-    let mapped_addr_a = timeout_stage(
-        "query_instance_udp_mapping(a)",
-        Duration::from_secs(10),
-        query_udp_mapping(
-            DUAL_NS_A,
-            DUAL_EXTERNAL_A_IP,
-            DUAL_CLIENT_A_IP,
-            local_port_a,
-        ),
-    )
-    .await
-    .unwrap();
-    let mapped_addr_c = timeout_stage(
-        "query_instance_udp_mapping(c)",
-        Duration::from_secs(10),
-        query_udp_mapping(
-            DUAL_NS_C,
-            DUAL_EXTERNAL_C_IP,
-            DUAL_CLIENT_C_IP,
-            local_port_c,
-        ),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(mapped_addr_a.port(), mapped_port_a);
-    assert_eq!(mapped_addr_c.port(), mapped_port_c);
-
-    timeout_stage(
-        "wait_instance_direct_peer_via_upnp_and_route_cost_1",
-        Duration::from_secs(20),
-        wait_for_condition(
-            || {
+    let (used_netns, used_external_ip, used_client_ip, used_local_port, used_mapped_addr) =
+        timeout_stage(
+            "wait_instance_direct_peer_via_upnp_and_route_cost_1",
+            Duration::from_secs(20),
+            async {
                 let core_a = inst_a.get_core_instance();
                 let core_c = inst_c.get_core_instance();
                 let peer_id_a = inst_a.peer_id();
                 let peer_id_c = inst_c.peer_id();
-                async move {
-                    core_a.connected_peers().await.contains(&peer_id_c)
+                let mut mappings_a = Vec::new();
+                let mut mappings_c = Vec::new();
+
+                loop {
+                    drain_port_mapping_events(&mut event_rx_a, DUAL_EXTERNAL_A_IP, &mut mappings_a);
+                    drain_port_mapping_events(&mut event_rx_c, DUAL_EXTERNAL_C_IP, &mut mappings_c);
+
+                    let direct_ready = core_a.connected_peers().await.contains(&peer_id_c)
                         && core_c.connected_peers().await.contains(&peer_id_a)
                         && core_a
                             .diagnostics()
@@ -1181,25 +1197,76 @@ async fn instances_build_direct_connection_via_upnp_udp_hole_punch() {
                             .route_snapshots()
                             .await
                             .iter()
-                            .any(|route| route.peer_id == peer_id_a && route.cost == 1)
-                        && peer_has_udp_conn_to_remote_addr(
-                            core_a.clone(),
-                            peer_id_c,
-                            mapped_addr_c,
-                        )
-                        .await
-                        && peer_has_udp_conn_to_remote_addr(
-                            core_c.clone(),
-                            peer_id_a,
-                            mapped_addr_a,
-                        )
-                        .await
+                            .any(|route| route.peer_id == peer_id_a && route.cost == 1);
+
+                    if direct_ready {
+                        for &(local_port_c, mapped_addr_c) in &mappings_c {
+                            if peer_has_udp_conn_to_remote_addr(
+                                core_a.clone(),
+                                peer_id_c,
+                                mapped_addr_c,
+                            )
+                            .await
+                                && peer_has_udp_conn_to_remote_ip(
+                                    core_c.clone(),
+                                    peer_id_a,
+                                    IpAddr::V4(DUAL_EXTERNAL_A_IP),
+                                )
+                                .await
+                            {
+                                return (
+                                    DUAL_NS_C,
+                                    DUAL_EXTERNAL_C_IP,
+                                    DUAL_CLIENT_C_IP,
+                                    local_port_c,
+                                    mapped_addr_c,
+                                );
+                            }
+                        }
+                        for &(local_port_a, mapped_addr_a) in &mappings_a {
+                            if peer_has_udp_conn_to_remote_addr(
+                                core_c.clone(),
+                                peer_id_a,
+                                mapped_addr_a,
+                            )
+                            .await
+                                && peer_has_udp_conn_to_remote_ip(
+                                    core_a.clone(),
+                                    peer_id_c,
+                                    IpAddr::V4(DUAL_EXTERNAL_C_IP),
+                                )
+                                .await
+                            {
+                                return (
+                                    DUAL_NS_A,
+                                    DUAL_EXTERNAL_A_IP,
+                                    DUAL_CLIENT_A_IP,
+                                    local_port_a,
+                                    mapped_addr_a,
+                                );
+                            }
+                        }
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             },
-            Duration::from_secs(20),
+        )
+        .await;
+
+    let verified_mapped_addr = timeout_stage(
+        "query_instance_udp_mapping",
+        Duration::from_secs(10),
+        query_udp_mapping(
+            used_netns,
+            used_external_ip,
+            used_client_ip,
+            used_local_port,
         ),
     )
-    .await;
+    .await
+    .unwrap();
+    assert_eq!(verified_mapped_addr, used_mapped_addr);
 
     timeout_stage(
         "ping_over_direct_p2p_after_upnp",
