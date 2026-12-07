@@ -364,8 +364,11 @@ impl HealthChecker {
                     }
                     Err(e) => {
                         warn!(
-                            "test node healthy failed, node_info: {:?}, err: {}",
-                            node_info, e
+                            protocol = %node_info.protocol,
+                            host = %node_info.host,
+                            port = node_info.port,
+                            err = %e,
+                            "test node healthy failed",
                         );
                         err = Some(e);
                     }
