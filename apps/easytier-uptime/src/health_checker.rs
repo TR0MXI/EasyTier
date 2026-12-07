@@ -9,6 +9,7 @@ use dashmap::DashMap;
 use easytier::{
     common::config::{ConfigFileControl, NetworkIdentity, PeerConfig, TomlConfigLoader},
     instance::factory::{NativeInstanceManager, native_instance_manager},
+    proto::api::instance::PeerRoutePair,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::task::AbortOnDropHandle;
@@ -48,6 +49,18 @@ impl Drop for InstanceCleanupGuard {
             let _ = manager.delete_network_instances([instance_id]).await;
         });
     }
+}
+
+fn find_direct_target_peer(pairs: &[PeerRoutePair]) -> Option<&PeerRoutePair> {
+    pairs.iter().find(|pair| {
+        // we disable p2p, so we only check direct connected peer
+        pair.route.as_ref().is_some_and(|route| {
+            !route
+                .feature_flag
+                .is_some_and(|flags| flags.is_public_server)
+                && route.hostname != "HealthCheckNode"
+        }) && pair.peer.as_ref().is_some_and(|peer| !peer.conns.is_empty())
+    })
 }
 
 const BUCKET_SECONDS: i64 = 15 * 60;
@@ -455,12 +468,7 @@ impl HealthChecker {
 
         let p = instance.peer_route_pairs;
         // dst node is not online
-        let Some(dst_node) = p.iter().find(|x| {
-            // we disable p2p, so we only check direct connected peer
-            x.route.as_ref().is_some_and(|route| {
-                !route.feature_flag.unwrap().is_public_server && route.hostname != "HealthCheckNode"
-            }) && x.peer.as_ref().is_some_and(|p| !p.conns.is_empty())
-        }) else {
+        let Some(dst_node) = find_direct_target_peer(&p) else {
             anyhow::bail!("dst node is not online");
         };
 
@@ -668,5 +676,77 @@ mod tests {
             1
         );
         assert_eq!(next_day.health_percentage_24h, Some(0.0));
+    }
+
+    #[test]
+    fn find_direct_target_peer_handles_missing_feature_flag_without_panicking() {
+        use easytier::proto::{
+            api::instance::{PeerConnInfo, PeerInfo, Route},
+            common::PeerFeatureFlag,
+        };
+
+        let direct_peer = |peer_id| {
+            Some(PeerInfo {
+                peer_id,
+                conns: vec![PeerConnInfo::default()],
+                ..Default::default()
+            })
+        };
+
+        let public_server = PeerRoutePair {
+            route: Some(Route {
+                peer_id: 1,
+                hostname: "public-node".to_string(),
+                feature_flag: Some(PeerFeatureFlag {
+                    is_public_server: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            peer: direct_peer(1),
+        };
+        let self_probe = PeerRoutePair {
+            route: Some(Route {
+                peer_id: 2,
+                hostname: "HealthCheckNode".to_string(),
+                feature_flag: None,
+                ..Default::default()
+            }),
+            peer: direct_peer(2),
+        };
+        let indirect_missing_flag = PeerRoutePair {
+            route: Some(Route {
+                peer_id: 3,
+                hostname: "indirect-node".to_string(),
+                feature_flag: None,
+                ..Default::default()
+            }),
+            peer: Some(PeerInfo {
+                peer_id: 3,
+                conns: Vec::new(),
+                ..Default::default()
+            }),
+        };
+        let target_missing_flag = PeerRoutePair {
+            route: Some(Route {
+                peer_id: 4,
+                hostname: "target-node".to_string(),
+                feature_flag: None,
+                ..Default::default()
+            }),
+            peer: direct_peer(4),
+        };
+
+        let pairs = [
+            public_server.clone(),
+            self_probe.clone(),
+            indirect_missing_flag.clone(),
+            target_missing_flag,
+        ];
+        let selected = find_direct_target_peer(&pairs).expect("should select direct peer");
+        assert_eq!(selected.route.as_ref().unwrap().peer_id, 4);
+
+        let no_match = [public_server, self_probe, indirect_missing_flag];
+        assert!(find_direct_target_peer(&no_match).is_none());
     }
 }
