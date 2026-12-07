@@ -348,7 +348,9 @@ mod tests {
 
         // 固定各次调用的时间，确保中间不会补充令牌。
         let now = bucket.origin;
-        bucket.metered_bytes.store(u64::MAX - 999, Ordering::Relaxed);
+        bucket
+            .metered_bytes
+            .store(u64::MAX - 999, Ordering::Relaxed);
 
         assert!(bucket.try_consume_at(1000, now).is_ok());
         assert_eq!(bucket.metered_bytes(), 0);

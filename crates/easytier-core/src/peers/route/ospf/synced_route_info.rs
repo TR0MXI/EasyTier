@@ -190,11 +190,7 @@ impl SyncedRouteInfo {
             }
 
             let valid_indices = self.verify_peer_credential_proofs(*peer_id, info, network_secret);
-            for (proof, is_valid) in info
-                .trusted_credential_pubkeys
-                .iter()
-                .zip(valid_indices)
-            {
+            for (proof, is_valid) in info.trusted_credential_pubkeys.iter().zip(valid_indices) {
                 if !is_valid {
                     continue;
                 }

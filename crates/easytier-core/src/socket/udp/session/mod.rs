@@ -829,10 +829,8 @@ pub(super) struct UdpSessionRingParts {
 }
 
 pub(super) fn create_udp_session_rings() -> UdpSessionRingParts {
-    let (session_recv_tx, session_recv_rx) =
-        RingSocket::unidirectional(UDP_SESSION_QUEUE_CAPACITY);
-    let (session_send_tx, session_send_rx) =
-        RingSocket::unidirectional(UDP_SESSION_QUEUE_CAPACITY);
+    let (session_recv_tx, session_recv_rx) = RingSocket::unidirectional(UDP_SESSION_QUEUE_CAPACITY);
+    let (session_send_tx, session_send_rx) = RingSocket::unidirectional(UDP_SESSION_QUEUE_CAPACITY);
     let (close_tx, close_rx) = watch::channel(false);
     UdpSessionRingParts {
         session_recv_rx,

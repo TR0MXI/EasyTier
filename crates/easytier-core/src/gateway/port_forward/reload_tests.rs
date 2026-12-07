@@ -229,14 +229,9 @@ async fn udp_target_update_during_open_discards_old_flow() {
     release.send(()).unwrap();
     test.send(b"new");
     assert_eq!(test.receive().await, (b"new".to_vec(), next.dst_addr));
-    assert!(
-        test.adapter
-            .udp_clients
-            .iter()
-            .all(|entry| {
-                entry.key().bind_addr == next.bind_addr && entry.key().dst_addr == next.dst_addr
-            })
-    );
+    assert!(test.adapter.udp_clients.iter().all(|entry| {
+        entry.key().bind_addr == next.bind_addr && entry.key().dst_addr == next.dst_addr
+    }));
     assert!(test.host.sockets.lock().unwrap()[1].upgrade().is_none());
     test.stop().await;
 }

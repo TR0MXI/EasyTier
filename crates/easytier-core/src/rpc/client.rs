@@ -346,18 +346,19 @@ impl Client {
                     .map(|v| v.clone())
                     .unwrap_or_default();
                 let raw_req = rpc_req.encode_to_vec();
-                let (buf, c_algo) = match compress_packet(
-                    peer_info.compression_info.accepted_algo(),
-                    &raw_req,
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        tracing::warn!(?err, "RPC request compression failed, sending uncompressed");
-                        (raw_req, crate::proto::common::CompressionAlgoPb::None)
-                    }
-                };
+                let (buf, c_algo) =
+                    match compress_packet(peer_info.compression_info.accepted_algo(), &raw_req)
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                "RPC request compression failed, sending uncompressed"
+                            );
+                            (raw_req, crate::proto::common::CompressionAlgoPb::None)
+                        }
+                    };
 
                 let packets = build_rpc_packet(BuildRpcPacketArgs {
                     from_peer: self.from_peer_id,

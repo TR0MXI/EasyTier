@@ -248,7 +248,10 @@ impl std::fmt::Debug for SecureDatagramSession {
             .field("send_epoch_started_ms", &self.send_epoch_started_ms)
             .field("send_packets_since_epoch", &self.send_packets_since_epoch)
             .field("rx_slots", &self.rx_slots)
-            .field("key_cache", &[self.key_cache[0].load(), self.key_cache[1].load()])
+            .field(
+                "key_cache",
+                &[self.key_cache[0].load(), self.key_cache[1].load()],
+            )
             .field("sync_rx_grace", &self.sync_rx_grace)
             .field(
                 "sync_rx_grace_expires_at_ms",
@@ -1143,20 +1146,10 @@ mod tests {
     #[ignore = "release performance baseline"]
     fn bench_secure_datagram_tx_rx_1200() {
         let key = SecureDatagramSession::new_root_key();
-        let tx = SecureDatagramSession::new(
-            key,
-            1,
-            0,
-            "aes-gcm".to_string(),
-            "aes-gcm".to_string(),
-        );
-        let rx = SecureDatagramSession::new(
-            key,
-            1,
-            0,
-            "aes-gcm".to_string(),
-            "aes-gcm".to_string(),
-        );
+        let tx =
+            SecureDatagramSession::new(key, 1, 0, "aes-gcm".to_string(), "aes-gcm".to_string());
+        let rx =
+            SecureDatagramSession::new(key, 1, 0, "aes-gcm".to_string(), "aes-gcm".to_string());
         let mut template = ZCPacket::new_with_payload(&vec![0x42u8; 1200]);
         template.fill_peer_manager_hdr(1, 2, 1);
 

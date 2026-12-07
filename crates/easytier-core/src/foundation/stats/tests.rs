@@ -328,7 +328,10 @@ fn bench_stats_get_counter_hit() {
     let base_labels =
         LabelSet::new().with_label_type(LabelType::NetworkName("bench-network".to_string()));
     stats
-        .get_counter(MetricName::TrafficBytesForeignForwardRx, base_labels.clone())
+        .get_counter(
+            MetricName::TrafficBytesForeignForwardRx,
+            base_labels.clone(),
+        )
         .add(1);
     for sample in 0..10 {
         let start = std::time::Instant::now();

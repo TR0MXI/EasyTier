@@ -263,7 +263,9 @@ impl AclProcessor {
     ) {
         // 移除最近 15 秒未访问的条目。
         const CACHE_TTL_MS: u64 = 15_000;
-        cache.retain(|_, entry| now_ms.saturating_sub(entry.last_access_ms.load(Relaxed)) < CACHE_TTL_MS);
+        cache.retain(|_, entry| {
+            now_ms.saturating_sub(entry.last_access_ms.load(Relaxed)) < CACHE_TTL_MS
+        });
 
         let current_size = cache.len();
         if current_size <= max_size {
@@ -274,7 +276,12 @@ impl AclProcessor {
         // 后台任务中按最近访问时间淘汰最旧的条目。
         let mut entries: Vec<(AclCacheKey, u64)> = cache
             .iter()
-            .map(|entry| (entry.key().clone(), entry.value().last_access_ms.load(Relaxed)))
+            .map(|entry| {
+                (
+                    entry.key().clone(),
+                    entry.value().last_access_ms.load(Relaxed),
+                )
+            })
             .collect();
 
         entries.sort_by_key(|(_, last_access_ms)| *last_access_ms);
@@ -363,9 +370,8 @@ impl AclProcessor {
             .iter()
             .find(|rule| rule.enabled && self.rule_matches(rule, packet_info));
         let now_ms = self.now_ms();
-        let rule_stats = Arc::clone(
-            matched_rule.map_or(&self.default_rule_stats, |r| &r.rule_stats),
-        );
+        let rule_stats =
+            Arc::clone(matched_rule.map_or(&self.default_rule_stats, |r| &r.rule_stats));
 
         if let Some(rule) = matched_rule {
             let mut rate_limiters = Vec::new();

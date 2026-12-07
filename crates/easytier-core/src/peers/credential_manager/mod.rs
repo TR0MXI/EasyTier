@@ -400,14 +400,11 @@ impl CredentialManager {
                     "credential_id {credential_id} is managed by configuration"
                 ));
             }
-            if state
-                .base
-                .iter()
-                .chain(Self::managed_entries(&state))
-                .any(|(existing_id, existing)| {
+            if state.base.iter().chain(Self::managed_entries(&state)).any(
+                |(existing_id, existing)| {
                     existing_id != &credential_id && existing.pubkey == entry.pubkey
-                })
-            {
+                },
+            ) {
                 return Err(
                     "credential_secret is already used by another credential_id".to_string()
                 );

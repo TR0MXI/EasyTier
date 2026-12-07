@@ -203,8 +203,9 @@ impl ConnTrackTable {
     pub fn cleanup_expired(&self, timeout_secs: u64) {
         let now_ms = self.now_ms();
         let timeout_ms = timeout_secs.saturating_mul(1_000);
-        self.entries
-            .retain(|_, entry| now_ms.saturating_sub(entry.last_seen_ms.load(Relaxed)) <= timeout_ms);
+        self.entries.retain(|_, entry| {
+            now_ms.saturating_sub(entry.last_seen_ms.load(Relaxed)) <= timeout_ms
+        });
         self.len.store(self.entries.len(), Relaxed);
         self.entries.shrink_to_fit();
     }

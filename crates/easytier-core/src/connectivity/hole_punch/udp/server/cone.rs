@@ -28,7 +28,9 @@ where
     const MAX_CONE_INTERVAL_MS: u32 = 5_000;
 
     let udp = udp.as_ref();
-    let packet_count_per_batch = request.packet_count_per_batch.min(MAX_CONE_PACKETS_PER_BATCH);
+    let packet_count_per_batch = request
+        .packet_count_per_batch
+        .min(MAX_CONE_PACKETS_PER_BATCH);
     let packet_batch_count = request.packet_batch_count.min(MAX_CONE_BATCH_COUNT);
     let packet_interval_ms = request.packet_interval_ms.min(MAX_CONE_INTERVAL_MS);
     let punch_packet =

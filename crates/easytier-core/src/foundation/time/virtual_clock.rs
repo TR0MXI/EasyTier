@@ -249,7 +249,9 @@ impl easytier_smoltcp::StackTimer for tracked::Sleep {
     }
 }
 
-pub use tracked::{Duration, Instant, Interval, Sleep, error, interval, sleep, sleep_until, timeout};
+pub use tracked::{
+    Duration, Instant, Interval, Sleep, error, interval, sleep, sleep_until, timeout,
+};
 
 pub use tracked::{clear_domain, enter_domain, next_deadline_millis};
 

@@ -312,30 +312,30 @@ async fn run<T: StackTimer>(
             } else {
                 tcp_syn_endpoints(&packet)
             };
-            let listener_socket_added =
-                if let Some((remote_endpoint, local_endpoint)) = syn_endpoints {
-                    // 提供通用监听套接字前推进计时器、回收过期待接套接字，并保持数据包顺序。
-                    if iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged
-                    {
-                        state_changed = true;
-                    }
-                    listener_wakers.extend(update_tcp_listeners(
-                        &mut listeners,
-                        &mut sockets,
-                        &socket_allocator,
-                        &mut aborted_closed,
-                    ));
-                    prepare_tcp_listener_socket(
-                        remote_endpoint,
-                        local_endpoint,
-                        &mut listeners,
-                        &mut sockets,
-                        &socket_allocator,
-                        &mut active_tcp_tuples,
-                    )
-                } else {
-                    false
-                };
+            let listener_socket_added = if let Some((remote_endpoint, local_endpoint)) =
+                syn_endpoints
+            {
+                // 提供通用监听套接字前推进计时器、回收过期待接套接字，并保持数据包顺序。
+                if iface.poll(now, &mut device, &mut sockets) == PollResult::SocketStateChanged {
+                    state_changed = true;
+                }
+                listener_wakers.extend(update_tcp_listeners(
+                    &mut listeners,
+                    &mut sockets,
+                    &socket_allocator,
+                    &mut aborted_closed,
+                ));
+                prepare_tcp_listener_socket(
+                    remote_endpoint,
+                    local_endpoint,
+                    &mut listeners,
+                    &mut sockets,
+                    &socket_allocator,
+                    &mut active_tcp_tuples,
+                )
+            } else {
+                false
+            };
             device.push_recv_queue(std::iter::once(packet));
             if listener_socket_added {
                 // 在分派下一包前，将通用监听套接字绑定到当前 SYN。
@@ -555,13 +555,15 @@ impl Reactor {
             };
             if matches!(state, tcp::State::Closed | tcp::State::Listen) {
                 listener.pending.swap_remove(index);
-                self.socket_allocator.remove_tcp_socket(&mut sockets, handle);
+                self.socket_allocator
+                    .remove_tcp_socket(&mut sockets, handle);
                 continue;
             }
             if tcp_listener_connection_ready(state) {
                 let handle = listener.pending.swap_remove(index);
                 let (Some(remote_endpoint), Some(local_endpoint)) = endpoints else {
-                    self.socket_allocator.remove_tcp_socket(&mut sockets, handle);
+                    self.socket_allocator
+                        .remove_tcp_socket(&mut sockets, handle);
                     return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
                 };
                 drop(sockets);
@@ -595,7 +597,8 @@ impl Reactor {
         let listener = listeners.entries.swap_remove(index);
         let mut sockets = self.socket_allocator.sockets().lock();
         for handle in listener.pending {
-            self.socket_allocator.remove_tcp_socket(&mut sockets, handle);
+            self.socket_allocator
+                .remove_tcp_socket(&mut sockets, handle);
         }
     }
     #[cfg(test)]

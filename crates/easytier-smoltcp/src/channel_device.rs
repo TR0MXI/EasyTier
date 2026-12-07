@@ -73,7 +73,10 @@ impl Sink<super::device::Packet> for ChannelDevice {
         self.send.poll_reserve(cx).map_err(map_err)
     }
 
-    fn start_send(mut self: Pin<&mut Self>, item: super::device::Packet) -> Result<(), Self::Error> {
+    fn start_send(
+        mut self: Pin<&mut Self>,
+        item: super::device::Packet,
+    ) -> Result<(), Self::Error> {
         self.send.send_item(item).map_err(map_err)
     }
 

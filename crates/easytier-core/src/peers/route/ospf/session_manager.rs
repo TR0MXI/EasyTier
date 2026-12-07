@@ -521,10 +521,7 @@ impl RouteSessionManager {
 
         if need_update_route_table || foreign_network_changed {
             // need_update_route_table 分支中 refresh_credential_trusts_with_current_topology 已重建路由表，此处不再重复重建。
-            self.update_foreign_network_and_ipv6(
-                &service_impl,
-                need_update_route_table,
-            );
+            self.update_foreign_network_and_ipv6(&service_impl, need_update_route_table);
         }
 
         tracing::debug!(
@@ -572,8 +569,7 @@ impl RouteSessionManager {
         route_table_updated: bool,
     ) {
         service_impl.update_foreign_network_owner_map();
-        if route_table_updated
-            && let Some(public_ipv6_service) = service_impl.public_ipv6_service()
+        if route_table_updated && let Some(public_ipv6_service) = service_impl.public_ipv6_service()
         {
             public_ipv6_service.handle_route_change();
         }

@@ -85,11 +85,7 @@ pub trait Route {
     async fn close(&self);
 
     fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId>;
-    fn get_next_hop_with_policy(
-        &self,
-        peer_id: PeerId,
-        _policy: NextHopPolicy,
-    ) -> Option<PeerId> {
+    fn get_next_hop_with_policy(&self, peer_id: PeerId, _policy: NextHopPolicy) -> Option<PeerId> {
         self.get_next_hop(peer_id)
     }
 

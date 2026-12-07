@@ -315,7 +315,10 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         let _ = spawn_tcp_proxy_task(&self.lifecycle, generation, &self.tasks, async move {
             while let Some(data) = output_rx.recv().await {
                 let packet = ZCPacket::new_from_buf(data, ZCPacketType::NIC);
-                tracing::trace!(?packet, "receive from smoltcp stack and send to peer manager");
+                tracing::trace!(
+                    ?packet,
+                    "receive from smoltcp stack and send to peer manager"
+                );
                 let dst = match output_dst_ip(packet.payload()) {
                     Ok(dst) => dst,
                     Err(err) => {

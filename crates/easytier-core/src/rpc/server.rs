@@ -191,7 +191,10 @@ impl Server {
                 let merged_packet = match PacketMerger::try_fast_path(packet) {
                     FastPathPacket::Ready(single_packet) => Ok(Some(single_packet)),
                     FastPathPacket::MissingDescriptor(malformed) => {
-                        tracing::error!(?malformed, "received single-piece RPC packet without descriptor");
+                        tracing::error!(
+                            ?malformed,
+                            "received single-piece RPC packet without descriptor"
+                        );
                         continue;
                     }
                     FastPathPacket::Fragment(packet) => {
@@ -210,7 +213,8 @@ impl Server {
                             );
                             continue;
                         }
-                        if packet_merger_bytes.load(Ordering::Relaxed)
+                        if packet_merger_bytes
+                            .load(Ordering::Relaxed)
                             .saturating_add(packet.body.len())
                             > MAX_SERVER_MERGER_TOTAL_BYTES
                         {
@@ -393,7 +397,10 @@ impl Server {
         {
             Ok(res) => res,
             Err(err) => {
-                tracing::warn!(?err, "RPC response compression failed, sending uncompressed");
+                tracing::warn!(
+                    ?err,
+                    "RPC response compression failed, sending uncompressed"
+                );
                 (raw_resp, common::CompressionAlgoPb::None)
             }
         };

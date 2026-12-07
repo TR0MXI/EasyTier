@@ -457,8 +457,7 @@ async fn try_handle_foreign_network_packet(
         Ok(())
     } else if Some(from_peer_id) == foreign_network_my_peer_id {
         // 将外部网络视角下的目的标识换为原网络的目的标识。
-        let Some(to_peer_id) =
-            peer_map.get_origin_my_peer_id(&foreign_network_name, to_peer_id)
+        let Some(to_peer_id) = peer_map.get_origin_my_peer_id(&foreign_network_name, to_peer_id)
         else {
             tracing::debug!(
                 ?foreign_network_name,

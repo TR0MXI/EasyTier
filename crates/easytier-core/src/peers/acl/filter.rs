@@ -176,11 +176,12 @@ impl AclFilter {
 
         let Some(acl_config) = acl_config else {
             self.acl_enabled.store(false, Ordering::Relaxed);
-            self.acl_processor.store(Arc::new(AclProcessor::new_disabled(Some((
-                conn_track,
-                rate_limiters,
-                stats,
-            )))));
+            self.acl_processor
+                .store(Arc::new(AclProcessor::new_disabled(Some((
+                    conn_track,
+                    rate_limiters,
+                    stats,
+                )))));
             if let Some(task) = self.clean_task.lock().take() {
                 task.abort();
             }

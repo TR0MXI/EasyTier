@@ -159,7 +159,8 @@ impl IpReassembler {
         &self,
         packet: &Ipv4Packet<&T>,
     ) -> Option<Vec<u8>> {
-        let total_length = usize::from(packet.total_len()).checked_sub(usize::from(packet.header_len()))?;
+        let total_length =
+            usize::from(packet.total_len()).checked_sub(usize::from(packet.header_len()))?;
         let payload = packet.payload();
         if total_length != payload.len() || payload.is_empty() {
             tracing::trace!(
@@ -172,7 +173,11 @@ impl IpReassembler {
         let offset = usize::from(packet.frag_offset());
         let fragment_end = offset.checked_add(payload.len())?;
         if fragment_end > MAX_REASSEMBLED_PAYLOAD_LEN {
-            tracing::trace!(offset, payload_len = payload.len(), "fragment exceeds IPv4 payload bound");
+            tracing::trace!(
+                offset,
+                payload_len = payload.len(),
+                "fragment exceeds IPv4 payload bound"
+            );
             return None;
         }
 

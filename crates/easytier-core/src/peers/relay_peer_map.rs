@@ -1,7 +1,7 @@
 use std::sync::{Arc, atomic::Ordering};
 
-use atomic_shim::AtomicU64;
 use crate::foundation::time::Instant;
+use atomic_shim::AtomicU64;
 use dashmap::DashMap;
 use prost::Message;
 use snow::params::NoiseParams;

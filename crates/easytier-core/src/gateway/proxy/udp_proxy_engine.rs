@@ -475,11 +475,7 @@ fn compose_udp_ipv4_response(
             ipv4_packet.fill_checksum();
         }
         let mut packet = ZCPacket::new_from_buf(buf, crate::packet::ZCPacketType::NIC);
-        packet.fill_peer_manager_hdr(
-            entry.my_peer_id,
-            entry.src_peer_id,
-            PacketType::Data as u8,
-        );
+        packet.fill_peer_manager_hdr(entry.my_peer_id, entry.src_peer_id, PacketType::Data as u8);
         packet
             .mut_peer_manager_header()
             .expect("peer manager header")

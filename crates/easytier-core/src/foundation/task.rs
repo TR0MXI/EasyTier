@@ -159,8 +159,11 @@ where
         loop {
             let peers_to_connect = launcher.collect_peers_need_task().await;
 
-            let peer_set = (peers_to_connect.len() > 8)
-                .then(|| peers_to_connect.iter().collect::<std::collections::HashSet<_>>());
+            let peer_set = (peers_to_connect.len() > 8).then(|| {
+                peers_to_connect
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+            });
             let mut to_remove = vec![];
             for item in peer_task_map.iter() {
                 let keep = match &peer_set {
