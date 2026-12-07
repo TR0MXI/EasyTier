@@ -87,7 +87,7 @@ onMounted(async () => {
                     </div>
                     <div class="flex items-center justify-between">
                         <Button :label="t('web.login.register')" type="button" class="w-full"
-                            @click="$router.replace({ name: 'register' })" severity="secondary" />
+                            @click="router.replace({ name: 'register' })" severity="secondary" />
                     </div>
                     <div v-if="oidcEnabled" class="flex items-center justify-between">
                         <Button :label="t('web.login.sso_login')" type="button" class="w-full" severity="info"
@@ -117,7 +117,7 @@ onMounted(async () => {
                     </div>
                     <div class="flex items-center justify-between">
                         <Button :label="t('web.login.back_to_login')" type="button" class="w-full"
-                            @click="$router.replace({ name: 'login' })" severity="secondary" />
+                            @click="router.replace({ name: 'login' })" severity="secondary" />
                     </div>
                 </form>
 
