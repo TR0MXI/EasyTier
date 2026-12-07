@@ -7,29 +7,33 @@ use std::{
 
 use dashmap::DashSet;
 use parking_lot::Mutex;
+use rand::RngExt as _;
 use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::{
-    connectivity::{peer::ManualConnectorPeer, resolve_url_addrs, transport::ConnectedTransport},
+    connectivity::{peer::ManualConnectorPeer, transport::ConnectedTransport},
     events::{CoreEvent, CoreEventSink},
     foundation::time::{self, Instant},
-    host::{connector::ManualConnectorHost, dns::DnsResolver},
+    host::connector::ManualConnectorHost,
     proto::common::TunnelInfo,
-    socket::{IpVersion, SocketContext},
+    socket::IpVersion,
     tunnel::{Tunnel, ring::RingTunnelRegistry},
 };
 
 use super::{
-    MANUAL_PREFLIGHT_DEFAULT_PORT, MAX_MANUAL_ENDPOINT_HOPS, MAX_RECONNECT_DELAY,
-    ManualConnectorManager, ManualEndpointResolver, ManualTransport, ManualTunnelConnector,
+    MAX_MANUAL_ENDPOINT_HOPS, MAX_RECONNECT_DELAY, ManualConnectorManager, ManualEndpointResolver,
+    ManualTransport, ManualTunnelConnector,
     dialer::{
         ResolvedManualEndpoint, ResolvedManualTunnel, collect_bind_addrs, connect_resolved,
-        convert_idn_to_ascii, resolve_remote_addr, with_timeout_budget,
+        convert_idn_to_ascii, interleave_happy_eyeballs, resolve_remote_addrs, with_timeout_budget,
     },
     is_manual_endpoint_scheme, manual_default_port, validate_manual_url,
 };
+
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+const MAX_HAPPY_EYEBALLS_CANDIDATES: usize = 6;
 
 pub(super) struct RetryBackoff {
     retry_at: time::Instant,
@@ -38,12 +42,21 @@ pub(super) struct RetryBackoff {
 
 impl RetryBackoff {
     fn after_failure(previous: Option<&Self>, interval: Duration) -> Self {
-        let delay = previous
+        let base_delay = previous
             .map_or(interval, |previous| previous.delay.saturating_mul(2))
             .min(MAX_RECONNECT_DELAY);
+        let base_ms = base_delay.as_millis().min(u64::MAX as u128) as u64;
+        let jitter_range = base_ms / 4;
+        let jittered_ms = if jitter_range > 0 {
+            let min_ms = base_ms.saturating_sub(jitter_range).max(1);
+            let max_ms = base_ms.saturating_add(jitter_range);
+            rand::rng().random_range(min_ms..=max_ms)
+        } else {
+            base_ms
+        };
         Self {
-            retry_at: time::Instant::now() + delay,
-            delay,
+            retry_at: time::Instant::now() + Duration::from_millis(jittered_ms),
+            delay: base_delay,
         }
     }
 }
@@ -268,11 +281,12 @@ pub(super) fn connect_ring_tunnel(
     Ok(registry.connect(remote_id)?.into_tunnel())
 }
 
+#[cfg(test)]
 pub(super) async fn resolve_reconnect_ip_versions(
     url: &Url,
     connect_timeout: Duration,
-    context: SocketContext,
-    dns: &dyn DnsResolver,
+    context: crate::socket::SocketContext,
+    dns: &dyn crate::host::dns::DnsResolver,
 ) -> anyhow::Result<Vec<IpVersion>> {
     if matches!(
         ManualTransport::from_url(url),
@@ -285,9 +299,9 @@ pub(super) async fn resolve_reconnect_ip_versions(
         "resolve",
         Instant::now(),
         connect_timeout,
-        resolve_url_addrs(
+        crate::connectivity::resolve_url_addrs(
             url,
-            MANUAL_PREFLIGHT_DEFAULT_PORT,
+            manual_default_port(url),
             context.with_ip_version(IpVersion::Both),
             dns,
         ),
@@ -308,7 +322,7 @@ pub(super) async fn resolve_reconnect_ip_versions(
 async fn reconnect<H, P>(data: Arc<ManualConnectorData<H, P>>, url: Url) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
-    P: ManualConnectorPeer,
+    P: ManualConnectorPeer + 'static,
 {
     validate_manual_url(&url)?;
     let dialer = &data.dialer;
@@ -317,47 +331,171 @@ where
         .connect_timeout(&url, dialer.protocol.as_ref());
     tracing::debug!(%url, "manual reconnect start");
     let discovery_start = Instant::now();
-    let endpoint = with_timeout_budget(
-        "discover",
-        discovery_start,
-        connect_timeout,
-        dialer.resolve_endpoint(&url),
+    let endpoint = Arc::new(
+        with_timeout_budget(
+            "discover",
+            discovery_start,
+            connect_timeout,
+            dialer.resolve_endpoint(&url),
+        )
+        .await
+        .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error))?,
+    );
+    let remaining = connect_timeout.saturating_sub(discovery_start.elapsed());
+    let uses_external_tunnel = dialer.host.supports_external_tunnel(endpoint.url.scheme());
+    if endpoint.url.scheme() == "ring" || uses_external_tunnel {
+        return reconnect_target(&data, &url, &endpoint, None, IpVersion::Both, remaining)
+            .await
+            .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error));
+    }
+
+    let transport = ManualTransport::from_url(&endpoint.url)?;
+    if transport == ManualTransport::ByteStream {
+        return reconnect_target(&data, &url, &endpoint, None, IpVersion::Both, remaining)
+            .await
+            .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error));
+    }
+
+    let peer = data
+        .peer
+        .upgrade()
+        .ok_or_else(|| anyhow::anyhow!("peer manager is gone, cannot resolve connector"))?;
+    let resolve_start = Instant::now();
+    let resolved_addrs = with_timeout_budget(
+        "resolve",
+        resolve_start,
+        remaining,
+        resolve_remote_addrs(
+            peer.as_ref(),
+            dialer.host.as_ref(),
+            dialer.dns.as_ref(),
+            &endpoint.url,
+            manual_default_port(&endpoint.url),
+            dialer.options.socket_context(transport, IpVersion::Both),
+        ),
     )
     .await
     .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error))?;
-    let remaining = connect_timeout.saturating_sub(discovery_start.elapsed());
-    let ip_versions = if dialer.host.supports_external_tunnel(endpoint.url.scheme()) {
-        vec![IpVersion::Both]
-    } else {
-        let transport = ManualTransport::from_url(&endpoint.url)?;
-        resolve_reconnect_ip_versions(
-            &endpoint.url,
-            remaining,
-            dialer.options.socket_context(transport, IpVersion::Both),
-            dialer.dns.as_ref(),
+    drop(peer);
+
+    let candidates = interleave_happy_eyeballs(resolved_addrs, MAX_HAPPY_EYEBALLS_CANDIDATES);
+    if candidates.is_empty() {
+        let error = anyhow::anyhow!("cannot get IP from URL");
+        emit_connect_error(&data, &url, IpVersion::Both, &error);
+        return Err(error);
+    }
+
+    let dial_remaining = remaining.saturating_sub(resolve_start.elapsed());
+    if candidates.len() == 1 {
+        let addr = candidates[0];
+        let ip_version = addr_ip_version(addr);
+        return reconnect_target(
+            &data,
+            &url,
+            &endpoint,
+            Some(addr),
+            ip_version,
+            dial_remaining,
         )
         .await
-        .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error))?
+        .inspect_err(|error| emit_connect_error(&data, &url, ip_version, error));
+    }
+
+    // RFC 8305 Happy Eyeballs：交错错峰发起 V6/V4 拨号，首个成功即取消其余候选。
+    let mut candidates_iter = candidates.into_iter();
+    let mut tasks: JoinSet<(IpVersion, anyhow::Result<()>)> = JoinSet::new();
+    let mut last_error = anyhow::anyhow!("cannot get IP from URL");
+
+    let spawn_next = |tasks: &mut JoinSet<(IpVersion, anyhow::Result<()>)>, addr: SocketAddr| {
+        let task_data = data.clone();
+        let task_url = url.clone();
+        let task_endpoint = endpoint.clone();
+        let ip_version = addr_ip_version(addr);
+        tasks.spawn(async move {
+            let res = reconnect_target(
+                &task_data,
+                &task_url,
+                &task_endpoint,
+                Some(addr),
+                ip_version,
+                dial_remaining,
+            )
+            .await;
+            (ip_version, res)
+        });
     };
 
-    let mut last_error = anyhow::anyhow!("cannot get IP from URL");
-    for ip_version in ip_versions {
-        match reconnect_with_ip_version(&data, &url, &endpoint, ip_version, remaining).await {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                emit_connect_error(&data, &url, ip_version, &error);
-                last_error = error;
+    if let Some(first) = candidates_iter.next() {
+        spawn_next(&mut tasks, first);
+    }
+
+    let mut next_candidate = candidates_iter.next();
+    while !tasks.is_empty() || next_candidate.is_some() {
+        if let Some(addr) = next_candidate {
+            tokio::select! {
+                result = tasks.join_next(), if !tasks.is_empty() => {
+                    match result {
+                        Some(Ok((_, Ok(())))) => {
+                            tasks.abort_all();
+                            return Ok(());
+                        }
+                        Some(Ok((ip_version, Err(error)))) => {
+                            emit_connect_error(&data, &url, ip_version, &error);
+                            last_error = error;
+                            // 当前候选立即失败时，不再等待 250ms，马上启动下一个候选。
+                            spawn_next(&mut tasks, addr);
+                            next_candidate = candidates_iter.next();
+                        }
+                        Some(Err(join_err)) => {
+                            last_error = anyhow::anyhow!("reconnect task panicked: {join_err}");
+                            spawn_next(&mut tasks, addr);
+                            next_candidate = candidates_iter.next();
+                        }
+                        None => {
+                            spawn_next(&mut tasks, addr);
+                            next_candidate = candidates_iter.next();
+                        }
+                    }
+                }
+                _ = crate::foundation::time::sleep(HAPPY_EYEBALLS_STAGGER) => {
+                    spawn_next(&mut tasks, addr);
+                    next_candidate = candidates_iter.next();
+                }
+            }
+        } else if let Some(result) = tasks.join_next().await {
+            match result {
+                Ok((_, Ok(()))) => {
+                    tasks.abort_all();
+                    return Ok(());
+                }
+                Ok((ip_version, Err(error))) => {
+                    emit_connect_error(&data, &url, ip_version, &error);
+                    last_error = error;
+                }
+                Err(join_err) => {
+                    last_error = anyhow::anyhow!("reconnect task panicked: {join_err}");
+                }
             }
         }
     }
+
     Err(last_error)
 }
 
-async fn reconnect_with_ip_version<H, P>(
+fn addr_ip_version(addr: SocketAddr) -> IpVersion {
+    if addr.is_ipv6() {
+        IpVersion::V6
+    } else {
+        IpVersion::V4
+    }
+}
+
+async fn reconnect_target<H, P>(
     data: &ManualConnectorData<H, P>,
     requested_url: &Url,
     endpoint: &ResolvedManualEndpoint,
-    ip_version: IpVersion,
+    remote_addr: Option<SocketAddr>,
+    _ip_version: IpVersion,
     connect_timeout: Duration,
 ) -> anyhow::Result<()>
 where
@@ -379,40 +517,33 @@ where
     let transport = (endpoint.url.scheme() != "ring" && !uses_external_tunnel)
         .then(|| ManualTransport::from_url(&endpoint.url))
         .transpose()?;
-    let resolved = match transport {
-        None | Some(ManualTransport::ByteStream) => None,
-        Some(transport) => Some(
-            with_timeout_budget("resolve", started_at, connect_timeout, async {
+    let resolved = match (transport, remote_addr) {
+        (Some(transport), Some(remote_addr)) if transport != ManualTransport::ByteStream => {
+            let bind_addrs = if dialer.options.bind_device
+                && dialer.options.allow_interface_bind
+                && transport.supports_interface_bind()
+            {
                 let peer = data.peer.upgrade().ok_or_else(|| {
                     anyhow::anyhow!("peer manager is gone, cannot resolve connector")
                 })?;
-                let remote_addr = resolve_remote_addr(
-                    peer.as_ref(),
-                    dialer.host.as_ref(),
-                    dialer.dns.as_ref(),
-                    &endpoint.url,
-                    manual_default_port(&endpoint.url),
-                    dialer.options.socket_context(transport, ip_version),
-                )
-                .await?;
-                let bind_addrs = if dialer.options.bind_device
-                    && dialer.options.allow_interface_bind
-                    && transport.supports_interface_bind()
-                {
+                with_timeout_budget(
+                    "resolve",
+                    started_at,
+                    connect_timeout,
                     collect_bind_addrs(
                         peer.as_ref(),
                         dialer.host.as_ref(),
                         transport.is_udp(),
                         remote_addr,
-                    )
-                    .await?
-                } else {
-                    Vec::new()
-                };
-                Ok((remote_addr, bind_addrs))
-            })
-            .await?,
-        ),
+                    ),
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+            Some((remote_addr, bind_addrs))
+        }
+        _ => None,
     };
     data.events.emit(CoreEvent::ManualConnecting {
         url: requested_url.clone(),

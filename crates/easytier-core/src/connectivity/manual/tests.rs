@@ -105,7 +105,7 @@ async fn offline_connector_backs_off_independently_until_recovery() {
     };
     state.connectors.insert(peer.clone());
     assert_eq!(due(), BTreeSet::from([peer.clone()]));
-    for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+    for seconds in [1u64, 2, 4, 8, 16, 32, 60, 60] {
         finish(&peer, Err(anyhow::anyhow!("offline")));
         if seconds == 8 {
             state.connectors.insert(other.clone());
@@ -113,17 +113,115 @@ async fn offline_connector_backs_off_independently_until_recovery() {
             finish(&other, Ok(()));
         }
         let due_peer = || take_dead_connectors_for_reconnect(&state, |url| url == &other);
-        tokio::time::advance(Duration::from_secs(seconds) - tick).await;
-        assert!(due_peer().is_empty());
-        tokio::time::advance(tick).await;
+        let base_ms = seconds * 1000;
+        let min_ms = base_ms - base_ms / 4;
+        let max_ms = base_ms + base_ms / 4;
+        if min_ms > 1 {
+            tokio::time::advance(Duration::from_millis(min_ms - 1)).await;
+            assert!(due_peer().is_empty());
+            tokio::time::advance(Duration::from_millis(max_ms - (min_ms - 1))).await;
+        } else {
+            tokio::time::advance(Duration::from_millis(max_ms)).await;
+        }
         assert_eq!(due_peer(), BTreeSet::from([peer.clone()]));
     }
     finish(&peer, Ok(()));
     let due_peer = || take_dead_connectors_for_reconnect(&state, |url| url == &other);
     assert_eq!(due_peer(), BTreeSet::from([peer.clone()]));
     finish(&peer, Err(anyhow::anyhow!("offline again")));
-    tokio::time::advance(tick).await;
+    tokio::time::advance(Duration::from_millis(1250)).await;
     assert_eq!(due_peer(), BTreeSet::from([peer]));
+}
+
+#[tokio::test]
+async fn resolve_remote_addr_falls_back_to_ipv4_when_ipv6_route_unreachable() {
+    use crate::host::connector::ManualInterfaceAddrs;
+    use crate::socket::{
+        tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
+        udp::{UdpBindOptions, VirtualUdpSocketFactory},
+    };
+
+    struct Ipv4OnlyHost;
+    #[async_trait]
+    impl VirtualTcpSocketFactory for Ipv4OnlyHost {
+        type Socket = crate::host::testkit::TestTcpSocket;
+        async fn connect_tcp(&self, _: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+            unreachable!()
+        }
+    }
+    #[async_trait]
+    impl VirtualUdpSocketFactory for Ipv4OnlyHost {
+        type Socket = crate::host::testkit::TestUdpSocket;
+        async fn bind_udp(&self, _: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            unreachable!()
+        }
+    }
+    #[async_trait]
+    impl ManualConnectorHost for Ipv4OnlyHost {
+        async fn local_addr_for_remote(
+            &self,
+            remote_addr: SocketAddr,
+            _context: SocketContext,
+        ) -> anyhow::Result<SocketAddr> {
+            if remote_addr.is_ipv6() {
+                anyhow::bail!("network is unreachable (ENETUNREACH)");
+            }
+            Ok("192.168.1.2:0".parse().unwrap())
+        }
+        async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+            Ok(ManualInterfaceAddrs {
+                interface_ipv4s: Vec::new(),
+                interface_ipv6s: Vec::new(),
+                public_ipv6: None,
+            })
+        }
+    }
+    struct NoManagedIpv6;
+    impl ManagedIpv6Lookup for NoManagedIpv6 {
+        async fn is_easytier_managed_ipv6(&self, _: &Ipv6Addr) -> bool {
+            false
+        }
+    }
+
+    let dns = StaticDnsResolver {
+        ips: vec![
+            "2001:db8::1".parse().unwrap(),
+            "198.51.100.42".parse().unwrap(),
+        ],
+        queries: Mutex::new(Vec::new()),
+    };
+    let resolved = resolve_remote_addr(
+        &NoManagedIpv6,
+        &Ipv4OnlyHost,
+        &dns,
+        &"tcp://dual.example:11010".parse().unwrap(),
+        11010,
+        SocketContext::default().with_ip_version(IpVersion::Both),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved, "198.51.100.42:11010".parse().unwrap());
+}
+
+#[test]
+fn happy_eyeballs_interleaves_v6_and_v4_and_deduplicates() {
+    let addrs = vec![
+        "198.51.100.1:11010".parse().unwrap(),
+        "198.51.100.2:11010".parse().unwrap(),
+        "[2001:db8::1]:11010".parse().unwrap(),
+        "[2001:db8::1]:11010".parse().unwrap(),
+        "[2001:db8::2]:11010".parse().unwrap(),
+    ];
+    let ordered = interleave_happy_eyeballs(addrs, 6);
+    assert_eq!(
+        ordered,
+        vec![
+            "[2001:db8::1]:11010".parse::<SocketAddr>().unwrap(),
+            "198.51.100.1:11010".parse().unwrap(),
+            "[2001:db8::2]:11010".parse().unwrap(),
+            "198.51.100.2:11010".parse().unwrap(),
+        ]
+    );
 }
 
 #[test]

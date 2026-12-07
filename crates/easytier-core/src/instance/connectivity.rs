@@ -35,7 +35,14 @@ use crate::{
     peers::{context::PeerStunInfoSource, peer_manager::PeerManagerCore},
     socket::udp::VirtualUdpSocketFactory,
 };
-use std::sync::Arc;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio_util::task::AbortOnDropHandle;
+
+const NETWORK_CHANGE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 struct CoreStunPeerInfoSource(Arc<dyn StunInfoProvider>);
 
@@ -96,13 +103,17 @@ impl<H: CoreInstanceHost> ConnectivityBootstrap<H> {
 }
 
 pub(super) struct ConnectivityRuntime<H: CoreInstanceHost> {
-    pub(super) manual: Option<ManualConnectorManager<H, PeerManagerCore>>,
-    pub(super) direct: Option<DirectConnectorManager<H, PeerManagerCore>>,
+    pub(super) manual: Option<Arc<ManualConnectorManager<H, PeerManagerCore>>>,
+    pub(super) direct: Option<Arc<DirectConnectorManager<H, PeerManagerCore>>>,
     #[cfg(feature = "tcp-hole-punch")]
     tcp_hole_punch: Option<TcpHolePunchConnector<H, PeerManagerCore>>,
     listener: Option<Arc<CoreListenerRuntime<H>>>,
     pub(super) running_listeners: Arc<RunningListenerRegistry>,
-    udp_hole_punch: Option<CoreUdpHolePunchService<H, PeerManagerCore>>,
+    udp_hole_punch: Option<Arc<CoreUdpHolePunchService<H, PeerManagerCore>>>,
+    stun: Option<Arc<dyn StunInfoProvider>>,
+    host: Arc<H>,
+    watcher_context: SocketContext,
+    network_watcher: parking_lot::Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
 impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
@@ -219,15 +230,16 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
             for url in initial_peers {
                 manual.add_connector(url)?;
             }
-            Some(manual)
+            Some(Arc::new(manual))
         } else {
             None
         };
+        let watcher_context = direct_options.udp_bind.context.clone();
         let udp_hole_punch = stun
             .as_ref()
             .zip(protocol.as_ref())
             .map(|(stun, protocol)| {
-                CoreUdpHolePunchService::new(
+                Arc::new(CoreUdpHolePunchService::new(
                     peer_manager.clone(),
                     host.clone(),
                     stun.clone(),
@@ -235,7 +247,7 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
                     events.clone(),
                     direct_options.udp_bind.context.clone(),
                     protocol.clone(),
-                )
+                ))
             });
         #[cfg(feature = "tcp-hole-punch")]
         let tcp_hole_punch = stun
@@ -255,9 +267,12 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
                     )),
                 )
             });
+        let stun_info: Option<Arc<dyn StunInfoProvider>> = stun
+            .as_ref()
+            .map(|s| s.clone() as Arc<dyn StunInfoProvider>);
         let direct = match (stun, protocol) {
-            (Some(stun), Some(protocol)) => {
-                Some(DirectConnectorManager::new_with_running_listeners(
+            (Some(stun), Some(protocol)) => Some(Arc::new(
+                DirectConnectorManager::new_with_running_listeners(
                     peer_manager.clone(),
                     DirectConnectorAdapters {
                         host: host.clone(),
@@ -268,8 +283,8 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
                     protected_tcp_ports,
                     running_listeners.clone(),
                     direct_options,
-                ))
-            }
+                ),
+            )),
             _ => None,
         };
         Ok(Self {
@@ -280,6 +295,10 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
             udp_hole_punch,
             #[cfg(feature = "tcp-hole-punch")]
             tcp_hole_punch,
+            stun: stun_info,
+            host: host.clone(),
+            watcher_context,
+            network_watcher: parking_lot::Mutex::new(None),
         })
     }
     pub(super) async fn start_listener(&self) -> anyhow::Result<()> {
@@ -306,6 +325,11 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
     }
 
     pub(super) async fn stop_dialers(&self) {
+        let watcher = self.network_watcher.lock().take();
+        if let Some(watcher) = watcher {
+            watcher.abort();
+            let _ = watcher.await;
+        }
         if let Some(manual) = &self.manual {
             manual.stop().await;
         }
@@ -329,6 +353,66 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
         if let Some(manual) = &self.manual {
             manual.start();
         }
+        self.start_network_change_watcher();
+    }
+
+    fn start_network_change_watcher(&self) {
+        let Some(stun) = self.stun.clone() else {
+            return;
+        };
+        let mut slot = self.network_watcher.lock();
+        if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let host = self.host.clone();
+        let context = self.watcher_context.clone();
+        let direct = self.direct.as_ref().map(Arc::downgrade);
+        let manual = self.manual.as_ref().map(Arc::downgrade);
+        let udp_hole_punch = self.udp_hole_punch.as_ref().map(Arc::downgrade);
+
+        slot.replace(AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut last_fingerprint: Option<(Vec<Ipv4Addr>, Vec<Ipv6Addr>)> = None;
+            loop {
+                crate::foundation::time::sleep(NETWORK_CHANGE_POLL_INTERVAL).await;
+                let addrs = host.collect_ip_addrs(&context).await;
+                let mut v4s: Vec<Ipv4Addr> = addrs
+                    .interface_ipv4s
+                    .into_iter()
+                    .map(Ipv4Addr::from)
+                    .collect();
+                v4s.sort_unstable();
+                v4s.dedup();
+                let mut v6s: Vec<Ipv6Addr> = addrs
+                    .interface_ipv6s
+                    .into_iter()
+                    .map(Ipv6Addr::from)
+                    .collect();
+                v6s.sort_unstable();
+                v6s.dedup();
+                let fingerprint = (v4s, v6s);
+                if let Some(prev) = &last_fingerprint
+                    && prev != &fingerprint
+                {
+                    tracing::info!(
+                        ?prev,
+                        ?fingerprint,
+                        "local interface addresses changed; triggering connectivity recovery"
+                    );
+                    stun.update_stun_info();
+                    if let Some(direct) = direct.as_ref().and_then(std::sync::Weak::upgrade) {
+                        direct.clear_blacklists();
+                    }
+                    if let Some(manual) = manual.as_ref().and_then(std::sync::Weak::upgrade) {
+                        manual.reset_backoffs();
+                    }
+                    if let Some(udp_hp) = udp_hole_punch.as_ref().and_then(std::sync::Weak::upgrade)
+                    {
+                        udp_hp.on_network_change();
+                    }
+                }
+                last_fingerprint = Some(fingerprint);
+            }
+        })));
     }
 }
 

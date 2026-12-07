@@ -9,7 +9,6 @@ use anyhow::Context;
 use async_trait::async_trait;
 use easytier_utils::collections::ExpiringSet;
 
-use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use url::{Host, Url};
@@ -239,6 +238,12 @@ where
         self.data
             .peer_manager
             .unregister_rpc_service(GeneratedDirectConnectorRpcServer::new(self.rpc_handler()));
+    }
+
+    /// 清除直连监听器与对端黑名单，用于网络变更后立即重试直连。
+    pub fn clear_blacklists(&self) {
+        self.data.listener_blacklist.clear();
+        self.data.peer_blacklist.clear();
     }
 
     pub(crate) async fn local_address_observations_with_stun(
@@ -480,7 +485,7 @@ where
         listener: &Url,
         candidates: &mut Vec<Url>,
     ) {
-        let Ok(mut addrs) = resolve_mapped_listener_addrs(
+        let Ok(addrs) = resolve_mapped_listener_addrs(
             listener,
             self.options.tcp_bind.context.clone(),
             self.dns.as_ref(),
@@ -490,7 +495,8 @@ where
             tracing::error!(?listener, "failed to resolve direct listener");
             return;
         };
-        let listener_host = addrs.pop();
+        let is_domain_listener =
+            matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err());
         let is_udp = protocol_uses_udp(listener.scheme());
         let local_listeners = self.running_listeners.local_listener_urls();
         let port_has_local_listener = |port: u16| {
@@ -503,68 +509,90 @@ where
                 || (!is_udp && self.protected_tcp_ports.contains(target.port()));
             port_is_protected && self.host.is_local_ip(&target.ip())
         };
+        let push_unique = |candidates: &mut Vec<Url>, url: Url| {
+            if !candidates.contains(&url) {
+                candidates.push(url);
+            }
+        };
 
-        match listener_host {
-            Some(SocketAddr::V4(socket_addr)) if socket_addr.ip().is_unspecified() => {
-                for ip in ip_list
-                    .interface_ipv4s
-                    .iter()
-                    .chain(ip_list.public_ipv4.iter())
+        for listener_host in addrs {
+            match listener_host {
+                SocketAddr::V4(socket_addr) if socket_addr.ip().is_unspecified() => {
+                    for ip in ip_list
+                        .interface_ipv4s
+                        .iter()
+                        .chain(ip_list.public_ipv4.iter())
+                    {
+                        let target =
+                            SocketAddr::new(IpAddr::V4(ip.addr.into()), socket_addr.port());
+                        if should_deny_target(&target) {
+                            continue;
+                        }
+                        let mut url = listener.clone();
+                        if url.set_ip_host(target.ip()).is_ok() {
+                            push_unique(candidates, url);
+                        }
+                    }
+                }
+                SocketAddr::V4(socket_addr)
+                    if (!socket_addr.ip().is_loopback() || self.options.testing)
+                        && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
                 {
-                    let target = SocketAddr::new(IpAddr::V4(ip.addr.into()), socket_addr.port());
-                    if should_deny_target(&target) {
-                        continue;
-                    }
-                    let mut url = listener.clone();
-                    if url.set_ip_host(target.ip()).is_ok() {
-                        candidates.push(url);
+                    if is_domain_listener {
+                        let mut url = listener.clone();
+                        if url.set_ip_host(IpAddr::V4(*socket_addr.ip())).is_ok() {
+                            push_unique(candidates, url);
+                        }
+                    } else {
+                        push_unique(candidates, listener.clone());
                     }
                 }
-            }
-            Some(SocketAddr::V4(socket_addr))
-                if (!socket_addr.ip().is_loopback() || self.options.testing)
-                    && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
-            {
-                candidates.push(listener.clone());
-            }
-            Some(SocketAddr::V6(socket_addr)) if socket_addr.ip().is_unspecified() => {
-                let mut ipv6_candidates = HashSet::new();
-                for ip in ip_list
-                    .interface_ipv6s
-                    .iter()
-                    .chain(ip_list.public_ipv6.iter())
-                    .map(|ip| Ipv6Addr::from(*ip))
+                SocketAddr::V6(socket_addr) if socket_addr.ip().is_unspecified() => {
+                    let mut ipv6_candidates = HashSet::new();
+                    for ip in ip_list
+                        .interface_ipv6s
+                        .iter()
+                        .chain(ip_list.public_ipv6.iter())
+                        .map(|ip| Ipv6Addr::from(*ip))
+                    {
+                        if self.is_usable_public_ipv6(&ip).await {
+                            ipv6_candidates.insert(ip);
+                        }
+                    }
+                    for ip in ipv6_candidates {
+                        let target = SocketAddr::new(IpAddr::V6(ip), socket_addr.port());
+                        if should_deny_target(&target) {
+                            continue;
+                        }
+                        let mut url = listener.clone();
+                        if url.set_ip_host(target.ip()).is_ok() {
+                            push_unique(candidates, url);
+                        }
+                    }
+                }
+                SocketAddr::V6(socket_addr)
+                    if self
+                        .peer_manager
+                        .is_easytier_managed_ipv6(socket_addr.ip())
+                        .await =>
                 {
-                    if self.is_usable_public_ipv6(&ip).await {
-                        ipv6_candidates.insert(ip);
+                    tracing::debug!(?listener, "skip managed IPv6 direct target");
+                }
+                SocketAddr::V6(socket_addr)
+                    if (!socket_addr.ip().is_loopback() || self.options.testing)
+                        && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
+                {
+                    if is_domain_listener {
+                        let mut url = listener.clone();
+                        if url.set_ip_host(IpAddr::V6(*socket_addr.ip())).is_ok() {
+                            push_unique(candidates, url);
+                        }
+                    } else {
+                        push_unique(candidates, listener.clone());
                     }
                 }
-                for ip in ipv6_candidates {
-                    let target = SocketAddr::new(IpAddr::V6(ip), socket_addr.port());
-                    if should_deny_target(&target) {
-                        continue;
-                    }
-                    let mut url = listener.clone();
-                    if url.set_ip_host(target.ip()).is_ok() {
-                        candidates.push(url);
-                    }
-                }
+                _ => {}
             }
-            Some(SocketAddr::V6(socket_addr))
-                if self
-                    .peer_manager
-                    .is_easytier_managed_ipv6(socket_addr.ip())
-                    .await =>
-            {
-                tracing::debug!(?listener, "skip managed IPv6 direct target");
-            }
-            Some(SocketAddr::V6(socket_addr))
-                if (!socket_addr.ip().is_loopback() || self.options.testing)
-                    && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
-            {
-                candidates.push(listener.clone());
-            }
-            _ => {}
         }
     }
 
@@ -578,31 +606,17 @@ where
         if self.listener_blacklist.contains(&key) {
             anyhow::bail!("direct listener URL is blacklisted");
         }
-
-        let backoffs_ms = [1000i64, 2000, 4000];
-        for attempt in 0..=backoffs_ms.len() {
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
-                return Ok(());
-            }
-            let result = self.connect_to_url_once(dst_peer_id, &url).await;
-            if result.is_ok() || self.peer_manager.has_directly_connected_conn(dst_peer_id) {
-                return Ok(());
-            }
-            if attempt == backoffs_ms.len() {
-                self.listener_blacklist
-                    .insert(key, DIRECT_CONNECTOR_BLACKLIST_TIMEOUT);
-                return result;
-            }
-
-            let base = backoffs_ms[attempt];
-            let delta = base >> 1;
-            let delay_ms = {
-                let mut rng = rand::rng();
-                base + rng.random_range(-delta..delta)
-            };
-            crate::foundation::time::sleep(Duration::from_millis(delay_ms as u64)).await;
+        if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            return Ok(());
         }
-        unreachable!("direct URL retry loop must return")
+        // 外层 BackOff 已负责跨轮重试；此处单次尝试后失败即记录黑名单，避免内层 4 次串行重连放大延迟与风暴。
+        let result = self.connect_to_url_once(dst_peer_id, &url).await;
+        if result.is_ok() || self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            return Ok(());
+        }
+        self.listener_blacklist
+            .insert(key, DIRECT_CONNECTOR_BLACKLIST_TIMEOUT);
+        result
     }
 
     async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
@@ -719,12 +733,26 @@ where
                 .stun
                 .get_udp_port_mapping_with_socket(socket.clone())
                 .await?;
-            let _ = self
-                .remote_send_udp_hole_punch_packet(dst_peer_id, vec![connector_addr], None, url)
-                .await;
             let remote_addr = resolve_literal_url(url, IpVersion::V4)?;
-            let connected =
-                udp::connect_with_socket(self.host.clone(), socket, remote_addr).await?;
+            // 并发触发远端反向打洞与本地 UDP 会话握手，避免串行等待额外 RPC RTT。
+            let punch_fut = self.remote_send_udp_hole_punch_packet(
+                dst_peer_id,
+                vec![connector_addr],
+                None,
+                url,
+            );
+            let connect_fut = udp::connect_with_socket(self.host.clone(), socket, remote_addr);
+            tokio::pin!(punch_fut);
+            tokio::pin!(connect_fut);
+            let mut punch_done = false;
+            let connected = loop {
+                tokio::select! {
+                    res = &mut connect_fut => break res?,
+                    _ = &mut punch_fut, if !punch_done => {
+                        punch_done = true;
+                    }
+                }
+            };
             let tunnel = self
                 .protocol
                 .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
@@ -749,27 +777,41 @@ where
             )
             .await?;
             let connector_ips = self.collect_ipv6_hole_punch_candidates().await?;
-            if !connector_ips.is_empty() {
+            let connector_addrs: Vec<SocketAddr> = if !connector_ips.is_empty() {
                 let port = socket.local_addr()?.port();
-                let connector_addrs = connector_ips
+                connector_ips
                     .into_iter()
                     .map(|ip| SocketAddr::new(IpAddr::V6(ip), port))
-                    .collect();
-                let preferred_src = match url.host() {
-                    Some(Host::Ipv6(ip)) => Some(ip),
-                    _ => None,
-                };
-                let _ = self
-                    .remote_send_udp_hole_punch_packet(
-                        dst_peer_id,
-                        connector_addrs,
-                        preferred_src,
-                        url,
-                    )
-                    .await;
-            }
-            let connected =
-                udp::connect_with_socket(self.host.clone(), socket, remote_addr).await?;
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let preferred_src = match url.host() {
+                Some(Host::Ipv6(ip)) => Some(ip),
+                _ => None,
+            };
+            let connected = if connector_addrs.is_empty() {
+                udp::connect_with_socket(self.host.clone(), socket, remote_addr).await?
+            } else {
+                let punch_fut = self.remote_send_udp_hole_punch_packet(
+                    dst_peer_id,
+                    connector_addrs,
+                    preferred_src,
+                    url,
+                );
+                let connect_fut = udp::connect_with_socket(self.host.clone(), socket, remote_addr);
+                tokio::pin!(punch_fut);
+                tokio::pin!(connect_fut);
+                let mut punch_done = false;
+                loop {
+                    tokio::select! {
+                        res = &mut connect_fut => break res?,
+                        _ = &mut punch_fut, if !punch_done => {
+                            punch_done = true;
+                        }
+                    }
+                }
+            };
             let tunnel = self
                 .protocol
                 .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
@@ -1121,8 +1163,14 @@ fn is_interface_candidate(url: &Url, interface_ipv4s: &HashSet<Ipv4Addr>) -> boo
         .is_some_and(|ip| interface_ipv4s.contains(&ip))
 }
 
+fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     !ip.is_private()
+        && !is_cgnat_ipv4(ip)
         && !ip.is_loopback()
         && !ip.is_link_local()
         && !ip.is_broadcast()
@@ -1229,5 +1277,13 @@ mod tests {
         let set = ExpiringSet::default();
         set.insert(7u32, Duration::ZERO);
         assert!(!set.contains(&7));
+    }
+
+    #[test]
+    fn is_public_ipv4_excludes_cgnat_range() {
+        assert!(!is_public_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(!is_public_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(is_public_ipv4(Ipv4Addr::new(100, 63, 255, 254)));
+        assert!(is_public_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
     }
 }

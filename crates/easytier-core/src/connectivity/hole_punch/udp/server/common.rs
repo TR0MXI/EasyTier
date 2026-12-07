@@ -21,6 +21,8 @@ use super::{
     PREPARED_CONE_PUNCH_TIMEOUT, SelectedUdpPunchListener,
 };
 
+const PORT_MAPPING_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
 type UdpPunchListenerRecords<S> = Arc<Mutex<Vec<Arc<UdpPunchListenerRecord<S>>>>>;
 
 pub struct UdpHolePunchServerCommon<R, T>
@@ -35,6 +37,8 @@ where
     pub(super) pending: UdpPunchListenerRecords<R::Socket>,
     pub(super) retiring: UdpPunchListenerRecords<R::Socket>,
     pub(super) cleanup_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    create_lock: Mutex<()>,
+    port_mapping_unavailable_until: AtomicCell<Option<Instant>>,
 }
 
 impl<R, T> UdpHolePunchServerCommon<R, T>
@@ -53,6 +57,27 @@ where
             pending: Arc::new(Mutex::new(Vec::new())),
             retiring: Arc::new(Mutex::new(Vec::new())),
             cleanup_task: Mutex::new(None),
+            create_lock: Mutex::new(()),
+            port_mapping_unavailable_until: AtomicCell::new(None),
+        }
+    }
+
+    pub(super) fn clear_port_mapping_cooldown(&self) {
+        self.port_mapping_unavailable_until.store(None);
+    }
+
+    fn effective_prefer_port_mapping(&self, prefer_port_mapping: bool) -> bool {
+        if !prefer_port_mapping {
+            return false;
+        }
+        let Some(until) = self.port_mapping_unavailable_until.load() else {
+            return true;
+        };
+        if Instant::now() >= until {
+            self.port_mapping_unavailable_until.store(None);
+            true
+        } else {
+            false
         }
     }
 
@@ -204,6 +229,8 @@ where
         let mut force_new_listener = force_new_listener;
 
         loop {
+            let effective_prefer_port_mapping =
+                self.effective_prefer_port_mapping(prefer_port_mapping);
             let (listener_count, has_reusable_listener, has_port_mapping_listener) = {
                 let listeners = self.listeners.lock().await;
                 let states = listener_reuse_states(listeners.as_slice());
@@ -218,18 +245,45 @@ where
                 has_reusable_listener,
                 has_port_mapping_listener,
                 force_new_listener,
-                prefer_port_mapping,
+                effective_prefer_port_mapping,
             );
 
+            let mut created_listener = false;
             if should_create {
-                tracing::warn!(
-                    max_listeners = MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
-                    "creating udp hole punching listener"
-                );
-                match self.runtime.create_listener().await {
-                    Ok(listener) => self.add_listener(listener).await,
-                    Err(err) => {
-                        tracing::warn!(?err, "failed to create udp hole punching listener");
+                // 单飞化监听器创建，避免并发打洞请求同时创建多个冗余监听器。
+                let _create_guard = self.create_lock.lock().await;
+                let effective_prefer_port_mapping =
+                    self.effective_prefer_port_mapping(prefer_port_mapping);
+                let recheck_create = {
+                    let listeners = self.listeners.lock().await;
+                    let states = listener_reuse_states(listeners.as_slice());
+                    should_create_public_listener(
+                        states.len(),
+                        states.iter().any(can_reuse_public_listener),
+                        states.iter().any(can_reuse_port_mapping_listener),
+                        force_new_listener,
+                        effective_prefer_port_mapping,
+                    )
+                };
+                if recheck_create {
+                    tracing::warn!(
+                        max_listeners = MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
+                        "creating udp hole punching listener"
+                    );
+                    match self.runtime.create_listener().await {
+                        Ok(listener) => {
+                            if listener.port_mapping_lease.is_some() {
+                                self.port_mapping_unavailable_until.store(None);
+                            } else if effective_prefer_port_mapping {
+                                self.port_mapping_unavailable_until
+                                    .store(Some(Instant::now() + PORT_MAPPING_RETRY_COOLDOWN));
+                            }
+                            self.add_listener(listener).await;
+                            created_listener = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "failed to create udp hole punching listener");
+                        }
                     }
                 }
             }
@@ -237,17 +291,20 @@ where
             let mut listeners = self.listeners.lock().await;
             let listener_count = listeners.len();
             let states = listener_reuse_states(listeners.as_slice());
-            let listener_idx = if prefer_port_mapping {
+            let effective_prefer_port_mapping =
+                self.effective_prefer_port_mapping(prefer_port_mapping);
+            let listener_idx = if effective_prefer_port_mapping {
                 select_reusable_port_mapping_listener_idx(&states)
                     .or_else(|| {
-                        if should_create && states.last().is_some_and(can_reuse_public_listener) {
+                        if created_listener && states.last().is_some_and(can_reuse_public_listener)
+                        {
                             Some(states.len() - 1)
                         } else {
                             None
                         }
                     })
                     .or_else(|| select_reusable_public_listener_idx(&states))
-            } else if should_create {
+            } else if created_listener {
                 listeners.len().checked_sub(1)
             } else {
                 select_reusable_public_listener_idx(&states)
@@ -264,7 +321,7 @@ where
                 if should_retry_public_listener_selection(
                     force_new_listener,
                     listener_count,
-                    prefer_port_mapping,
+                    effective_prefer_port_mapping,
                     has_port_mapping_listener,
                 ) {
                     force_new_listener = true;

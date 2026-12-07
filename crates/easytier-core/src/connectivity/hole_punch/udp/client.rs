@@ -36,7 +36,11 @@ pub enum UdpHolePunchClientError {
 pub type UdpHolePunchClientResult<T> = Result<T, UdpHolePunchClientError>;
 
 const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
+const UDP_ARRAY_SIZE_FOR_EASY_SYM_PREDICTABLE: usize = 24;
 const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
+const EASY_SYM_PREDICTABLE_MAX_PORT_NUM: u32 = 100;
+const BOTH_EASY_SYM_CANDIDATE_CONNECT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(1500);
 const DST_PORT_OFFSET: u16 = 20;
 const REMOTE_WAIT_TIME_MS: u64 = 5000;
 
@@ -61,43 +65,52 @@ where
     tracing::info!(?dst_peer_id, "start hole punching");
     let tid = rand::random();
 
-    let resp = signaling
-        .select_punch_listener(
-            dst_peer_id,
-            SelectPunchListener {
-                force_new: false,
-                prefer_port_mapping: true,
-                transaction_id: Some(tid),
-            },
+    let select_fut = async {
+        let resp = signaling
+            .select_punch_listener(
+                dst_peer_id,
+                SelectPunchListener {
+                    force_new: false,
+                    prefer_port_mapping: true,
+                    transaction_id: Some(tid),
+                },
+            )
+            .await?;
+        if resp
+            .transaction_id
+            .is_some_and(|registered| registered != tid)
+        {
+            return Err(UdpHolePunchClientError::Signaling(
+                UdpHolePunchSignalError::RemoteRejected(
+                    "listener registered a different hole-punch transaction".into(),
+                ),
+            ));
+        }
+        Ok(resp)
+    };
+
+    let local_fut = async {
+        let local_socket = UdpHolePunchRuntime::bind_udp(
+            runtime.as_ref(),
+            UdpBindOptions::hole_punch_control().with_context(
+                runtime
+                    .socket_context()
+                    .with_ip_version(crate::socket::IpVersion::V4),
+            ),
         )
         .await?;
-    if resp
-        .transaction_id
-        .is_some_and(|registered| registered != tid)
-    {
-        return Err(UdpHolePunchSignalError::RemoteRejected(
-            "listener registered a different hole-punch transaction".into(),
-        )
-        .into());
-    }
+        let resolved = runtime
+            .resolve_udp_public_addr_without_port_mapping(local_socket.clone())
+            .await?;
+        Ok::<_, UdpHolePunchClientError>((local_socket, resolved))
+    };
+
+    let (resp, (local_socket, resolved)) = tokio::try_join!(select_fut, local_fut)?;
     tracing::debug!(
         source_observation_registered = resp.transaction_id == Some(tid),
         "selected hole-punch listener"
     );
     let remote_mapped_addr = resp.listener_mapped_addr;
-
-    let local_socket = UdpHolePunchRuntime::bind_udp(
-        runtime.as_ref(),
-        UdpBindOptions::hole_punch_control().with_context(
-            runtime
-                .socket_context()
-                .with_ip_version(crate::socket::IpVersion::V4),
-        ),
-    )
-    .await?;
-    let resolved = runtime
-        .resolve_udp_public_addr(local_socket.clone())
-        .await?;
     let local_mapped_addr = resolved.mapped_addr;
     let _local_port_mapping_lease = resolved.port_mapping_lease;
 
@@ -278,7 +291,7 @@ where
             public_ips,
             transaction_id: tid,
             base_port_num: base_port_for_easy_sym.unwrap() as u32,
-            max_port_num: 50,
+            max_port_num: EASY_SYM_PREDICTABLE_MAX_PORT_NUM,
             is_incremental: inc,
         };
         tracing::debug!(?req, "send punch packet for easy sym start");
@@ -322,36 +335,42 @@ where
     ) -> anyhow::Result<Option<UdpPunchSocket>> {
         let mut ret_socket = None;
         let mut finish_time: Option<Instant> = None;
-        while finish_time.is_none() || finish_time.as_ref().unwrap().elapsed().as_millis() < 1000 {
+        'wait: while finish_time.is_none()
+            || finish_time.as_ref().unwrap().elapsed().as_millis() < 1000
+        {
             udp_array.send_with_all(packet, remote_mapped_addr).await?;
 
-            crate::foundation::time::sleep(std::time::Duration::from_millis(200)).await;
+            let mut next_socket = udp_array
+                .wait_for_hit_or_sleep(tid, std::time::Duration::from_millis(200))
+                .await;
 
             if finish_time.is_none() && punch_task.is_finished() {
                 finish_time = Some(Instant::now());
             }
 
-            let Some(socket) = udp_array.try_fetch_punched_socket(tid) else {
+            if next_socket.is_none() {
                 tracing::debug!("no punched socket found, wait for more time");
                 continue;
-            };
+            }
 
-            match self
-                .runtime
-                .connect_with_socket(socket.socket.clone(), remote_mapped_addr)
-                .await
-            {
-                Ok(socket) => {
-                    ret_socket.replace(socket);
-                    break;
-                }
-                Err(e) => {
-                    tracing::error!(?e, "failed to connect with socket");
-                    if !e.is::<UdpSessionSetupError>() {
-                        udp_array.add_new_socket(socket.socket).await?;
+            while let Some(socket) = next_socket {
+                match self
+                    .runtime
+                    .connect_with_socket(socket.socket.clone(), remote_mapped_addr)
+                    .await
+                {
+                    Ok(socket) => {
+                        ret_socket.replace(socket);
+                        break 'wait;
                     }
-                    continue;
+                    Err(e) => {
+                        tracing::error!(?e, "failed to connect with socket");
+                        if !e.is::<UdpSessionSetupError>() {
+                            udp_array.add_new_socket(socket.socket).await?;
+                        }
+                    }
                 }
+                next_socket = udp_array.try_fetch_punched_socket(tid);
             }
         }
 
@@ -366,8 +385,6 @@ where
         last_port_idx: &mut usize,
         my_nat_info: UdpNatType,
     ) -> UdpHolePunchClientResult<Option<UdpPunchSocket>> {
-        let udp_array = self.prepare_udp_array().await?;
-
         let resp = self
             .signaling
             .select_punch_listener(
@@ -382,7 +399,7 @@ where
 
         let remote_mapped_addr = resp.listener_mapped_addr;
 
-        if self.try_direct_connect.load(Ordering::Relaxed) {
+        if self.try_direct_connect.load(Ordering::Relaxed) && round.is_multiple_of(4) {
             let socket = self.runtime.bind_direct_connect_udp().await?;
             if let Ok(socket) = self
                 .runtime
@@ -405,14 +422,24 @@ where
 
         let tid = rand::rng().random();
         let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
-        udp_array.add_interest_tid(tid);
-        defer! { udp_array.remove_interest_tid(tid); }
 
         let port_index = *last_port_idx as u32;
         let base_port_for_easy_sym = self.get_base_port_for_easy_sym(my_nat_info).await;
-        udp_array.send_with_all(&packet, remote_mapped_addr).await?;
 
         if self.punch_predictably.load(Ordering::Relaxed) && base_port_for_easy_sym.is_some() {
+            // 每次预测阶段在测得 base_port 后绑定全新小批套接字，避免多轮重试时旧 NAT 映射端口偏离预测窗口。
+            let predictable_array = Arc::new(UdpSocketArray::new_with_context(
+                UDP_ARRAY_SIZE_FOR_EASY_SYM_PREDICTABLE,
+                self.runtime.clone(),
+                self.runtime.socket_context(),
+            ));
+            predictable_array.add_interest_tid(tid);
+            defer! { predictable_array.remove_interest_tid(tid); }
+            predictable_array.start().await?;
+            predictable_array
+                .send_with_all(&packet, remote_mapped_addr)
+                .await?;
+
             let signaling = self.signaling.clone();
             let punch_task = AbortOnDropHandle::new(tokio::spawn(
                 Self::remote_send_hole_punch_packet_predictable(
@@ -426,7 +453,13 @@ where
                 ),
             ));
             let ret_socket = self
-                .check_hole_punch_result(&udp_array, &packet, tid, remote_mapped_addr, &punch_task)
+                .check_hole_punch_result(
+                    &predictable_array,
+                    &packet,
+                    tid,
+                    remote_mapped_addr,
+                    &punch_task,
+                )
                 .await?;
 
             let task_ret = punch_task.await;
@@ -435,6 +468,11 @@ where
                 return Ok(Some(socket));
             }
         }
+
+        let udp_array = self.prepare_udp_array().await?;
+        udp_array.add_interest_tid(tid);
+        defer! { udp_array.remove_interest_tid(tid); }
+        udp_array.send_with_all(&packet, remote_mapped_addr).await?;
 
         let signaling = self.signaling.clone();
         let punch_task =
@@ -564,42 +602,58 @@ where
                 .send_with_all(&punch_packet, remote_mapped_addr)
                 .await?;
 
-            crate::foundation::time::sleep(std::time::Duration::from_millis(100)).await;
+            let mut next_socket = udp_array
+                .wait_for_hit_or_sleep(tid, std::time::Duration::from_millis(100))
+                .await;
 
-            let Some(socket) = udp_array.try_fetch_punched_socket(tid) else {
+            if next_socket.is_none() {
                 tracing::trace!(
                     ?remote_mapped_addr,
                     ?tid,
                     "no punched socket found, send some more hole punch packets"
                 );
                 continue;
-            };
-
-            tracing::info!(
-                ?socket,
-                ?remote_mapped_addr,
-                ?tid,
-                "got punched socket in both easy sym"
-            );
-
-            match connect_with_punch_probes(
-                self.runtime.as_ref(),
-                socket.socket.clone(),
-                remote_mapped_addr,
-                &punch_packet,
-                true,
-            )
-            .await
-            {
-                Ok(Some(connected)) => return Ok(Some(connected)),
-                Ok(None) => {}
-                Err(UdpHolePunchClientError::Other(e)) if e.is::<UdpSessionSetupError>() => {
-                    tracing::warn!(%e, "discarding punched UDP socket");
-                    continue 'candidates;
-                }
-                Err(e) => return Err(e),
             }
-            udp_array.add_new_socket(socket.socket).await?;
+
+            while let Some(socket) = next_socket {
+                let target_addr = socket.remote_addr;
+                tracing::info!(
+                    ?socket,
+                    ?target_addr,
+                    ?remote_mapped_addr,
+                    ?tid,
+                    "got punched socket in both easy sym"
+                );
+
+                match crate::foundation::time::timeout(
+                    BOTH_EASY_SYM_CANDIDATE_CONNECT_TIMEOUT,
+                    connect_with_punch_probes(
+                        self.runtime.as_ref(),
+                        socket.socket.clone(),
+                        target_addr,
+                        &punch_packet,
+                        true,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(Some(connected))) => return Ok(Some(connected)),
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(UdpHolePunchClientError::Other(e)))
+                        if e.is::<UdpSessionSetupError>() =>
+                    {
+                        tracing::warn!(%e, "discarding punched UDP socket");
+                        next_socket = udp_array.try_fetch_punched_socket(tid);
+                        continue;
+                    }
+                    Ok(Err(e)) => return Err(e),
+                }
+                udp_array.add_new_socket(socket.socket).await?;
+                if now.elapsed().as_millis() >= (REMOTE_WAIT_TIME_MS + 1000).into() {
+                    break 'candidates;
+                }
+                next_socket = udp_array.try_fetch_punched_socket(tid);
+            }
         }
 
         Ok(None)
@@ -1078,7 +1132,7 @@ mod tests {
         );
         assert_eq!(req.public_ips, vec![Ipv4Addr::new(127, 0, 0, 1)]);
         assert_eq!(req.base_port_num, 10000);
-        assert_eq!(req.max_port_num, 50);
+        assert_eq!(req.max_port_num, EASY_SYM_PREDICTABLE_MAX_PORT_NUM);
         assert!(req.is_incremental);
 
         let hard_requests = signaling.hard_requests.lock().await;
@@ -1094,7 +1148,7 @@ mod tests {
         assert_eq!(stun.port_mapping_count.load(Ordering::Relaxed), 2);
         assert_eq!(
             runtime.bind_count.load(Ordering::Relaxed),
-            UDP_ARRAY_SIZE_FOR_HARD_SYM
+            UDP_ARRAY_SIZE_FOR_HARD_SYM + 2 * UDP_ARRAY_SIZE_FOR_EASY_SYM_PREDICTABLE
         );
     }
 

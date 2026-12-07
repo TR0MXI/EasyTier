@@ -204,6 +204,10 @@ where
             .unregister_rpc_service(UdpHolePunchRpcServer::new(Arc::downgrade(&self.server)));
         self.server.stop().await;
     }
+
+    pub(crate) fn on_network_change(&self) {
+        self.server.clear_port_mapping_cooldown();
+    }
 }
 
 struct CoreUdpPunchAcceptor<H>
@@ -336,6 +340,7 @@ where
     async fn resolve_public_addr(
         &self,
         socket: Arc<HostUdpSocket<H>>,
+        allow_port_mapping: bool,
     ) -> anyhow::Result<UdpResolvedPublicAddr> {
         let local_port = socket.local_addr()?.port();
         let local_listener: url::Url = format!("udp://0.0.0.0:{local_port}").parse()?;
@@ -345,7 +350,7 @@ where
             self.events.clone(),
             socket,
             &local_listener,
-            self.peer_source.p2p_policy_flags().disable_upnp,
+            !allow_port_mapping || self.peer_source.p2p_policy_flags().disable_upnp,
         )
         .await
     }
@@ -406,14 +411,21 @@ where
         &self,
         socket: Arc<Self::Socket>,
     ) -> anyhow::Result<UdpResolvedPublicAddr> {
-        self.resolve_public_addr(socket).await
+        self.resolve_public_addr(socket, true).await
+    }
+
+    async fn resolve_udp_public_addr_without_port_mapping(
+        &self,
+        socket: Arc<Self::Socket>,
+    ) -> anyhow::Result<UdpResolvedPublicAddr> {
+        self.resolve_public_addr(socket, false).await
     }
 
     async fn create_listener(&self) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
         let bind = UdpBindOptions::hole_punch_control()
             .with_context(self.socket_context.clone().with_ip_version(IpVersion::V4));
         let socket = self.host.bind_udp(bind).await?;
-        let resolved = self.resolve_public_addr(socket.clone()).await?;
+        let resolved = self.resolve_public_addr(socket.clone(), true).await?;
         Ok(UdpPunchListener::from_socket(
             socket,
             self.host.clone(),

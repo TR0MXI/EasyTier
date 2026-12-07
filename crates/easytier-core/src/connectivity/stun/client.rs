@@ -180,11 +180,21 @@ pub(super) struct BindRequestResponse {
 }
 
 fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
-    message.attributes().find_map(|attribute| match attribute {
-        Attribute::MappedAddress(addr) => Some(addr.address()),
-        Attribute::XorMappedAddress(addr) => Some(addr.address()),
-        _ => None,
-    })
+    let mut xor_v2 = None;
+    let mut mapped = None;
+    for attribute in message.attributes() {
+        match attribute {
+            Attribute::XorMappedAddress(addr) => return Some(addr.address()),
+            Attribute::XorMappedAddress2(addr) => {
+                xor_v2.get_or_insert(addr.address());
+            }
+            Attribute::MappedAddress(addr) => {
+                mapped.get_or_insert(addr.address());
+            }
+            _ => {}
+        }
+    }
+    xor_v2.or(mapped)
 }
 
 #[derive(Debug, Clone)]
@@ -214,13 +224,13 @@ where
         }
     }
 
-    async fn wait_stun_response(
+    async fn wait_stun_response_until(
         &self,
         tids: &[u32],
         stun_host: &SocketAddr,
+        deadline: crate::foundation::time::Instant,
     ) -> anyhow::Result<(Message<Attribute>, SocketAddr)> {
         let mut now = crate::foundation::time::Instant::now();
-        let deadline = now + self.resp_timeout;
 
         while now < deadline {
             let mut receiver = self.stun_packet_receiver.lock().await;
@@ -275,22 +285,51 @@ where
         change_ip: bool,
         change_port: bool,
     ) -> anyhow::Result<BindRequestResponse> {
+        const REPEAT_STAGGER: Duration = Duration::from_millis(350);
+
         let stun_host = self.stun_server;
-        let mut tids = Vec::new();
-        for _ in 0..self.req_repeat {
+        let deadline = crate::foundation::time::Instant::now() + self.resp_timeout;
+        let mut tids = Vec::with_capacity(self.req_repeat as usize);
+        let mut message_and_addr = None;
+
+        for attempt in 0..self.req_repeat {
             let tid = rand::random::<u32>();
             let mut message =
                 Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
-            message.add_attribute(ChangeRequest::new(change_ip, change_port));
+            if change_ip || change_port {
+                message.add_attribute(ChangeRequest::new(change_ip, change_port));
+            }
             let bytes = MessageEncoder::new()
                 .encode_into_bytes(message.clone())
                 .with_context(|| "encode stun message")?;
             tids.push(tid);
             tracing::trace!(?message, ?bytes, tid, "send stun request");
             self.socket.send_to(&bytes, stun_host).await?;
+
+            let now = crate::foundation::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_until = if attempt + 1 < self.req_repeat {
+                (now + REPEAT_STAGGER).min(deadline)
+            } else {
+                deadline
+            };
+            match self
+                .wait_stun_response_until(&tids, &stun_host, wait_until)
+                .await
+            {
+                Ok(found) => {
+                    message_and_addr = Some(found);
+                    break;
+                }
+                Err(_) if attempt + 1 < self.req_repeat => continue,
+                Err(err) => return Err(err),
+            }
         }
 
-        let (message, recv_addr) = self.wait_stun_response(&tids, &stun_host).await?;
+        let (message, recv_addr) = message_and_addr
+            .ok_or_else(|| anyhow::anyhow!("timed out waiting for STUN response"))?;
         let changed_socket_addr = Self::extract_changed_addr(&message);
         let response = BindRequestResponse {
             local_addr: self.socket.local_addr()?,
@@ -674,9 +713,21 @@ where
         }
 
         let mut responses = Vec::new();
+        let mut mapped_addrs = BTreeSet::new();
+        let mut servers_seen = BTreeSet::new();
         while let Some(response) = tasks.join_next().await {
             if let Ok(Ok(response)) = response {
+                servers_seen.insert(response.recv_from_addr);
+                if let Some(mapped) = response.mapped_socket_addr {
+                    mapped_addrs.insert(mapped);
+                }
                 responses.push(response);
+                // 两台不同服务器已返回不同映射地址，确认属于 Symmetric NAT；立即取消剩余
+                // CHANGE-REQUEST，避免等待 3s 超时导致 extra_bind_test 期间端口漂移。
+                if servers_seen.len() >= 2 && mapped_addrs.len() >= 2 {
+                    tasks.abort_all();
+                    break;
+                }
             }
         }
         Ok(StunNatTypeDetectResult::new(

@@ -97,7 +97,7 @@ where
             let mut listeners = Vec::new();
             let start_time = Instant::now();
             let wait_time_ms = request.wait_time_ms.min(8000);
-            while start_time.elapsed() < Duration::from_millis(wait_time_ms as u64) {
+            'wait: while start_time.elapsed() < Duration::from_millis(wait_time_ms as u64) {
                 if let Err(e) = udp_array
                     .send_with_all(
                         &punch_packet,
@@ -112,15 +112,18 @@ where
                     break;
                 }
 
-                crate::foundation::time::sleep(Duration::from_millis(100)).await;
+                let mut next_hit = udp_array
+                    .wait_for_hit_or_sleep(transaction_id, Duration::from_millis(100))
+                    .await;
 
-                if let Some(hit) = udp_array.try_fetch_punched_socket(transaction_id) {
+                while let Some(hit) = next_hit {
                     tracing::info!(?hit, ?transaction_id, "got punched socket in both easy sym");
                     let remote_addr = hit.remote_addr;
                     let local_addr = match hit.socket.local_addr() {
                         Ok(addr) => addr,
                         Err(error) => {
                             tracing::warn!(?error, "failed to get punched socket address");
+                            next_hit = udp_array.try_fetch_punched_socket(transaction_id);
                             continue;
                         }
                     };
@@ -138,18 +141,13 @@ where
                         Ok(listener) => listener,
                         Err(error) => {
                             tracing::warn!(?local_addr, %error, "discarding punched UDP socket");
+                            next_hit = udp_array.try_fetch_punched_socket(transaction_id);
                             continue;
                         }
                     };
                     let record = common.track_pending_listener(listener).await;
                     listeners.push((record, remote_addr));
-                }
-
-                for (listener, _) in &listeners {
-                    if listener.conn_count() > 0 {
-                        tracing::info!(?listener.mapped_addr, "got punched listener");
-                        break;
-                    }
+                    next_hit = udp_array.try_fetch_punched_socket(transaction_id);
                 }
 
                 if !listeners.is_empty() {
@@ -167,6 +165,13 @@ where
                         ?remote_addr,
                         "send hole punch packet to punched remote"
                     );
+                }
+
+                for (listener, _) in &listeners {
+                    if listener.conn_count() > 0 {
+                        tracing::info!(?listener.mapped_addr, "got punched listener");
+                        break 'wait;
+                    }
                 }
             }
 

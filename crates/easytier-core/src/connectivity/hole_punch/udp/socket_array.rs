@@ -1,8 +1,8 @@
 use parking_lot::Mutex;
-use std::{fmt::Debug, net::SocketAddr, sync::Arc};
+use std::{fmt::Debug, net::SocketAddr, sync::Arc, time::Duration};
 
 use dashmap::DashMap;
-use tokio::task::JoinSet;
+use tokio::{sync::Notify, task::JoinSet};
 use tracing::{Instrument, Level, instrument};
 
 use crate::{
@@ -40,6 +40,7 @@ where
     tasks: Arc<Mutex<JoinSet<()>>>,
 
     tid_to_socket: Arc<DashMap<u32, Vec<PunchedUdpSocket<R::Socket>>>>,
+    hit_notify: Arc<Notify>,
 }
 
 impl<R> UdpSocketArray<R>
@@ -65,6 +66,7 @@ where
             tasks,
 
             tid_to_socket: Arc::new(DashMap::new()),
+            hit_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -76,6 +78,7 @@ where
         let socket_map = self.sockets.clone();
         let local_addr = socket.local_addr()?;
         let tid_to_socket = self.tid_to_socket.clone();
+        let hit_notify = self.hit_notify.clone();
         socket_map.insert(local_addr, socket.clone());
         self.tasks.lock().spawn(
             async move {
@@ -110,6 +113,8 @@ where
                             tid,
                             remote_addr: addr,
                         });
+                        drop(punched);
+                        hit_notify.notify_waiters();
                         return;
                     }
                 }
@@ -148,13 +153,35 @@ where
             .map(|s| s.value().clone())
             .collect::<Vec<_>>();
 
-        for socket in sockets.iter() {
+        const PACING_BATCH_SOCKETS: usize = 16;
+        for (idx, socket) in sockets.iter().enumerate() {
             for _ in 0..3 {
                 socket.send_to(data, addr).await?;
+            }
+            if (idx + 1).is_multiple_of(PACING_BATCH_SOCKETS) && idx + 1 < sockets.len() {
+                crate::foundation::time::sleep(Duration::from_millis(2)).await;
             }
         }
 
         Ok(())
+    }
+
+    /// 等待指定事务 ID 的首个命中套接字，或在超时后返回当前队列中的命中结果。
+    pub async fn wait_for_hit_or_sleep(
+        &self,
+        tid: u32,
+        max_wait: Duration,
+    ) -> Option<PunchedUdpSocket<R::Socket>> {
+        let notified = self.hit_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(hit) = self.try_fetch_punched_socket(tid) {
+            return Some(hit);
+        }
+        tokio::select! {
+            _ = notified => self.try_fetch_punched_socket(tid),
+            _ = crate::foundation::time::sleep(max_wait) => self.try_fetch_punched_socket(tid),
+        }
     }
 
     #[instrument(ret(level = Level::DEBUG))]

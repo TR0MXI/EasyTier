@@ -219,7 +219,8 @@ where
             }
             Err(err) => {
                 tracing::info!(?err, "hole punching failed");
-                op(true);
+                // 持续性错误（如 STUN/信令超时）不回滚退避，避免卡死在最低间隔反复空转。
+                op(false);
                 false
             }
         }
@@ -227,7 +228,7 @@ where
 
     #[tracing::instrument(skip(self))]
     async fn cone_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
-        let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
+        let mut backoff = BackOff::new(vec![0, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -257,9 +258,8 @@ where
 
     #[tracing::instrument(skip(self))]
     async fn sym_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
-        let mut backoff =
-            BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
-        let mut round = 0;
+        let mut backoff = BackOff::new(vec![0, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
+        let mut round = 0_u32;
         let mut port_idx = rand::random_range(..=usize::MAX);
 
         loop {
@@ -269,7 +269,7 @@ where
                 break;
             }
 
-            if self.try_cone_before_sym.load(Ordering::Relaxed) {
+            if self.try_cone_before_sym.load(Ordering::Relaxed) && round.is_multiple_of(4) {
                 let ret = punch_cone_to_cone(
                     self.runtime.clone(),
                     self.signaling.clone(),
@@ -311,8 +311,8 @@ where
 
     #[tracing::instrument(skip(self))]
     async fn both_easy_sym(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
-        let mut backoff =
-            BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
+        let mut backoff = BackOff::new(vec![0, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
+        let mut round = 0_u32;
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -321,7 +321,7 @@ where
                 break;
             }
 
-            if self.try_cone_before_sym.load(Ordering::Relaxed) {
+            if self.try_cone_before_sym.load(Ordering::Relaxed) && round.is_multiple_of(4) {
                 let ret = punch_cone_to_cone(
                     self.runtime.clone(),
                     self.signaling.clone(),
@@ -354,7 +354,7 @@ where
             if is_busy {
                 backoff.rollback();
             } else if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(ret, Some(&mut backoff), Some(&mut round))
                 .await
             {
                 break;

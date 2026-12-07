@@ -197,14 +197,14 @@ where
     }
 }
 
-pub(crate) async fn resolve_remote_addr<H>(
+pub(crate) async fn resolve_remote_addrs<H>(
     managed_ipv6: &impl ManagedIpv6Lookup,
     host: &H,
     dns: &dyn DnsResolver,
     url: &Url,
     default_port: u16,
     context: SocketContext,
-) -> anyhow::Result<SocketAddr>
+) -> anyhow::Result<Vec<SocketAddr>>
 where
     H: ManualConnectorHost,
 {
@@ -212,6 +212,7 @@ where
     let addrs = resolve_url_addrs(url, default_port, context.clone(), dns).await?;
     let mut usable = Vec::new();
     let mut rejected_reason = None;
+    let mut last_route_error = None;
     for addr in addrs {
         let SocketAddr::V6(v6_addr) = addr else {
             usable.push(addr);
@@ -234,7 +235,11 @@ where
                 ));
             }
             Ok(_) => usable.push(addr),
-            Err(error) => return Err(error),
+            Err(error) => {
+                // 纯 IPv4 宿主机访问 IPv6 目标常返回 ENETUNREACH；跳过该 IPv6 候选，继续保留可用 IPv4 地址。
+                tracing::debug!(?addr, ?error, %url, "skipping unreachable IPv6 remote candidate");
+                last_route_error = Some(error);
+            }
         }
     }
 
@@ -242,12 +247,70 @@ where
         if let Some(reason) = rejected_reason {
             anyhow::bail!("{reason}, refusing overlay-backed underlay connection");
         }
+        if let Some(error) = last_route_error {
+            return Err(error);
+        }
         return Err(TunnelError::NoDnsRecordFound(ip_version).into());
     }
+    Ok(usable)
+}
+
+pub(crate) async fn resolve_remote_addr<H>(
+    managed_ipv6: &impl ManagedIpv6Lookup,
+    host: &H,
+    dns: &dyn DnsResolver,
+    url: &Url,
+    default_port: u16,
+    context: SocketContext,
+) -> anyhow::Result<SocketAddr>
+where
+    H: ManualConnectorHost,
+{
+    let ip_version = context.ip_version;
+    let usable = resolve_remote_addrs(managed_ipv6, host, dns, url, default_port, context).await?;
     usable
         .choose(&mut rand::rng())
         .copied()
         .ok_or_else(|| TunnelError::NoDnsRecordFound(ip_version).into())
+}
+
+/// 按 RFC 8305 Happy Eyeballs 规则交错排列 IPv6 与 IPv4 候选地址（去重并限制上限）。
+pub(crate) fn interleave_happy_eyeballs(
+    addrs: Vec<SocketAddr>,
+    max_candidates: usize,
+) -> Vec<SocketAddr> {
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() {
+            if !v6.contains(&addr) {
+                v6.push(addr);
+            }
+        } else if !v4.contains(&addr) {
+            v4.push(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity((v6.len() + v4.len()).min(max_candidates));
+    let mut v6_iter = v6.into_iter();
+    let mut v4_iter = v4.into_iter();
+    while ordered.len() < max_candidates {
+        let mut pushed = false;
+        if let Some(addr) = v6_iter.next() {
+            ordered.push(addr);
+            pushed = true;
+            if ordered.len() >= max_candidates {
+                break;
+            }
+        }
+        if let Some(addr) = v4_iter.next() {
+            ordered.push(addr);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+    }
+    ordered
 }
 
 pub(crate) async fn collect_bind_addrs<H>(

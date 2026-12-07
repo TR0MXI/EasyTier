@@ -273,11 +273,13 @@ where
         let bind = TcpBindOptions::default()
             .with_context(context.clone())
             .with_local_addr(Some(bind_addr))
+            .with_reuse_addr(true)
+            .with_reuse_port(true)
             .with_only_v6(true);
         let options =
             TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr)).with_bind(bind);
         if let Ok(Ok(socket)) =
-            crate::foundation::time::timeout(Duration::from_secs(3), host.connect_tcp(options))
+            crate::foundation::time::timeout(Duration::from_millis(1500), host.connect_tcp(options))
                 .await
         {
             let admission_result = transport_sink
@@ -377,6 +379,8 @@ fn fallback_listener_options(
     let bind = TcpBindOptions::default()
         .with_context(socket_context.with_ip_version(IpVersion::V4))
         .with_local_addr(Some(bind_addr))
+        .with_reuse_addr(true)
+        .with_reuse_port(true)
         .with_only_v6(true);
     TcpListenOptions::hole_punch(bind_addr).with_bind(bind)
 }
@@ -637,7 +641,19 @@ where
             "tcp hole punch initiator rpc returned"
         );
 
-        if try_connect_to_remote(
+        let bind_addr =
+            std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), local_port);
+        // 在发送打洞 SYN 前预绑 fallback listener，与主动同时打开并发等待对端入站。
+        let prebound_listener = self
+            .host
+            .bind_tcp(fallback_listener_options(
+                self.socket_context.clone(),
+                bind_addr,
+            ))
+            .await
+            .ok();
+
+        let connect_fut = try_connect_to_remote(
             self.host.clone(),
             self.transport_sink.clone(),
             remote_mapped_addr,
@@ -645,10 +661,52 @@ where
             self.socket_context.clone(),
             TcpHolePunchAdmission::Server,
             1,
-        )
-        .await
-        .is_ok()
-        {
+        );
+
+        if let Some(listener) = prebound_listener {
+            tracing::info!(
+                dst_peer_id,
+                local_port,
+                local_addr = ?listener.local_addr()?,
+                "tcp hole punch initiator prebound fallback listener"
+            );
+            let accept_fut = accept_connections(listener, self.transport_sink.clone(), dst_peer_id);
+            tokio::pin!(accept_fut);
+            let connected_or_accepted = tokio::select! {
+                res = connect_fut => {
+                    if res.is_ok() {
+                        tracing::info!(
+                            dst_peer_id,
+                            local_port,
+                            ?remote_mapped_addr,
+                            "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                res = &mut accept_fut => {
+                    res?;
+                    tracing::info!(
+                        dst_peer_id,
+                        "tcp hole punch initiator accepted and added server tunnel"
+                    );
+                    true
+                }
+            };
+            if connected_or_accepted {
+                return Ok(());
+            }
+            crate::foundation::time::timeout(Duration::from_secs(10), accept_fut).await??;
+            tracing::info!(
+                dst_peer_id,
+                "tcp hole punch initiator accepted and added server tunnel"
+            );
+            return Ok(());
+        }
+
+        if connect_fut.await.is_ok() {
             tracing::info!(
                 dst_peer_id,
                 local_port,
@@ -665,8 +723,6 @@ where
             "tcp hole punch initiator sent syn to remote mapped addr"
         );
 
-        let bind_addr =
-            std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), local_port);
         let listener = self
             .host
             .bind_tcp(fallback_listener_options(
@@ -1072,7 +1128,7 @@ mod tests {
             Some("test-netns")
         );
         assert!(options.bind.only_v6);
-        assert_eq!(options.bind.reuse_addr, None);
-        assert!(!options.bind.reuse_port);
+        assert_eq!(options.bind.reuse_addr, Some(true));
+        assert!(options.bind.reuse_port);
     }
 }

@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 use crate::events::{CoreEvent, CoreEventSink};
 
 const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(240);
+const UPNP_RENEW_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) trait UdpPortMappingLease: Send + Sync + fmt::Debug {
     fn public_addr_resolved(&self, _mapped_addr: SocketAddr) {}
@@ -218,37 +219,67 @@ async fn discover_udp_port_mapping(
     platform: &dyn UdpPortMappingPlatform,
     local_listener: &url::Url,
 ) -> anyhow::Result<Box<dyn ActiveUdpPortMapping>> {
-    let igd_error = match platform
-        .establish_udp_port_mapping(UdpPortMappingBackend::Igd, local_listener)
-        .await
-    {
-        Ok(mapping) => return Ok(mapping),
-        Err(error) => error,
-    };
-    match igd_error.phase() {
-        UdpPortMappingAttemptPhase::Discovery => tracing::debug!(
-            igd_err = ?igd_error.source(),
-            %local_listener,
-            "igd gateway discovery failed, retry with nat-pmp"
-        ),
-        UdpPortMappingAttemptPhase::Establishment => tracing::debug!(
-            igd_err = ?igd_error.source(),
-            %local_listener,
-            "igd udp port mapping failed, retry with nat-pmp"
-        ),
+    let igd_fut = platform.establish_udp_port_mapping(UdpPortMappingBackend::Igd, local_listener);
+    let nat_pmp_fut =
+        platform.establish_udp_port_mapping(UdpPortMappingBackend::NatPmp, local_listener);
+    tokio::pin!(igd_fut);
+    tokio::pin!(nat_pmp_fut);
+
+    let mut igd_error: Option<UdpPortMappingAttemptError> = None;
+    let mut nat_pmp_error: Option<UdpPortMappingAttemptError> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut igd_fut, if igd_error.is_none() => {
+                match res {
+                    Ok(mapping) => return Ok(mapping),
+                    Err(error) => {
+                        match error.phase() {
+                            UdpPortMappingAttemptPhase::Discovery => tracing::debug!(
+                                igd_err = ?error.source(),
+                                %local_listener,
+                                "igd gateway discovery failed"
+                            ),
+                            UdpPortMappingAttemptPhase::Establishment => tracing::debug!(
+                                igd_err = ?error.source(),
+                                %local_listener,
+                                "igd udp port mapping failed"
+                            ),
+                        }
+                        igd_error = Some(error);
+                    }
+                }
+            }
+            res = &mut nat_pmp_fut, if nat_pmp_error.is_none() => {
+                match res {
+                    Ok(mapping) => return Ok(mapping),
+                    Err(error) => {
+                        match error.phase() {
+                            UdpPortMappingAttemptPhase::Discovery => tracing::debug!(
+                                nat_pmp_err = ?error.source(),
+                                %local_listener,
+                                "nat-pmp gateway discovery failed"
+                            ),
+                            UdpPortMappingAttemptPhase::Establishment => tracing::debug!(
+                                nat_pmp_err = ?error.source(),
+                                %local_listener,
+                                "nat-pmp udp port mapping failed"
+                            ),
+                        }
+                        nat_pmp_error = Some(error);
+                    }
+                }
+            }
+            else => break,
+        }
     }
 
-    match platform
-        .establish_udp_port_mapping(UdpPortMappingBackend::NatPmp, local_listener)
-        .await
-    {
-        Ok(mapping) => Ok(mapping),
-        Err(nat_pmp_error) => Err(combined_mapping_error(
-            local_listener,
-            igd_error,
-            nat_pmp_error,
-        )),
-    }
+    Err(combined_mapping_error(
+        local_listener,
+        igd_error.expect("igd attempt must finish before loop exits"),
+        nat_pmp_error.expect("nat-pmp attempt must finish before loop exits"),
+    ))
 }
 
 fn combined_mapping_error(
@@ -276,17 +307,25 @@ async fn run_udp_port_mapping_lifecycle(
     mapping: Box<dyn ActiveUdpPortMapping>,
     mut stop_rx: oneshot::Receiver<()>,
 ) {
+    let mut next_renew_delay = UPNP_RENEW_INTERVAL;
     loop {
         tokio::select! {
-            _ = crate::foundation::time::sleep(UPNP_RENEW_INTERVAL) => {
-                if let Err(error) = mapping.renew().await {
-                    tracing::warn!(
-                        err = ?error,
-                        %local_listener,
-                        backend = mapping.backend().name(),
-                        gateway_external_port = mapping.gateway_external_port(),
-                        "failed to renew udp port mapping"
-                    );
+            _ = crate::foundation::time::sleep(next_renew_delay) => {
+                match mapping.renew().await {
+                    Ok(()) => {
+                        next_renew_delay = UPNP_RENEW_INTERVAL;
+                    }
+                    Err(error) => {
+                        next_renew_delay = UPNP_RENEW_RETRY_INTERVAL;
+                        tracing::warn!(
+                            err = ?error,
+                            %local_listener,
+                            backend = mapping.backend().name(),
+                            gateway_external_port = mapping.gateway_external_port(),
+                            retry_in = ?next_renew_delay,
+                            "failed to renew udp port mapping"
+                        );
+                    }
                 }
             }
             _ = &mut stop_rx => break,

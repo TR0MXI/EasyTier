@@ -334,6 +334,14 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         socket: Arc<Self::Socket>,
     ) -> anyhow::Result<UdpResolvedPublicAddr>;
 
+    /// 解析仅用于临时客户端打洞的公网地址，跳过 UPnP/NAT-PMP 端口映射以降低建连延迟。
+    async fn resolve_udp_public_addr_without_port_mapping(
+        &self,
+        socket: Arc<Self::Socket>,
+    ) -> anyhow::Result<UdpResolvedPublicAddr> {
+        self.resolve_udp_public_addr(socket).await
+    }
+
     async fn create_listener(&self) -> anyhow::Result<UdpPunchListener<Self::Socket>>;
 
     async fn connect_with_socket(

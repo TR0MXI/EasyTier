@@ -32,14 +32,15 @@ use crate::{
 };
 
 pub use dialer::ManualTunnelConnector;
-pub(crate) use dialer::{collect_bind_addrs, convert_idn_to_ascii, resolve_remote_addr};
+pub(crate) use dialer::{
+    collect_bind_addrs, convert_idn_to_ascii, interleave_happy_eyeballs, resolve_remote_addr,
+};
 #[cfg(test)]
 pub(crate) use retry::resolve_manual_endpoint;
 use retry::{
     ManualConnectorData, ManualConnectorState, ManualConnectorTask, restore_interrupted_connectors,
 };
 
-const MANUAL_PREFLIGHT_DEFAULT_PORT: u16 = 1000;
 const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 
@@ -298,6 +299,11 @@ where
         for url in self.data.state.reconnecting.iter() {
             self.data.state.removed.insert(url.key().clone());
         }
+    }
+
+    /// 清除所有手动端点的退避计划，使网络恢复后立即可触发重连。
+    pub fn reset_backoffs(&self) {
+        self.data.state.state_lock.lock().clear();
     }
 
     pub fn list_connectors(&self) -> Vec<ManualConnectorSnapshot> {

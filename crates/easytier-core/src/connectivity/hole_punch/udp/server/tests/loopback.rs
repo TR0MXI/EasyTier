@@ -120,29 +120,42 @@ async fn both_easy_sym_hands_each_socket_and_queued_syn_to_its_listener() {
                 hole_punch_packet_tid(&buf[..len], HOLE_PUNCH_PACKET_BODY_LEN),
                 Some(tid)
             );
-            if candidates.insert(addr) {
-                // 命中之后，同一接收队列立即收到一个 SYN。
-                peer.send_to(&buf[..len], addr).await.unwrap();
-                let syn = new_syn_packet(addr.port().into(), 42).into_bytes();
-                peer.send_to(&syn, addr).await.unwrap();
-            }
+            candidates.insert(addr);
+        }
+        // 先触发两路打洞命中，再随队发送 SYN，验证队列中的 SYN 能无损移交给各自监听器。
+        let punch = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
+        for &addr in &candidates {
+            peer.send_to(&punch, addr).await.unwrap();
+        }
+        let mut reprobed = HashSet::new();
+        while reprobed != candidates {
+            let (len, addr) = peer.recv_from(&mut buf).await.unwrap();
+            assert!(candidates.contains(&addr));
+            assert_eq!(
+                hole_punch_packet_tid(&buf[..len], HOLE_PUNCH_PACKET_BODY_LEN),
+                Some(tid)
+            );
+            reprobed.insert(addr);
+        }
+        for &addr in &candidates {
+            let syn = new_syn_packet(addr.port().into(), 42).into_bytes();
+            peer.send_to(&syn, addr).await.unwrap();
         }
 
         let mut sacked = HashSet::new();
-        let mut reprobed = HashSet::new();
-        while sacked != candidates || reprobed != candidates {
+        while sacked != candidates {
             let (len, addr) = peer.recv_from(&mut buf).await.unwrap();
             assert!(candidates.contains(&addr));
             if hole_punch_packet_tid(&buf[..len], HOLE_PUNCH_PACKET_BODY_LEN) == Some(tid) {
-                reprobed.insert(addr);
-            } else {
-                assert_eq!(
-                    &buf[..len],
-                    &new_sack_packet(addr.port().into(), 42).into_bytes()[..]
-                );
-                sacked.insert(addr);
+                continue;
             }
+            assert_eq!(
+                &buf[..len],
+                &new_sack_packet(addr.port().into(), 42).into_bytes()[..]
+            );
+            sacked.insert(addr);
         }
+        let mut active_sessions = Vec::new();
         while !candidates.is_empty() {
             let connected = accepted.recv().await.unwrap();
             let session = connected.session();
@@ -161,13 +174,18 @@ async fn both_easy_sym_hands_each_socket_and_queued_syn_to_its_listener() {
             }
             let len = session.recv(&mut buf).await.unwrap();
             assert_eq!(&buf[..len], b"handoff");
+            active_sessions.push(connected);
+        }
+        // 建连后应提前退出 8000ms 等待循环，将活跃监听器晋升至 common.listeners 并清空 pending。
+        while !common.pending.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         {
-            let pending = common.pending.lock().await;
-            assert_eq!(pending.len(), 2);
+            let listeners = common.listeners.lock().await;
+            assert_eq!(listeners.len(), 2);
             for candidate in &bound {
                 let socket = candidate.upgrade().unwrap();
-                let record = pending
+                let record = listeners
                     .iter()
                     .find(|record| Arc::ptr_eq(&record.socket, &socket))
                     .unwrap();
@@ -178,6 +196,7 @@ async fn both_easy_sym_hands_each_socket_and_queued_syn_to_its_listener() {
                 assert!(!record.has_port_mapping_lease);
             }
         }
+        drop(active_sessions);
         assert_eq!(runtime.bound.lock().unwrap().len(), 2);
         server.stop().await;
         common.stop().await;

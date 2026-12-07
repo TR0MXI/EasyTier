@@ -1,6 +1,8 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 #[cfg(feature = "dns-resolver")]
-use std::{future::Future, io, pin::Pin, sync::Arc, sync::LazyLock, time::Duration};
+use std::{
+    collections::HashMap, future::Future, io, pin::Pin, sync::Arc, sync::LazyLock, time::Duration,
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -51,13 +53,17 @@ pub fn get_default_resolver_config() -> ResolverConfig {
 #[cfg(feature = "dns-resolver")]
 fn resolver_config() -> (ResolverConfig, ResolverOpts) {
     let system_cfg = read_system_conf();
-    let mut config = get_default_resolver_config();
+    let mut config = ResolverConfig::new();
     let mut options = ResolverOpts::default();
+    // 系统 DNS 优先，避免海外节点/企业内网域名首跳绕远或被公共 DNS 错误解析；内置公共 DNS 作为后备。
     if let Ok(system) = system_cfg {
         for name_server in system.0.name_servers() {
             config.add_name_server(name_server.clone());
         }
         options = system.1;
+    }
+    for name_server in get_default_resolver_config().name_servers() {
+        config.add_name_server(name_server.clone());
     }
     options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
     (config, options)
@@ -75,6 +81,10 @@ static RESOLVER: LazyLock<Arc<Resolver<GenericConnector<TokioRuntimeProvider>>>>
 
 #[cfg(feature = "dns-resolver")]
 const SYSTEM_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(800);
+#[cfg(feature = "dns-resolver")]
+const SYSTEM_DNS_CONCURRENCY: usize = 8;
+#[cfg(feature = "dns-resolver")]
+const MAX_CACHED_CONTEXTUAL_RESOLVERS: usize = 16;
 
 #[cfg(feature = "dns-resolver")]
 #[derive(Debug)]
@@ -93,8 +103,12 @@ impl Default for SystemDnsResolver {
 #[cfg(feature = "dns-resolver")]
 impl SystemDnsResolver {
     fn new(timeout: Duration) -> Self {
+        Self::with_concurrency(timeout, SYSTEM_DNS_CONCURRENCY)
+    }
+
+    fn with_concurrency(timeout: Duration, max_concurrency: usize) -> Self {
         Self {
-            lookup_slot: Arc::new(Semaphore::new(1)),
+            lookup_slot: Arc::new(Semaphore::new(max_concurrency.max(1))),
             timeout,
         }
     }
@@ -258,6 +272,8 @@ type ContextualResolver = Resolver<GenericConnector<RuntimeDnsIoProvider>>;
 pub(crate) struct RuntimeDnsResolver {
     #[cfg(feature = "dns-resolver")]
     system_dns: SystemDnsResolver,
+    #[cfg(feature = "dns-resolver")]
+    contextual_resolvers: parking_lot::Mutex<HashMap<RuntimeDnsIoContext, Arc<ContextualResolver>>>,
 }
 
 impl RuntimeDnsResolver {
@@ -265,23 +281,44 @@ impl RuntimeDnsResolver {
         Self::default()
     }
 
-    // A netns token can be deleted and recreated. Keep contextual resolvers
-    // request-scoped so pooled DNS sockets cannot outlive that namespace.
     #[cfg(feature = "dns-resolver")]
-    fn contextual_resolver(context: RuntimeDnsIoContext) -> ContextualResolver {
+    fn build_contextual_resolver(context: RuntimeDnsIoContext) -> Arc<ContextualResolver> {
         let (config, options) = resolver_config();
         let provider = GenericConnector::new(RuntimeDnsIoProvider::new(context));
-        Resolver::builder_with_config(config, provider)
-            .with_options(options)
-            .build()
+        Arc::new(
+            Resolver::builder_with_config(config, provider)
+                .with_options(options)
+                .build(),
+        )
+    }
+
+    // A netns token can be deleted and recreated, so netns-bound resolvers stay
+    // request-scoped; non-netns contexts (e.g. SO_MARK / Android VPN protect)
+    // can safely reuse their pooled hickory resolver.
+    #[cfg(feature = "dns-resolver")]
+    fn contextual_resolver(&self, context: RuntimeDnsIoContext) -> Arc<ContextualResolver> {
+        if context.netns.is_some() {
+            return Self::build_contextual_resolver(context);
+        }
+        let mut cache = self.contextual_resolvers.lock();
+        if let Some(resolver) = cache.get(&context) {
+            return resolver.clone();
+        }
+        if cache.len() >= MAX_CACHED_CONTEXTUAL_RESOLVERS {
+            cache.clear();
+        }
+        let resolver = Self::build_contextual_resolver(context.clone());
+        cache.insert(context, resolver.clone());
+        resolver
     }
 
     #[cfg(feature = "dns-resolver")]
     async fn resolve_contextual_with_hickory(
+        &self,
         context: RuntimeDnsIoContext,
         host: String,
     ) -> anyhow::Result<Vec<IpAddr>> {
-        let resolver = Self::contextual_resolver(context);
+        let resolver = self.contextual_resolver(context);
         let response = resolver
             .lookup_ip(&host)
             .await
@@ -319,7 +356,7 @@ impl RuntimeDnsResolver {
         host: String,
     ) -> anyhow::Result<Vec<IpAddr>> {
         if context.socket_mark.is_some() || native_socket_protection_available() {
-            return Self::resolve_contextual_with_hickory(context, host).await;
+            return self.resolve_contextual_with_hickory(context, host).await;
         }
 
         // libc DNS cannot attach SO_MARK. It remains usable for a
@@ -341,7 +378,7 @@ impl RuntimeDnsResolver {
                     .context("contextual system DNS task failed")??;
                     Ok(addresses)
                 },
-                Self::resolve_contextual_with_hickory(context, host),
+                self.resolve_contextual_with_hickory(context, host),
             )
             .await
     }
@@ -393,7 +430,7 @@ impl DnsRecordResolver for RuntimeDnsResolver {
             return Ok(resolve_txt_record(&query.host).await?);
         }
 
-        let resolver = Self::contextual_resolver(context);
+        let resolver = self.contextual_resolver(context);
         let response = resolver
             .txt_lookup(&query.host)
             .await
@@ -402,11 +439,8 @@ impl DnsRecordResolver for RuntimeDnsResolver {
             .iter()
             .next()
             .with_context(|| format!("no txt record found, domain_name: {}", query.host))?;
-        let data = record
-            .txt_data()
-            .first()
-            .with_context(|| format!("empty txt record, domain_name: {}", query.host))?;
-        Ok(String::from_utf8_lossy(data).into_owned())
+        join_txt_chunks(record.txt_data())
+            .with_context(|| format!("empty txt record, domain_name: {}", query.host))
     }
 
     async fn resolve_srv(&self, query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
@@ -414,7 +448,7 @@ impl DnsRecordResolver for RuntimeDnsResolver {
         let response = if context.is_process_default() {
             RESOLVER.srv_lookup(&query.host).await?
         } else {
-            Self::contextual_resolver(context)
+            self.contextual_resolver(context)
                 .srv_lookup(&query.host)
                 .await?
         };
@@ -443,6 +477,19 @@ impl DnsRecordResolver for RuntimeDnsResolver {
 }
 
 #[cfg(feature = "dns-resolver")]
+fn join_txt_chunks<T: AsRef<[u8]>>(chunks: &[T]) -> Option<String> {
+    if chunks.is_empty() {
+        return None;
+    }
+    let total_len = chunks.iter().map(|chunk| chunk.as_ref().len()).sum();
+    let mut joined = Vec::with_capacity(total_len);
+    for chunk in chunks {
+        joined.extend_from_slice(chunk.as_ref());
+    }
+    Some(String::from_utf8_lossy(&joined).into_owned())
+}
+
+#[cfg(feature = "dns-resolver")]
 async fn resolve_txt_record(domain_name: &str) -> Result<String, Error> {
     let r = RESOLVER.clone();
     let response = r
@@ -455,10 +502,11 @@ async fn resolve_txt_record(domain_name: &str) -> Result<String, Error> {
         .next()
         .with_context(|| format!("no txt record found, domain_name: {}", domain_name))?;
 
-    let txt_data = String::from_utf8_lossy(&txt_record.txt_data()[0]);
+    let txt_data = join_txt_chunks(txt_record.txt_data())
+        .with_context(|| format!("empty txt record, domain_name: {}", domain_name))?;
     tracing::info!(?txt_data, ?domain_name, "get txt record");
 
-    Ok(txt_data.to_string())
+    Ok(txt_data)
 }
 
 pub async fn socket_addrs(
@@ -538,7 +586,7 @@ mod tests {
     async fn timed_out_system_lookup_is_not_retried() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let resolver = SystemDnsResolver::new(Duration::from_millis(10));
+        let resolver = SystemDnsResolver::with_concurrency(Duration::from_millis(10), 1);
         let system_calls = Arc::new(AtomicUsize::new(0));
         let fallback_calls = AtomicUsize::new(0);
         let expected = vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
@@ -596,6 +644,16 @@ mod tests {
 
         assert_eq!(addresses, expected);
         assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    #[test]
+    fn join_txt_chunks_concatenates_multi_string_records() {
+        assert_eq!(join_txt_chunks::<&[u8]>(&[]), None);
+        assert_eq!(
+            join_txt_chunks(&[b"tcp://peer.example".as_slice(), b":11010".as_slice()]),
+            Some("tcp://peer.example:11010".to_owned())
+        );
     }
 
     #[test]

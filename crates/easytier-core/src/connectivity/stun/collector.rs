@@ -105,7 +105,7 @@ where
     tcp_nat_test_result: Arc<RwLock<Option<StunNatTypeDetectResult>>>,
     public_ipv6: Arc<RwLock<Option<Ipv6Addr>>>,
     nat_test_result_time: Arc<RwLock<i64>>,
-    redetect_notify: Arc<tokio::sync::Notify>,
+    redetect_tx: Arc<tokio::sync::watch::Sender<u64>>,
     tasks: Mutex<JoinSet<()>>,
     started: AtomicBool,
 }
@@ -180,7 +180,7 @@ where
             tcp_nat_test_result: Arc::new(RwLock::new(None)),
             public_ipv6: Arc::new(RwLock::new(None)),
             nat_test_result_time: Arc::new(RwLock::new(unix_timestamp())),
-            redetect_notify: Arc::new(tokio::sync::Notify::new()),
+            redetect_tx: Arc::new(tokio::sync::watch::channel(0u64).0),
             tasks: Mutex::new(JoinSet::new()),
             started: AtomicBool::new(false),
         }
@@ -316,9 +316,10 @@ where
         let stun_servers = self.stun_servers.clone();
         let udp_nat_test_result = self.udp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
-        let redetect_notify = self.redetect_notify.clone();
+        let mut redetect_rx = self.redetect_tx.subscribe();
         self.tasks.lock().spawn(async move {
             loop {
+                let _ = redetect_rx.borrow_and_update();
                 let servers = sampled_servers(&stun_servers.read());
                 let detector = UdpNatTypeDetector::new(
                     runtime.clone(),
@@ -359,8 +360,11 @@ where
                     }
                 }
 
+                if redetect_rx.has_changed().unwrap_or(false) {
+                    continue;
+                }
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = redetect_rx.changed() => {}
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -372,9 +376,10 @@ where
         let tcp_stun_servers = self.tcp_stun_servers.clone();
         let tcp_nat_test_result = self.tcp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
-        let redetect_notify = self.redetect_notify.clone();
+        let mut redetect_rx = self.redetect_tx.subscribe();
         self.tasks.lock().spawn(async move {
             loop {
+                let _ = redetect_rx.borrow_and_update();
                 let servers = sampled_servers(&tcp_stun_servers.read());
                 let detector = TcpNatTypeDetector::new(
                     runtime.clone(),
@@ -396,8 +401,11 @@ where
                     }
                 }
 
+                if redetect_rx.has_changed().unwrap_or(false) {
+                    continue;
+                }
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = redetect_rx.changed() => {}
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -410,9 +418,11 @@ where
         let stun_servers_v6 = self.stun_servers_v6.clone();
         let tcp_stun_servers_v6 = self.tcp_stun_servers_v6.clone();
         let public_ipv6 = self.public_ipv6.clone();
-        let redetect_notify = self.redetect_notify.clone();
+        let mut redetect_rx = self.redetect_tx.subscribe();
         self.tasks.lock().spawn(async move {
+            let mut consecutive_failures: u32 = 0;
             loop {
+                let _ = redetect_rx.borrow_and_update();
                 let servers = stun_servers_v6.read().clone();
                 let mut ip = Self::get_public_ipv6(
                     runtime.clone(),
@@ -431,7 +441,13 @@ where
                     .await;
                 }
                 if let Some(ip) = ip {
+                    consecutive_failures = 0;
                     *public_ipv6.write() = Some(ip);
+                } else {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures >= 2 {
+                        *public_ipv6.write() = None;
+                    }
                 }
 
                 let sleep_sec = if public_ipv6.read().is_none() {
@@ -439,8 +455,11 @@ where
                 } else {
                     360
                 };
+                if redetect_rx.has_changed().unwrap_or(false) {
+                    continue;
+                }
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = redetect_rx.changed() => {}
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -519,32 +538,31 @@ where
             .map(|result| result.collect_available_stun_server())
             .unwrap_or_default();
         let configured = self.tcp_stun_servers.read().clone();
-        let servers = self
-            .resolve_probe_servers(cached, &self.tcp_socket_context, configured)
-            .await;
+        let tried_cached = !cached.is_empty();
+        let servers = if tried_cached {
+            cached
+        } else {
+            self.resolve_fallback_probe_servers(&self.tcp_socket_context, configured.clone(), &[])
+                .await
+        };
 
-        for server in servers {
-            match tcp_bind_request(
-                self.runtime.clone(),
-                self.tcp_socket_context.clone(),
-                server,
-                local_port,
-            )
-            .await
-            {
-                Ok(response) => {
-                    if let Some(mapped_addr) = response.mapped_socket_addr {
-                        return Ok(mapped_addr);
-                    }
-                }
-                Err(error) => tracing::warn!(?server, ?error, "tcp stun bind request failed"),
+        if let Some(addr) = self.try_tcp_port_mapping(&servers, local_port).await {
+            return Ok(addr);
+        }
+        if tried_cached {
+            let fallback = self
+                .resolve_fallback_probe_servers(&self.tcp_socket_context, configured, &servers)
+                .await;
+            if let Some(addr) = self.try_tcp_port_mapping(&fallback, local_port).await {
+                return Ok(addr);
             }
         }
         anyhow::bail!("no TCP STUN mapping found")
     }
 
     fn update_stun_info(&self) {
-        self.redetect_notify.notify_waiters();
+        self.redetect_tx
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 }
 
@@ -566,18 +584,23 @@ where
             .map(|result| result.collect_available_stun_server())
             .unwrap_or_default();
         let configured = self.stun_servers.read().clone();
-        let servers = self
-            .resolve_probe_servers(cached, &self.udp_socket_context, configured)
-            .await;
+        let tried_cached = !cached.is_empty();
+        let servers = if tried_cached {
+            cached
+        } else {
+            self.resolve_fallback_probe_servers(&self.udp_socket_context, configured.clone(), &[])
+                .await
+        };
 
-        for server in servers {
-            match udp_bind_request(socket.clone(), server).await {
-                Ok(response) => {
-                    if let Some(mapped_addr) = response.mapped_socket_addr {
-                        return Ok(mapped_addr);
-                    }
-                }
-                Err(error) => tracing::warn!(?server, ?error, "stun bind request failed"),
+        if let Some(addr) = hedge_udp_port_mapping(socket.clone(), &servers).await {
+            return Ok(addr);
+        }
+        if tried_cached {
+            let fallback = self
+                .resolve_fallback_probe_servers(&self.udp_socket_context, configured, &servers)
+                .await;
+            if let Some(addr) = hedge_udp_port_mapping(socket, &fallback).await {
+                return Ok(addr);
             }
         }
         anyhow::bail!("no UDP STUN mapping found")
@@ -589,21 +612,47 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
-    async fn resolve_probe_servers(
+    async fn try_tcp_port_mapping(
         &self,
-        mut servers: Vec<SocketAddr>,
+        servers: &[SocketAddr],
+        local_port: u16,
+    ) -> Option<SocketAddr> {
+        for &server in servers {
+            match tcp_bind_request(
+                self.runtime.clone(),
+                self.tcp_socket_context.clone(),
+                server,
+                local_port,
+            )
+            .await
+            {
+                Ok(response) => {
+                    if let Some(mapped_addr) = response.mapped_socket_addr {
+                        return Some(mapped_addr);
+                    }
+                }
+                Err(error) => tracing::warn!(?server, ?error, "tcp stun bind request failed"),
+            }
+        }
+        None
+    }
+
+    async fn resolve_fallback_probe_servers(
+        &self,
         socket_context: &SocketContext,
         fallback_hosts: Vec<String>,
+        exclude: &[SocketAddr],
     ) -> Vec<SocketAddr> {
-        if servers.is_empty() {
-            let mut resolver = HostResolverIter::new(
-                self.dns.clone(),
-                socket_context.clone().with_ip_version(IpVersion::V4),
-                fallback_hosts,
-                2,
-                false,
-            );
-            while let Some(addr) = resolver.next().await {
+        let mut servers = Vec::new();
+        let mut resolver = HostResolverIter::new(
+            self.dns.clone(),
+            socket_context.clone().with_ip_version(IpVersion::V4),
+            fallback_hosts,
+            2,
+            false,
+        );
+        while let Some(addr) = resolver.next().await {
+            if !exclude.contains(&addr) && !servers.contains(&addr) {
                 servers.push(addr);
                 if servers.len() >= 2 {
                     break;
@@ -612,6 +661,84 @@ where
         }
         servers
     }
+}
+
+async fn hedge_udp_port_mapping<S>(socket: Arc<S>, servers: &[SocketAddr]) -> Option<SocketAddr>
+where
+    S: VirtualUdpSocket + 'static,
+{
+    const STUN_HEDGE_STAGGER: Duration = Duration::from_millis(250);
+
+    if servers.is_empty() {
+        return None;
+    }
+    if servers.len() == 1 {
+        return match udp_bind_request(socket, servers[0]).await {
+            Ok(resp) => resp.mapped_socket_addr,
+            Err(error) => {
+                tracing::warn!(server = ?servers[0], ?error, "stun bind request failed");
+                None
+            }
+        };
+    }
+
+    // 错峰对冲前两台服务器；单服慢响应时 250ms 后立即并发第二服，避免串行等待 3s 超时。
+    let mut iter = servers.iter().copied();
+    let mut tasks = JoinSet::new();
+    let spawn_probe = |tasks: &mut JoinSet<(SocketAddr, anyhow::Result<Option<SocketAddr>>)>,
+                       server: SocketAddr| {
+        let socket = socket.clone();
+        tasks.spawn(async move {
+            let res = udp_bind_request(socket, server)
+                .await
+                .map(|resp| resp.mapped_socket_addr);
+            (server, res)
+        });
+    };
+
+    if let Some(first) = iter.next() {
+        spawn_probe(&mut tasks, first);
+    }
+    let mut next_server = iter.next();
+    while !tasks.is_empty() || next_server.is_some() {
+        if let Some(server) = next_server {
+            tokio::select! {
+                res = tasks.join_next(), if !tasks.is_empty() => {
+                    match res {
+                        Some(Ok((_, Ok(Some(addr))))) => {
+                            tasks.abort_all();
+                            return Some(addr);
+                        }
+                        Some(Ok((failed_server, Err(error)))) => {
+                            tracing::warn!(server = ?failed_server, ?error, "stun bind request failed");
+                            spawn_probe(&mut tasks, server);
+                            next_server = iter.next();
+                        }
+                        _ => {
+                            spawn_probe(&mut tasks, server);
+                            next_server = iter.next();
+                        }
+                    }
+                }
+                _ = crate::foundation::time::sleep(STUN_HEDGE_STAGGER) => {
+                    spawn_probe(&mut tasks, server);
+                    next_server = iter.next();
+                }
+            }
+        } else if let Some(res) = tasks.join_next().await {
+            match res {
+                Ok((_, Ok(Some(addr)))) => {
+                    tasks.abort_all();
+                    return Some(addr);
+                }
+                Ok((failed_server, Err(error))) => {
+                    tracing::warn!(server = ?failed_server, ?error, "stun bind request failed");
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn sampled_servers(servers: &[String]) -> Vec<String> {

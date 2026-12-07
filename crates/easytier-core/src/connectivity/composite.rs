@@ -25,7 +25,7 @@ use crate::{
     },
 };
 
-const INTERFACE_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
+const INTERFACE_ADDR_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 struct CachedInterfaceAddrs {
@@ -49,6 +49,10 @@ impl InterfaceAddrCache {
             entries: tokio::sync::Mutex::new(Vec::new()),
             ttl,
         }
+    }
+
+    async fn invalidate(&self) {
+        self.entries.lock().await.clear();
     }
 
     async fn get_or_collect<F, Fut>(&self, context: &SocketContext, collect: F) -> GetIpListResponse
@@ -164,6 +168,11 @@ impl<S, E> ConnectorHostAdapter<S, E> {
             environment,
             interface_addrs: InterfaceAddrCache::new(INTERFACE_ADDR_CACHE_TTL),
         }
+    }
+
+    /// 主动失效接口地址缓存，供网络切换场景立即刷新本地地址列表。
+    pub async fn invalidate_interface_cache(&self) {
+        self.interface_addrs.invalidate().await;
     }
 }
 

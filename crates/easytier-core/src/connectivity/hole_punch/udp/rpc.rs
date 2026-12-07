@@ -28,7 +28,7 @@ use crate::{
 
 const CONE_RPC_TIMEOUT_MS: i32 = 4000;
 const SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
-const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 2000;
+const BOTH_EASY_SYMMETRIC_RPC_TIMEOUT_MS: i32 = 4000;
 
 fn controller_with_timeout(timeout_ms: i32) -> BaseController {
     BaseController {
@@ -346,6 +346,10 @@ where
     pub(super) async fn stop(&self) {
         self.inner.stop().await;
     }
+
+    pub(super) fn clear_port_mapping_cooldown(&self) {
+        self.inner.clear_port_mapping_cooldown();
+    }
 }
 
 fn signal_error_to_rpc_error(error: UdpHolePunchSignalError) -> rpc_types::error::Error {
@@ -613,7 +617,7 @@ mod tests {
         assert_eq!(cone_controller().timeout_ms, 4000);
         assert_eq!(symmetric_controller().timeout_ms, 4000);
         assert_eq!(symmetric_controller().trace_id, 0);
-        assert_eq!(both_easy_symmetric_controller().timeout_ms, 2000);
+        assert_eq!(both_easy_symmetric_controller().timeout_ms, 4000);
     }
 
     #[test]

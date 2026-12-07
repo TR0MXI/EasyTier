@@ -73,7 +73,7 @@ where
         let both_easy_sym_common =
             Arc::new(UdpHolePunchServerCommon::new(runtime, stun, transport_sink));
         let both_easy_sym_server = UdpBothEasySymPunchServer::new(both_easy_sym_common);
-        let mut shuffled_port_vec: Vec<u16> = (1..=65535).collect();
+        let mut shuffled_port_vec: Vec<u16> = (1024..=65535).collect();
         shuffled_port_vec.shuffle(&mut rand::rng());
 
         Self {
@@ -106,6 +106,10 @@ where
         let _admission = self.admission.write().await;
         self.stopping.store(true, Ordering::Release);
         self.stop_inner().await;
+    }
+
+    pub fn clear_port_mapping_cooldown(&self) {
+        self.common.clear_port_mapping_cooldown();
     }
 
     async fn stop_inner(&self) {

@@ -49,6 +49,11 @@ where
         let now = Instant::now();
         self.entries.retain(|_, expires_at| *expires_at > now);
     }
+
+    /// 立即清空所有条目。
+    pub fn clear(&self) {
+        self.entries.clear();
+    }
 }
 
 #[cfg(test)]

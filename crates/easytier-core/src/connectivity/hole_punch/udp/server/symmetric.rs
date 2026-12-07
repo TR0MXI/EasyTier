@@ -162,8 +162,12 @@ where
     }
     let punch_packet =
         new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
+    const SYMMETRIC_PACING_BATCH_PORTS: usize = 10;
+    const SYMMETRIC_PACING_SLEEP: Duration = Duration::from_millis(10);
+
     let mut sent_packets = 0;
     let mut cur_port_idx = port_start_idx;
+    let mut ports_in_batch = 0usize;
     while sent_packets < max_packets {
         let port = ports[cur_port_idx % ports.len()];
         for pub_ip in public_ips {
@@ -174,7 +178,11 @@ where
             sent_packets += 1;
         }
         cur_port_idx = cur_port_idx.wrapping_add(1);
-        crate::foundation::time::sleep(Duration::from_millis(1)).await;
+        ports_in_batch += 1;
+        if ports_in_batch >= SYMMETRIC_PACING_BATCH_PORTS && sent_packets < max_packets {
+            ports_in_batch = 0;
+            crate::foundation::time::sleep(SYMMETRIC_PACING_SLEEP).await;
+        }
     }
     Ok(cur_port_idx % ports.len())
 }

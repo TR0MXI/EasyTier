@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     fmt,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    time::Duration,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -11,6 +13,7 @@ use easytier_core::connectivity::hole_punch::port_mapping::{
     UdpPortMappingBackend, UdpPortMappingLifecycle,
 };
 use natpmp::{Protocol as NatPmpProtocol, Response as NatPmpResponse, new_natpmp_async_with};
+use parking_lot::Mutex;
 use tokio::net::UdpSocket;
 
 use crate::igd_next::{
@@ -24,6 +27,112 @@ const UPNP_SEARCH_RESPONSE_TIMEOUT: Duration = Duration::from_millis(300);
 const NAT_PMP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
 const UPNP_LEASE_DURATION_SECS: u32 = 300;
 const UPNP_DESCRIPTION: &str = "EasyTier udp hole punch";
+const GATEWAY_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(120);
+const GATEWAY_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_GATEWAY_CACHE_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GatewayCacheKey {
+    netns: Option<String>,
+    gateway_ip: Ipv4Addr,
+}
+
+#[derive(Default)]
+struct GatewayCacheEntry {
+    igd_gateway: Option<(Arc<Gateway>, Instant)>,
+    igd_failed_until: Option<Instant>,
+    nat_pmp_failed_until: Option<Instant>,
+}
+
+static GATEWAY_CACHE: LazyLock<Mutex<HashMap<GatewayCacheKey, GatewayCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn gateway_cache_key(net_ns: &NetNS) -> Option<GatewayCacheKey> {
+    let gateway_ip = if should_run_port_mapping_in_dedicated_thread(net_ns) {
+        let _g = net_ns.guard();
+        default_gateway().ok()?
+    } else {
+        default_gateway().ok()?
+    };
+    Some(GatewayCacheKey {
+        netns: net_ns.name(),
+        gateway_ip,
+    })
+}
+
+fn cache_get_igd(key: &GatewayCacheKey) -> Result<Option<Arc<Gateway>>, anyhow::Error> {
+    let mut cache = GATEWAY_CACHE.lock();
+    let now = Instant::now();
+    let Some(entry) = cache.get_mut(key) else {
+        return Ok(None);
+    };
+    if let Some(until) = entry.igd_failed_until {
+        if now < until {
+            bail!(
+                "igd discovery negatively cached for gateway {}",
+                key.gateway_ip
+            );
+        }
+        entry.igd_failed_until = None;
+    }
+    if let Some((gateway, cached_at)) = &entry.igd_gateway {
+        if cached_at.elapsed() < GATEWAY_POSITIVE_CACHE_TTL {
+            return Ok(Some(gateway.clone()));
+        }
+        entry.igd_gateway = None;
+    }
+    Ok(None)
+}
+
+fn cache_record_igd_success(key: GatewayCacheKey, gateway: Arc<Gateway>) {
+    let mut cache = GATEWAY_CACHE.lock();
+    if cache.len() >= MAX_GATEWAY_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    let entry = cache.entry(key).or_default();
+    entry.igd_gateway = Some((gateway, Instant::now()));
+    entry.igd_failed_until = None;
+}
+
+fn cache_record_igd_failure(key: GatewayCacheKey) {
+    let mut cache = GATEWAY_CACHE.lock();
+    if cache.len() >= MAX_GATEWAY_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    let entry = cache.entry(key).or_default();
+    entry.igd_gateway = None;
+    entry.igd_failed_until = Some(Instant::now() + GATEWAY_NEGATIVE_CACHE_TTL);
+}
+
+fn cache_check_nat_pmp_negative(key: &GatewayCacheKey) -> anyhow::Result<()> {
+    let mut cache = GATEWAY_CACHE.lock();
+    let now = Instant::now();
+    if let Some(entry) = cache.get_mut(key)
+        && let Some(until) = entry.nat_pmp_failed_until
+    {
+        if now < until {
+            bail!("nat-pmp negatively cached for gateway {}", key.gateway_ip);
+        }
+        entry.nat_pmp_failed_until = None;
+    }
+    Ok(())
+}
+
+fn cache_record_nat_pmp_success(key: GatewayCacheKey) {
+    let mut cache = GATEWAY_CACHE.lock();
+    if let Some(entry) = cache.get_mut(&key) {
+        entry.nat_pmp_failed_until = None;
+    }
+}
+
+fn cache_record_nat_pmp_failure(key: GatewayCacheKey) {
+    let mut cache = GATEWAY_CACHE.lock();
+    if cache.len() >= MAX_GATEWAY_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    let entry = cache.entry(key).or_default();
+    entry.nat_pmp_failed_until = Some(Instant::now() + GATEWAY_NEGATIVE_CACHE_TTL);
+}
 
 /// IPv4 default gateway of the calling thread's network namespace.
 fn default_gateway() -> anyhow::Result<Ipv4Addr> {
@@ -90,7 +199,7 @@ async fn new_protected_natpmp(
 
 enum PortMappingBackend {
     NatPmp { gateway: Ipv4Addr },
-    Igd { gateway: Gateway },
+    Igd { gateway: Arc<Gateway> },
 }
 
 struct ActiveUdpPortMapping {
@@ -154,15 +263,35 @@ impl ActiveUdpPortMapping {
     async fn discover_igd_gateway(
         net_ns: &NetNS,
         local_listener: &url::Url,
-    ) -> anyhow::Result<(Gateway, SocketAddr)> {
+    ) -> anyhow::Result<(Arc<Gateway>, SocketAddr)> {
+        let cache_key = gateway_cache_key(net_ns);
+        if let Some(key) = &cache_key
+            && let Some(cached) = cache_get_igd(key)?
+        {
+            let local_addr = resolve_internal_addr(cached.addr, local_listener).await?;
+            return Ok((cached, local_addr));
+        }
+
         let _g = net_ns.guard();
-        let gateway = search_gateway(SearchOptions {
+        let gateway = match search_gateway(SearchOptions {
             timeout: Some(UPNP_SEARCH_TIMEOUT),
             single_search_timeout: Some(UPNP_SEARCH_RESPONSE_TIMEOUT),
             ..Default::default()
         })
         .await
-        .with_context(|| format!("search igd gateway for {local_listener}"))?;
+        .with_context(|| format!("search igd gateway for {local_listener}"))
+        {
+            Ok(gateway) => Arc::new(gateway),
+            Err(err) => {
+                if let Some(key) = cache_key {
+                    cache_record_igd_failure(key);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(key) = cache_key {
+            cache_record_igd_success(key, gateway.clone());
+        }
         let local_addr = resolve_internal_addr(gateway.addr, local_listener).await?;
 
         Ok((gateway, local_addr))
@@ -170,17 +299,18 @@ impl ActiveUdpPortMapping {
 
     async fn establish_via_igd(
         local_listener: &url::Url,
-        gateway: Gateway,
+        gateway: Arc<Gateway>,
         local_addr: SocketAddr,
     ) -> anyhow::Result<Self> {
-        let gateway_external_port = add_udp_mapping_port_igd(&gateway, local_addr, local_listener)
-            .await
-            .with_context(|| {
-                format!(
-                    "map udp socket for {local_listener} via gateway {}",
-                    gateway.addr
-                )
-            })?;
+        let gateway_external_port =
+            add_udp_mapping_port_igd(gateway.as_ref(), local_addr, local_listener)
+                .await
+                .with_context(|| {
+                    format!(
+                        "map udp socket for {local_listener} via gateway {}",
+                        gateway.addr
+                    )
+                })?;
 
         Ok(Self {
             backend: PortMappingBackend::Igd { gateway },
@@ -203,7 +333,7 @@ impl ActiveUdpPortMapping {
             }
             PortMappingBackend::Igd { gateway } => {
                 renew_udp_mapping_igd(
-                    gateway,
+                    gateway.as_ref(),
                     self.local_addr,
                     self.gateway_external_port,
                     &self.local_listener,
@@ -225,8 +355,12 @@ impl ActiveUdpPortMapping {
                 .await
             }
             PortMappingBackend::Igd { gateway } => {
-                remove_udp_mapping_igd(gateway, self.gateway_external_port, &self.local_listener)
-                    .await
+                remove_udp_mapping_igd(
+                    gateway.as_ref(),
+                    self.gateway_external_port,
+                    &self.local_listener,
+                )
+                .await
             }
         }
     }
@@ -266,18 +400,43 @@ pub(crate) async fn establish_udp_port_mapping(
                 discover_igd_gateway_in_netns(net_ns.clone(), local_listener.clone())
                     .await
                     .map_err(UdpPortMappingAttemptError::discovery)?;
-            establish_igd_mapping_in_netns(net_ns, local_listener, gateway, local_addr)
-                .await
-                .map_err(UdpPortMappingAttemptError::establishment)?
+            let cache_key = gateway_cache_key(&net_ns);
+            match establish_igd_mapping_in_netns(net_ns, local_listener, gateway, local_addr).await
+            {
+                Ok(mapping) => mapping,
+                Err(err) => {
+                    if let Some(key) = cache_key {
+                        cache_record_igd_failure(key);
+                    }
+                    return Err(UdpPortMappingAttemptError::establishment(err));
+                }
+            }
         }
         UdpPortMappingBackend::NatPmp => {
+            let cache_key = gateway_cache_key(&net_ns);
+            if let Some(key) = &cache_key {
+                cache_check_nat_pmp_negative(key).map_err(UdpPortMappingAttemptError::discovery)?;
+            }
             let (gateway, local_addr) =
                 discover_nat_pmp_gateway_in_netns(net_ns.clone(), local_listener.clone())
                     .await
                     .map_err(UdpPortMappingAttemptError::discovery)?;
-            establish_nat_pmp_mapping_in_netns(net_ns, local_listener, gateway, local_addr)
+            match establish_nat_pmp_mapping_in_netns(net_ns, local_listener, gateway, local_addr)
                 .await
-                .map_err(UdpPortMappingAttemptError::establishment)?
+            {
+                Ok(mapping) => {
+                    if let Some(key) = cache_key {
+                        cache_record_nat_pmp_success(key);
+                    }
+                    mapping
+                }
+                Err(err) => {
+                    if let Some(key) = cache_key {
+                        cache_record_nat_pmp_failure(key);
+                    }
+                    return Err(UdpPortMappingAttemptError::establishment(err));
+                }
+            }
         }
     };
     Ok(Box::new(mapping))
@@ -311,7 +470,7 @@ pub(crate) fn spawn_udp_port_mapping_lifecycle(
 async fn discover_igd_gateway_in_netns(
     net_ns: NetNS,
     local_listener: url::Url,
-) -> anyhow::Result<(Gateway, SocketAddr)> {
+) -> anyhow::Result<(Arc<Gateway>, SocketAddr)> {
     if !should_run_port_mapping_in_dedicated_thread(&net_ns) {
         return ActiveUdpPortMapping::discover_igd_gateway(&net_ns, &local_listener).await;
     }
@@ -334,7 +493,7 @@ async fn discover_igd_gateway_in_netns(
 async fn establish_igd_mapping_in_netns(
     net_ns: NetNS,
     local_listener: url::Url,
-    gateway: Gateway,
+    gateway: Arc<Gateway>,
     local_addr: SocketAddr,
 ) -> anyhow::Result<ActiveUdpPortMapping> {
     if !should_run_port_mapping_in_dedicated_thread(&net_ns) {
@@ -462,6 +621,12 @@ async fn add_udp_mapping_port_nat_pmp(
     match request_nat_pmp_mapping(gateway, local_addr.port(), 0, UPNP_LEASE_DURATION_SECS).await {
         Ok(external_port) => Ok(external_port),
         Err(any_port_err) => {
+            if any_port_err
+                .chain()
+                .any(|cause| cause.is::<tokio::time::error::Elapsed>())
+            {
+                return Err(any_port_err);
+            }
             tracing::debug!(
                 ?any_port_err,
                 %local_listener,

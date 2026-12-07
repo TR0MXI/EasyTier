@@ -35,6 +35,22 @@ use super::{
 // 延长租期并提前续租，减少稳定运行时的 RPC，同时保留应对提供方暂时故障的时间。
 static PUBLIC_IPV6_LEASE_TTL: Duration = Duration::from_secs(120);
 static PUBLIC_IPV6_RENEW_INTERVAL: Duration = Duration::from_secs(40);
+const MIN_TRUSTED_WIRE_LEASE_TTL: Duration = Duration::from_secs(10);
+const MAX_TRUSTED_WIRE_LEASE_TTL: Duration = Duration::from_secs(240);
+
+fn client_lease_ttl_from_wire(
+    reply_valid_until: Option<SystemTime>,
+    now_wall: SystemTime,
+) -> Duration {
+    match reply_valid_until.and_then(|ts| ts.duration_since(now_wall).ok()) {
+        Some(remaining)
+            if (MIN_TRUSTED_WIRE_LEASE_TTL..=MAX_TRUSTED_WIRE_LEASE_TTL).contains(&remaining) =>
+        {
+            remaining
+        }
+        _ => PUBLIC_IPV6_LEASE_TTL,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PublicIpv6Provider {
@@ -49,6 +65,8 @@ pub(crate) struct PublicIpv6ProviderLease {
     pub inst_id: uuid::Uuid,
     pub addr: Ipv6Inet,
     pub valid_until: SystemTime,
+    /// 本地单调时钟截止时间，用于续约与过期判定，免疫跨节点墙钟偏差与 NTP 跳变。
+    pub local_valid_until: crate::foundation::time::Instant,
     pub reused: bool,
 }
 
@@ -330,8 +348,10 @@ impl PublicIpv6Service {
             leases: BTreeMap::new(),
         });
         state.provider = provider.clone();
-        let now = crate::foundation::time::wall_now();
-        state.leases.retain(|_, lease| lease.valid_until > now);
+        let now = crate::foundation::time::Instant::now();
+        state
+            .leases
+            .retain(|_, lease| lease.local_valid_until > now);
         state
     }
 
@@ -357,6 +377,8 @@ impl PublicIpv6Service {
             }
             existing.peer_id = requester_peer_id;
             existing.valid_until = crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL;
+            existing.local_valid_until =
+                crate::foundation::time::Instant::now() + PUBLIC_IPV6_LEASE_TTL;
             existing.reused = true;
             let lease = existing.clone();
             self.set_provider_state(Some(state));
@@ -387,6 +409,7 @@ impl PublicIpv6Service {
         };
         lease.peer_id = requester_peer_id;
         lease.valid_until = crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL;
+        lease.local_valid_until = crate::foundation::time::Instant::now() + PUBLIC_IPV6_LEASE_TTL;
 
         state.leases.insert(requester_inst_id, lease.clone());
         self.set_provider_state(Some(state));
@@ -477,10 +500,10 @@ impl PublicIpv6Service {
         }
 
         let current = self.current_client_state();
+        let now_mono = crate::foundation::time::Instant::now();
         let need_rpc = current.as_ref().is_none_or(|state| {
             state.provider != provider
-                || state.lease.valid_until
-                    <= crate::foundation::time::wall_now() + PUBLIC_IPV6_RENEW_INTERVAL
+                || state.lease.local_valid_until <= now_mono + PUBLIC_IPV6_RENEW_INTERVAL
         });
 
         if !need_rpc {
@@ -553,10 +576,13 @@ impl PublicIpv6Service {
                 let Some(leased_addr) = reply.leased_addr.map(Into::into) else {
                     return false;
                 };
-                let valid_until = reply
+                let now_wall = crate::foundation::time::wall_now();
+                let parsed_valid_until = reply
                     .valid_until
-                    .and_then(|ts| SystemTime::try_from(ts).ok())
-                    .unwrap_or_else(|| crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL);
+                    .and_then(|ts| SystemTime::try_from(ts).ok());
+                let lease_ttl = client_lease_ttl_from_wire(parsed_valid_until, now_wall);
+                let valid_until = parsed_valid_until.unwrap_or(now_wall + lease_ttl);
+                let local_valid_until = crate::foundation::time::Instant::now() + lease_ttl;
                 let next_state = PublicIpv6ClientState {
                     provider: provider.clone(),
                     lease: PublicIpv6ProviderLease {
@@ -564,6 +590,7 @@ impl PublicIpv6Service {
                         inst_id,
                         addr: leased_addr,
                         valid_until,
+                        local_valid_until,
                         reused: reply.reused,
                     },
                     last_error: None,
@@ -571,9 +598,10 @@ impl PublicIpv6Service {
                 state_changed |= self.set_client_state(Some(next_state));
             }
             Ok(_) | Err(_) => {
+                let now_mono = crate::foundation::time::Instant::now();
                 let should_clear = current
                     .as_ref()
-                    .map(|state| state.lease.valid_until <= crate::foundation::time::wall_now())
+                    .map(|state| state.lease.local_valid_until <= now_mono)
                     .unwrap_or(true);
                 if should_clear {
                     state_changed |= self.set_client_state(None);
@@ -825,6 +853,7 @@ pub(super) fn allocate_public_ipv6_leases(
             inst_id,
             addr,
             valid_until: SystemTime::UNIX_EPOCH,
+            local_valid_until: crate::foundation::time::Instant::now(),
             reused: old_map
                 .get(&inst_id)
                 .map(|old| *old == addr)
@@ -833,4 +862,29 @@ pub(super) fn allocate_public_ipv6_leases(
     }
 
     leases
+}
+
+#[cfg(test)]
+mod clock_skew_tests {
+    use super::*;
+
+    #[test]
+    fn client_lease_ttl_ignores_cross_node_clock_skew() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // 提供方时钟慢 1 小时（回复时间戳早于本机当前时间）-> 回退默认租期，不误判立即过期。
+        assert_eq!(
+            client_lease_ttl_from_wire(Some(now - Duration::from_secs(3600)), now),
+            PUBLIC_IPV6_LEASE_TTL
+        );
+        // 提供方时钟快 1 小时 -> 回退默认租期，避免客户端无限期跳过续约。
+        assert_eq!(
+            client_lease_ttl_from_wire(Some(now + Duration::from_secs(3600)), now),
+            PUBLIC_IPV6_LEASE_TTL
+        );
+        // 正常范围内的剩余 TTL 保持原值。
+        assert_eq!(
+            client_lease_ttl_from_wire(Some(now + Duration::from_secs(90)), now),
+            Duration::from_secs(90)
+        );
+    }
 }
