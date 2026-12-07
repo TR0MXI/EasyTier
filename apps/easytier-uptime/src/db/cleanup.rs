@@ -112,7 +112,7 @@ impl CleanupManager {
         db: &Db,
         days: i64,
     ) -> anyhow::Result<CleanupHealthRecordsResult> {
-        let cutoff = chrono::Local::now().fixed_offset() - chrono::Duration::days(days);
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).fixed_offset();
 
         let result = health_records::Entity::delete_many()
             .filter(health_records::Column::CheckedAt.lt(cutoff))

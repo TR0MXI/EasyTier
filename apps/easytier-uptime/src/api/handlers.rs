@@ -178,7 +178,7 @@ pub async fn get_node_health(
     }
 
     if let Some(since) = filters.since {
-        query = query.filter(entity::health_records::Column::CheckedAt.gte(since.naive_utc()));
+        query = query.filter(entity::health_records::Column::CheckedAt.gte(since.fixed_offset()));
     }
 
     let total = query.clone().count(app_state.db.orm_db()).await?;
@@ -207,8 +207,27 @@ pub async fn get_node_health_stats(
     Path(node_id): Path<i32>,
     Query(params): Query<HealthStatsParams>,
 ) -> ApiResult<Json<ApiResponse<HealthStatsResponse>>> {
-    let hours = params.hours.unwrap_or(24);
-    let stats = HealthOperations::get_health_stats(&app_state.db, node_id, hours).await?;
+    let stats = match params.hours {
+        None | Some(24) => {
+            if let Some(stats) = app_state
+                .health_checker_manager
+                .node_health_stats_24h(node_id)
+            {
+                stats
+            } else {
+                let now = Utc::now();
+                let window_start = crate::health_checker::aligned_24h_window_start(now);
+                HealthOperations::get_health_stats_in_range(
+                    &app_state.db,
+                    node_id,
+                    window_start,
+                    now,
+                )
+                .await?
+            }
+        }
+        Some(hours) => HealthOperations::get_health_stats(&app_state.db, node_id, hours).await?,
+    };
 
     Ok(Json(ApiResponse::success(HealthStatsResponse::from(stats))))
 }
@@ -544,4 +563,128 @@ pub async fn get_all_tags(
 ) -> ApiResult<Json<ApiResponse<Vec<String>>>> {
     let tags = NodeOperations::get_all_tags(&app_state.db).await?;
     Ok(Json(ApiResponse::success(tags)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::HealthStatus, health_checker::HealthChecker};
+
+    #[tokio::test]
+    async fn health_stats_endpoint_uses_24h_snapshot_and_keeps_arbitrary_history() {
+        let db = Db::memory_db().await;
+        let node = NodeOperations::create_node(
+            &db,
+            CreateNodeRequest {
+                name: "API Node".to_string(),
+                host: "api.example.com".to_string(),
+                port: 11010,
+                protocol: "tcp".to_string(),
+                description: None,
+                max_connections: 100,
+                allow_relay: false,
+                network_name: "net".to_string(),
+                network_secret: Some("sec".to_string()),
+                qq_number: None,
+                wechat: None,
+                mail: Some("ops@example.com".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let now = Utc::now();
+        HealthOperations::create_health_record(
+            &db,
+            node.id,
+            HealthStatus::Healthy,
+            Some(40),
+            None,
+            now - Duration::hours(25),
+        )
+        .await
+        .unwrap();
+        HealthOperations::create_health_record(
+            &db,
+            node.id,
+            HealthStatus::Unhealthy,
+            None,
+            Some("offline".to_string()),
+            now - Duration::minutes(5),
+        )
+        .await
+        .unwrap();
+
+        let checker = HealthChecker::new(db.clone(), std::time::Duration::from_secs(30));
+        let state = AppState {
+            db: db.clone(),
+            security: Arc::new(SecurityConfig {
+                enable_compression: false,
+                secret_key: "s".to_string(),
+                jwt_secret: "j".to_string(),
+                admin_password: "p".to_string(),
+            }),
+            health_checker_manager: Arc::new(HealthCheckerManager::new(checker, db.clone())),
+        };
+
+        // Fallback path before the node is loaded into memory still applies the 24h aligned window.
+        let Json(fallback_24h) = get_node_health_stats(
+            State(state.clone()),
+            Path(node.id),
+            Query(HealthStatsParams { hours: None }),
+        )
+        .await
+        .unwrap();
+        let fallback_stats = fallback_24h.data.unwrap();
+        assert_eq!(fallback_stats.total_checks, 1);
+        assert_eq!(fallback_stats.healthy_count, 0);
+        assert_eq!(fallback_stats.health_percentage, 0.0);
+
+        // Once loaded into memory, 24h stats reuse the list snapshot buckets.
+        let recent_records = HealthOperations::get_node_health_records(
+            &db,
+            node.id,
+            Some(now - Duration::hours(24)),
+            None,
+        )
+        .await
+        .unwrap();
+        let seeded_checker = HealthChecker::new(db.clone(), std::time::Duration::from_secs(30));
+        seeded_checker.seed_memory_record_for_test(node.id, &recent_records);
+        let seeded_state = AppState {
+            db,
+            security: state.security,
+            health_checker_manager: Arc::new(HealthCheckerManager::new(
+                seeded_checker,
+                state.db,
+            )),
+        };
+
+        let Json(resp_24h) = get_node_health_stats(
+            State(seeded_state.clone()),
+            Path(node.id),
+            Query(HealthStatsParams { hours: Some(24) }),
+        )
+        .await
+        .unwrap();
+        let stats_24h = resp_24h.data.unwrap();
+        let snapshot = seeded_state
+            .health_checker_manager
+            .node_health_snapshot(node.id);
+        assert_eq!(stats_24h.total_checks, 1);
+        assert_eq!(stats_24h.healthy_count, 0);
+        assert_eq!(Some(stats_24h.health_percentage), snapshot.health_percentage_24h);
+
+        let Json(resp_48h) = get_node_health_stats(
+            State(seeded_state),
+            Path(node.id),
+            Query(HealthStatsParams { hours: Some(48) }),
+        )
+        .await
+        .unwrap();
+        let stats_48h = resp_48h.data.unwrap();
+        assert_eq!(stats_48h.total_checks, 2);
+        assert_eq!(stats_48h.healthy_count, 1);
+        assert_eq!(stats_48h.health_percentage, 50.0);
+    }
 }

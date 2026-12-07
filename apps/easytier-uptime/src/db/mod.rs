@@ -94,7 +94,7 @@ impl Db {
         use chrono::Duration;
         use entity::health_records;
 
-        let cutoff_date = chrono::Utc::now().naive_utc() - Duration::days(30);
+        let cutoff_date = (chrono::Utc::now() - Duration::days(30)).fixed_offset();
 
         let result = health_records::Entity::delete_many()
             .filter(health_records::Column::CheckedAt.lt(cutoff_date))

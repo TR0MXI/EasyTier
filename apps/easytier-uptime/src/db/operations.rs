@@ -184,7 +184,7 @@ impl HealthOperations {
     pub async fn get_node_health_records(
         db: &Db,
         node_id: i32,
-        from_date: Option<chrono::NaiveDateTime>,
+        from_date: Option<chrono::DateTime<chrono::Utc>>,
         limit: Option<u64>,
     ) -> Result<Vec<health_records::Model>, DbErr> {
         let mut query = health_records::Entity::find()
@@ -192,7 +192,7 @@ impl HealthOperations {
             .order_by_desc(health_records::Column::CheckedAt);
 
         if let Some(from_date) = from_date {
-            query = query.filter(health_records::Column::CheckedAt.gte(from_date));
+            query = query.filter(health_records::Column::CheckedAt.gte(from_date.fixed_offset()));
         }
 
         if let Some(limit) = limit {
@@ -216,7 +216,7 @@ impl HealthOperations {
 
     /// 获取健康统计信息
     pub async fn get_health_stats(db: &Db, node_id: i32, hours: i64) -> Result<HealthStats, DbErr> {
-        let since = chrono::Utc::now().naive_utc() - chrono::Duration::hours(hours);
+        let since = (chrono::Utc::now() - chrono::Duration::hours(hours)).fixed_offset();
 
         let records = health_records::Entity::find()
             .filter(health_records::Column::NodeId.eq(node_id))
@@ -228,9 +228,27 @@ impl HealthOperations {
         Ok(HealthStats::from_records(&records))
     }
 
+    /// 获取指定闭区间内的健康统计信息
+    pub async fn get_health_stats_in_range(
+        db: &Db,
+        node_id: i32,
+        since: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<HealthStats, DbErr> {
+        let records = health_records::Entity::find()
+            .filter(health_records::Column::NodeId.eq(node_id))
+            .filter(health_records::Column::CheckedAt.gte(since.fixed_offset()))
+            .filter(health_records::Column::CheckedAt.lte(until.fixed_offset()))
+            .order_by_desc(health_records::Column::CheckedAt)
+            .all(db.orm_db())
+            .await?;
+
+        Ok(HealthStats::from_records(&records))
+    }
+
     /// 清理旧的健康记录
     pub async fn cleanup_old_records(db: &Db, days: i64) -> Result<u64, DbErr> {
-        let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::days(days);
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).fixed_offset();
 
         let result = health_records::Entity::delete_many()
             .filter(health_records::Column::CheckedAt.lt(cutoff))
@@ -491,5 +509,79 @@ mod tests {
         assert_eq!(stats.total_checks, 1);
         assert_eq!(stats.healthy_count, 1);
         assert_eq!(stats.health_percentage, 100.0);
+    }
+
+    #[tokio::test]
+    async fn health_queries_exclude_records_older_than_rfc3339_cutoff() {
+        let db = Db::memory_db().await;
+        let node = NodeOperations::create_node(
+            &db,
+            CreateNodeRequest {
+                name: "Window Node".to_string(),
+                host: "window.example.com".to_string(),
+                port: 11010,
+                protocol: "tcp".to_string(),
+                description: None,
+                max_connections: 100,
+                allow_relay: false,
+                network_name: "net".to_string(),
+                network_secret: Some("sec".to_string()),
+                qq_number: None,
+                wechat: None,
+                mail: Some("ops@example.com".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let now = chrono::Utc::now();
+        let expired = now - chrono::Duration::hours(25);
+        let within_24h = now - chrono::Duration::hours(1);
+
+        HealthOperations::create_health_record(
+            &db,
+            node.id,
+            HealthStatus::Healthy,
+            Some(50),
+            None,
+            expired,
+        )
+        .await
+        .unwrap();
+        HealthOperations::create_health_record(
+            &db,
+            node.id,
+            HealthStatus::Unhealthy,
+            None,
+            Some("timeout".to_string()),
+            within_24h,
+        )
+        .await
+        .unwrap();
+
+        let records = HealthOperations::get_node_health_records(
+            &db,
+            node.id,
+            Some(now - chrono::Duration::hours(24)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].get_status(), HealthStatus::Unhealthy);
+
+        let stats_24h = HealthOperations::get_health_stats(&db, node.id, 24)
+            .await
+            .unwrap();
+        assert_eq!(stats_24h.total_checks, 1);
+        assert_eq!(stats_24h.healthy_count, 0);
+        assert_eq!(stats_24h.health_percentage, 0.0);
+
+        let stats_48h = HealthOperations::get_health_stats(&db, node.id, 48)
+            .await
+            .unwrap();
+        assert_eq!(stats_48h.total_checks, 2);
+        assert_eq!(stats_48h.healthy_count, 1);
+        assert_eq!(stats_48h.health_percentage, 50.0);
     }
 }

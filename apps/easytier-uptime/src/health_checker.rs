@@ -16,7 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::db::{
-    Db, HealthStatus,
+    Db, HealthStats, HealthStatus,
     entity::shared_nodes,
     operations::{HealthOperations, NodeOperations, ProbeTarget},
 };
@@ -75,11 +75,19 @@ fn bucket_index(id: i64) -> usize {
     id.rem_euclid(BUCKET_COUNT as i64) as usize
 }
 
+pub fn aligned_24h_window_start(now: DateTime<Utc>) -> DateTime<Utc> {
+    let oldest = bucket_id(now) - BUCKET_COUNT as i64 + 1;
+    DateTime::from_timestamp(oldest * BUCKET_SECONDS, 0)
+        .expect("aligned 24h window start is a valid timestamp")
+}
+
 #[derive(Default, Copy, Clone)]
 struct HealthBucket {
     id: i64,
     total: u64,
     healthy: u64,
+    healthy_response_time_sum: i64,
+    healthy_response_time_count: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -116,7 +124,14 @@ impl HealthyMemRecord {
     }
 
     fn from_db_records(node_id: i32, records: &[crate::db::entity::health_records::Model]) -> Self {
-        let now = Utc::now();
+        Self::from_db_records_at(node_id, records, Utc::now())
+    }
+
+    fn from_db_records_at(
+        node_id: i32,
+        records: &[crate::db::entity::health_records::Model],
+        now: DateTime<Utc>,
+    ) -> Self {
         let newest = bucket_id(now);
         let mut mem_record = Self::new(node_id);
         let mut history = records
@@ -138,12 +153,16 @@ impl HealthyMemRecord {
             if id <= newest - BUCKET_COUNT as i64 {
                 break;
             }
-            mem_record.count_check(id, record.is_healthy());
+            mem_record.count_check(
+                id,
+                record.is_healthy(),
+                (record.response_time > 0).then_some(record.response_time),
+            );
         }
         mem_record
     }
 
-    fn count_check(&mut self, id: i64, healthy: bool) {
+    fn count_check(&mut self, id: i64, healthy: bool, response_time: Option<i32>) {
         let bucket = &mut self.buckets[bucket_index(id)];
         if bucket.id != id {
             *bucket = HealthBucket {
@@ -152,7 +171,13 @@ impl HealthyMemRecord {
             };
         }
         bucket.total += 1;
-        bucket.healthy += u64::from(healthy);
+        if healthy {
+            bucket.healthy += 1;
+            if let Some(rt) = response_time.filter(|&rt| rt > 0) {
+                bucket.healthy_response_time_sum += i64::from(rt);
+                bucket.healthy_response_time_count += 1;
+            }
+        }
     }
 
     fn update_health_status(
@@ -162,11 +187,54 @@ impl HealthyMemRecord {
         error_message: Option<String>,
         checked_at: DateTime<Utc>,
     ) {
-        self.count_check(bucket_id(checked_at), status == HealthStatus::Healthy);
+        self.count_check(
+            bucket_id(checked_at),
+            status == HealthStatus::Healthy,
+            response_time,
+        );
         self.current_health_status = status;
         self.last_check_time = checked_at;
         self.last_response_time = response_time;
         self.last_error_info = error_message;
+    }
+
+    fn health_stats_24h(&self, now: DateTime<Utc>) -> HealthStats {
+        let newest = bucket_id(now);
+        let oldest = newest - BUCKET_COUNT as i64 + 1;
+        let mut total_checks = 0;
+        let mut healthy_count = 0;
+        let mut response_time_sum = 0;
+        let mut response_time_count = 0;
+
+        for id in oldest..=newest {
+            let bucket = &self.buckets[bucket_index(id)];
+            if bucket.id == id {
+                total_checks += bucket.total;
+                healthy_count += bucket.healthy;
+                response_time_sum += bucket.healthy_response_time_sum;
+                response_time_count += bucket.healthy_response_time_count;
+            }
+        }
+
+        if total_checks == 0 {
+            return HealthStats::default();
+        }
+
+        let unhealthy_count = total_checks - healthy_count;
+        let health_percentage = healthy_count as f64 / total_checks as f64 * 100.0;
+        let average_response_time = (response_time_count > 0)
+            .then(|| response_time_sum as f64 / response_time_count as f64);
+
+        HealthStats {
+            total_checks,
+            healthy_count,
+            unhealthy_count,
+            health_percentage,
+            average_response_time,
+            uptime_percentage: health_percentage,
+            last_check_time: Some(self.last_check_time),
+            last_status: Some(self.current_health_status.clone()),
+        }
     }
 
     fn snapshot(&self, now: DateTime<Utc>) -> NodeHealthSnapshot {
@@ -242,8 +310,8 @@ impl HealthChecker {
             .await
             .with_context(|| "Failed to get all nodes from database")?;
 
-        let from_date = chrono::Utc::now().naive_utc()
-            - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC);
+        let from_date =
+            chrono::Utc::now() - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC);
 
         for node in nodes {
             // 获取每个节点最近的健康记录（用于初始化环形缓冲区）
@@ -278,6 +346,22 @@ impl HealthChecker {
             .get(&node_id)
             .map(|record| record.snapshot(Utc::now()))
             .unwrap_or_default()
+    }
+
+    pub fn node_health_stats_24h(&self, node_id: i32) -> Option<HealthStats> {
+        self.node_records
+            .get(&node_id)
+            .map(|record| record.health_stats_24h(Utc::now()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_memory_record_for_test(
+        &self,
+        node_id: i32,
+        records: &[crate::db::entity::health_records::Model],
+    ) {
+        self.node_records
+            .insert(node_id, HealthyMemRecord::from_db_records(node_id, records));
     }
 
     /// 获取所有节点的当前健康状态（从内存）
@@ -387,8 +471,8 @@ impl HealthChecker {
         // 初始化内存记录（如果不存在）
         if !self.node_records.contains_key(&node_id) {
             // 从数据库加载历史记录
-            let from_date = chrono::Utc::now().naive_utc()
-                - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC);
+            let from_date =
+                chrono::Utc::now() - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC);
             if let Ok(records) =
                 HealthOperations::get_node_health_records(&self.db, node_id, Some(from_date), None)
                     .await
@@ -633,8 +717,8 @@ mod tests {
         let mut record = HealthyMemRecord::new(1);
         let now = record.last_check_time;
         let id = bucket_id(now);
-        record.count_check(bucket_id(now - chrono::Duration::hours(25)), true);
-        record.count_check(id, false);
+        record.count_check(bucket_id(now - chrono::Duration::hours(25)), true, None);
+        record.count_check(id, false, None);
 
         let snapshot = record.snapshot(now);
         assert_eq!(snapshot.health_percentage_24h, Some(0.0));
@@ -681,8 +765,8 @@ mod tests {
             check(id - BUCKET_COUNT as i64, HealthStatus::Healthy),
         ];
         let mut record = HealthyMemRecord::from_db_records(1, &records);
-        record.count_check(id, false);
-        record.count_check(id, false);
+        record.count_check(id, false, None);
+        record.count_check(id, false, None);
         let snapshot = record.snapshot(now);
         assert_eq!(&snapshot.health_record_total_counter_ring[..2], &[3, 1]);
         assert_eq!(&snapshot.health_record_healthy_counter_ring[..2], &[1, 0]);
@@ -692,7 +776,7 @@ mod tests {
             id - BUCKET_COUNT as i64 + 1
         );
 
-        record.count_check(id + BUCKET_COUNT as i64, false);
+        record.count_check(id + BUCKET_COUNT as i64, false, None);
         let next_day = record.snapshot(now + chrono::Duration::hours(24));
         assert_eq!(
             next_day
@@ -840,5 +924,100 @@ mod tests {
         );
         // Bucket 0 is current bucket (0 counts); bucket 1 is previous bucket (1 count).
         assert_eq!(&live_snapshot.health_record_total_counter_ring[..2], &[0, 1]);
+    }
+
+    #[tokio::test]
+    async fn detail_24h_stats_matches_list_snapshot_for_bucket_boundary_sample() {
+        use crate::api::CreateNodeRequest;
+
+        let db = Db::memory_db().await;
+        let node = NodeOperations::create_node(
+            &db,
+            CreateNodeRequest {
+                name: "Sample Node".to_string(),
+                host: "sample.example.com".to_string(),
+                port: 11010,
+                protocol: "tcp".to_string(),
+                description: None,
+                max_connections: 100,
+                allow_relay: false,
+                network_name: "net".to_string(),
+                network_secret: Some("sec".to_string()),
+                qq_number: None,
+                wechat: None,
+                mail: Some("ops@example.com".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Fixed timestamp 5 minutes into a 15-minute bucket:
+        // now            = 2026-12-07T10:05:00Z
+        // now - 24h      = 2026-12-06T10:05:00Z
+        // first bucket   = 2026-12-06T10:15:00Z
+        let now = DateTime::parse_from_rfc3339("2026-12-07T10:05:00Z")
+            .unwrap()
+            .to_utc();
+        let older_than_24h = now - chrono::Duration::hours(25);
+        let within_24h_before_first_bucket =
+            aligned_24h_window_start(now) - chrono::Duration::minutes(5);
+        assert!(within_24h_before_first_bucket > now - chrono::Duration::hours(24));
+
+        for (checked_at, status, rt) in [
+            (older_than_24h, HealthStatus::Healthy, Some(20)),
+            (within_24h_before_first_bucket, HealthStatus::Healthy, Some(30)),
+            (now, HealthStatus::Unhealthy, None),
+        ] {
+            HealthOperations::create_health_record(&db, node.id, status, rt, None, checked_at)
+                .await
+                .unwrap();
+        }
+
+        let db_records_24h = HealthOperations::get_node_health_records(
+            &db,
+            node.id,
+            Some(now - chrono::Duration::hours(24)),
+            None,
+        )
+        .await
+        .unwrap();
+        // The 25h-old record must be excluded by RFC 3339 comparison.
+        assert_eq!(db_records_24h.len(), 2);
+
+        let mem = HealthyMemRecord::from_db_records_at(node.id, &db_records_24h, now);
+        let list_snapshot = mem.snapshot(now);
+        let detail_stats_mem = mem.health_stats_24h(now);
+        let detail_stats_db_fallback = HealthOperations::get_health_stats_in_range(
+            &db,
+            node.id,
+            aligned_24h_window_start(now),
+            now,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(list_snapshot.health_percentage_24h, Some(0.0));
+        assert_eq!(list_snapshot.health_record_total_counter_ring.iter().sum::<u64>(), 1);
+        assert_eq!(list_snapshot.health_record_healthy_counter_ring.iter().sum::<u64>(), 0);
+
+        for stats in [detail_stats_mem, detail_stats_db_fallback] {
+            assert_eq!(stats.total_checks, 1);
+            assert_eq!(stats.healthy_count, 0);
+            assert_eq!(stats.unhealthy_count, 1);
+            assert_eq!(stats.health_percentage, 0.0);
+            assert_eq!(stats.uptime_percentage, 0.0);
+        }
+
+        let stats_48h = HealthOperations::get_health_stats_in_range(
+            &db,
+            node.id,
+            now - chrono::Duration::hours(48),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats_48h.total_checks, 3);
+        assert_eq!(stats_48h.healthy_count, 2);
+        assert_eq!(stats_48h.average_response_time, Some(25.0));
     }
 }

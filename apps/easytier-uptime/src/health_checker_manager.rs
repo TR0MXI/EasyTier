@@ -86,6 +86,10 @@ impl HealthCheckerManager {
         self.health_checker.node_health_snapshot(node_id)
     }
 
+    pub fn node_health_stats_24h(&self, node_id: i32) -> Option<crate::db::HealthStats> {
+        self.health_checker.node_health_stats_24h(node_id)
+    }
+
     /// 获取所有节点的当前健康状态
     pub fn get_all_nodes_health_status(
         &self,
