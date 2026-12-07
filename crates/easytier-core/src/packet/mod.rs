@@ -5,6 +5,7 @@ pub(crate) mod datagram;
 pub(crate) mod flow;
 mod hole_punch;
 pub(crate) mod ip;
+pub mod mss;
 pub mod stun;
 mod wire;
 

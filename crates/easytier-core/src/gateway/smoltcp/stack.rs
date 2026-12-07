@@ -19,7 +19,7 @@ pub struct SmolTcpStack {
 impl SmolTcpStack {
     #[cfg(test)]
     pub async fn new(local_ip: Ipv4Addr, local_port: u16) -> anyhow::Result<Arc<Self>> {
-        Self::new_with_tx_padding(local_ip, local_port, 0, 0).await
+        Self::new_with_tx_padding(local_ip, local_port, 0, 0, 1280).await
     }
 
     pub async fn new_with_tx_padding(
@@ -27,9 +27,10 @@ impl SmolTcpStack {
         local_port: u16,
         tx_headroom: usize,
         tx_tailroom: usize,
+        mtu: usize,
     ) -> anyhow::Result<Arc<Self>> {
         let mut cap = smoltcp::phy::DeviceCapabilities::default();
-        cap.max_transmission_unit = 1280;
+        cap.max_transmission_unit = mtu.max(576);
         cap.medium = smoltcp::phy::Medium::Ip;
         let (dev, stack_sink, stack_stream) =
             channel_device::ChannelDevice::with_tx_padding(cap, tx_headroom, tx_tailroom);

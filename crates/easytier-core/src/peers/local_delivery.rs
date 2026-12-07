@@ -130,6 +130,16 @@ impl<'a> LocalDeliveryWorker<'a> {
             return;
         }
 
+        if local
+            .packet
+            .peer_manager_header()
+            .is_some_and(|hdr| hdr.packet_type == crate::packet::PacketType::Data as u8)
+        {
+            let overlay_mtu =
+                crate::packet::mss::effective_overlay_mtu(&self.delivery.settings.flags(), true);
+            crate::packet::mss::clamp_tcp_mss_in_place(local.packet.mut_payload(), overlay_mtu);
+        }
+
         self.pipeline.deliver(local.packet).await;
     }
 

@@ -144,6 +144,10 @@ impl PeerPacketIo {
         self.my_peer_id
     }
 
+    pub(crate) fn effective_overlay_mtu(&self) -> u16 {
+        crate::packet::mss::effective_overlay_mtu(&self.settings.flags(), true)
+    }
+
     #[cfg(feature = "proxy-packet")]
     pub(crate) fn is_local_virtual_ip(&self, ip: &IpAddr) -> bool {
         self.settings.is_ip_local_virtual_ip(ip)
@@ -186,6 +190,12 @@ impl PeerPacketIo {
         ) {
             return None;
         }
+
+        // 对出站 IPv4/IPv6 TCP SYN/SYN-ACK 自动执行 MSS Clamping，防止子网代理/PPPoE/动态 FEC 触发 PMTUD 黑洞。
+        crate::packet::mss::clamp_tcp_mss_in_place(
+            data.mut_payload(),
+            self.effective_overlay_mtu(),
+        );
 
         let mut async_from = None;
         {

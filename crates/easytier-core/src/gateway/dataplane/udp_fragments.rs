@@ -61,7 +61,7 @@ impl UdpFragments {
     const MAX_BYTES: usize = 1024 * 1024;
     // 此缓存不跟踪分片范围，无法判断重组完成。每个发送栈使用随机种子可避免重启后按固定顺序复用 IP 标识，但 16 位标识仍会碰撞。
     // 此时 UDP 可能丢包或沿缓存的下游路由投递。命中会刷新闲置期限，重复碰撞可延长缓存寿命；过期或被逐出后，未知尾片需等待首片。
-    const TIMEOUT: Duration = Duration::from_secs(1);
+    const TIMEOUT: Duration = Duration::from_secs(5);
 
     pub(super) fn set_local_ip(&mut self, local_ip: Option<Ipv4Addr>) {
         if self.local_ip != local_ip {

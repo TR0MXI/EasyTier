@@ -35,8 +35,12 @@ impl SmoltcpPlane {
     ) -> Self {
         let mut forward_tasks = JoinSet::new();
         let mut capabilities = smoltcp::phy::DeviceCapabilities::default();
-        // 分片偏移以 8 字节为单位。
-        capabilities.max_transmission_unit = 1284;
+        // 分片偏移以 8 字节为单位，跟随有效覆盖网 MTU。
+        let overlay_mtu = packets
+            .upgrade()
+            .map(|io| io.effective_overlay_mtu())
+            .unwrap_or(1284);
+        capabilities.max_transmission_unit = crate::packet::mss::aligned_ipv4_mtu(overlay_mtu);
         capabilities.medium = smoltcp::phy::Medium::Ip;
         let (device, stack_sink, mut stack_stream) = channel_device::ChannelDevice::with_tx_padding(
             capabilities,

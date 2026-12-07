@@ -189,6 +189,17 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyResponseSink for Udp
             }
         };
 
+        // 多分片响应采用全入队或全丢弃，避免残缺分片白白消耗 WAN 带宽。
+        if packets.len() > 1 && self.response_tx.capacity() < packets.len() {
+            tracing::debug!(
+                ?entry_id,
+                fragments = packets.len(),
+                available = self.response_tx.capacity(),
+                "dropping fragmented udp proxy response on saturated channel"
+            );
+            return;
+        }
+
         for mut packet in packets {
             let Some(hdr) = packet.mut_peer_manager_header() else {
                 continue;

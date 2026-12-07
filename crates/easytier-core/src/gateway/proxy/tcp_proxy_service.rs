@@ -295,9 +295,8 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 
     #[cfg(feature = "proxy-smoltcp-stack")]
     async fn start_smoltcp(self: &Arc<Self>, generation: u64) -> Result<(), ProxyRuntimeError> {
-        let local_ip = self
-            .runtime
-            .proxy_runtime_snapshot()
+        let snapshot = self.runtime.proxy_runtime_snapshot();
+        let local_ip = snapshot
             .local_inet
             .map(|inet| inet.address())
             .unwrap_or(std::net::Ipv4Addr::new(192, 88, 99, 254));
@@ -306,6 +305,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             self.mode.smoltcp_listener_port(),
             PAYLOAD_OFFSET_FOR_NIC_PACKET,
             TAIL_RESERVED_SIZE,
+            crate::packet::mss::aligned_ipv4_mtu(snapshot.overlay_mtu),
         )
         .await?;
         self.engine.set_local_port(stack.local_port());

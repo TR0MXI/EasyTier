@@ -10,7 +10,7 @@ use super::udp_proxy_engine::UdpNatEntryId;
 
 pub use super::icmp_host::{IcmpProxyHost, IcmpProxySocket, ProxyRuntimeError};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ProxyRuntimeSnapshot {
     pub local_inet: Option<Ipv4Inet>,
     pub virtual_ipv4: Option<Ipv4Addr>,
@@ -18,6 +18,21 @@ pub(crate) struct ProxyRuntimeSnapshot {
     pub enable_exit_node: bool,
     pub smoltcp_enabled: bool,
     pub latency_first: bool,
+    pub overlay_mtu: u16,
+}
+
+impl Default for ProxyRuntimeSnapshot {
+    fn default() -> Self {
+        Self {
+            local_inet: None,
+            virtual_ipv4: None,
+            no_tun: false,
+            enable_exit_node: false,
+            smoltcp_enabled: false,
+            latency_first: false,
+            overlay_mtu: 1280,
+        }
+    }
 }
 
 pub(crate) trait ProxyRuntimeInfo: Send + Sync {
