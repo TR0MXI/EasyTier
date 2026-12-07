@@ -94,12 +94,13 @@ impl SmoltcpPlane {
                         .expect("validated IPv4 address"),
                 ],
                 Some(BufferSize {
-                    tcp_rx_size: 1024 * 128,
-                    tcp_tx_size: 1024 * 128,
+                    tcp_rx_size: 1024 * 512,
+                    tcp_tx_size: 1024 * 512,
                     udp_rx_size: 1024 * 128,
                     udp_tx_size: 1024 * 128,
                     udp_rx_meta_size: 128,
                     udp_tx_meta_size: 128,
+                    ..Default::default()
                 }),
             ),
             crate::foundation::time::sleep,

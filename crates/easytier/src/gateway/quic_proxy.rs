@@ -26,9 +26,9 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, Join, join};
 use tokio::select;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, PollSender};
@@ -513,95 +513,145 @@ struct QuicStreamReceiver {
     cancel: CancellationToken,
 }
 
+const QUIC_PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIC_PROXY_MAX_CONCURRENT_HANDSHAKES: usize = 64;
+
 impl QuicStreamReceiver {
-    async fn run(mut self) {
+    async fn serve_incoming_connection<F, Fut>(
+        connecting: quinn::Connecting,
+        cancel: CancellationToken,
+        handshake_permit: OwnedSemaphorePermit,
+        on_stream: F,
+    ) where
+        F: Fn(QuicStream) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        let addr = connecting.remote_address();
+        let connection = select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = timeout(QUIC_PROXY_ACCEPT_TIMEOUT, connecting) => {
+                match result {
+                    Ok(Ok(connection)) => connection,
+                    Ok(Err(e)) => {
+                        error!("failed to accept quic connection from {:?}: {:?}", addr, e);
+                        return;
+                    }
+                    Err(_) => {
+                        warn!("timed out accepting quic connection from {:?}", addr);
+                        return;
+                    }
+                }
+            }
+        };
+        drop(handshake_permit);
+
+        let mut tasks = JoinSet::new();
         loop {
             select! {
                 biased;
 
-                _ = self.cancel.cancelled() => break,
+                _ = cancel.cancelled() => break,
 
-                Some(incoming) = self.endpoint.accept() => {
+                e = connection.closed() => {
+                    info!("connection to {:?} closed: {:?}", addr, e);
+                    break;
+                }
+
+                stream = connection.accept_bi() => {
+                    let stream = match stream {
+                        Ok(stream) => stream.into(),
+                        Err(e) => {
+                            warn!("failed to accept bi stream from {:?}: {:?}", connection.remote_address(), e);
+                            break;
+                        }
+                    };
+
+                    let on_stream = on_stream.clone();
+                    tasks.spawn(async move {
+                        if let Err(e) = on_stream(stream).await {
+                            warn!("failed to submit quic stream: {:?}", e);
+                        }
+                    });
+                }
+
+                res = tasks.join_next(), if !tasks.is_empty() => {
+                    debug!("quic stream task completed for {:?}: {:?}", addr, res);
+                }
+            }
+        }
+
+        tasks.shutdown().await;
+        connection.close(1u32.into(), b"error");
+    }
+
+    async fn run_accept_loop<F, Fut>(
+        endpoint: Endpoint,
+        mut tasks: JoinSet<()>,
+        cancel: CancellationToken,
+        on_stream: F,
+    ) where
+        F: Fn(QuicStream) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        let handshake_permits = Arc::new(Semaphore::new(QUIC_PROXY_MAX_CONCURRENT_HANDSHAKES));
+        let mut pending_incoming: Option<quinn::Incoming> = None;
+        loop {
+            select! {
+                biased;
+
+                _ = cancel.cancelled() => break,
+
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+
+                incoming = endpoint.accept(), if pending_incoming.is_none() => {
+                    match incoming {
+                        Some(incoming) => pending_incoming = Some(incoming),
+                        None => {
+                            info!("quic stream receiver endpoint closed, exiting");
+                            break;
+                        }
+                    }
+                }
+
+                permit = handshake_permits.clone().acquire_owned(), if pending_incoming.is_some() => {
+                    let Ok(handshake_permit) = permit else {
+                        break;
+                    };
+                    let Some(incoming) = pending_incoming.take() else {
+                        continue;
+                    };
                     let addr = incoming.remote_address();
-                    let connection = match incoming.accept() {
-                        Ok(connection) => connection,
+                    let connecting = match incoming.accept() {
+                        Ok(connecting) => connecting,
                         Err(e) => {
                             error!("failed to accept quic connection from {:?}: {:?}", addr, e);
                             continue;
                         }
                     };
-
-                    let addr = connection.remote_address();
-                    let connection = select! {
-                        biased;
-                        _ = self.cancel.cancelled() => break,
-                        result = connection => {
-                            match result {
-                                Ok(connection) => connection,
-                                Err(e) => {
-                                    error!("failed to accept quic connection from {:?}: {:?}", addr, e);
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-
-                    let destination_ingress = self.destination_ingress.clone();
-                    let cancel = self.cancel.clone();
-                    self.tasks.spawn(async move {
-                        let mut tasks = JoinSet::new();
-                        loop {
-                            select! {
-                                biased;
-
-                                _ = cancel.cancelled() => break,
-
-                                e = connection.closed() => {
-                                    info!("connection to {:?} closed: {:?}", addr, e);
-                                    break;
-                                }
-
-                                stream = connection.accept_bi() => {
-                                    let stream = match stream {
-                                        Ok(stream) => stream.into(),
-                                        Err(e) => {
-                                            warn!("failed to accept bi stream from {:?}: {:?}", connection.remote_address(), e);
-                                            break;
-                                        }
-                                    };
-
-                                    let destination_ingress = destination_ingress.clone();
-                                    tasks.spawn(async move {
-                                        if let Err(e) = Self::submit_stream(stream, destination_ingress).await {
-                                            warn!("failed to submit quic stream: {:?}", e);
-                                        }
-                                    });
-                                }
-
-                                res = tasks.join_next(), if !tasks.is_empty() => {
-                                    debug!("quic stream task completed for {:?}: {:?}", addr, res);
-                                }
-                            }
-                        }
-
-                        tasks.shutdown().await;
-                        connection.close(1u32.into(), b"error");
-                    });
-                }
-
-                _ = self.tasks.join_next(), if !self.tasks.is_empty() => {}
-
-                else => {
-                    info!("quic stream receiver endpoint closed, exiting");
-                    break;
+                    tasks.spawn(Self::serve_incoming_connection(
+                        connecting,
+                        cancel.clone(),
+                        handshake_permit,
+                        on_stream.clone(),
+                    ));
                 }
             }
         }
-        if self.cancel.is_cancelled() {
-            while self.tasks.join_next().await.is_some() {}
+        if cancel.is_cancelled() {
+            while tasks.join_next().await.is_some() {}
         } else {
-            self.tasks.shutdown().await;
+            tasks.shutdown().await;
         }
+    }
+
+    async fn run(self) {
+        let destination_ingress = self.destination_ingress;
+        Self::run_accept_loop(self.endpoint, self.tasks, self.cancel, move |stream| {
+            let destination_ingress = destination_ingress.clone();
+            async move { Self::submit_stream(stream, destination_ingress).await }
+        })
+        .await;
     }
 
     async fn read_stream_header(stream: &mut QuicStream) -> Result<Bytes, Error> {
@@ -1473,6 +1523,145 @@ mod tests {
 
         connection.close(0u32.into(), b"done");
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_does_not_block_other_clients() -> anyhow::Result<()> {
+        let server_addr: SocketAddr = "127.0.0.1:4443".parse()?;
+        let stalled_addr: SocketAddr = "127.0.0.1:4444".parse()?;
+        let healthy_addr: SocketAddr = "127.0.0.1:4445".parse()?;
+
+        let (server_in_tx, server_in_rx) = channel(64);
+        let (server_out_tx, mut server_out_rx) = channel(64);
+        let (stalled_in_tx, stalled_in_rx) = channel(64);
+        let (stalled_out_tx, mut stalled_out_rx) = channel(64);
+        let (healthy_in_tx, healthy_in_rx) = channel(64);
+        let (healthy_out_tx, mut healthy_out_rx) = channel(64);
+
+        let server_socket = QuicSocket {
+            addr: server_addr,
+            rx: AtomicRefCell::new(server_in_rx),
+            tx: server_out_tx,
+        };
+        let stalled_socket = QuicSocket {
+            addr: stalled_addr,
+            rx: AtomicRefCell::new(stalled_in_rx),
+            tx: stalled_out_tx,
+        };
+        let healthy_socket = QuicSocket {
+            addr: healthy_addr,
+            rx: AtomicRefCell::new(healthy_in_rx),
+            tx: healthy_out_tx,
+        };
+
+        let server_endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            Some(server_config()),
+            Arc::new(server_socket),
+            default_runtime().unwrap(),
+        )?;
+        let mut stalled_client = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            None,
+            Arc::new(stalled_socket),
+            default_runtime().unwrap(),
+        )?;
+        stalled_client.set_default_client_config(client_config());
+        let mut healthy_client = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            None,
+            Arc::new(healthy_socket),
+            default_runtime().unwrap(),
+        )?;
+        healthy_client.set_default_client_config(client_config());
+
+        // Forward client Initial packets to server, but drop server replies to stalled_addr.
+        let router_cancel = CancellationToken::new();
+        let rc = router_cancel.clone();
+        let router = tokio::spawn(async move {
+            let _keep_stalled_in = stalled_in_tx;
+            let header_len = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+            loop {
+                select! {
+                    _ = rc.cancelled() => break,
+                    Some(pkt) = stalled_out_rx.recv() => {
+                        for mut seg in pkt.payload.into_segments() {
+                            seg.advance(header_len);
+                            let _ = server_in_tx.send(QuicPacket::new(stalled_addr, seg, pkt.ecn)).await;
+                        }
+                    }
+                    Some(pkt) = healthy_out_rx.recv() => {
+                        for mut seg in pkt.payload.into_segments() {
+                            seg.advance(header_len);
+                            let _ = server_in_tx.send(QuicPacket::new(healthy_addr, seg, pkt.ecn)).await;
+                        }
+                    }
+                    Some(pkt) = server_out_rx.recv() => {
+                        if pkt.addr == healthy_addr {
+                            for mut seg in pkt.payload.into_segments() {
+                                seg.advance(header_len);
+                                let _ = healthy_in_tx.send(QuicPacket::new(server_addr, seg, pkt.ecn)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (accepted_tx, mut accepted_rx) = channel::<(SocketAddr, SocketAddr)>(8);
+        let cancel = CancellationToken::new();
+        let receiver_task = tokio::spawn(QuicStreamReceiver::run_accept_loop(
+            server_endpoint,
+            JoinSet::new(),
+            cancel.clone(),
+            move |mut stream| {
+                let accepted_tx = accepted_tx.clone();
+                async move {
+                    let conn_data = QuicStreamReceiver::read_stream_header(&mut stream).await?;
+                    let parsed = QuicConnData::decode(conn_data.as_ref())?;
+                    let src: SocketAddr = parsed.src.context("missing src")?.into();
+                    let dst: SocketAddr = parsed.dst.context("missing dst")?.into();
+                    let _ = accepted_tx.send((src, dst)).await;
+                    Ok(())
+                }
+            },
+        ));
+
+        // Start a handshake that will stall because server replies are dropped.
+        let _stalled = stalled_client.connect(server_addr, "localhost")?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // A second healthy client must complete its handshake promptly without waiting on the stalled peer.
+        let healthy_conn = timeout(
+            Duration::from_secs(2),
+            healthy_client.connect(server_addr, "localhost")?,
+        )
+        .await
+        .context("healthy client blocked by stalled handshake")??;
+        let (mut send, _recv) = healthy_conn.open_bi().await?;
+        let conn_data = QuicConnData {
+            src: Some(SocketAddr::from(([10, 0, 0, 1], 12345)).into()),
+            dst: Some(SocketAddr::from(([10, 0, 0, 2], 80)).into()),
+        };
+        let payload = conn_data.encode_to_vec();
+        send.write_all(&(payload.len() as u16).to_be_bytes())
+            .await?;
+        send.write_all(&payload).await?;
+        send.finish()?;
+
+        let (src, dst) = timeout(Duration::from_secs(2), accepted_rx.recv())
+            .await
+            .context("timed out waiting for accepted stream")?
+            .context("accepted stream channel closed")?;
+        assert_eq!(src, SocketAddr::from(([10, 0, 0, 1], 12345)));
+        assert_eq!(dst, SocketAddr::from(([10, 0, 0, 2], 80)));
+
+        healthy_conn.close(0u32.into(), b"done");
+        cancel.cancel();
+        router_cancel.cancel();
+        let _ = timeout(Duration::from_secs(2), receiver_task).await;
+        let _ = timeout(Duration::from_secs(2), router).await;
         Ok(())
     }
 }

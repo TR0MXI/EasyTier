@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub(super) const TCP_LISTENER_MAX_PENDING: usize = 16;
+pub(super) const TCP_LISTENER_MAX_PENDING: usize = 128;
 
 /// 接收入站 TCP 连接的套接字，调用 `accept` 取得下一个连接。
 pub struct TcpListener {

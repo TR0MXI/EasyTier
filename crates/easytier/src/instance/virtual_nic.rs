@@ -46,20 +46,33 @@ use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMem
 
 const TUN_READ_SIZE: usize = 2500;
 const TUN_BLOCK_SIZE: usize = 4096;
+const TUN_TX_BATCH_LIMIT: usize = 32;
 
 pub struct TunStream {
     device: Arc<AsyncDevice>,
     buf: BytesMut,
     prefix_len: usize,
+    read_size: usize,
+    block_size: usize,
 }
 
 impl TunStream {
     pub fn new(device: Arc<AsyncDevice>, has_packet_info: bool) -> Self {
+        Self::with_mtu(device, has_packet_info, 0)
+    }
+
+    pub fn with_mtu(device: Arc<AsyncDevice>, has_packet_info: bool, mtu: u32) -> Self {
         let offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        let prefix_len = if has_packet_info { offset - 4 } else { offset };
+        let read_size = TUN_READ_SIZE.max(mtu as usize + 64);
+        let required = prefix_len + read_size + TAIL_RESERVED_SIZE;
+        let block_size = TUN_BLOCK_SIZE.max(required.next_power_of_two());
         Self {
             device,
             buf: BytesMut::new(),
-            prefix_len: if has_packet_info { offset - 4 } else { offset },
+            prefix_len,
+            read_size,
+            block_size,
         }
     }
 }
@@ -70,13 +83,13 @@ impl Stream for TunStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
         let this = self.get_mut();
         let prefix = this.prefix_len;
-        let end = prefix + TUN_READ_SIZE;
+        let end = prefix + this.read_size;
         let required = end + TAIL_RESERVED_SIZE;
         if this.buf.capacity() < required {
-            // Discard the unused suffix so reserve can reclaim a full 4 KiB
-            // block once downstream has released its packets.
+            // Discard the unused suffix so reserve can reclaim a full slab
+            // once downstream has released its packets.
             this.buf.clear();
-            this.buf.reserve(TUN_BLOCK_SIZE);
+            this.buf.reserve(this.block_size);
         }
         // Keep the initialized suffix across packets and Pending polls.
         this.buf.resize(required, 0);
@@ -220,10 +233,10 @@ impl AsyncWrite for TunAsyncWrite {
     }
 }
 
-fn tun_tunnel(device: AsyncDevice, has_packet_info: bool) -> Box<dyn Tunnel> {
+fn tun_tunnel(device: AsyncDevice, has_packet_info: bool, mtu: u32) -> Box<dyn Tunnel> {
     let device = Arc::new(device);
     Box::new(TunnelWrapper::new(
-        TunStream::new(device.clone(), has_packet_info),
+        TunStream::with_mtu(device.clone(), has_packet_info, mtu),
         FramedWriter::new_with_converter(
             TunAsyncWrite(device),
             TunZCPacketToBytes::new(has_packet_info),
@@ -602,7 +615,7 @@ impl VirtualNic {
 
         self.set_mobile_tun_fd_name(tun_fd);
 
-        Ok(tun_tunnel(dev, has_packet_info))
+        Ok(tun_tunnel(dev, has_packet_info, self.config.mtu()))
     }
 
     #[cfg(all(mobile, not(target_os = "macos")))]
@@ -691,7 +704,7 @@ impl VirtualNic {
             }
         }
 
-        Ok(tun_tunnel(dev, has_packet_info))
+        Ok(tun_tunnel(dev, has_packet_info, self.config.mtu()))
     }
 
     pub fn ifname(&self) -> &str {
@@ -1161,14 +1174,22 @@ impl NicCtx {
         self.tasks.spawn(async move {
             // unlock until coroutine finished
             let mut channel = channel.lock().await;
-            while let Some(packet) = channel.recv().await {
-                tracing::trace!(
-                    "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
-                    packet
-                );
-                let ret = sink.send(packet.into_tun_packet()).await;
-                if ret.is_err() {
-                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+            let mut batch = Vec::with_capacity(TUN_TX_BATCH_LIMIT);
+            while channel.recv_many(&mut batch, TUN_TX_BATCH_LIMIT).await > 0 {
+                let mut fed_any = false;
+                for packet in batch.drain(..) {
+                    tracing::trace!(
+                        "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
+                        packet
+                    );
+                    if let Err(err) = sink.feed(packet.into_tun_packet()).await {
+                        tracing::error!(?err, "do_forward_tunnel_to_nic sink feed error");
+                        continue;
+                    }
+                    fed_any = true;
+                }
+                if fed_any && let Err(err) = sink.flush().await {
+                    tracing::error!(?err, "do_forward_tunnel_to_nic sink flush error");
                 }
             }
             close_notifier.notify_one();

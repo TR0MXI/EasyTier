@@ -34,16 +34,21 @@ impl SmolTcpStack {
         let (dev, stack_sink, stack_stream) =
             channel_device::ChannelDevice::with_tx_padding(cap, tx_headroom, tx_tailroom);
 
-        let interface_config = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
+        let mut interface_config = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
+        interface_config.random_seed = rand::random();
         let net = Net::with_timer(
             dev,
             NetConfig::new(
                 interface_config,
-                format!("{local_ip}/24").parse().unwrap(),
-                vec![format!("{local_ip}").parse().unwrap()],
+                format!("{local_ip}/24")
+                    .parse()
+                    .expect("validated IPv4 /24 prefix"),
+                vec![local_ip.into()],
                 Some(BufferSize {
-                    tcp_rx_size: 1024 * 128,
-                    tcp_tx_size: 1024 * 128,
+                    tcp_rx_size: 1024 * 512,
+                    tcp_tx_size: 1024 * 512,
+                    // 本地代理终止栈无需 10ms 延迟 ACK。
+                    tcp_ack_delay: None,
                     ..Default::default()
                 }),
             ),

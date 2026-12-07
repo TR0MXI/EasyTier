@@ -22,6 +22,7 @@ smoltcp = {
     "proto-ipv4",
     "proto-ipv6",
     "socket-tcp",
+    "socket-tcp-cubic",
     "socket-udp",
     "std",
   ]

@@ -435,12 +435,17 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         tracing::info!(nat_entry = ?entry, ret = ?ret, "nat tcp connection closed");
 
         entry.set_state(TcpNatEntryState::ClosingSrc);
-        let ret = timeout(Duration::from_secs(10), src_stream.shutdown()).await;
-        tracing::info!(nat_entry = ?entry, ret = ?ret, "src tcp stream shutdown");
-
+        let (src_ret, dst_ret) = tokio::join!(
+            timeout(Duration::from_secs(10), src_stream.shutdown()),
+            timeout(Duration::from_secs(10), dst_stream.shutdown()),
+        );
         entry.set_state(TcpNatEntryState::ClosingDst);
-        let ret = timeout(Duration::from_secs(10), dst_stream.shutdown()).await;
-        tracing::info!(nat_entry = ?entry, ret = ?ret, "dst tcp stream shutdown");
+        tracing::info!(
+            nat_entry = ?entry,
+            src_ret = ?src_ret,
+            dst_ret = ?dst_ret,
+            "nat tcp streams shutdown"
+        );
 
         drop(src_stream);
         drop(dst_stream);

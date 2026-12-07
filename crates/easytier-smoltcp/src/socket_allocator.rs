@@ -32,6 +32,8 @@ pub struct BufferSize {
     pub udp_rx_meta_size: usize,
     /// UDP 发送队列的数据报槽位数。
     pub udp_tx_meta_size: usize,
+    /// TCP 延迟 ACK 时长；`None` 表示禁用延迟 ACK（适用于本地回环代理栈）。
+    pub tcp_ack_delay: Option<Duration>,
 }
 
 impl Default for BufferSize {
@@ -44,6 +46,7 @@ impl Default for BufferSize {
             udp_tx_size: 8192,
             udp_rx_meta_size: 32,
             udp_tx_meta_size: 32,
+            tcp_ack_delay: Some(Duration::from_millis(10)),
         }
     }
 }
@@ -126,6 +129,7 @@ impl SocketAllocator {
         let tx_buffer = tcp::SocketBuffer::new(vec![0; self.buffer_size.tcp_tx_size]);
         let mut tcp = tcp::Socket::new(rx_buffer, tx_buffer);
         tcp.set_nagle_enabled(false);
+        tcp.set_ack_delay(self.buffer_size.tcp_ack_delay);
         tcp.set_keep_alive(Some(Duration::from_secs(10)));
         tcp.set_timeout(Some(TCP_TIMEOUT));
 
