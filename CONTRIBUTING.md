@@ -89,9 +89,10 @@ sudo apt install -y bridge-utils
 ## Project Structure
 
 ```
-easytier/          # Core functionality and libraries
-easytier-web/      # Web dashboard and frontend
-easytier-gui/      # Desktop GUI application
+crates/            # Core Rust crates (easytier-core, easytier, easytier-proto, easytier-management, etc.)
+apps/              # End-user applications (easytier-web, easytier-gui, easytier-mini, easytier-uptime, easytier-magisk)
+bindings/          # Cross-language / runtime bindings & hosts (wasi, go, js, ffi, android-jni, ios, ohrs)
+script/            # Build, layering-check, benchmark, and install scripts
 .github/workflows/ # CI/CD configuration files
 ```
 
@@ -131,7 +132,7 @@ existing matching binary.
 pnpm -r build
 
 # 2. Build GUI application
-cd easytier-gui
+cd apps/easytier-gui
 
 # Linux
 pnpm tauri build --target x86_64-unknown-linux-gnu
@@ -144,7 +145,7 @@ pnpm tauri build --target aarch64-apple-darwin     # Apple Silicon
 pnpm tauri build --target x86_64-pc-windows-msvc   # x64
 ```
 
-Build artifacts: `easytier-gui/src-tauri/target/release/bundle/`
+Build artifacts: `target/[target-triple]/release/bundle/`
 
 ### Building Mobile
 
@@ -156,11 +157,11 @@ rustup target add i686-linux-android
 rustup target add x86_64-linux-android
 
 # 2. Build Android application
-cd easytier-gui
+cd apps/easytier-gui
 pnpm tauri android build
 ```
 
-Build artifacts: `easytier-gui/src-tauri/gen/android/app/build/outputs/apk/universal/release/`
+Build artifacts: `apps/easytier-gui/src-tauri/gen/android/app/build/outputs/apk/universal/release/`
 
 ### Build Notes
 

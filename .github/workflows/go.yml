@@ -9,14 +9,15 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
-      - "easytier-core/**"
-      - "easytier-management/**"
-      - "easytier-wasi/**"
-      - "easytier-proto/**"
-      - "easytier-rpc-build/**"
-      - "libs/**"
+      - "crates/easytier-core/**"
+      - "crates/easytier-discovery/**"
+      - "crates/easytier-management/**"
+      - "crates/easytier-proto/**"
+      - "crates/easytier-smoltcp/**"
+      - "crates/easytier-utils/**"
+      - "bindings/easytier-wasi/**"
       - "script/build-wasi-core.sh"
-      - "easytier-go/**"
+      - "bindings/easytier-go/**"
       - ".github/workflows/go.yml"
   pull_request:
     branches: ["develop", "main"]
@@ -26,14 +27,15 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
-      - "easytier-core/**"
-      - "easytier-management/**"
-      - "easytier-wasi/**"
-      - "easytier-proto/**"
-      - "easytier-rpc-build/**"
-      - "libs/**"
+      - "crates/easytier-core/**"
+      - "crates/easytier-discovery/**"
+      - "crates/easytier-management/**"
+      - "crates/easytier-proto/**"
+      - "crates/easytier-smoltcp/**"
+      - "crates/easytier-utils/**"
+      - "bindings/easytier-wasi/**"
       - "script/build-wasi-core.sh"
-      - "easytier-go/**"
+      - "bindings/easytier-go/**"
       - ".github/workflows/go.yml"
 
 concurrency:
@@ -55,15 +57,15 @@ jobs:
         with:
           go-version: "1.25.x"
           cache-dependency-path: |
-            easytier-go/go.sum
-            easytier-go/examples/tun/go.sum
+            bindings/easytier-go/go.sum
+            bindings/easytier-go/examples/tun/go.sum
 
       - name: Test main module
-        working-directory: easytier-go
+        working-directory: bindings/easytier-go
         run: go test ./...
 
       - name: Test TUN example module
-        working-directory: easytier-go/examples/tun
+        working-directory: bindings/easytier-go/examples/tun
         run: go test ./...
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -77,11 +79,11 @@ jobs:
           repo-token: ${{ github.token }}
 
       - name: Build the guest and regenerate Go bindings
-        working-directory: easytier-go
+        working-directory: bindings/easytier-go
         run: |
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
           go generate ./internal/artifact
 
       - name: Test the freshly built guest
-        working-directory: easytier-go
+        working-directory: bindings/easytier-go
         run: go test ./...

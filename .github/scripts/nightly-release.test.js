@@ -40,7 +40,7 @@ function fixture() {
     async getBranch() { return { data: { commit: { sha: 'main-head' } } }; },
     async getContent(request) {
       calls.push(['version', request.ref]);
-      assert.equal(request.path, 'easytier-gui/src-tauri/tauri.conf.json');
+      assert.equal(request.path, 'apps/easytier-gui/src-tauri/tauri.conf.json');
       return { data: { content: Buffer.from(JSON.stringify({ version: state.version })).toString('base64') } };
     },
     async compareCommitsWithBasehead(request) {

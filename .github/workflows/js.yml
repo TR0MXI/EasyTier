@@ -9,13 +9,14 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
-      - "easytier-rpc-build/**"
-      - "easytier-core/**"
-      - "easytier-management/**"
-      - "easytier-wasi/**"
-      - "easytier-proto/**"
-      - "libs/**"
-      - "easytier-js/**"
+      - "crates/easytier-core/**"
+      - "crates/easytier-discovery/**"
+      - "crates/easytier-management/**"
+      - "crates/easytier-proto/**"
+      - "crates/easytier-smoltcp/**"
+      - "crates/easytier-utils/**"
+      - "bindings/easytier-wasi/**"
+      - "bindings/easytier-js/**"
       - ".github/workflows/js.yml"
   pull_request:
     branches: ["develop", "main"]
@@ -25,13 +26,14 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
-      - "easytier-rpc-build/**"
-      - "easytier-core/**"
-      - "easytier-management/**"
-      - "easytier-wasi/**"
-      - "easytier-proto/**"
-      - "libs/**"
-      - "easytier-js/**"
+      - "crates/easytier-core/**"
+      - "crates/easytier-discovery/**"
+      - "crates/easytier-management/**"
+      - "crates/easytier-proto/**"
+      - "crates/easytier-smoltcp/**"
+      - "crates/easytier-utils/**"
+      - "bindings/easytier-wasi/**"
+      - "bindings/easytier-js/**"
       - ".github/workflows/js.yml"
 
 concurrency:
@@ -69,7 +71,7 @@ jobs:
           run_install: false
 
       - name: Install dependencies
-        run: pnpm --dir easytier-js install --frozen-lockfile
+        run: pnpm --dir bindings/easytier-js install --frozen-lockfile
 
       - name: Build and test
-        run: pnpm --dir easytier-js check
+        run: pnpm --dir bindings/easytier-js check

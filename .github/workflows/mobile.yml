@@ -28,11 +28,9 @@ jobs:
     env:
       RELEVANT_PATHS: >-
         ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
-        "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "easytier/**",
-        "easytier-core/**", "easytier-management/**", "easytier-proto/**", "libs/**", "easytier-rpc-build/**",
-        "easytier-gui/**", "tauri-plugin-vpnservice/**",
-        "easytier-web/frontend-lib/**", ".github/workflows/mobile.yml",
-        ".github/actions/**"]
+        "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "crates/**",
+        "apps/easytier-gui/**", "apps/easytier-web/frontend-lib/**",
+        ".github/workflows/mobile.yml", ".github/actions/**"]
     outputs:
       full_build: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/') }}
       # Release builds must run even if they only change release metadata.
@@ -129,14 +127,14 @@ jobs:
       - name: Build
         if: needs.pre_job.outputs.full_build == 'true'
         run: |
-          cd easytier-gui
+          cd apps/easytier-gui
           pnpm tauri android build --apk --target "$ARCH" --split-per-abi
 
       - name: Collect artifact
         if: needs.pre_job.outputs.full_build == 'true'
         run: |
           mkdir -p ./artifacts/objects/
-          mv easytier-gui/src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk ./artifacts/objects/
+          mv apps/easytier-gui/src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk ./artifacts/objects/
           
           if [[ $GITHUB_REF_TYPE =~ ^tag$ ]]; then
             TAG=$GITHUB_REF_NAME

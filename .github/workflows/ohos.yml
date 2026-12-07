@@ -14,13 +14,8 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
-      - "easytier/**"
-      - "easytier-core/**"
-      - "easytier-management/**"
-      - "easytier-proto/**"
-      - "libs/**"
-      - "easytier-rpc-build/**"
-      - "easytier-contrib/easytier-ohrs/**"
+      - "crates/**"
+      - "bindings/easytier-ohrs/**"
       - ".github/workflows/ohos.yml"
       - ".github/actions/**"
   workflow_dispatch:
@@ -57,7 +52,7 @@ jobs:
           skip_after_successful_duplicate: 'true'
           do_not_skip: '["pull_request", "workflow_dispatch", "schedule", "merge_group"]'
           cancel_others: 'true'
-          paths: '["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "easytier/**", "easytier-core/**", "easytier-management/**", "easytier-proto/**", "libs/**", "easytier-contrib/easytier-ohrs/**", ".github/workflows/ohos.yml", ".github/actions/**"]'
+          paths: '["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/**", "bindings/easytier-ohrs/**", ".github/workflows/ohos.yml", ".github/actions/**"]'
 
   ohos:
     name: ohos
@@ -109,24 +104,24 @@ jobs:
       - name: Check formatting
         run: |
           cargo fmt --all --manifest-path \
-            easytier-contrib/easytier-ohrs/Cargo.toml -- --check
+            bindings/easytier-ohrs/Cargo.toml -- --check
 
       - name: Test OHOS bridge
         run: |
           cargo test --locked --manifest-path \
-            easytier-contrib/easytier-ohrs/Cargo.toml \
+            bindings/easytier-ohrs/Cargo.toml \
             -p easytier-ohrs \
             --lib -- --test-threads=1
 
       - name: Check OHOS bindings
         run: |
           cargo check --locked --manifest-path \
-            easytier-contrib/easytier-ohrs/Cargo.toml \
+            bindings/easytier-ohrs/Cargo.toml \
             -p easytier-ohrs
 
       - name: Check OHOS target
         if: github.event_name == 'pull_request'
-        working-directory: easytier-contrib/easytier-ohrs
+        working-directory: bindings/easytier-ohrs
         run: |
           source env.sh
           cargo check --locked -p easytier-ohrs \
@@ -142,7 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo_version=$(cargo metadata --format-version 1 --no-deps \
-            --manifest-path easytier/Cargo.toml | jq -r '.packages[0].version')
+            --manifest-path crates/easytier/Cargo.toml | jq -r '.packages[0].version')
           # Rolling tags such as nightly are not package versions.
           last_tag=$(git describe --tags --match 'v[0-9]*' --abbrev=0 HEAD 2>/dev/null || true)
           if [ -n "$last_tag" ]; then
@@ -174,7 +169,7 @@ jobs:
           echo "EASYTIER_PACKAGE_NAME=$package_name" >> "$GITHUB_ENV"
           echo "EASYTIER_VERSION=$package_version" >> "$GITHUB_ENV"
 
-          package_dir=easytier-contrib/easytier-ohrs/package
+          package_dir=bindings/easytier-ohrs/package
           jq --arg name "$package_name" --arg version "$package_version" \
             '.name = $name | .version = $version' \
             "$package_dir/oh-package.json5" > "$package_dir/oh-package.tmp.json5"
@@ -188,7 +183,7 @@ jobs:
             echo
           } > "$package_dir/CHANGELOG.md"
 
-          cd easytier-contrib/easytier-ohrs
+          cd bindings/easytier-ohrs
           source env.sh
           ohrs build --release --arch aarch
           ohrs artifact
@@ -199,7 +194,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: ${{ steps.package.outputs.name }}
-          path: easytier-contrib/easytier-ohrs/${{ steps.package.outputs.name }}.har
+          path: bindings/easytier-ohrs/${{ steps.package.outputs.name }}.har
           retention-days: 5
           if-no-files-found: error
 
@@ -212,7 +207,7 @@ jobs:
           (github.event_name == 'workflow_dispatch' &&
            github.ref_type == 'branch' &&
            (github.ref_name == 'main' || inputs.publish))
-        working-directory: easytier-contrib/easytier-ohrs
+        working-directory: bindings/easytier-ohrs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CODEARTS_PRIVATE_OHPM: ${{ secrets.CODEARTS_PRIVATE_OHPM }}

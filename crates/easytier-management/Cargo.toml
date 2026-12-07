@@ -1,0 +1,41 @@
+[package]
+name = "easytier-management"
+description = "EasyTier instance management services and clients."
+version = "2.7.2"
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+
+[features]
+default = ["management"]
+management = ["management-server", "vpn-portal", "easytier-core/extended-services"]
+management-server = ["web-client", "easytier-core/management-server", "easytier-proto/json-rpc"]
+web-client = ["easytier-core/web-client"]
+bound-instance = []
+proxy-packet = ["easytier-core/proxy-packet"]
+vpn-portal = ["easytier-core/vpn-portal"]
+
+[dependencies]
+easytier-core = { workspace = true, features = ["management-rpc"] }
+easytier-proto = { workspace = true, features = ["api"] }
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+cidr.workspace = true
+dashmap.workspace = true
+percent-encoding.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "io-util"] }
+
+[dev-dependencies]
+futures.workspace = true
+base64.workspace = true
+easytier-core = {workspace = true, features = ["test-utils"]}
+toml.workspace = true

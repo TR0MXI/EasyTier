@@ -11,7 +11,7 @@ import tree_sitter_rust
 
 
 SCRIPT = Path(__file__).resolve().parent
-SRC = SCRIPT.parent / "easytier-core/src"
+SRC = SCRIPT.parent / "crates/easytier-core/src"
 ALLOWLIST = SCRIPT / "core-layering-allowlist.txt"
 # Same rank forbids both directions between distinct modules.
 LAYERS = (

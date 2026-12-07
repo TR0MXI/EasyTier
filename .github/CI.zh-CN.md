@@ -8,7 +8,7 @@
 | Push 到 `releases/**`，或手动触发 | 16 个目标和 Magisk 产物 | 7 个目标的安装包 | 4 个架构的 APK |
 
 Test 运行 CI 脚本测试、fmt、clippy、WASI、Cargo.lock 检查，以及
-`easytier`/`easytier-core`/`libs/*` 的 Linux 测试（含 `three_node`）。全量模式还逐个
+`crates/*` 与 `easytier-wasi` 的 Linux 测试（含 `three_node`）。全量模式还逐个
 检查 `easytier` 的 feature，排除 `macos-ne`。
 
 Linux 测试使用一个 runner，nextest 总并发度为 32。网络集成测试为每个测试

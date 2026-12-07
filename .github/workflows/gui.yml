@@ -33,11 +33,9 @@ jobs:
     env:
       RELEVANT_PATHS: >-
         ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
-        "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "easytier/**",
-        "easytier-core/**", "easytier-management/**", "easytier-proto/**", "libs/**", "easytier-rpc-build/**",
-        "easytier-gui/**", "tauri-plugin-vpnservice/**",
-        "easytier-web/frontend-lib/**", ".github/workflows/gui.yml",
-        ".github/actions/**"]
+        "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "crates/**",
+        "apps/easytier-gui/**", "apps/easytier-web/frontend-lib/**",
+        ".github/workflows/gui.yml", ".github/actions/**"]
     outputs:
       full_build: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/') }}
       # Release builds must run even if they only change release metadata.
@@ -173,7 +171,7 @@ jobs:
               aarch64*) ARCH_DIR=arm64 ;;
           esac
           if [[ -n "$ARCH_DIR" ]]; then
-              find "./easytier/third_party/${ARCH_DIR}" -maxdepth 1 -type f \( -name "*.dll" -o -name "*.sys" \) -exec cp {} ./easytier-gui/src-tauri/ \;
+              find "./crates/easytier/third_party/${ARCH_DIR}" -maxdepth 1 -type f \( -name "*.dll" -o -name "*.sys" \) -exec cp {} ./apps/easytier-gui/src-tauri/ \;
           fi
 
       - name: Validate macOS signing secrets
@@ -201,7 +199,7 @@ jobs:
         if: ${{ matrix.GUI_TARGET != '' && (!contains(matrix.GUI_TARGET, 'darwin') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) }}
         uses: tauri-apps/tauri-action@v0
         with:
-          projectPath: ./easytier-gui
+          projectPath: ./apps/easytier-gui
           args: --verbose --target ${{ matrix.GUI_TARGET }}
 
       - name: Build GUI (ad-hoc signed)
@@ -210,7 +208,7 @@ jobs:
         env:
           APPLE_SIGNING_IDENTITY: "-"
         with:
-          projectPath: ./easytier-gui
+          projectPath: ./apps/easytier-gui
           args: --verbose --target ${{ matrix.GUI_TARGET }}
 
       - name: Verify ad-hoc signed macOS app
@@ -229,7 +227,7 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          projectPath: ./easytier-gui
+          projectPath: ./apps/easytier-gui
           args: --verbose --target ${{ matrix.GUI_TARGET }}
 
       - name: Notarize and staple macOS DMG

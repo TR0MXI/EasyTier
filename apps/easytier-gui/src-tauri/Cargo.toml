@@ -1,0 +1,71 @@
+[package]
+name = "easytier-gui"
+version = "2.7.2"
+description = "EasyTier GUI"
+edition.workspace = true
+rust-version.workspace = true
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata.cargo-machete]
+ignored = [
+  # Called by build.rs; thunk is only used on Windows.
+  "tauri-build",
+  "thunk-rs",
+]
+
+[features]
+# This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!
+custom-protocol = ["tauri/custom-protocol"]
+
+[lib]
+crate-type = ["cdylib", "rlib", "staticlib"]
+name = "app_lib"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+anyhow.workspace = true
+easytier = { workspace = true, default-features = true }
+easytier-core = { workspace = true, default-features = true }
+easytier-management = { workspace = true, features = ["management", "proxy-packet"] }
+tokio = { workspace = true, default-features = true, features = ["full"] }
+
+dashmap.workspace = true
+once_cell.workspace = true
+
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-os = "2.4.0"
+tauri-plugin-process = "2.4.0"
+tauri-plugin-shell = "2.6.0"
+tauri-plugin-vpnservice = { path = "../tauri-plugin-vpnservice" }
+
+async-trait.workspace = true
+uuid.workspace = true
+
+url = { workspace = true, features = ["serde"] }
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+[build-dependencies.thunk-rs]
+workspace = true
+features = ["win7"]
+
+# wry 0.47 may crash on android, see https://github.com/EasyTier/EasyTier/issues/527
+[dependencies.tauri]
+workspace = true
+features = ["devtools", "image-ico", "image-png", "tray-icon"]
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2.5.5"
+
+[target.'cfg(target_family = "unix")'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework-sys = "2.17.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winapi = { workspace = true, features = ["processthreadsapi", "securitybaseapi"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

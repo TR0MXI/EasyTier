@@ -33,18 +33,17 @@ jobs:
     env:
       RELEVANT_PATHS: >-
         ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
-        "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "easytier/**",
-        "easytier-core/**", "easytier-management/**", "easytier-wasi/**", "easytier-proto/**", "libs/**", "easytier-rpc-build/**",
-        "easytier-web/**", "easytier-contrib/easytier-magisk/**",
+        "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "crates/**",
+        "bindings/easytier-wasi/**", "apps/easytier-web/**", "apps/easytier-magisk/**",
         ".github/workflows/core.yml", ".github/actions/**"]
       FRONTEND_PATHS: >-
-        ["easytier-web/frontend/**", "easytier-web/frontend-lib/**",
-        "easytier-web/config-generator/**", "easytier-proto/proto/**",
-        "easytier-core/src/config/**", "easytier-core/src/lib.rs",
-        "easytier-wasi/src/browser_config.rs", "easytier-wasi/src/lib.rs", "easytier-wasi/Cargo.toml",
+        ["apps/easytier-web/frontend/**", "apps/easytier-web/frontend-lib/**",
+        "apps/easytier-web/config-generator/**", "crates/easytier-proto/proto/**",
+        "crates/easytier-core/src/config/**", "crates/easytier-core/src/lib.rs",
+        "bindings/easytier-wasi/src/browser_config.rs", "bindings/easytier-wasi/src/lib.rs", "bindings/easytier-wasi/Cargo.toml",
         "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json",
         "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
-        "easytier-core/Cargo.toml", "easytier-proto/Cargo.toml",
+        "crates/easytier-core/Cargo.toml", "crates/easytier-proto/Cargo.toml",
         ".github/workflows/core.yml", ".github/actions/prepare-pnpm/**"]
     outputs:
       full_build: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/') }}
@@ -135,7 +134,7 @@ jobs:
         uses: ./.github/actions/prepare-pnpm
         with:
           token: ${{ github.token }}
-          build-filter: './easytier-web/*'
+          build-filter: './apps/easytier-web/*'
 
       - name: Archive artifact
         if: needs.pre_job.outputs.full_build == 'true'
@@ -143,7 +142,7 @@ jobs:
         with:
           name: easytier-web-dashboard
           path: |
-            easytier-web/frontend/dist/*
+            apps/easytier-web/frontend/dist/*
   build:
     strategy:
       fail-fast: false
@@ -229,7 +228,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: easytier-web-dashboard
-          path: easytier-web/frontend/dist/
+          path: apps/easytier-web/frontend/dist/
 
       - name: Prepare build environment
         uses: ./.github/actions/prepare-build
@@ -307,7 +306,7 @@ jobs:
                   aarch64*) ARCH_DIR=arm64 ;;
               esac
               if [[ -n "$ARCH_DIR" ]]; then
-                  find "easytier/third_party/${ARCH_DIR}" -maxdepth 1 -type f \( -name "*.dll" -o -name "*.sys" \) -exec cp {} ./artifacts/objects/ \;
+                  find "crates/easytier/third_party/${ARCH_DIR}" -maxdepth 1 -type f \( -name "*.dll" -o -name "*.sys" \) -exec cp {} ./artifacts/objects/ \;
               fi
           fi
 
@@ -417,7 +416,7 @@ jobs:
       # 将二进制文件和 WebUI 复制到 Magisk 模块目录
       - name: Prepare Magisk module
         run: |
-          module_dir=./easytier-contrib/easytier-magisk
+          module_dir=./apps/easytier-magisk
           mkdir -p "$module_dir/webroot"
           cp ./downloaded-binaries/easytier-core "$module_dir/"
           cp ./downloaded-binaries/easytier-cli "$module_dir/"
@@ -431,9 +430,9 @@ jobs:
         with:
           name: Easytier-Magisk
           path: |
-            ./easytier-contrib/easytier-magisk
-            !./easytier-contrib/easytier-magisk/build.sh
-            !./easytier-contrib/easytier-magisk/magisk_update.json
+            ./apps/easytier-magisk
+            !./apps/easytier-magisk/build.sh
+            !./apps/easytier-magisk/magisk_update.json
           if-no-files-found: error
 
   core-result:

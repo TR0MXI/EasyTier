@@ -7,7 +7,7 @@ inputs:
     description: 'GitHub token, used by setup-protoc action'
     required: false
   build-filter:
-    description: 'The filter argument for pnpm build (e.g. ./easytier-web/*)'
+    description: 'The filter argument for pnpm build (e.g. ./apps/easytier-web/*)'
     required: false
     default: ''
 
@@ -69,7 +69,7 @@ runs:
     - name: Bundle config generator with web frontend
       shell: bash
       run: |
-        if [ -f easytier-web/frontend/dist/index.html ] && [ -f easytier-web/config-generator/dist/index.html ]; then
-          mkdir -p easytier-web/frontend/dist/config-generator
-          cp -R easytier-web/config-generator/dist/. easytier-web/frontend/dist/config-generator/
+        if [ -f apps/easytier-web/frontend/dist/index.html ] && [ -f apps/easytier-web/config-generator/dist/index.html ]; then
+          mkdir -p apps/easytier-web/frontend/dist/config-generator
+          cp -R apps/easytier-web/config-generator/dist/. apps/easytier-web/frontend/dist/config-generator/
         fi

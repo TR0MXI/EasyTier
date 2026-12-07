@@ -53,10 +53,8 @@ jobs:
       RELEVANT_PATHS: >-
         ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
         ".config/nextest.toml",
-        "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json", "easytier/**",
-        "easytier-core/**", "easytier-management/**", "easytier-wasi/**", "easytier-proto/**", "libs/**", "easytier-rpc-build/**",
-        "easytier-web/**", "easytier-gui/src-tauri/**",
-        "tauri-plugin-vpnservice/**", "easytier-contrib/**",
+        "pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json",
+        "crates/**", "apps/**", "bindings/**",
         ".github/workflows/test.yml", ".github/actions/**"]
     outputs:
       full_build: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/') }}

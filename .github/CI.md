@@ -8,7 +8,7 @@
 | Push to `releases/**`, or manual dispatch | 16 targets and Magisk artifacts | Installers for 7 targets | APKs for 4 architectures |
 
 Test runs CI script tests, fmt, clippy, WASI, Cargo.lock validation, and
-Linux tests for `easytier`/`easytier-core`/`libs/*`, including `three_node`. Full mode
+Linux tests for `crates/*` and `easytier-wasi`, including `three_node`. Full mode
 also checks each `easytier` feature except `macos-ne`.
 
 Linux tests run on one runner with 32 concurrent nextest processes. Network

@@ -1,23 +1,26 @@
 [workspace]
 resolver = "2"
 members = [
-  "easytier",
-  "easytier-contrib/easytier-android-jni",
-  "easytier-contrib/easytier-ffi",
-  "easytier-contrib/easytier-ios",
-  "easytier-contrib/easytier-mini",
-  "easytier-contrib/easytier-ohrs",  # it needs ohrs sdk
-  "easytier-contrib/easytier-uptime",
-  "easytier-core",
-  "easytier-management",
-  "easytier-wasi",
-  "easytier-gui/src-tauri",
-  "easytier-proto",
-  "libs/*",
-  "easytier-web",
+  "crates/easytier",
+  "crates/easytier-core",
+  "crates/easytier-discovery",
+  "crates/easytier-management",
+  "crates/easytier-proto",
+  "crates/easytier-smoltcp",
+  "crates/easytier-utils",
+  "apps/easytier-gui/src-tauri",
+  "apps/easytier-gui/tauri-plugin-vpnservice",
+  "apps/easytier-mini",
+  "apps/easytier-uptime",
+  "apps/easytier-web",
+  "bindings/easytier-android-jni",
+  "bindings/easytier-ffi",
+  "bindings/easytier-ios",
+  "bindings/easytier-ohrs",  # it needs ohrs sdk
+  "bindings/easytier-wasi",
 ]
 exclude = []
-default-members = ["easytier", "easytier-web"]
+default-members = ["crates/easytier", "apps/easytier-web"]
 
 [workspace.package]
 edition = "2024"
@@ -43,14 +46,14 @@ crossbeam-utils = "0.8.23"
 dashmap = "6.2.1"
 delegate = "0.13.5"
 derive_more = { version = "2.1.1", features = ["full"] }
-easytier = { path = "easytier", version = "2.7.2", default-features = false }
-easytier-management = { path = "easytier-management", version = "2.7.2", default-features = false }
-easytier-core = { path = "easytier-core", version = "2.7.2", default-features = false }
-easytier-ffi = { path = "easytier-contrib/easytier-ffi", version = "0.1.0", default-features = false }
-easytier-proto = { path = "easytier-proto", version = "2.7.2", default-features = false }
-easytier-discovery = { path = "libs/easytier-discovery", version = "2.7.2" }
-easytier-smoltcp = { path = "libs/easytier-smoltcp", version = "2.7.2" }
-easytier-utils = { path = "libs/easytier-utils", version = "2.7.2" }
+easytier = { path = "crates/easytier", version = "2.7.2", default-features = false }
+easytier-management = { path = "crates/easytier-management", version = "2.7.2", default-features = false }
+easytier-core = { path = "crates/easytier-core", version = "2.7.2", default-features = false }
+easytier-ffi = { path = "bindings/easytier-ffi", version = "0.1.0", default-features = false }
+easytier-proto = { path = "crates/easytier-proto", version = "2.7.2", default-features = false }
+easytier-discovery = { path = "crates/easytier-discovery", version = "2.7.2" }
+easytier-smoltcp = { path = "crates/easytier-smoltcp", version = "2.7.2" }
+easytier-utils = { path = "crates/easytier-utils", version = "2.7.2" }
 educe = "0.8.2"
 futures = { version = "0.3.34", default-features = false }
 gethostname = "1.1.0"

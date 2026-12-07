@@ -97,9 +97,10 @@ sudo apt install -y bridge-utils
 ## 项目结构
 
 ```
-easytier/          # 核心功能和库
-easytier-web/      # Web 仪表盘和前端
-easytier-gui/      # 桌面 GUI 应用
+crates/            # 核心 Rust 库（easytier-core、easytier、easytier-proto、easytier-management 等）
+apps/              # 终端应用与打包模块（easytier-web、easytier-gui、easytier-mini、easytier-uptime、easytier-magisk）
+bindings/          # 跨语言 / 跨运行时绑定与宿主（wasi、go、js、ffi、android-jni、ios、ohrs）
+script/            # 构建、分层校验、压测与安装脚本
 .github/workflows/ # CI/CD 配置文件
 ```
 
@@ -128,7 +129,7 @@ cargo build --release --target x86_64-pc-windows-msvc        # Windows x86_64
 pnpm -r build
 
 # 2. 构建 GUI 应用
-cd easytier-gui
+cd apps/easytier-gui
 
 # Linux
 pnpm tauri build --target x86_64-unknown-linux-gnu
@@ -141,7 +142,7 @@ pnpm tauri build --target aarch64-apple-darwin     # Apple Silicon
 pnpm tauri build --target x86_64-pc-windows-msvc   # x64
 ```
 
-构建产物位置：`easytier-gui/src-tauri/target/release/bundle/`
+构建产物位置：`target/[target-triple]/release/bundle/`
 
 ### 构建移动应用
 
@@ -153,11 +154,11 @@ rustup target add i686-linux-android
 rustup target add x86_64-linux-android
 
 # 2. 构建 Android 应用
-cd easytier-gui
+cd apps/easytier-gui
 pnpm tauri android build
 ```
 
-构建产物位置：`easytier-gui/src-tauri/gen/android/app/build/outputs/apk/universal/release/`
+构建产物位置：`apps/easytier-gui/src-tauri/gen/android/app/build/outputs/apk/universal/release/`
 
 ### 构建注意事项
 

@@ -118,7 +118,7 @@ async function prepare({ github, context, core, sha }) {
     ...repository, basehead: `${baseline.tag_name}...${sha}`, per_page: 100,
   }, response => response.data.commits);
   const { data: config } = await github.rest.repos.getContent({
-    ...repository, path: 'easytier-gui/src-tauri/tauri.conf.json', ref: sha,
+    ...repository, path: 'apps/easytier-gui/src-tauri/tauri.conf.json', ref: sha,
   });
   const { version } = JSON.parse(Buffer.from(config.content, 'base64').toString('utf8'));
   if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
