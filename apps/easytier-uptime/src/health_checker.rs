@@ -13,7 +13,7 @@ use easytier::{
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::task::AbortOnDropHandle;
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{error, info, instrument, warn};
 
 use crate::db::{
     Db, HealthStats, HealthStatus,
@@ -103,37 +103,32 @@ pub struct NodeHealthSnapshot {
 }
 
 struct HealthyMemRecord {
-    node_id: i32,
     current_health_status: HealthStatus,
-    last_error_info: Option<String>,
     last_check_time: DateTime<Utc>,
     last_response_time: Option<i32>,
     buckets: Vec<HealthBucket>,
 }
 
 impl HealthyMemRecord {
-    fn new(node_id: i32) -> Self {
+    fn new() -> Self {
         Self {
-            node_id,
             current_health_status: HealthStatus::Unknown,
-            last_error_info: None,
             last_check_time: Utc::now(),
             last_response_time: None,
             buckets: vec![HealthBucket::default(); BUCKET_COUNT],
         }
     }
 
-    fn from_db_records(node_id: i32, records: &[crate::db::entity::health_records::Model]) -> Self {
-        Self::from_db_records_at(node_id, records, Utc::now())
+    fn from_db_records(records: &[crate::db::entity::health_records::Model]) -> Self {
+        Self::from_db_records_at(records, Utc::now())
     }
 
     fn from_db_records_at(
-        node_id: i32,
         records: &[crate::db::entity::health_records::Model],
         now: DateTime<Utc>,
     ) -> Self {
         let newest = bucket_id(now);
-        let mut mem_record = Self::new(node_id);
+        let mut mem_record = Self::new();
         let mut history = records
             .iter()
             .skip_while(|record| record.checked_at > now)
@@ -145,8 +140,6 @@ impl HealthyMemRecord {
             mem_record.last_check_time = latest.checked_at.to_utc();
             mem_record.last_response_time =
                 (latest.response_time != 0).then_some(latest.response_time);
-            mem_record.last_error_info =
-                (!latest.error_message.is_empty()).then(|| latest.error_message.clone());
         }
         for record in history {
             let id = bucket_id(record.checked_at.to_utc());
@@ -184,7 +177,6 @@ impl HealthyMemRecord {
         &mut self,
         status: HealthStatus,
         response_time: Option<i32>,
-        error_message: Option<String>,
         checked_at: DateTime<Utc>,
     ) {
         self.count_check(
@@ -195,7 +187,6 @@ impl HealthyMemRecord {
         self.current_health_status = status;
         self.last_check_time = checked_at;
         self.last_response_time = response_time;
-        self.last_error_info = error_message;
     }
 
     fn health_stats_24h(&self, now: DateTime<Utc>) -> HealthStats {
@@ -301,46 +292,6 @@ impl HealthChecker {
         }
     }
 
-    /// 启动时从数据库加载所有节点的健康记录到内存
-    pub async fn load_health_records_from_db(&self) -> anyhow::Result<()> {
-        info!("Loading health records from database...");
-
-        // 获取所有活跃节点
-        let nodes = NodeOperations::get_all_nodes(&self.db)
-            .await
-            .with_context(|| "Failed to get all nodes from database")?;
-
-        let from_date =
-            chrono::Utc::now() - chrono::Duration::seconds(HEALTH_CHECK_RING_MAX_DURATION_SEC);
-
-        for node in nodes {
-            // 获取每个节点最近的健康记录（用于初始化环形缓冲区）
-            let records =
-                HealthOperations::get_node_health_records(&self.db, node.id, Some(from_date), None)
-                    .await
-                    .with_context(|| {
-                        format!("Failed to get health records for node {}", node.id)
-                    })?;
-
-            // 创建内存记录
-            let mem_record = HealthyMemRecord::from_db_records(node.id, &records);
-            self.node_records.insert(node.id, mem_record);
-
-            debug!(
-                "Loaded {} health records for node {} ({})",
-                records.len(),
-                node.id,
-                node.name
-            );
-        }
-
-        info!(
-            "Loaded health records for {} nodes",
-            self.node_records.len()
-        );
-        Ok(())
-    }
-
     pub fn node_health_snapshot(&self, node_id: i32) -> NodeHealthSnapshot {
         self.node_records
             .get(&node_id)
@@ -361,22 +312,7 @@ impl HealthChecker {
         records: &[crate::db::entity::health_records::Model],
     ) {
         self.node_records
-            .insert(node_id, HealthyMemRecord::from_db_records(node_id, records));
-    }
-
-    /// 获取所有节点的当前健康状态（从内存）
-    pub fn get_all_nodes_health_status(&self) -> Vec<(i32, HealthStatus, Option<String>)> {
-        self.node_records
-            .iter()
-            .map(|entry| {
-                let record = entry.value();
-                (
-                    record.node_id,
-                    record.current_health_status.clone(),
-                    record.last_error_info.clone(),
-                )
-            })
-            .collect()
+            .insert(node_id, HealthyMemRecord::from_db_records(records));
     }
 
     pub fn monitored_node_ids(&self) -> impl Iterator<Item = i32> + '_ {
@@ -477,7 +413,7 @@ impl HealthChecker {
                 HealthOperations::get_node_health_records(&self.db, node_id, Some(from_date), None)
                     .await
             {
-                let mem_record = HealthyMemRecord::from_db_records(node_id, &records);
+                let mem_record = HealthyMemRecord::from_db_records(&records);
                 self.node_records.insert(node_id, mem_record);
                 info!(
                     "Initialized memory record for node {} with {} historical records",
@@ -485,8 +421,7 @@ impl HealthChecker {
                     records.len()
                 );
             } else {
-                self.node_records
-                    .insert(node_id, HealthyMemRecord::new(node_id));
+                self.node_records.insert(node_id, HealthyMemRecord::new());
                 info!("Initialized new memory record for node {}", node_id);
             }
         }
@@ -614,7 +549,7 @@ impl HealthChecker {
             node_id,
             status.clone(),
             response_time,
-            error_message.clone(),
+            error_message,
             checked_at,
         )
         .await
@@ -624,10 +559,10 @@ impl HealthChecker {
 
         // 更新内存记录
         if let Some(mut record) = node_records.get_mut(&node_id) {
-            record.update_health_status(status, response_time, error_message, checked_at);
+            record.update_health_status(status, response_time, checked_at);
         } else {
-            let mut new_record = HealthyMemRecord::new(node_id);
-            new_record.update_health_status(status, response_time, error_message, checked_at);
+            let mut new_record = HealthyMemRecord::new();
+            new_record.update_health_status(status, response_time, checked_at);
             node_records.insert(node_id, new_record);
         }
     }
@@ -714,7 +649,7 @@ mod tests {
 
     #[test]
     fn snapshot_expires_both_counts_even_without_another_probe() {
-        let mut record = HealthyMemRecord::new(1);
+        let mut record = HealthyMemRecord::new();
         let now = record.last_check_time;
         let id = bucket_id(now);
         record.count_check(bucket_id(now - chrono::Duration::hours(25)), true, None);
@@ -764,7 +699,7 @@ mod tests {
             check(id - 1, HealthStatus::Unhealthy),
             check(id - BUCKET_COUNT as i64, HealthStatus::Healthy),
         ];
-        let mut record = HealthyMemRecord::from_db_records(1, &records);
+        let mut record = HealthyMemRecord::from_db_records(&records);
         record.count_check(id, false, None);
         record.count_check(id, false, None);
         let snapshot = record.snapshot(now);
@@ -910,7 +845,7 @@ mod tests {
         assert_eq!(db_records[0].checked_at.to_utc(), prev_bucket_end);
 
         let live_snapshot = node_records.get(&node.id).unwrap().snapshot(now);
-        let restored_snapshot = HealthyMemRecord::from_db_records(node.id, &db_records).snapshot(now);
+        let restored_snapshot = HealthyMemRecord::from_db_records(&db_records).snapshot(now);
 
         assert_eq!(live_snapshot.last_check_time, Some(prev_bucket_end));
         assert_eq!(restored_snapshot.last_check_time, Some(prev_bucket_end));
@@ -984,7 +919,7 @@ mod tests {
         // The 25h-old record must be excluded by RFC 3339 comparison.
         assert_eq!(db_records_24h.len(), 2);
 
-        let mem = HealthyMemRecord::from_db_records_at(node.id, &db_records_24h, now);
+        let mem = HealthyMemRecord::from_db_records_at(&db_records_24h, now);
         let list_snapshot = mem.snapshot(now);
         let detail_stats_mem = mem.health_stats_24h(now);
         let detail_stats_db_fallback = HealthOperations::get_health_stats_in_range(

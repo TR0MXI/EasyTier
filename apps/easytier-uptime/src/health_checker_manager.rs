@@ -90,13 +90,6 @@ impl HealthCheckerManager {
         self.health_checker.node_health_stats_24h(node_id)
     }
 
-    /// 获取所有节点的当前健康状态
-    pub fn get_all_nodes_health_status(
-        &self,
-    ) -> Vec<(i32, crate::db::HealthStatus, Option<String>)> {
-        self.health_checker.get_all_nodes_health_status()
-    }
-
     pub async fn test_connection(
         &self,
         node_info: &shared_nodes::Model,
