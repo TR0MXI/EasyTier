@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncStepResult {
+    Idle,
+    Progressed,
+    Failed,
+}
+
 impl PeerRouteServiceImpl {
     pub(super) fn collect_missing_peer_ids(
         &self,
@@ -391,10 +398,10 @@ impl PeerRouteServiceImpl {
         dst_peer_id: PeerId,
         peer_rpc: Arc<PeerRpcManager>,
         sync_as_initiator: bool,
-    ) -> bool {
+    ) -> SyncStepResult {
         let Some(session) = self.get_session(dst_peer_id) else {
             // 会话已移除时退出同步循环。
-            return true;
+            return SyncStepResult::Idle;
         };
 
         let _session_lock = session.lock.lock();
@@ -413,7 +420,7 @@ impl PeerRouteServiceImpl {
             && !session.need_sync_initiator_info.load(Ordering::Relaxed)
             && !(sync_as_initiator && session.we_are_initiator.load(Ordering::Relaxed))
         {
-            return true;
+            return SyncStepResult::Idle;
         }
 
         tracing::debug!(
@@ -457,7 +464,10 @@ impl PeerRouteServiceImpl {
             Ok(raw_request) => raw_request,
             Err(error) => {
                 tracing::error!(?error, "failed to encode raw OSPF route request");
-                return false;
+                session
+                    .consecutive_rpc_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return SyncStepResult::Failed;
             }
         };
         ctrl.set_raw_input(raw_request.into());
@@ -484,7 +494,7 @@ impl PeerRouteServiceImpl {
                 ?request_snapshot,
                 "discard stale route sync response"
             );
-            return false;
+            return SyncStepResult::Failed;
         }
 
         match ret.as_ref() {
@@ -497,8 +507,12 @@ impl PeerRouteServiceImpl {
                     "sync_route_info failed"
                 );
                 session
+                    .consecutive_rpc_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                session
                     .need_sync_initiator_info
                     .store(true, Ordering::Relaxed);
+                SyncStepResult::Failed
             }
             Ok(resp) => {
                 if let Some(err) = resp.error {
@@ -512,18 +526,25 @@ impl PeerRouteServiceImpl {
                             ?cleared,
                             "stale non-initiator route sync rejected"
                         );
+                        SyncStepResult::Idle
                     } else if err == Error::DuplicatePeerId as i32 {
                         if !self.settings.feature_flags().is_public_server {
                             panic!("duplicate peer id");
                         }
+                        SyncStepResult::Failed
                     } else {
                         tracing::error!(?ret, ?my_peer_id, ?dst_peer_id, "sync_route_info failed");
                         session
+                            .consecutive_rpc_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        session
                             .need_sync_initiator_info
                             .store(true, Ordering::Relaxed);
+                        SyncStepResult::Failed
                     }
                 } else {
                     session.rpc_tx_count.fetch_add(1, Ordering::Relaxed);
+                    session.consecutive_rpc_failures.store(0, Ordering::Relaxed);
                     session.last_contact_instant.store(Instant::now());
 
                     session.update_remote_state_locked(resp.session_id, resp.is_initiator);
@@ -542,9 +563,9 @@ impl PeerRouteServiceImpl {
                     }
                     session.update_last_sync_succ_timestamp(next_last_sync_succ_timestamp);
                     self.request_missing_peer_infos(&session, resp);
+                    SyncStepResult::Progressed
                 }
             }
         }
-        false
     }
 }

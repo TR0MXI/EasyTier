@@ -48,11 +48,11 @@ impl ForeignNetworkClient {
     }
 
     pub async fn list_public_peers(&self) -> Vec<PeerId> {
-        self.peer_map.list_peers()
+        self.peer_map.list_peers_with_conn().await
     }
 
     pub fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {
-        if self.peer_map.has_peer(peer_id) {
+        if self.peer_map.has_live_peer(peer_id) {
             return Some(peer_id);
         }
         None
@@ -84,11 +84,13 @@ impl ForeignNetworkClient {
         let peer_map = Arc::downgrade(&self.peer_map);
         *self.task.lock() = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
-                crate::foundation::time::sleep(crate::foundation::time::Duration::from_secs(1))
-                    .await;
                 let Some(peer_map) = peer_map.upgrade() else {
                     break;
                 };
+                tokio::select! {
+                    _ = peer_map.wait_empty_peer_notify() => {}
+                    _ = crate::foundation::time::sleep(crate::foundation::time::Duration::from_secs(1)) => {}
+                }
                 peer_map.clean_peer_without_conn().await;
             }
         })));

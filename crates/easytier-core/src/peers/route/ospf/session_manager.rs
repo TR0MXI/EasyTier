@@ -125,24 +125,40 @@ impl RouteSessionManager {
                     false
                 };
 
-                if service_impl
+                match service_impl
                     .sync_route_with_peer(dst_peer_id, peer_rpc.clone(), sync_as_initiator)
                     .await
                 {
-                    if last_clean_dst_saved_map.elapsed().as_secs() > 60 {
-                        last_clean_dst_saved_map = Instant::now();
-                        service_impl.clean_dst_saved_map(dst_peer_id);
+                    exchange::SyncStepResult::Idle => {
+                        if last_clean_dst_saved_map.elapsed().as_secs() > 60 {
+                            last_clean_dst_saved_map = Instant::now();
+                            service_impl.clean_dst_saved_map(dst_peer_id);
+                        }
+                        retry_delay_ms = (retry_delay_ms / 2).max(RETRY_BASE_MS);
+                        break;
                     }
-                    // 同步成功后逐步缩短退避时间。保留部分退避可避免连接抖动时反复以 50 毫秒间隔重试。
-                    retry_delay_ms = (retry_delay_ms / 2).max(RETRY_BASE_MS);
-                    break;
+                    exchange::SyncStepResult::Progressed => {
+                        // RPC 同步推进成功，立即复位退避并无休眠继续处理剩余增量或 missing_peer_ids。
+                        retry_delay_ms = RETRY_BASE_MS;
+                        continue;
+                    }
+                    exchange::SyncStepResult::Failed => {}
                 }
 
                 drop(service_impl);
                 drop(peer_rpc);
 
-                crate::foundation::time::sleep(Duration::from_millis(retry_delay_ms)).await;
-                retry_delay_ms = (retry_delay_ms * 2).min(RETRY_MAX_MS);
+                sync_now = sync_now.resubscribe();
+                select! {
+                    _ = crate::foundation::time::sleep(Duration::from_millis(retry_delay_ms)) => {
+                        retry_delay_ms = (retry_delay_ms * 2).min(RETRY_MAX_MS);
+                    }
+                    ret = sync_now.recv() => match ret {
+                        Ok(()) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
             }
 
             sync_now = sync_now.resubscribe();
@@ -259,20 +275,38 @@ impl RouteSessionManager {
                 continue;
             }
 
-            let mut new_initiator_dst = None;
-            // 优先选择 STUN 类型为 NoPAT 或 OpenInternet 的节点。
-            for peer_id in initiator_candidates.iter() {
-                let Some(nat_type) = service_impl.route_table.get_udp_nat_type(*peer_id) else {
-                    continue;
-                };
-                if nat_type == NatType::NoPat || nat_type == NatType::OpenInternet {
-                    new_initiator_dst = Some(*peer_id);
-                    break;
-                }
-            }
-            if new_initiator_dst.is_none() {
-                new_initiator_dst = Some(*initiator_candidates.first().unwrap());
-            }
+            let is_open_nat = |peer_id: PeerId| {
+                matches!(
+                    service_impl.route_table.get_udp_nat_type(peer_id),
+                    Some(NatType::NoPat | NatType::OpenInternet)
+                )
+            };
+            let failures_of = |peer_id: PeerId| {
+                service_impl
+                    .get_session(peer_id)
+                    .map(|session| session.consecutive_rpc_failures.load(Ordering::Relaxed))
+                    .unwrap_or(0)
+            };
+            let has_open_candidate = initiator_candidates
+                .iter()
+                .any(|&peer_id| is_open_nat(peer_id) && failures_of(peer_id) < 2);
+
+            // 当前发起方仍在候选集且健康时保持粘性，仅在出现更优公网 NAT 升级或连续 RPC 失败时切换。
+            let keep_current = cur_dst_peer_id_to_initiate.is_some_and(|cur| {
+                initiator_candidates.contains(&cur)
+                    && failures_of(cur) < 2
+                    && (is_open_nat(cur) || !has_open_candidate)
+            });
+
+            let new_initiator_dst = if keep_current {
+                cur_dst_peer_id_to_initiate
+            } else {
+                initiator_candidates.iter().copied().min_by_key(|&peer_id| {
+                    let nat_tier = u8::from(!is_open_nat(peer_id));
+                    let failures = failures_of(peer_id);
+                    (failures >= 2, nat_tier, failures, peer_id)
+                })
+            };
 
             if new_initiator_dst != cur_dst_peer_id_to_initiate {
                 tracing::warn!(

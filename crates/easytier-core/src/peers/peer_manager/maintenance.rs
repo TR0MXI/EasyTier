@@ -40,7 +40,10 @@ impl PeerMaintenanceTasks {
         tasks.lock().spawn(async move {
             loop {
                 peer_map.clean_peer_without_conn().await;
-                crate::foundation::time::sleep(std::time::Duration::from_secs(3)).await;
+                tokio::select! {
+                    _ = peer_map.wait_empty_peer_notify() => {}
+                    _ = crate::foundation::time::sleep(std::time::Duration::from_secs(3)) => {}
+                }
             }
         });
     }

@@ -725,12 +725,12 @@ async fn try_send_via_gateway(
     is_forwarded: bool,
 ) -> Result<Result<(), Error>, ZCPacket> {
     if !relay_peer_map.is_secure_mode_enabled() || is_forwarded {
-        if peers.has_peer(gateway) {
+        if peers.has_live_peer(gateway) {
             return Ok(peers.send_msg_directly(msg, gateway).await);
         } else if foreign_network_client.has_next_hop(gateway) {
             return Ok(foreign_network_client.send_msg(msg, gateway).await);
         }
-    } else if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
+    } else if peers.has_live_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
         return Ok(relay_peer_map.send_msg(msg, dst_peer_id, policy).await);
     }
     Err(msg)

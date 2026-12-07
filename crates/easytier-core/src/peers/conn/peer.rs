@@ -78,6 +78,7 @@ impl Peer {
         packet_recv_chan: PacketRecvChan,
         data_queue: Option<PeerReceiveQueue>,
         events: Arc<dyn CoreEventSink>,
+        empty_peer_notify: Option<Arc<tokio::sync::Notify>>,
     ) -> Self {
         let conns: ConnMap = Arc::new(RapidDashMap::with_hasher_and_shard_amount(
             Default::default(),
@@ -100,6 +101,7 @@ impl Peer {
         let default_conn_copy = default_conn.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
         let conn_count_copy = conn_count.clone();
+        let empty_peer_notify_copy = empty_peer_notify.clone();
         let close_event_listener = AbortOnDropHandle::new(tokio::spawn(
             async move {
                 loop {
@@ -139,6 +141,9 @@ impl Peer {
                                 if conns_copy.is_empty() {
                                     peer_identity_type_copy.store(None);
                                     *peer_public_key_copy.write() = None;
+                                    if let Some(notify) = &empty_peer_notify_copy {
+                                        notify.notify_one();
+                                    }
                                 }
                             }
                         }
@@ -518,7 +523,7 @@ mod tests {
 
     fn new_peer() -> Peer {
         let (sender, _receiver) = packet_recv_chan_with_capacity(128);
-        Peer::new(2, sender, None, Arc::new(()))
+        Peer::new(2, sender, None, Arc::new(()), None)
     }
 
     #[cfg(not(target_os = "wasi"))]

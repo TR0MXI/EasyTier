@@ -25,9 +25,9 @@ use crate::{
 
 const RELAY_NOISE_VERSION: u32 = 1;
 const RELAY_NOISE_PROLOGUE: &[u8] = b"easytier-relay-noise";
-const HANDSHAKE_TIMEOUT_SECS: u64 = 5;
+const HANDSHAKE_TIMEOUT_SECS: [u64; 3] = [1, 2, 4];
 const HANDSHAKE_RETRY_BASE_MS: u64 = 200;
-const HANDSHAKE_MAX_ATTEMPTS: u32 = 3;
+const HANDSHAKE_MAX_ATTEMPTS: usize = HANDSHAKE_TIMEOUT_SECS.len();
 const MAX_PENDING_PACKETS_PER_PEER: usize = 32;
 // 活跃时间戳每 1s 刷新一次，命中路径仅需共享读锁。
 const STATE_TOUCH_INTERVAL_MS: u64 = 1_000;
@@ -320,9 +320,19 @@ impl RelayPeerMap {
         }
 
         let mut last_err = None;
-        for attempt in 0..HANDSHAKE_MAX_ATTEMPTS {
+        for (attempt, &timeout_secs) in HANDSHAKE_TIMEOUT_SECS.iter().enumerate() {
+            if let Some(session) = self
+                .peer_session_store
+                .get_by_ref(&self.metric_network_name, dst_peer_id)
+            {
+                self.register_handshake_success(dst_peer_id);
+                self.flush_pending_packets(dst_peer_id, session).await;
+                return Ok(());
+            }
+
+            let attempt_timeout = Duration::from_secs(timeout_secs);
             let ret = self
-                .handshake_session_once(dst_peer_id, policy.clone())
+                .handshake_session_once(dst_peer_id, policy.clone(), attempt_timeout)
                 .await;
             match ret {
                 Ok(session) => {
@@ -331,6 +341,15 @@ impl RelayPeerMap {
                     return Ok(());
                 }
                 Err(e) => {
+                    // 双向握手竞态下，应答路径可能已在本次等待期间建好会话；直接复用避免误记失败与重发 Msg1。
+                    if let Some(session) = self
+                        .peer_session_store
+                        .get_by_ref(&self.metric_network_name, dst_peer_id)
+                    {
+                        self.register_handshake_success(dst_peer_id);
+                        self.flush_pending_packets(dst_peer_id, session).await;
+                        return Ok(());
+                    }
                     last_err = Some(e);
                     let backoff = Duration::from_millis(HANDSHAKE_RETRY_BASE_MS * (1 << attempt));
                     self.register_handshake_failure(dst_peer_id, backoff);
@@ -353,6 +372,7 @@ impl RelayPeerMap {
         &self,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
+        attempt_timeout: Duration,
     ) -> Result<Arc<PeerSession>, Error> {
         let network = self.context.settings.network_identity();
         let session_key = SessionKey::new(network.network_name.clone(), dst_peer_id);
@@ -405,7 +425,7 @@ impl RelayPeerMap {
             self.pending_handshakes.remove(&dst_peer_id);
         }
         send_res?;
-        let msg2_pkt = match timeout(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS), rx).await {
+        let msg2_pkt = match timeout(attempt_timeout, rx).await {
             Ok(Ok(pkt)) => pkt,
             Ok(Err(_)) => {
                 self.pending_handshakes.remove(&dst_peer_id);

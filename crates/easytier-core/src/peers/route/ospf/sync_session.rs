@@ -137,6 +137,7 @@ pub(super) struct SyncRouteSession {
 
     pub(super) rpc_tx_count: AtomicU32,
     pub(super) rpc_rx_count: AtomicU32,
+    pub(super) consecutive_rpc_failures: AtomicU32,
 
     pub(super) task: SessionTask,
 
@@ -171,6 +172,7 @@ impl SyncRouteSession {
 
             rpc_tx_count: AtomicU32::new(0),
             rpc_rx_count: AtomicU32::new(0),
+            consecutive_rpc_failures: AtomicU32::new(0),
 
             task: SessionTask::new(my_peer_id),
 

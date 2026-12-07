@@ -46,6 +46,7 @@ pub struct PeerMap {
     membership: Mutex<()>,
     routes: ArcSwap<Vec<ArcRoute>>,
     alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
+    empty_peer_notify: Arc<tokio::sync::Notify>,
 }
 
 impl PeerMap {
@@ -68,6 +69,7 @@ impl PeerMap {
             membership: Mutex::new(()),
             routes: ArcSwap::new(Arc::new(Vec::new())),
             alive_client_urls: Arc::new(Mutex::new(HashMap::new())),
+            empty_peer_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -92,6 +94,7 @@ impl PeerMap {
                     .as_ref()
                     .map(|workers| workers.open_queue()),
                 self.context.events.clone(),
+                Some(self.empty_peer_notify.clone()),
             );
             peer.add_peer_conn(peer_conn)?;
             self.peer_map.insert(peer_id, Arc::new(peer));
@@ -160,6 +163,20 @@ impl PeerMap {
 
     pub fn has_peer(&self, peer_id: PeerId) -> bool {
         peer_id == self.my_peer_id || self.peer_map.contains_key(&peer_id)
+    }
+
+    /// 无锁快路径检查目标节点是否存在至少一条存活连接（本节点始终返回 `true`）。
+    pub fn has_live_peer(&self, peer_id: PeerId) -> bool {
+        if peer_id == self.my_peer_id {
+            return true;
+        }
+        self.peer_map
+            .get(&peer_id)
+            .is_some_and(|peer| peer.has_live_conns())
+    }
+
+    pub(crate) async fn wait_empty_peer_notify(&self) {
+        self.empty_peer_notify.notified().await;
     }
 
     pub(crate) fn has_direct_attached_peer(&self, peer_id: PeerId) -> bool {

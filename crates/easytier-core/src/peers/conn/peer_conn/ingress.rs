@@ -46,11 +46,13 @@ impl PacketDispatch {
         let len = packet.buf_len() as u64;
         if header.packet_type == PacketType::Ping as u8 {
             self.traffic.record_control_rx(&self.network_name, len);
-            packet.mut_peer_manager_header().unwrap().packet_type = PacketType::Pong as u8;
-            if let Err(error) = self.sink.send(packet).await {
-                tracing::error!(?error, "peer conn send req error");
-            } else {
-                self.traffic.record_control_tx(&self.network_name, len);
+            if let Some(hdr) = packet.mut_peer_manager_header() {
+                hdr.packet_type = PacketType::Pong as u8;
+            }
+            // 使用非阻塞 try_send 回复 Pong，避免出站拥塞或半开锁死整条连接的 RX 循环。
+            match self.sink.try_send(packet) {
+                Ok(()) => self.traffic.record_control_tx(&self.network_name, len),
+                Err(error) => tracing::debug!(?error, "peer conn drop pong on congested sink"),
             }
         } else if header.packet_type == PacketType::Pong as u8 {
             self.traffic.record_control_rx(&self.network_name, len);

@@ -478,10 +478,15 @@ async fn try_handle_foreign_network_packet(
         });
 
         // 将外部网络管理器生成的包转发给其他节点。
-        if let Err(e) = peer_map
-            .send_msg(packet, to_peer_id, NextHopPolicy::LeastHop)
-            .await
+        let policy = if packet
+            .peer_manager_header()
+            .is_some_and(|hdr| hdr.is_latency_first() && hdr.forward_counter <= 2)
         {
+            NextHopPolicy::LeastCost
+        } else {
+            NextHopPolicy::LeastHop
+        };
+        if let Err(e) = peer_map.send_msg(packet, to_peer_id, policy).await {
             tracing::debug!(
                 ?e,
                 ?to_peer_id,

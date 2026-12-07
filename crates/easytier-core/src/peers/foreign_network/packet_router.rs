@@ -183,15 +183,18 @@ impl ForeignNetworkPacketRouter {
                     }
                 }
 
-                let gateway_peer_id =
-                    peer_map.get_gateway_peer_id(to_peer_id, NextHopPolicy::LeastHop);
+                let policy = if hdr.is_latency_first() && hdr.forward_counter <= 2 {
+                    NextHopPolicy::LeastCost
+                } else {
+                    NextHopPolicy::LeastHop
+                };
+                let gateway_peer_id = peer_map.get_gateway_peer_id(to_peer_id, policy.clone());
 
                 match gateway_peer_id {
-                    Some(peer_id) if peer_map.has_peer(peer_id) => {
+                    Some(peer_id) if peer_map.has_live_peer(peer_id) => {
                         if peer_id != to_peer_id && hdr.from_peer_id.get() == my_node_id {
-                            if let Err(e) = relay_peer_map
-                                .send_msg(zc_packet, to_peer_id, NextHopPolicy::LeastHop)
-                                .await
+                            if let Err(e) =
+                                relay_peer_map.send_msg(zc_packet, to_peer_id, policy).await
                             {
                                 tracing::error!(
                                     ?e,
