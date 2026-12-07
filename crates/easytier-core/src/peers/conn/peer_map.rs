@@ -5,7 +5,6 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Context;
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, DashSet};
 use parking_lot::Mutex;
@@ -47,6 +46,7 @@ pub struct PeerMap {
     routes: ArcSwap<Vec<ArcRoute>>,
     alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
     empty_peer_notify: Arc<tokio::sync::Notify>,
+    local_loopback_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl PeerMap {
@@ -70,6 +70,7 @@ impl PeerMap {
             routes: ArcSwap::new(Arc::new(Vec::new())),
             alive_client_urls: Arc::new(Mutex::new(HashMap::new())),
             empty_peer_notify: Arc::new(tokio::sync::Notify::new()),
+            local_loopback_permits: Arc::new(tokio::sync::Semaphore::new(16)),
         }
     }
 
@@ -193,16 +194,20 @@ impl PeerMap {
             match self.packet_send.try_send_packet(msg) {
                 crate::peers::TrySendPacketResult::Sent => return Ok(()),
                 crate::peers::TrySendPacketResult::Full(msg) => {
-                    let packet_send = self.packet_send.clone();
-                    tokio::spawn(async move {
-                        let ret = packet_send
-                            .send(msg)
-                            .await
-                            .with_context(|| "send msg to self failed");
-                        if ret.is_err() {
-                            tracing::error!("send msg to self failed: {:?}", ret);
-                        }
-                    });
+                    // 控制面已有独立 64 槽通道；仅在极端拥塞下允许最多 16 个有界异步回环任务，防止无界 spawn。
+                    if let Ok(permit) = self.local_loopback_permits.clone().try_acquire_owned() {
+                        let packet_send = self.packet_send.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(err) = packet_send.send(msg).await {
+                                tracing::error!(?err, "send msg to self failed");
+                            }
+                        });
+                    } else {
+                        tracing::warn!(
+                            "dropping local loopback packet: queue and fallback saturated"
+                        );
+                    }
                     return Ok(());
                 }
                 crate::peers::TrySendPacketResult::Closed => {

@@ -492,7 +492,7 @@ impl PeerManagerCore {
         } = config;
         let stats_manager = context.traffic.stats_manager();
         let acl_filter = Arc::new(AclFilter::new());
-        let (packet_send, packet_recv) = super::packet_recv_chan_with_capacity(32);
+        let (packet_send, packet_recv) = super::packet_recv_chan_with_capacity(256);
         let data_workers = Arc::new(PeerDataWorkers::new());
         let peers = Arc::new(
             PeerMap::new(packet_send.clone(), context.clone(), my_peer_id)

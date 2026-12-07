@@ -24,7 +24,7 @@ use tokio::{
 use crate::{
     common::netns::NetNS,
     socket_protector::protect_native_socket,
-    tunnel::common::{BindDev, apply_socket_mark, bind},
+    tunnel::common::{BindDev, apply_socket_mark, bind, configure_tunnel_tcp_socket},
 };
 
 enum RuntimeTcpSocketInner {
@@ -197,9 +197,12 @@ impl VirtualTcpListener for RuntimeTcpListener {
 
     async fn accept(&self) -> io::Result<(Self::Socket, SocketAddr)> {
         let (stream, addr) = self.listener.accept().await?;
-        protect_native_socket(&SockRef::from(&stream), self.need_protect).await?;
+        let sock_ref = SockRef::from(&stream);
+        protect_native_socket(&sock_ref, self.need_protect).await?;
         if self.purpose == TcpListenPurpose::ProxyNat {
             prepare_proxy_tcp_socket(&stream)?;
+        } else {
+            configure_tunnel_tcp_socket(&sock_ref);
         }
         Ok((RuntimeTcpSocket::new(stream), addr))
     }
@@ -331,7 +334,10 @@ fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -
     match purpose {
         TcpSocketPurpose::ProxyNat => prepare_proxy_tcp_socket(stream),
         TcpSocketPurpose::StunProbe => SockRef::from(stream).set_linger(Some(Duration::ZERO)),
-        _ => Ok(()),
+        _ => {
+            configure_tunnel_tcp_socket(&SockRef::from(stream));
+            Ok(())
+        }
     }
 }
 

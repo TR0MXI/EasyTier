@@ -38,17 +38,88 @@ pub trait Bindable: Sized {
     fn finalize(socket: socket2::Socket) -> Result<Self, TunnelError>;
 }
 
+/// 为隧道 TCP 套接字应用低缓冲膨胀与快速死链检测参数。
+pub(crate) fn configure_tunnel_tcp_socket(socket: &socket2::SockRef<'_>) {
+    const TUNNEL_TCP_KEEPALIVE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+    const TUNNEL_TCP_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+    #[cfg(not(target_os = "windows"))]
+    const TUNNEL_TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+    if let Err(error) = socket.set_tcp_nodelay(true) {
+        tracing::warn!(?error, "set_tcp_nodelay failed for tunnel tcp socket");
+    }
+
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TUNNEL_TCP_KEEPALIVE_TIME)
+        .with_interval(TUNNEL_TCP_KEEPALIVE_INTERVAL);
+    #[cfg(not(target_os = "windows"))]
+    let keepalive = keepalive.with_retries(TUNNEL_TCP_KEEPALIVE_RETRIES);
+    if let Err(error) = socket.set_tcp_keepalive(&keepalive) {
+        tracing::debug!(?error, "set_tcp_keepalive failed for tunnel tcp socket");
+    }
+
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    if let Err(error) = socket.set_tcp_user_timeout(Some(std::time::Duration::from_secs(12))) {
+        tracing::debug!(?error, "set_tcp_user_timeout failed for tunnel tcp socket");
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const TCP_NOTSENT_LOWAT_OPT: nix::libc::c_int = nix::libc::TCP_NOTSENT_LOWAT;
+        // Apple `<netinet/tcp.h>`: `#define TCP_NOTSENT_LOWAT 0x201`
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const TCP_NOTSENT_LOWAT_OPT: nix::libc::c_int = 0x201;
+        const TCP_NOTSENT_LOWAT_BYTES: nix::libc::c_int = 32 * 1024;
+        // SAFETY: `socket` holds a valid TCP socket fd and `TCP_NOTSENT_LOWAT_BYTES` points to a valid `c_int`.
+        let rc = unsafe {
+            nix::libc::setsockopt(
+                socket.as_raw_fd(),
+                nix::libc::IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT_OPT,
+                (&TCP_NOTSENT_LOWAT_BYTES as *const nix::libc::c_int).cast(),
+                std::mem::size_of::<nix::libc::c_int>() as nix::libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::debug!(?error, "set TCP_NOTSENT_LOWAT failed for tunnel tcp socket");
+        }
+    }
+}
+
+/// 尽力调大共享 UDP 套接字的内核收发缓冲，避免多对端复用单口时突发丢包。
+pub(crate) fn configure_udp_buffers(socket: &socket2::SockRef<'_>) {
+    const CANDIDATE_SIZES: [usize; 4] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+
+    let cur_recv = socket.recv_buffer_size().unwrap_or(0);
+    for size in CANDIDATE_SIZES {
+        if cur_recv >= size || socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+
+    let cur_send = socket.send_buffer_size().unwrap_or(0);
+    for size in CANDIDATE_SIZES {
+        if cur_send >= size || socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
 impl Bindable for TcpSocket {
     const TYPE: socket2::Type = socket2::Type::STREAM;
     const PROTOCOL: Option<socket2::Protocol> = Some(socket2::Protocol::TCP);
 
     fn finalize(socket: socket2::Socket) -> Result<Self, TunnelError> {
         let socket = TcpSocket::from_std_stream(socket.into());
-
-        if let Err(error) = socket.set_nodelay(true) {
-            tracing::warn!(?error, "set_nodelay failed for tcp socket");
-        }
-
+        configure_tunnel_tcp_socket(&socket2::SockRef::from(&socket));
         Ok(socket)
     }
 }
@@ -67,6 +138,7 @@ impl Bindable for UdpSocket {
     const PROTOCOL: Option<socket2::Protocol> = Some(socket2::Protocol::UDP);
 
     fn finalize(socket: socket2::Socket) -> Result<Self, TunnelError> {
+        configure_udp_buffers(&socket2::SockRef::from(&socket));
         Ok(UdpSocket::from_std(socket.into())?)
     }
 }

@@ -581,7 +581,7 @@ mod tests {
             while sender.capacity() != sender.max_capacity() - 2 {
                 tokio::task::yield_now().await;
             }
-            assert!(fallback.0.try_recv().is_err());
+            assert!(fallback.try_recv().is_none());
             map.close_peer(2).await.unwrap();
             sender.closed().await;
             workers.wait_for_workers().await;

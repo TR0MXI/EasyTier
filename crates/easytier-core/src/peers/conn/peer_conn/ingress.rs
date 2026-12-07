@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     foundation::token_bucket::ArcByteLimiter,
-    peers::{context::PeerTraffic, send_to_queue},
+    peers::context::PeerTraffic,
     tunnel::{StreamItem, filter::BudgetedFilterStream},
 };
 
@@ -62,9 +62,16 @@ impl PacketDispatch {
         } else {
             match &self.direct_data {
                 Some(data) if data.accepts(header, packet.batch_len()) => {
-                    send_to_queue(&data.sender, packet)
-                        .await
-                        .map_err(|_| End::Stop)?;
+                    // 直接投递到本地数据队列；队列满时宁可丢弃可重传数据包，也绝不阻塞同循环内的 Ping/Pong 处理。
+                    match data.sender.try_send(packet) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            tracing::trace!("drop direct data packet on full peer receive queue");
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            return Err(End::Stop);
+                        }
+                    }
                 }
                 _ => send_peer_packet_to_chan(&self.general, packet, self.ingress)
                     .await

@@ -38,11 +38,29 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
-use crate::packet::ZCPacket;
+use crate::packet::{
+    PacketType, ZCPacket,
+    traffic::{TrafficKind, traffic_kind},
+};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
 
 use crate::config::{PeerConnId, PeerConnectionOrigin, PeerId};
+
+const CONTROL_RECV_CAPACITY: usize = 64;
+
+fn is_ingress_control_packet(packet: &ZCPacket) -> bool {
+    let Some(header) = packet.peer_manager_header() else {
+        return false;
+    };
+    if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
+        return !header.is_encrypted()
+            && packet
+                .foreign_network_inner_packet_type()
+                .is_some_and(|kind| traffic_kind(kind) == TrafficKind::Control);
+    }
+    traffic_kind(header.packet_type) == TrafficKind::Control
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PeerPacketIngress {
@@ -99,9 +117,12 @@ impl PeerPacketEnvelope {
     }
 }
 
-/// 向节点处理队列注入本地包的发送端。
+/// 向节点处理队列注入本地或对端包的发送端，内部将控制面与数据/中继面隔离以避免拥塞饿死 RPC。
 #[derive(Clone)]
-pub(crate) struct PacketRecvChan(mpsc::Sender<PeerPacketEnvelope>);
+pub(crate) struct PacketRecvChan {
+    control: mpsc::Sender<PeerPacketEnvelope>,
+    data: mpsc::Sender<PeerPacketEnvelope>,
+}
 
 pub(crate) enum TrySendPacketResult {
     Sent,
@@ -110,13 +131,24 @@ pub(crate) enum TrySendPacketResult {
 }
 
 impl PacketRecvChan {
+    #[inline]
+    fn target(&self, packet: &ZCPacket) -> &mpsc::Sender<PeerPacketEnvelope> {
+        if is_ingress_control_packet(packet) {
+            &self.control
+        } else {
+            &self.data
+        }
+    }
+
     #[cfg(feature = "proxy-packet")]
     pub(crate) fn try_send(&self, packet: ZCPacket) -> bool {
-        self.0.try_send(PeerPacketEnvelope::local(packet)).is_ok()
+        let target = self.target(&packet);
+        target.try_send(PeerPacketEnvelope::local(packet)).is_ok()
     }
 
     pub(crate) fn try_send_packet(&self, packet: ZCPacket) -> TrySendPacketResult {
-        match self.0.try_send(PeerPacketEnvelope::local(packet)) {
+        let target = self.target(&packet);
+        match target.try_send(PeerPacketEnvelope::local(packet)) {
             Ok(()) => TrySendPacketResult::Sent,
             Err(mpsc::error::TrySendError::Full(envelope)) => {
                 TrySendPacketResult::Full(envelope.packet)
@@ -127,30 +159,56 @@ impl PacketRecvChan {
 
     /// 注入由本地子系统产生的数据包。节点层将它标记为本地来源，附属连接的权限仅随经过认证的连接传递。
     pub async fn send(&self, packet: ZCPacket) -> Result<(), SendError<ZCPacket>> {
-        self.0
+        let target = self.target(&packet);
+        target
             .send(PeerPacketEnvelope::local(packet))
             .await
             .map_err(|error| SendError(error.0.packet))
     }
 }
 
-/// 节点处理队列的接收端。
-pub(crate) struct PacketRecvChanReceiver(tokio::sync::mpsc::Receiver<PeerPacketEnvelope>);
+/// 节点处理队列的接收端，优先消费控制面报文。
+pub(crate) struct PacketRecvChanReceiver {
+    control: mpsc::Receiver<PeerPacketEnvelope>,
+    data: mpsc::Receiver<PeerPacketEnvelope>,
+}
 
 impl PacketRecvChanReceiver {
     #[cfg(test)]
     /// 等待下一包，队列关闭后返回 `None`。
     pub async fn recv(&mut self) -> Option<ZCPacket> {
-        self.0.recv().await.map(|envelope| envelope.packet)
+        recv_packet_envelope_from_chan(self)
+            .await
+            .ok()
+            .map(|envelope| envelope.packet)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Option<ZCPacket> {
+        self.control
+            .try_recv()
+            .or_else(|_| self.data.try_recv())
+            .ok()
+            .map(|envelope| envelope.packet)
     }
 }
 
-/// 创建指定容量的节点收包队列。
+/// 创建指定数据容量的节点收包队列（控制面独立分配至少 64 槽，避免被转发数据阻塞）。
 pub(crate) fn packet_recv_chan_with_capacity(
     capacity: usize,
 ) -> (PacketRecvChan, PacketRecvChanReceiver) {
-    let (sender, receiver) = mpsc::channel(capacity);
-    (PacketRecvChan(sender), PacketRecvChanReceiver(receiver))
+    let (control_tx, control_rx) = mpsc::channel(capacity.max(CONTROL_RECV_CAPACITY));
+    let (data_tx, data_rx) = mpsc::channel(capacity);
+    (
+        PacketRecvChan {
+            control: control_tx,
+            data: data_tx,
+        },
+        PacketRecvChanReceiver {
+            control: control_rx,
+            data: data_rx,
+        },
+    )
 }
 
 pub(crate) async fn send_peer_packet_to_chan(
@@ -158,8 +216,9 @@ pub(crate) async fn send_peer_packet_to_chan(
     packet: ZCPacket,
     ingress: PeerPacketIngress,
 ) -> Result<(), SendError<ZCPacket>> {
+    let target = sender.target(&packet);
     let envelope = PeerPacketEnvelope::from_peer(packet, ingress);
-    send_to_queue(&sender.0, envelope)
+    send_to_queue(target, envelope)
         .await
         .map_err(|error| SendError(error.0.packet))
 }
@@ -175,14 +234,28 @@ async fn send_to_queue<T>(sender: &mpsc::Sender<T>, item: T) -> Result<(), SendE
 pub(crate) async fn recv_packet_envelope_from_chan(
     packet_recv_chan_receiver: &mut PacketRecvChanReceiver,
 ) -> Result<PeerPacketEnvelope, anyhow::Error> {
-    match packet_recv_chan_receiver.0.try_recv() {
-        Ok(packet) => Ok(packet),
-        Err(TryRecvError::Empty) => packet_recv_chan_receiver
-            .0
-            .recv()
-            .await
-            .ok_or(anyhow::anyhow!("recv_packet_from_chan failed")),
-        Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("recv_packet_from_chan failed")),
+    match packet_recv_chan_receiver.control.try_recv() {
+        Ok(packet) => return Ok(packet),
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => {
+            return Err(anyhow::anyhow!("recv_packet_from_chan failed"));
+        }
+    }
+    match packet_recv_chan_receiver.data.try_recv() {
+        Ok(packet) => return Ok(packet),
+        Err(TryRecvError::Empty) => {}
+        Err(TryRecvError::Disconnected) => {
+            return Err(anyhow::anyhow!("recv_packet_from_chan failed"));
+        }
+    }
+    tokio::select! {
+        biased;
+        packet = packet_recv_chan_receiver.control.recv() => {
+            packet.ok_or_else(|| anyhow::anyhow!("recv_packet_from_chan failed"))
+        }
+        packet = packet_recv_chan_receiver.data.recv() => {
+            packet.ok_or_else(|| anyhow::anyhow!("recv_packet_from_chan failed"))
+        }
     }
 }
 

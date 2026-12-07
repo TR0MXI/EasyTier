@@ -74,17 +74,17 @@ async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
             None,
         ));
         let weak = Arc::downgrade(&session);
-        let batch = ZCPacket::batch(
+        let data_batch = ZCPacket::batch(
             (0..207)
                 .map(|_| {
-                    let mut fragment = packet(PacketType::RpcReq);
+                    let mut fragment = packet(PacketType::Data);
                     fragment.relay_encryptor = Some(session.clone());
                     fragment
                 })
                 .collect(),
         );
         drop(session);
-        for rejected in [packet(PacketType::Data), batch] {
+        for rejected in [packet(PacketType::Data), data_batch] {
             assert!(matches!(
                 conn.send_msg(rejected).now_or_never(),
                 Some(Err(Error::Tunnel(TunnelError::BufferFull)))
@@ -95,6 +95,11 @@ async fn full_ordinary_queue_drops_items_without_blocking_other_connections() {
             weak.upgrade().is_none(),
             "rejected batch retained its session"
         );
+        // 控制面拥有独立队列，即使数据面完全满载也能立即入队而不被饿死。
+        conn.send_msg(packet(PacketType::RpcReq))
+            .now_or_never()
+            .expect("control packet must not wait on full data queue")
+            .unwrap();
 
         let (other, _remote) = create_ring_tunnel_pair();
         let other = PeerConn::new(

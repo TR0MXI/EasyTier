@@ -13,7 +13,7 @@ use crate::{
     packet::{PacketType, PeerManagerHeader, ZCPacket},
 };
 
-const PEER_CAPACITY: usize = 32;
+const PEER_CAPACITY: usize = 128;
 const WORKER_CACHE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) struct PeerReceiveQueue {

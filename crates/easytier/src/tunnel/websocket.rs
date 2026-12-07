@@ -329,7 +329,7 @@ impl WsTunnelListener {
             let listener = self.listener.as_ref().unwrap();
             // only fail on tcp accept error
             let (stream, _) = listener.accept().await?;
-            stream.set_nodelay(true).unwrap();
+            crate::tunnel::common::configure_tunnel_tcp_socket(&socket2::SockRef::from(&stream));
             match timeout(
                 SERVER_HANDSHAKE_TIMEOUT,
                 upgrade_accepted(RuntimeTcpSocket::new(stream), self.addr.clone()),
