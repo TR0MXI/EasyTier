@@ -654,10 +654,7 @@ mod tests {
         let seeded_state = AppState {
             db,
             security: state.security,
-            health_checker_manager: Arc::new(HealthCheckerManager::new(
-                seeded_checker,
-                state.db,
-            )),
+            health_checker_manager: Arc::new(HealthCheckerManager::new(seeded_checker, state.db)),
         };
 
         let Json(resp_24h) = get_node_health_stats(
@@ -673,7 +670,10 @@ mod tests {
             .node_health_snapshot(node.id);
         assert_eq!(stats_24h.total_checks, 1);
         assert_eq!(stats_24h.healthy_count, 0);
-        assert_eq!(Some(stats_24h.health_percentage), snapshot.health_percentage_24h);
+        assert_eq!(
+            Some(stats_24h.health_percentage),
+            snapshot.health_percentage_24h
+        );
 
         let Json(resp_48h) = get_node_health_stats(
             State(seeded_state),

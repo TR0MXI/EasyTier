@@ -59,7 +59,10 @@ fn find_direct_target_peer(pairs: &[PeerRoutePair]) -> Option<&PeerRoutePair> {
                 .feature_flag
                 .is_some_and(|flags| flags.is_public_server)
                 && route.hostname != "HealthCheckNode"
-        }) && pair.peer.as_ref().is_some_and(|peer| !peer.conns.is_empty())
+        }) && pair
+            .peer
+            .as_ref()
+            .is_some_and(|peer| !peer.conns.is_empty())
     })
 }
 
@@ -858,7 +861,10 @@ mod tests {
             restored_snapshot.health_record_healthy_counter_ring
         );
         // Bucket 0 is current bucket (0 counts); bucket 1 is previous bucket (1 count).
-        assert_eq!(&live_snapshot.health_record_total_counter_ring[..2], &[0, 1]);
+        assert_eq!(
+            &live_snapshot.health_record_total_counter_ring[..2],
+            &[0, 1]
+        );
     }
 
     #[tokio::test]
@@ -900,7 +906,11 @@ mod tests {
 
         for (checked_at, status, rt) in [
             (older_than_24h, HealthStatus::Healthy, Some(20)),
-            (within_24h_before_first_bucket, HealthStatus::Healthy, Some(30)),
+            (
+                within_24h_before_first_bucket,
+                HealthStatus::Healthy,
+                Some(30),
+            ),
             (now, HealthStatus::Unhealthy, None),
         ] {
             HealthOperations::create_health_record(&db, node.id, status, rt, None, checked_at)
@@ -932,8 +942,20 @@ mod tests {
         .unwrap();
 
         assert_eq!(list_snapshot.health_percentage_24h, Some(0.0));
-        assert_eq!(list_snapshot.health_record_total_counter_ring.iter().sum::<u64>(), 1);
-        assert_eq!(list_snapshot.health_record_healthy_counter_ring.iter().sum::<u64>(), 0);
+        assert_eq!(
+            list_snapshot
+                .health_record_total_counter_ring
+                .iter()
+                .sum::<u64>(),
+            1
+        );
+        assert_eq!(
+            list_snapshot
+                .health_record_healthy_counter_ring
+                .iter()
+                .sum::<u64>(),
+            0
+        );
 
         for stats in [detail_stats_mem, detail_stats_db_fallback] {
             assert_eq!(stats.total_checks, 1);
