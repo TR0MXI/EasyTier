@@ -181,10 +181,15 @@ fn sliding(case: &str, seed: u64, input: &[Input]) -> Outcome {
             }
             next += 1;
         }
+        let policy = super::adaptive::TxPolicy {
+            encode_sources: true,
+            repair_ratio_bps: 2_000,
+            tail_repair: true,
+        };
         out.tx_payload_capacity_peak = out.tx_payload_capacity_peak.max(tx.cached_bytes());
-        if tx.repairs_due(now) {
+        if tx.repairs_due(now, policy) {
             let start = WallInstant::now();
-            let repairs = tx.take_repairs(now);
+            let repairs = tx.take_repairs(now, policy);
             out.encode_wall_ns += start.elapsed().as_nanos();
             for frame in repairs {
                 let (first, count, repair, data) = wire::parse_repair(&frame, 1400).unwrap();

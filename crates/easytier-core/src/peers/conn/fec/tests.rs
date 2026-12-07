@@ -29,7 +29,11 @@ use crate::{
     },
 };
 
-use super::{ENABLED_FEATURE, FEATURE, MAX_SYMBOL_SIZE, PeerConnFec, PeerConnFecIo, codec, wire};
+use super::{
+    AUTO_FEATURE, ENABLED_FEATURE, FEATURE, MAX_SYMBOL_SIZE, PeerConnFec, PeerConnFecIo, codec,
+    wire,
+};
+use crate::peers::conn::selection::LinkQuality;
 
 struct LoopbackSocket(tokio::net::UdpSocket);
 
@@ -625,4 +629,134 @@ async fn failed_write_closes_receive_stream_and_does_not_commit_source() {
     assert_eq!(fec.stats().tx_sources, 0);
     assert!(fec.state.lock().rx.is_none());
     assert!(sender.send(source(2, 32)).await.is_err());
+}
+
+#[derive(Default)]
+struct WireObserver {
+    plain: AtomicUsize,
+    sources: AtomicUsize,
+    repairs: AtomicUsize,
+    feedbacks: AtomicUsize,
+    drop_first_source: AtomicBool,
+}
+
+impl TunnelFilter for WireObserver {
+    type FilterOutput = ();
+
+    fn before_send(&self, packet: ZCPacket) -> Option<ZCPacket> {
+        match wire::classify(&packet) {
+            wire::FrameKind::Plain => {
+                self.plain.fetch_add(1, Ordering::Relaxed);
+            }
+            wire::FrameKind::Source => {
+                self.sources.fetch_add(1, Ordering::Relaxed);
+                if self.drop_first_source.swap(false, Ordering::Relaxed) {
+                    return None;
+                }
+            }
+            wire::FrameKind::Repair => {
+                self.repairs.fetch_add(1, Ordering::Relaxed);
+            }
+            wire::FrameKind::Feedback => {
+                self.feedbacks.fetch_add(1, Ordering::Relaxed);
+            }
+            wire::FrameKind::Invalid => {}
+        }
+        Some(packet)
+    }
+
+    fn filter_output(&self) {}
+}
+
+#[tokio::test]
+async fn plan_b_auto_mode_stays_plain_when_clean_and_recovers_on_loss() {
+    let (left, right) = udp_pair().await;
+    let left_obs = Arc::new(WireObserver::default());
+    let right_obs = Arc::new(WireObserver::default());
+    let left = Box::new(TunnelWithFilter::new(left, left_obs.clone()));
+    let right = Box::new(TunnelWithFilter::new(right, right_obs.clone()));
+
+    let left_q = Arc::new(LinkQuality::new());
+    let right_q = Arc::new(LinkQuality::new());
+    let left_fec = Arc::new(PeerConnFec::new_with_quality(
+        &Flags::default(),
+        None,
+        left_q.clone(),
+    ));
+    let right_fec = Arc::new(PeerConnFec::new_with_quality(
+        &Flags::default(),
+        None,
+        right_q,
+    ));
+    let auto_features = [FEATURE.to_owned(), AUTO_FEATURE.to_owned()];
+    left_fec.set_remote_features(&auto_features);
+    right_fec.set_remote_features(&auto_features);
+
+    // AutoStandby 初始零内存：未分配 Rx 解码器。
+    assert!(left_fec.state.lock().rx.is_none());
+    assert!(right_fec.state.lock().rx.is_none());
+
+    let left_io = PeerConnFecIo::new(left, EmptyFilter, left_fec.clone());
+    let mut right_io = PeerConnFecIo::new(right, EmptyFilter, right_fec.clone());
+    let mut right_stream = right_io.get_stream();
+
+    // 1) 无丢包时走纯 Plain，不产生 Source/Repair/Feedback，且不分配解码器。
+    let clean_pkt = source(1, 64);
+    left_io.get_sink().send(clean_pkt.clone()).await.unwrap();
+    assert_eq!(
+        next(&mut right_stream).await.tunnel_payload(),
+        clean_pkt.tunnel_payload()
+    );
+    assert_eq!(left_obs.plain.load(Ordering::Relaxed), 1);
+    assert_eq!(left_obs.sources.load(Ordering::Relaxed), 0);
+    assert_eq!(left_obs.repairs.load(Ordering::Relaxed), 0);
+    assert_eq!(right_obs.feedbacks.load(Ordering::Relaxed), 0);
+    assert!(right_fec.state.lock().rx.is_none());
+
+    // 2) 注入 Ping 丢包，发送端 0-RTT 激活编码；即使首个 Source 丢失也能靠修复帧恢复，且回传 0xc0 反馈。
+    left_obs.drop_first_source.store(true, Ordering::Relaxed);
+    left_q.record_loss_state(1, 500);
+    let lossy_pkt = source(2, 64);
+    left_io.get_sink().send(lossy_pkt.clone()).await.unwrap();
+    assert_eq!(
+        next(&mut right_stream).await.tunnel_payload(),
+        lossy_pkt.tunnel_payload()
+    );
+    assert_eq!(right_fec.stats().recovered, 1);
+    assert!(right_fec.state.lock().rx.is_some());
+    assert!(left_obs.sources.load(Ordering::Relaxed) >= 1);
+    assert!(left_obs.repairs.load(Ordering::Relaxed) >= 1);
+
+    // 后续源包到达后，接收端回传 0xc0 单向反馈且发送端合法吸收（不计入 invalid_packets）。
+    let followup = source(3, 64);
+    left_io.get_sink().send(followup.clone()).await.unwrap();
+    assert_eq!(
+        next(&mut right_stream).await.tunnel_payload(),
+        followup.tunnel_payload()
+    );
+    wait_until(|| right_obs.feedbacks.load(Ordering::Relaxed) >= 1).await;
+    assert_eq!(left_fec.stats().invalid_packets, 0);
+    assert_eq!(right_fec.stats().invalid_packets, 0);
+}
+
+#[tokio::test]
+async fn plan_b_never_emits_feedback_to_legacy_v1_peer() {
+    let (left, right) = udp_pair().await;
+    let right_obs = Arc::new(WireObserver::default());
+    let right = Box::new(TunnelWithFilter::new(right, right_obs.clone()));
+    let (left_io, _left_fec) = active_io(left);
+    let (mut right_io, right_fec) = active_io(right);
+    let mut right_stream = right_io.get_stream();
+
+    for id in 0..5u8 {
+        let pkt = source(id, 48);
+        left_io.get_sink().send(pkt.clone()).await.unwrap();
+        assert_eq!(
+            next(&mut right_stream).await.tunnel_payload(),
+            pkt.tunnel_payload()
+        );
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(right_fec.stats().rx_sources, 5);
+    assert_eq!(right_obs.feedbacks.load(Ordering::Relaxed), 0);
 }

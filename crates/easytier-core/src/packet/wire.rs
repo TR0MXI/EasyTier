@@ -150,6 +150,7 @@ pub const FEC_MAX_OVERHEAD: usize = 14 + 2;
 // 与 UDP FEC 帧共享偏移 8 处的类型判别位，队列据此将 FEC 帧计入可丢弃的数据流量。
 pub(crate) const FEC_SOURCE_KIND: u8 = 0x40;
 pub(crate) const FEC_REPAIR_KIND: u8 = 0x80;
+pub(crate) const FEC_FEEDBACK_KIND: u8 = 0xc0;
 pub(crate) const FEC_KIND_MASK: u8 = 0xc0;
 
 bitflags::bitflags! {

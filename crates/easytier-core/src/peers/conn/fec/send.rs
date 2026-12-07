@@ -5,11 +5,11 @@ use crate::{
     packet::ZCPacket,
 };
 
-use super::{codec, wire};
+use super::{adaptive::TxPolicy, codec, wire};
 
 const BATCH_SIZE: usize = 10;
 const BATCH_DELAY: Duration = Duration::from_millis(20);
-const SOURCE_LIFETIME: Duration = Duration::from_millis(100);
+const SOURCE_LIFETIME: Duration = Duration::from_millis(250);
 
 struct Source {
     id: u64,
@@ -83,36 +83,63 @@ impl Tx {
         self.batch_started.get_or_insert(now);
     }
 
-    pub fn repairs_due(&self, now: Instant) -> bool {
-        self.batch_sources == BATCH_SIZE
-            || self.batch_sources / 5 > self.batch_repairs
-            || self
-                .batch_started
-                .is_some_and(|start| start + BATCH_DELAY <= now)
+    #[inline]
+    pub fn next_source_id(&self) -> u64 {
+        self.next_source
     }
 
-    pub fn take_repairs(&mut self, now: Instant) -> Vec<ZCPacket> {
+    fn desired_repairs(batch_sources: usize, policy: TxPolicy, finished: bool) -> usize {
+        if batch_sources == 0 || policy.repair_ratio_bps == 0 {
+            return 0;
+        }
+        let ratio = usize::from(policy.repair_ratio_bps);
+        let scaled = batch_sources.saturating_mul(ratio);
+        let count = if finished {
+            if policy.tail_repair {
+                scaled.div_ceil(10_000).max(1)
+            } else {
+                scaled / 10_000
+            }
+        } else {
+            // 批次中途按比例交错发出修复帧，避免所有 repair 背靠背发出被单次微突发一并抹除。
+            scaled / 10_000
+        };
+        count.min(batch_sources.min(5))
+    }
+
+    pub fn repairs_due(&self, now: Instant, policy: TxPolicy) -> bool {
+        if self.batch_sources == 0 {
+            return false;
+        }
+        let finished = self.batch_sources == BATCH_SIZE
+            || self
+                .batch_started
+                .is_some_and(|start| start + BATCH_DELAY <= now);
+        if finished {
+            return true;
+        }
+        Self::desired_repairs(self.batch_sources, policy, false) > self.batch_repairs
+    }
+
+    pub fn take_repairs(&mut self, now: Instant, policy: TxPolicy) -> Vec<ZCPacket> {
         self.expire(now);
-        if !self.repairs_due(now) {
+        if !self.repairs_due(now, policy) {
             return Vec::new();
         }
         let finished = self.batch_sources == BATCH_SIZE
             || self
                 .batch_started
                 .is_some_and(|start| start + BATCH_DELAY <= now);
-        let total = if finished {
-            // 及时为最后的源帧提供保护，无需等待更多源帧。
-            self.batch_sources.div_ceil(5)
-        } else {
-            // 累积到完整的一份修复配额后立即使用。
-            self.batch_sources / 5
-        };
-        let count = total - self.batch_repairs;
-        self.batch_repairs = total;
+        let total = Self::desired_repairs(self.batch_sources, policy, finished);
+        let count = total.saturating_sub(self.batch_repairs);
+        self.batch_repairs = self.batch_repairs.max(total);
         if finished {
             self.batch_sources = 0;
             self.batch_repairs = 0;
             self.batch_started = None;
+        }
+        if count == 0 {
+            return Vec::new();
         }
         let Some(first) = self.sources.front().map(|source| source.id) else {
             return Vec::new();
@@ -205,10 +232,19 @@ mod tests {
         tx.accepted(id, packet.tunnel_payload(), now);
     }
 
+    fn policy_20() -> TxPolicy {
+        TxPolicy {
+            encode_sources: true,
+            repair_ratio_bps: 2_000,
+            tail_repair: true,
+        }
+    }
+
     #[test]
     fn source_is_immediate_and_batch_deadline_does_not_slide() {
         let mut tx = Tx::new(1400);
         let now = Instant::now();
+        let policy = policy_20();
         let packet = source(1);
         let (id, frame) = tx.prepare(&packet).unwrap();
         assert_eq!(
@@ -220,21 +256,28 @@ mod tests {
         tx.accepted(id, packet.tunnel_payload(), now);
         accept(&mut tx, 2, now + Duration::from_millis(19));
         assert_eq!(tx.deadline(), Some(now + BATCH_DELAY));
-        assert!(tx.take_repairs(now + Duration::from_millis(19)).is_empty());
-        assert_eq!(tx.take_repairs(now + BATCH_DELAY).len(), 1);
-        assert!(tx.take_repairs(now + BATCH_DELAY).is_empty());
-        assert!(tx.take_repairs(now + Duration::from_millis(99)).is_empty());
+        assert!(
+            tx.take_repairs(now + Duration::from_millis(19), policy)
+                .is_empty()
+        );
+        assert_eq!(tx.take_repairs(now + BATCH_DELAY, policy).len(), 1);
+        assert!(tx.take_repairs(now + BATCH_DELAY, policy).is_empty());
+        assert!(
+            tx.take_repairs(now + Duration::from_millis(99), policy)
+                .is_empty()
+        );
     }
 
     #[test]
     fn new_sources_determine_repair_count_while_windows_overlap() {
         let mut tx = Tx::new(1400);
         let now = Instant::now();
+        let policy = policy_20();
         for batch in 0..3 {
             for index in 0..BATCH_SIZE {
                 accept(&mut tx, (batch * BATCH_SIZE + index) as u8, now);
             }
-            let repairs = tx.take_repairs(now);
+            let repairs = tx.take_repairs(now, policy);
             assert_eq!(repairs.len(), 2);
             for repair in repairs {
                 let (first, count, _, _) = wire::parse_repair(&repair, 1400).unwrap();
@@ -246,7 +289,7 @@ mod tests {
             }
         }
         accept(&mut tx, 31, now);
-        let repairs = tx.take_repairs(now + BATCH_DELAY);
+        let repairs = tx.take_repairs(now + BATCH_DELAY, policy);
         assert_eq!(repairs.len(), 1);
         assert_eq!(
             wire::parse_repair(&repairs[0], 1400).unwrap().1,
@@ -258,14 +301,15 @@ mod tests {
     fn expiry_limits_history_and_does_not_create_idle_repairs() {
         let mut tx = Tx::new(1400);
         let now = Instant::now();
+        let policy = policy_20();
         accept(&mut tx, 1, now);
-        assert_eq!(tx.take_repairs(now + BATCH_DELAY).len(), 1);
+        assert_eq!(tx.take_repairs(now + BATCH_DELAY, policy).len(), 1);
         tx.expire(now + SOURCE_LIFETIME);
         assert_eq!(tx.cached_bytes(), 0);
         assert_eq!(tx.deadline(), None);
-        assert!(tx.take_repairs(now + SOURCE_LIFETIME).is_empty());
+        assert!(tx.take_repairs(now + SOURCE_LIFETIME, policy).is_empty());
         accept(&mut tx, 2, now + SOURCE_LIFETIME);
-        let repair = tx.take_repairs(now + SOURCE_LIFETIME + BATCH_DELAY);
+        let repair = tx.take_repairs(now + SOURCE_LIFETIME + BATCH_DELAY, policy);
         assert_eq!(wire::parse_repair(&repair[0], 1400).unwrap().0, 1);
         assert_eq!(wire::parse_repair(&repair[0], 1400).unwrap().1, 1);
     }
@@ -275,6 +319,7 @@ mod tests {
         let mut tx = Tx::new(1400);
         let mut rx = codec::Decoder::new(1400);
         let now = Instant::now();
+        let policy = policy_20();
         let mut sent = 0;
         for id in 0..BATCH_SIZE {
             let at = now + Duration::from_millis(id as u64);
@@ -283,7 +328,7 @@ mod tests {
             if id != 0 {
                 rx.source(id as u64, packet.tunnel_payload(), at);
             }
-            let repairs = tx.take_repairs(at);
+            let repairs = tx.take_repairs(at, policy);
             assert_eq!(repairs.len(), usize::from(id == 4 || id == 9));
             sent += repairs.len();
             for repair in repairs {
@@ -299,11 +344,12 @@ mod tests {
             }
         }
         assert_eq!(sent, 2);
-        assert!(tx.take_repairs(now + BATCH_DELAY).is_empty());
+        assert!(tx.take_repairs(now + BATCH_DELAY, policy).is_empty());
     }
 
     #[test]
     fn timeout_only_completes_the_unsent_tail_allowance() {
+        let policy = policy_20();
         for sources in 1..BATCH_SIZE {
             let mut tx = Tx::new(1400);
             let now = Instant::now();
@@ -311,13 +357,13 @@ mod tests {
             for id in 0..sources {
                 let at = now + Duration::from_millis(id as u64);
                 accept(&mut tx, id as u8, at);
-                sent += tx.take_repairs(at).len();
+                sent += tx.take_repairs(at, policy).len();
             }
             assert_eq!(sent, sources / 5);
-            sent += tx.take_repairs(now + BATCH_DELAY).len();
+            sent += tx.take_repairs(now + BATCH_DELAY, policy).len();
             assert_eq!(sent, sources.div_ceil(5));
             assert_eq!(tx.batch_sources, 0);
-            assert!(tx.take_repairs(now + BATCH_DELAY * 2).is_empty());
+            assert!(tx.take_repairs(now + BATCH_DELAY * 2, policy).is_empty());
         }
     }
 
@@ -325,11 +371,12 @@ mod tests {
     fn early_repair_id_exhaustion_clears_the_pending_batch() {
         let mut tx = Tx::new(1400);
         let now = Instant::now();
+        let policy = policy_20();
         tx.next_repair = u32::MAX;
         for id in 0..5 {
             accept(&mut tx, id, now);
         }
-        assert!(tx.take_repairs(now).is_empty());
+        assert!(tx.take_repairs(now, policy).is_empty());
         assert!(tx.exhausted);
         assert_eq!(tx.cached_bytes(), 0);
         assert_eq!(tx.deadline(), None);
@@ -340,14 +387,16 @@ mod tests {
     fn delayed_writer_drops_expired_work_and_never_wraps_source_ids() {
         let mut tx = Tx::new(1400);
         let now = Instant::now();
+        let policy = policy_20();
         accept(&mut tx, 1, now);
-        assert!(tx.take_repairs(now + SOURCE_LIFETIME).is_empty());
+        assert!(tx.take_repairs(now + SOURCE_LIFETIME, policy).is_empty());
         assert_eq!(tx.deadline(), None);
         tx.next_source = u64::MAX - 1;
         accept(&mut tx, 2, now + SOURCE_LIFETIME);
         assert!(tx.prepare(&source(3)).is_none());
         assert_eq!(
-            tx.take_repairs(now + SOURCE_LIFETIME + BATCH_DELAY).len(),
+            tx.take_repairs(now + SOURCE_LIFETIME + BATCH_DELAY, policy)
+                .len(),
             1
         );
     }
@@ -355,16 +404,20 @@ mod tests {
     #[test]
     fn partial_batch_rounding_and_exhausted_repair_ids_are_bounded() {
         let now = Instant::now();
+        let policy = policy_20();
         let mut tx = Tx::new(1400);
         for value in 0..6 {
             accept(&mut tx, value, now);
         }
-        assert_eq!(tx.take_repairs(now + BATCH_DELAY).len(), 2);
-        assert!(tx.take_repairs(now + BATCH_DELAY).is_empty());
+        assert_eq!(tx.take_repairs(now + BATCH_DELAY, policy).len(), 2);
+        assert!(tx.take_repairs(now + BATCH_DELAY, policy).is_empty());
 
         tx.next_repair = u32::MAX;
         accept(&mut tx, 7, now + BATCH_DELAY);
-        assert!(tx.take_repairs(now + BATCH_DELAY + BATCH_DELAY).is_empty());
+        assert!(
+            tx.take_repairs(now + BATCH_DELAY + BATCH_DELAY, policy)
+                .is_empty()
+        );
         assert_eq!(tx.cached_bytes(), 0);
         assert_eq!(tx.deadline(), None);
         assert!(tx.prepare(&source(8)).is_none());

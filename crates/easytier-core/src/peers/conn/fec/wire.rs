@@ -1,8 +1,9 @@
 use bytes::{Buf, BufMut, BytesMut};
 
 use crate::packet::{
-    FEC_KIND_MASK as KIND_MASK, FEC_REPAIR_KIND as REPAIR, FEC_SOURCE_KIND as SOURCE,
-    PEER_MANAGER_HEADER_SIZE, PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
+    FEC_FEEDBACK_KIND as FEEDBACK, FEC_KIND_MASK as KIND_MASK, FEC_REPAIR_KIND as REPAIR,
+    FEC_SOURCE_KIND as SOURCE, PEER_MANAGER_HEADER_SIZE, PacketType, UDP_TUNNEL_HEADER_SIZE,
+    ZCPacket, ZCPacketType,
 };
 
 use super::codec::WINDOW;
@@ -10,6 +11,7 @@ use super::codec::WINDOW;
 const KIND_OFFSET: usize = 8;
 pub(super) const SOURCE_HEADER_SIZE: usize = 9;
 pub(super) const REPAIR_HEADER_SIZE: usize = 14;
+pub(super) const FEEDBACK_FRAME_SIZE: usize = 16;
 // 原生 TUN 的预留空间取决于节点包的最大额外开销。
 const _: () = assert!(REPAIR_HEADER_SIZE + 2 == crate::packet::FEC_MAX_OVERHEAD);
 
@@ -18,7 +20,18 @@ pub(super) enum FrameKind {
     Plain,
     Source,
     Repair,
+    Feedback,
     Invalid,
+}
+
+/// 方案 B 单向丢包反馈帧（16 字节固定布局，严格门控在 `"udp-fec-auto-v1"` 协商之后发送）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FeedbackFrame {
+    pub(super) rx_acked_id: u64,
+    pub(super) raw_loss_bps: u16,
+    pub(super) unrecoverable_bps: u16,
+    pub(super) max_burst: u8,
+    pub(super) window_packets: u8,
 }
 
 /// 普通节点包与独立 FEC 帧均以隧道载荷偏移 8 的字节区分类型。普通包占用 0 至 63，FEC 使用高两位，并沿用 UDP 首部。
@@ -32,6 +45,7 @@ pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
         0 => FrameKind::Plain,
         SOURCE if kind == SOURCE => FrameKind::Source,
         REPAIR => FrameKind::Repair,
+        FEEDBACK if kind == FEEDBACK => FrameKind::Feedback,
         _ => FrameKind::Invalid,
     }
 }
@@ -131,6 +145,41 @@ pub(super) fn parse_repair(
         return None;
     }
     Some((first, count, repair, symbol))
+}
+
+pub(super) fn wrap_feedback(frame: FeedbackFrame) -> ZCPacket {
+    let mut bytes = frame_buffer(FEEDBACK_FRAME_SIZE);
+    bytes.put_u64_le(frame.rx_acked_id);
+    bytes.put_u8(FEEDBACK);
+    bytes.put_u8(0); // version / reserved
+    bytes.put_u16_le(frame.raw_loss_bps.min(10_000));
+    bytes.put_u16_le(frame.unrecoverable_bps.min(10_000));
+    bytes.put_u8(frame.max_burst);
+    bytes.put_u8(frame.window_packets);
+    ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
+}
+
+pub(super) fn parse_feedback(packet: &ZCPacket) -> Option<FeedbackFrame> {
+    if classify(packet) != FrameKind::Feedback {
+        return None;
+    }
+    let data = packet.tunnel_payload();
+    if data.len() != FEEDBACK_FRAME_SIZE || data[9] != 0 {
+        return None;
+    }
+    let rx_acked_id = u64::from_le_bytes(data[0..8].try_into().ok()?);
+    let raw_loss_bps = u16::from_le_bytes(data[10..12].try_into().ok()?);
+    let unrecoverable_bps = u16::from_le_bytes(data[12..14].try_into().ok()?);
+    if raw_loss_bps > 10_000 || unrecoverable_bps > 10_000 {
+        return None;
+    }
+    Some(FeedbackFrame {
+        rx_acked_id,
+        raw_loss_bps,
+        unrecoverable_bps,
+        max_burst: data[14],
+        window_packets: data[15],
+    })
 }
 
 pub(super) fn restore_peer(peer: &[u8]) -> Option<ZCPacket> {

@@ -8,9 +8,9 @@ use crate::{
 use super::wire;
 
 pub(super) const WINDOW: usize = 20;
-pub(super) const RECEIVE_WINDOW: usize = 128;
+pub(super) const RECEIVE_WINDOW: usize = 256;
 pub(super) const EQUATION_LIMIT: usize = 64;
-pub(super) const RECOVERY_LIFETIME: Duration = Duration::from_millis(200);
+pub(super) const RECOVERY_LIFETIME: Duration = Duration::from_millis(400);
 
 /// 为修复帧中每个位置独立导出非零系数。回绕算术和常量均是线格式的一部分。
 pub(super) fn coefficient(repair: u32, index: usize) -> u8 {
@@ -439,6 +439,12 @@ impl Decoder {
             self.pending_recovered = true;
         }
         Ok(())
+    }
+
+    /// 是否存在已恢复但尚未取出的源包。
+    #[inline]
+    pub fn has_recovered(&self) -> bool {
+        self.pending_recovered
     }
 
     /// 返回借用缓存的节点包字节，交付下游时只需复制该包。

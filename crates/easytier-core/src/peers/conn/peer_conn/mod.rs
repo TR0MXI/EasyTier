@@ -245,13 +245,15 @@ impl PeerConn {
         let liveness = PeerConnLiveness::new();
         let filter_chain = TunnelFilterChain::new(session_filter.clone(), peer_conn_tunnel_filter)
             .chain(liveness.clone());
+        let link_quality = Arc::new(LinkQuality::new());
         let fec = tunnel_info
             .as_ref()
             .is_some_and(|info| info.tunnel_type == "udp")
             .then(|| {
-                Arc::new(PeerConnFec::new(
+                Arc::new(PeerConnFec::new_with_quality(
                     &flags,
                     Some(context.traffic.udp_fec_metrics()),
+                    link_quality.clone(),
                 ))
             });
         let (recv, sink, tunnel_owner): (_, _, Box<dyn Any + Send>) = if let Some(fec) = &fec {
@@ -299,7 +301,7 @@ impl PeerConn {
             ctrl_resp_sender: ctrl_sender,
 
             latency_stats: Arc::new(WindowLatency::new(15)),
-            link_quality: Arc::new(LinkQuality::new()),
+            link_quality,
             fast_ping: Arc::new(AtomicBool::new(false)),
             data_active: Arc::new(AtomicBool::new(false)),
             throughput,
