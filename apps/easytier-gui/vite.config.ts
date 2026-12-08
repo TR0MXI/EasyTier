@@ -37,6 +37,7 @@ export default defineConfig(async () => ({
     alias: {
       '~/': `${path.resolve(__dirname, 'src')}/`,
     },
+    dedupe: ['vue', 'primevue', 'vue-i18n'],
   },
   plugins: [
     VueMacros({
