@@ -16,6 +16,7 @@ struct IpReassemblerKey {
     source: Ipv4Addr,
     destination: Ipv4Addr,
     id: u16,
+    protocol: IpProtocol,
 }
 
 #[derive(Debug, Clone)]
@@ -40,64 +41,42 @@ impl IpPacket {
         }
     }
 
-    fn add_fragment(&mut self, fragment: IpFragment) -> usize {
-        if self.fragments.len() >= MAX_FRAGMENTS_PER_PACKET {
-            return 0;
-        }
-        let Some(fragment_end) = fragment.offset.checked_add(fragment.data.len()) else {
-            return 0;
-        };
-        if fragment.data.is_empty() || fragment_end > MAX_REASSEMBLED_PAYLOAD_LEN {
-            return 0;
+    fn add_fragment(&mut self, offset: usize, payload: &[u8], is_last: bool) -> bool {
+        let end = offset + payload.len();
+        if self.fragments.len() >= MAX_FRAGMENTS_PER_PACKET
+            || self
+                .total_length
+                .is_some_and(|total| is_last || end >= total)
+        {
+            return false;
         }
         for existing in &self.fragments {
             let existing_end = existing.offset + existing.data.len();
-            if existing.offset < fragment_end && fragment.offset < existing_end {
-                tracing::trace!(
-                    existing_offset = existing.offset,
-                    fragment_offset = fragment.offset,
-                    existing_len = existing.data.len(),
-                    fragment_len = fragment.data.len(),
-                    "fragment overlap"
-                );
-                return 0;
+            if (existing.offset < end && offset < existing_end) || (is_last && existing_end > end) {
+                return false;
             }
         }
-        let added = fragment.data.len();
-        self.received_bytes += added;
-        self.fragments.push(fragment);
-        added
+
+        self.fragments.push(IpFragment {
+            offset,
+            data: payload.to_vec(),
+        });
+        self.received_bytes += payload.len();
+        if is_last {
+            self.total_length = Some(end);
+        }
+        true
     }
 
-    fn set_total_length(&mut self, total_length: usize) {
-        if total_length <= MAX_REASSEMBLED_PAYLOAD_LEN {
-            self.total_length = Some(total_length);
+    fn assemble(mut self) -> Vec<u8> {
+        // 各片互不重叠且都在最终长度内，累计字节数等于最终长度时没有空洞。
+        self.fragments
+            .sort_unstable_by_key(|fragment| fragment.offset);
+        let mut payload = Vec::with_capacity(self.received_bytes);
+        for fragment in self.fragments {
+            payload.extend_from_slice(&fragment.data);
         }
-    }
-
-    fn assemble(&mut self) -> Option<Vec<u8>> {
-        let total_length = self.total_length?;
-        if self.received_bytes != total_length {
-            return None;
-        }
-        self.fragments.sort_by_key(|fragment| fragment.offset);
-
-        let mut offset = 0usize;
-        for fragment in &self.fragments {
-            if fragment.offset != offset {
-                return None;
-            }
-            offset += fragment.data.len();
-        }
-        if offset != total_length {
-            return None;
-        }
-
-        let mut ret = Vec::with_capacity(total_length);
-        for fragment in &self.fragments {
-            ret.extend_from_slice(&fragment.data);
-        }
-        Some(ret)
+        payload
     }
 }
 
@@ -172,7 +151,10 @@ impl IpReassembler {
         }
         let offset = usize::from(packet.frag_offset());
         let fragment_end = offset.checked_add(payload.len())?;
-        if fragment_end > MAX_REASSEMBLED_PAYLOAD_LEN {
+        let is_last = Self::is_last_fragment(packet);
+        if fragment_end > MAX_REASSEMBLED_PAYLOAD_LEN
+            || (!is_last && !payload.len().is_multiple_of(8))
+        {
             tracing::trace!(
                 offset,
                 payload_len = payload.len(),
@@ -185,11 +167,7 @@ impl IpReassembler {
             source: packet.src_addr(),
             destination: packet.dst_addr(),
             id: packet.ident(),
-        };
-        let is_last = Self::is_last_fragment(packet);
-        let fragment = IpFragment {
-            offset,
-            data: payload.to_vec(),
+            protocol: packet.next_header(),
         };
 
         tracing::trace!(?key, offset, total_length, "add fragment");
@@ -198,40 +176,35 @@ impl IpReassembler {
         let mut state = self.state.lock();
         state.remove_expired(now, self.timeout);
 
-        if !state.packets.contains_key(&key) {
-            while state.packets.len() >= MAX_REASSEMBLER_PACKETS {
-                state.evict_oldest();
+        let entry = match state.packets.get_mut(&key) {
+            Some(entry) => entry,
+            None => {
+                while state.packets.len() >= MAX_REASSEMBLER_PACKETS {
+                    state.evict_oldest();
+                }
+                state.packets.insert(
+                    key,
+                    IpReassemblerValue {
+                        packet: IpPacket::new(),
+                        created_at: now,
+                    },
+                );
+                state
+                    .packets
+                    .get_mut(&key)
+                    .expect("inserted reassembler entry must exist")
             }
-            state.packets.insert(
-                key,
-                IpReassemblerValue {
-                    packet: IpPacket::new(),
-                    created_at: now,
-                },
-            );
-        }
-
-        let (added_bytes, assembled) = {
-            let value_mut = state
-                .packets
-                .get_mut(&key)
-                .expect("inserted reassembler entry should exist");
-            if is_last {
-                value_mut.packet.set_total_length(fragment_end);
-            }
-            let added = value_mut.packet.add_fragment(fragment);
-            let assembled = value_mut.packet.assemble();
-            (added, assembled)
         };
-
-        state.total_bytes = state.total_bytes.saturating_add(added_bytes);
-        if let Some(data) = assembled {
-            if let Some(removed) = state.packets.remove(&key) {
-                state.total_bytes = state
-                    .total_bytes
-                    .saturating_sub(removed.packet.received_bytes);
-            }
-            return Some(data);
+        if !entry.packet.add_fragment(offset, payload, is_last) {
+            return None;
+        }
+        let complete = entry.packet.total_length == Some(entry.packet.received_bytes);
+        state.total_bytes += payload.len();
+        if complete {
+            let packet = state.packets.remove(&key)?.packet;
+            state.total_bytes -= packet.received_bytes;
+            drop(state);
+            return Some(packet.assemble());
         }
 
         while state.total_bytes > MAX_REASSEMBLER_BYTES && state.packets.len() > 1 {
@@ -346,6 +319,22 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         assert_eq!(reassembled, expected_payload);
+    }
+
+    #[test]
+    fn rejected_fragments_do_not_change_reassembly() {
+        let mut packet = IpPacket::new();
+        assert!(packet.add_fragment(8, &[2; 8], false));
+        assert!(!packet.add_fragment(8, &[9; 8], true));
+        assert!(!packet.add_fragment(0, &[9; 8], true));
+        assert_eq!(packet.total_length, None);
+        assert!(packet.add_fragment(16, &[3; 4], true));
+        assert!(!packet.add_fragment(24, &[9; 8], false));
+        assert!(packet.add_fragment(0, &[1; 8], false));
+        assert_eq!(
+            packet.assemble(),
+            [[1; 8].as_slice(), &[2; 8], &[3; 4]].concat()
+        );
     }
 
     #[test]

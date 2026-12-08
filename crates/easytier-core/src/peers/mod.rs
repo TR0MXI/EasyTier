@@ -325,6 +325,7 @@ pub(crate) enum PeerPacketFilterResult {
     /// 将单包交给后续过滤器。
     Pass(ZCPacket),
     /// 按顺序将一批数据包交给后续过滤器。
+    #[cfg(any(feature = "proxy-smoltcp-stack", test))]
     PassBatch(Vec<ZCPacket>),
 }
 

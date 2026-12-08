@@ -37,7 +37,7 @@ impl SecureDatagramDirection {
 #[derive(Clone)]
 struct EpochKeySlot {
     epoch: u32,
-    generation: u32,
+    key_version: u32,
     send_cipher: Arc<dyn Encryptor>,
     recv_cipher: Arc<dyn Encryptor>,
 }
@@ -51,7 +51,7 @@ impl std::fmt::Debug for EpochKeySlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EpochKeySlot")
             .field("epoch", &self.epoch)
-            .field("generation", &self.generation)
+            .field("key_version", &self.key_version)
             .finish()
     }
 }
@@ -96,7 +96,7 @@ impl ReplayWindow256 {
     }
 
     #[inline]
-    fn shift_right(&mut self, shift: usize) {
+    fn advance(&mut self, shift: u64) {
         if shift == 0 {
             return;
         }
@@ -105,7 +105,7 @@ impl ReplayWindow256 {
             return;
         }
 
-        let word_shift = shift >> 6;
+        let word_shift = (shift >> 6) as usize;
         let bit_shift = shift & 63;
 
         if word_shift > 0 {
@@ -136,21 +136,20 @@ impl ReplayWindow256 {
         }
 
         if seq > self.max_seq {
-            let shift = (seq - self.max_seq) as usize;
-            self.shift_right(shift);
+            self.advance(seq - self.max_seq);
             self.max_seq = seq;
             self.set_bit(0);
             return true;
         }
 
-        let delta = (self.max_seq - seq) as usize;
+        let delta = self.max_seq - seq;
         if delta >= 256 {
             return false;
         }
-        if self.test_bit(delta) {
+        if self.test_bit(delta as usize) {
             return false;
         }
-        self.set_bit(delta);
+        self.set_bit(delta as usize);
         true
     }
 
@@ -159,8 +158,8 @@ impl ReplayWindow256 {
             return true;
         }
 
-        let delta = (self.max_seq - seq) as usize;
-        delta < 256 && !self.test_bit(delta)
+        let delta = self.max_seq - seq;
+        delta < 256 && !self.test_bit(delta as usize)
     }
 }
 
@@ -184,40 +183,78 @@ impl EpochRxSlot {
 #[derive(Debug, Clone, Copy, Default)]
 struct SyncRxGrace {
     slots: [[EpochRxSlot; 2]; 2],
-    expires_at_ms: u64,
-    valid: bool,
+    expires_at_ms: [u64; 2],
 }
 
 impl SyncRxGrace {
-    fn clear(&mut self) {
-        self.slots = [[EpochRxSlot::default(), EpochRxSlot::default()]; 2];
-        self.expires_at_ms = 0;
-        self.valid = false;
+    fn retire(&mut self, slots: &[[EpochRxSlot; 2]; 2], deadline: u64) {
+        for (dir, active) in slots.iter().enumerate() {
+            if active[0].valid {
+                self.slots[dir] = *active;
+                self.expires_at_ms[dir] = deadline;
+            }
+        }
     }
 
-    fn refresh(&mut self, slots: [[EpochRxSlot; 2]; 2], expires_at_ms: u64) {
-        self.slots = slots;
-        self.expires_at_ms = expires_at_ms;
-        self.valid = true;
+    fn latest_deadline(&self) -> u64 {
+        self.expires_at_ms[0].max(self.expires_at_ms[1])
     }
 
     fn maybe_expire(&mut self, now_ms: u64) {
-        if self.valid && now_ms >= self.expires_at_ms {
-            self.clear();
+        for (dir, deadline) in self.expires_at_ms.iter_mut().enumerate() {
+            if *deadline != 0 && now_ms >= *deadline {
+                self.slots[dir] = [EpochRxSlot::default(); 2];
+                *deadline = 0;
+            }
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RxReplayState {
+    key_version: u32,
+    slots: [[EpochRxSlot; 2]; 2],
+    // 同密钥重同步后记录已退役的最大接收 epoch；宽限期结束后即使尚未收到新 epoch 首包，也不允许回放旧 epoch。
+    retired_epoch: [Option<u32>; 2],
+}
+
+#[derive(Clone, Copy)]
+struct RootKeyState {
+    key: [u8; 32],
+    version: u32,
+}
+
+#[inline]
+fn pack_send_state(key_version: u32, send_epoch: u32) -> u64 {
+    (u64::from(key_version) << 32) | u64::from(send_epoch)
+}
+
+#[inline]
+fn unpack_send_state(state: u64) -> (u32, u32) {
+    ((state >> 32) as u32, state as u32)
+}
+
+impl RxReplayState {
+    fn max_epoch_in_dir(slots: &[EpochRxSlot; 2]) -> Option<u32> {
+        slots
+            .iter()
+            .filter(|slot| slot.valid)
+            .map(|slot| slot.epoch)
+            .max()
+    }
+}
+
 pub struct SecureDatagramSession {
-    root_key: RwLock<[u8; 32]>,
+    root_key: RwLock<RootKeyState>,
     session_generation: AtomicU32,
 
-    send_epoch: AtomicU32,
+    // 高 32 位为 root_key 内部版本号，低 32 位为当前发送 epoch，保证发送路径无锁读取二者一致。
+    send_state: AtomicU64,
     send_seq: [AtomicU64; 2],
     send_epoch_started_ms: AtomicU64,
     send_packets_since_epoch: AtomicU64,
 
-    rx_slots: Mutex<[[EpochRxSlot; 2]; 2]>,
+    rx_slots: Mutex<RxReplayState>,
     key_cache: [ArcSwap<DirectionKeyCache>; 2],
     key_cache_write_lock: Mutex<()>,
     sync_rx_grace: Mutex<SyncRxGrace>,
@@ -234,10 +271,11 @@ pub struct SecureDatagramSession {
 
 impl std::fmt::Debug for SecureDatagramSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (key_version, send_epoch) = unpack_send_state(self.send_state.load(Ordering::Relaxed));
         f.debug_struct("SecureDatagramSession")
-            .field("root_key", &self.root_key)
             .field("session_generation", &self.session_generation)
-            .field("send_epoch", &self.send_epoch)
+            .field("key_version", &key_version)
+            .field("send_epoch", &send_epoch)
             .field("send_seq", &self.send_seq)
             .field("send_epoch_started_ms", &self.send_epoch_started_ms)
             .field("send_packets_since_epoch", &self.send_packets_since_epoch)
@@ -273,19 +311,18 @@ impl SecureDatagramSession {
         send_cipher_algorithm: String,
         recv_cipher_algorithm: String,
     ) -> Self {
-        let rx_slots = [
-            [EpochRxSlot::default(), EpochRxSlot::default()],
-            [EpochRxSlot::default(), EpochRxSlot::default()],
-        ];
         let now_ms = now_ms();
         Self {
-            root_key: RwLock::new(root_key),
+            root_key: RwLock::new(RootKeyState {
+                key: root_key,
+                version: 0,
+            }),
             session_generation: AtomicU32::new(session_generation),
-            send_epoch: AtomicU32::new(initial_epoch),
+            send_state: AtomicU64::new(pack_send_state(0, initial_epoch)),
             send_seq: [AtomicU64::new(0), AtomicU64::new(0)],
             send_epoch_started_ms: AtomicU64::new(now_ms),
             send_packets_since_epoch: AtomicU64::new(0),
-            rx_slots: Mutex::new(rx_slots),
+            rx_slots: Mutex::new(RxReplayState::default()),
             key_cache: [
                 ArcSwap::new(Arc::new(DirectionKeyCache::default())),
                 ArcSwap::new(Arc::new(DirectionKeyCache::default())),
@@ -315,7 +352,7 @@ impl SecureDatagramSession {
     }
 
     pub fn root_key(&self) -> [u8; 32] {
-        *self.root_key.read()
+        self.root_key.read().key
     }
 
     pub fn new_root_key() -> [u8; 32] {
@@ -327,17 +364,15 @@ impl SecureDatagramSession {
     }
 
     pub fn next_sync_epoch(&self) -> u32 {
-        let send_epoch = self.send_epoch.load(Ordering::Relaxed);
+        let (_, send_epoch) = unpack_send_state(self.send_state.load(Ordering::Relaxed));
         let rx = self.rx_slots.lock();
         let mut max_epoch = send_epoch;
         for dir in 0..2 {
-            let cur = rx[dir][0];
-            if cur.valid {
-                max_epoch = max_epoch.max(cur.epoch);
+            if let Some(seen) = RxReplayState::max_epoch_in_dir(&rx.slots[dir]) {
+                max_epoch = max_epoch.max(seen);
             }
-            let prev = rx[dir][1];
-            if prev.valid {
-                max_epoch = max_epoch.max(prev.epoch);
+            if let Some(retired) = rx.retired_epoch[dir] {
+                max_epoch = max_epoch.max(retired);
             }
         }
         max_epoch.wrapping_add(1)
@@ -363,48 +398,67 @@ impl SecureDatagramSession {
         initial_epoch: u32,
         preserve_rx_grace: bool,
     ) {
-        let old_root_key = self.root_key();
-        let can_preserve_rx_grace = preserve_rx_grace && old_root_key == root_key;
-        {
-            let mut g = self.root_key.write();
-            *g = root_key;
-        }
+        // 按固定加锁顺序 rx_slots -> sync_rx_grace -> key_cache_write_lock -> root_key 原子切换密钥、缓存与重放状态。
+        let mut rx = self.rx_slots.lock();
+        let mut sync_rx_grace = self.sync_rx_grace.lock();
+        let _write_guard = self.key_cache_write_lock.lock();
+        let now = now_ms();
+
+        let (same_root_key, key_version) = {
+            let mut root = self.root_key.write();
+            let same = root.key == root_key;
+            if !same {
+                root.key = root_key;
+                root.version = root.version.wrapping_add(1);
+            }
+            (same, root.version)
+        };
+        let can_preserve_rx_grace = preserve_rx_grace && same_root_key;
+
         self.session_generation
             .store(session_generation, Ordering::Relaxed);
-
-        self.send_epoch.store(initial_epoch, Ordering::Relaxed);
-        self.send_seq[0].store(0, Ordering::Relaxed);
-        self.send_seq[1].store(0, Ordering::Relaxed);
-        let now = now_ms();
+        // 同一会话可能重复同步相同的密钥与 epoch；两个方向的序号都持续递增。
         self.cached_now_ms.store(now, Ordering::Relaxed);
         self.send_epoch_started_ms.store(now, Ordering::Relaxed);
         self.send_packets_since_epoch.store(0, Ordering::Relaxed);
 
-        {
-            let mut rx = self.rx_slots.lock();
-            let mut sync_rx_grace = self.sync_rx_grace.lock();
-            if can_preserve_rx_grace {
-                let expires_at_ms = now.saturating_add(Self::SYNC_RX_GRACE_AFTER_MS);
-                sync_rx_grace.refresh(*rx, expires_at_ms);
-                self.sync_rx_grace_expires_at_ms
-                    .store(expires_at_ms, Ordering::Relaxed);
-            } else {
-                sync_rx_grace.clear();
-                self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
-            }
+        sync_rx_grace.maybe_expire(now);
+        if same_root_key {
             for dir in 0..2 {
-                rx[dir][0].clear();
-                rx[dir][1].clear();
+                let seen_rx = RxReplayState::max_epoch_in_dir(&rx.slots[dir]);
+                let seen_grace = RxReplayState::max_epoch_in_dir(&sync_rx_grace.slots[dir]);
+                let max_seen = [rx.retired_epoch[dir], seen_rx, seen_grace]
+                    .into_iter()
+                    .flatten()
+                    .max();
+                rx.retired_epoch[dir] = max_seen;
             }
+        } else {
+            rx.key_version = key_version;
+            rx.retired_epoch = [None, None];
+            self.decrypt_fail_count.store(0, Ordering::Relaxed);
+        }
+        if can_preserve_rx_grace {
+            sync_rx_grace.retire(&rx.slots, now.saturating_add(Self::SYNC_RX_GRACE_AFTER_MS));
+        } else {
+            *sync_rx_grace = SyncRxGrace::default();
+        }
+        self.sync_rx_grace_expires_at_ms
+            .store(sync_rx_grace.latest_deadline(), Ordering::Relaxed);
+        for dir in 0..2 {
+            rx.slots[dir][0].clear();
+            rx.slots[dir][1].clear();
         }
 
-        let _write_guard = self.key_cache_write_lock.lock();
         self.key_cache[0].store(Arc::new(DirectionKeyCache::default()));
         self.key_cache[1].store(Arc::new(DirectionKeyCache::default()));
+        self.send_state.store(
+            pack_send_state(key_version, initial_epoch),
+            Ordering::Release,
+        );
     }
 
-    fn hkdf_traffic_key(&self, epoch: u32, dir: SecureDatagramDirection) -> [u8; 32] {
-        let root_key = self.root_key();
+    fn hkdf_traffic_key(root_key: [u8; 32], epoch: u32, dir: SecureDatagramDirection) -> [u8; 32] {
         let salt = [0u8; 32];
         let mut extract =
             HmacSha256::new_from_slice(&salt).expect("HMAC-SHA256 accepts any key length");
@@ -431,37 +485,44 @@ impl SecureDatagramSession {
         &self,
         epoch: u32,
         dir: SecureDatagramDirection,
-        generation: u32,
-    ) -> Arc<DirectionKeyCache> {
+        key_version: u32,
+    ) -> Option<Arc<DirectionKeyCache>> {
         let dir_idx = dir.idx();
         let _write_guard = self.key_cache_write_lock.lock();
         let current = self.key_cache[dir_idx].load_full();
         for slot in current.slots.iter().flatten() {
-            if slot.epoch == epoch && slot.generation == generation {
-                return current;
+            if slot.epoch == epoch && slot.key_version == key_version {
+                return Some(current);
             }
         }
 
-        let key = self.hkdf_traffic_key(epoch, dir);
+        let root = *self.root_key.read();
+        if root.version != key_version {
+            return None;
+        }
+        let key = Self::hkdf_traffic_key(root.key, epoch, dir);
         let mut key_128 = [0u8; 16];
         key_128.copy_from_slice(&key[..16]);
 
         let slot = EpochKeySlot {
             epoch,
-            generation,
+            key_version,
             send_cipher: create_encryptor(&self.send_cipher_algorithm, key_128, key),
             recv_cipher: create_encryptor(&self.recv_cipher_algorithm, key_128, key),
         };
 
         let mut next = (*current).clone();
-        if next.slots[0].as_ref().is_none_or(|s| s.epoch == epoch) {
+        if next.slots[0]
+            .as_ref()
+            .is_none_or(|s| s.epoch == epoch || s.key_version != key_version)
+        {
             next.slots[0] = Some(slot);
         } else {
             next.slots[1] = Some(slot);
         }
         let next = Arc::new(next);
         self.key_cache[dir_idx].store(Arc::clone(&next));
-        next
+        Some(next)
     }
 
     #[inline]
@@ -469,22 +530,22 @@ impl SecureDatagramSession {
         &self,
         epoch: u32,
         dir: SecureDatagramDirection,
-        generation: u32,
+        key_version: u32,
         is_send: bool,
         f: impl FnOnce(&dyn Encryptor) -> R,
-    ) -> R {
+    ) -> Option<R> {
         let dir_idx = dir.idx();
         let guard = self.key_cache[dir_idx].load();
         for slot in guard.slots.iter().flatten() {
-            if slot.epoch == epoch && slot.generation == generation {
-                return f(slot.cipher_ref(is_send));
+            if slot.epoch == epoch && slot.key_version == key_version {
+                return Some(f(slot.cipher_ref(is_send)));
             }
         }
         drop(guard);
-        let populated = self.populate_encryptor_slot(epoch, dir, generation);
+        let populated = self.populate_encryptor_slot(epoch, dir, key_version)?;
         for slot in populated.slots.iter().flatten() {
-            if slot.epoch == epoch && slot.generation == generation {
-                return f(slot.cipher_ref(is_send));
+            if slot.epoch == epoch && slot.key_version == key_version {
+                return Some(f(slot.cipher_ref(is_send)));
             }
         }
         unreachable!("populated key cache must contain requested epoch")
@@ -501,43 +562,47 @@ impl SecureDatagramSession {
         }
     }
 
-    fn maybe_rotate_epoch(&self) {
+    fn maybe_rotate_epoch(&self, cur_send_state: u64) -> u64 {
         let packets = self
             .send_packets_since_epoch
             .fetch_add(1, Ordering::Relaxed)
             + 1;
         if packets < Self::ROTATE_AFTER_PACKETS && (packets & Self::CLOCK_REFRESH_MASK) != 0 {
-            return;
+            return cur_send_state;
         }
         let now = self.coarse_now_ms(true);
         let started = self.send_epoch_started_ms.load(Ordering::Relaxed);
         if packets < Self::ROTATE_AFTER_PACKETS
             && now.saturating_sub(started) < Self::ROTATE_AFTER_MS
         {
-            return;
+            return cur_send_state;
         }
 
-        let cur = self.send_epoch.load(Ordering::Relaxed);
-        let next = cur.wrapping_add(1);
+        let (key_version, cur_epoch) = unpack_send_state(cur_send_state);
+        let next = pack_send_state(key_version, cur_epoch.wrapping_add(1));
         if self
-            .send_epoch
-            .compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .send_state
+            .compare_exchange(cur_send_state, next, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
             self.send_epoch_started_ms.store(now, Ordering::Relaxed);
             self.send_packets_since_epoch.store(0, Ordering::Relaxed);
+            next
+        } else {
+            self.send_state.load(Ordering::Acquire)
         }
     }
 
     #[inline]
-    fn next_nonce(&self, dir: SecureDatagramDirection) -> (u32, u64, [u8; 12]) {
-        self.maybe_rotate_epoch();
-        let epoch = self.send_epoch.load(Ordering::Relaxed);
+    fn next_nonce(&self, dir: SecureDatagramDirection) -> (u32, u32, u64, [u8; 12]) {
+        let cur = self.send_state.load(Ordering::Acquire);
+        let state = self.maybe_rotate_epoch(cur);
+        let (key_version, epoch) = unpack_send_state(state);
         let seq = self.send_seq[dir.idx()].fetch_add(1, Ordering::Relaxed);
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&epoch.to_be_bytes());
         nonce[4..].copy_from_slice(&seq.to_be_bytes());
-        (epoch, seq, nonce)
+        (key_version, epoch, seq, nonce)
     }
 
     #[inline]
@@ -548,16 +613,13 @@ impl SecureDatagramSession {
 
     fn evict_old_rx_slots(rx: &mut [[EpochRxSlot; 2]; 2], now_ms: u64) -> bool {
         let mut evicted = false;
-        for dir_slots in rx.iter_mut() {
-            for slot in dir_slots.iter_mut() {
-                if !slot.valid {
-                    continue;
-                }
-                let last = slot.last_rx_ms;
-                if last != 0 && now_ms.saturating_sub(last) > Self::EVICT_IDLE_AFTER_MS {
-                    slot.clear();
-                    evicted = true;
-                }
+        // 当前 epoch 的窗口随密钥保留，空闲只能淘汰上一 epoch。
+        for [_, previous] in rx {
+            if previous.valid
+                && now_ms.saturating_sub(previous.last_rx_ms) > Self::EVICT_IDLE_AFTER_MS
+            {
+                previous.clear();
+                evicted = true;
             }
         }
         evicted
@@ -581,26 +643,30 @@ impl SecureDatagramSession {
     }
 
     #[cold]
-    fn prune_key_cache(&self, rx: &[[EpochRxSlot; 2]; 2], sync_rx_grace: Option<&SyncRxGrace>) {
-        let send_epoch = self.send_epoch.load(Ordering::Relaxed);
+    fn prune_key_cache(
+        &self,
+        rx_key_version: u32,
+        rx: &[[EpochRxSlot; 2]; 2],
+        sync_rx_grace: Option<&SyncRxGrace>,
+    ) {
+        let (send_key_version, send_epoch) =
+            unpack_send_state(self.send_state.load(Ordering::Relaxed));
         let _write_guard = self.key_cache_write_lock.lock();
         for (d, rx_dir) in rx.iter().enumerate() {
             let current = self.key_cache[d].load();
-            let is_allowed = |e: u32| {
-                e == send_epoch
-                    || rx_dir[0].valid && rx_dir[0].epoch == e
-                    || rx_dir[1].valid && rx_dir[1].epoch == e
-                    || sync_rx_grace.is_some_and(|g| Self::epoch_in_slots(&g.slots[d], e))
+            let is_allowed = |slot: &EpochKeySlot| {
+                let e = slot.epoch;
+                (slot.key_version == send_key_version && e == send_epoch)
+                    || (slot.key_version == rx_key_version
+                        && (rx_dir[0].valid && rx_dir[0].epoch == e
+                            || rx_dir[1].valid && rx_dir[1].epoch == e
+                            || sync_rx_grace.is_some_and(|g| Self::epoch_in_slots(&g.slots[d], e))))
             };
-            let changed = current
-                .slots
-                .iter()
-                .flatten()
-                .any(|slot| !is_allowed(slot.epoch));
+            let changed = current.slots.iter().flatten().any(|slot| !is_allowed(slot));
             if changed {
                 let mut next = (**current).clone();
                 for slot in &mut next.slots {
-                    if slot.as_ref().is_some_and(|s| !is_allowed(s.epoch)) {
+                    if slot.as_ref().is_some_and(|s| !is_allowed(s)) {
                         *slot = None;
                     }
                 }
@@ -619,7 +685,7 @@ impl SecureDatagramSession {
         }
         let mut grace = self.sync_rx_grace.lock();
         grace.maybe_expire(now_ms);
-        if grace.valid {
+        if grace.latest_deadline() != 0 {
             *should_prune |= Self::evict_old_rx_slots(&mut grace.slots, now_ms);
             Some(grace)
         } else {
@@ -629,8 +695,12 @@ impl SecureDatagramSession {
         }
     }
 
-    fn epoch_within_ahead_limit(&self, rx_dir: &[EpochRxSlot; 2], epoch: u32) -> bool {
-        let mut baseline_epoch = self.send_epoch.load(Ordering::Relaxed);
+    fn epoch_within_ahead_limit(&self, rx_dir: &[EpochRxSlot; 2], epoch: u32, now_ms: u64) -> bool {
+        // 长时间无流量后允许对端已前进多个 epoch。调用方只对更新的 epoch 使用此检查。
+        if now_ms.saturating_sub(rx_dir[0].last_rx_ms) > Self::EVICT_IDLE_AFTER_MS {
+            return true;
+        }
+        let (_, mut baseline_epoch) = unpack_send_state(self.send_state.load(Ordering::Relaxed));
         for slot in rx_dir {
             if slot.valid {
                 baseline_epoch = baseline_epoch.max(slot.epoch);
@@ -645,30 +715,32 @@ impl SecureDatagramSession {
         seq: u64,
         dir: SecureDatagramDirection,
         now_ms: u64,
-    ) -> bool {
+    ) -> Option<u32> {
         let dir_idx = dir.idx();
         let mut rx = self.rx_slots.lock();
-        let mut should_prune = Self::evict_old_rx_slots(&mut rx, now_ms);
+        let key_version = rx.key_version;
+        let mut should_prune = Self::evict_old_rx_slots(&mut rx.slots, now_ms);
         let sync_rx_grace = self.lock_active_sync_rx_grace(now_ms, &mut should_prune);
 
-        if let Some(grace) = sync_rx_grace
+        let allowed = if let Some(grace) = sync_rx_grace
             .as_ref()
             .filter(|g| Self::epoch_in_slots(&g.slots[dir_idx], epoch))
             && let Some(slot) = grace.slots[dir_idx]
                 .iter()
                 .find(|s| s.valid && s.epoch == epoch)
         {
-            return slot.window.can_accept(seq);
-        }
-
-        let rx_dir = &rx[dir_idx];
-        if !rx_dir[0].valid {
-            return true;
-        }
-        if let Some(slot) = rx_dir.iter().find(|s| s.valid && s.epoch == epoch) {
-            return slot.window.can_accept(seq);
-        }
-        epoch > rx_dir[0].epoch && self.epoch_within_ahead_limit(rx_dir, epoch)
+            slot.window.can_accept(seq)
+        } else {
+            let rx_dir = &rx.slots[dir_idx];
+            if !rx_dir[0].valid {
+                rx.retired_epoch[dir_idx].is_none_or(|retired| epoch > retired)
+            } else if let Some(slot) = rx_dir.iter().find(|s| s.valid && s.epoch == epoch) {
+                slot.window.can_accept(seq)
+            } else {
+                epoch > rx_dir[0].epoch && self.epoch_within_ahead_limit(rx_dir, epoch, now_ms)
+            }
+        };
+        allowed.then_some(key_version)
     }
 
     fn commit_replay(
@@ -677,10 +749,14 @@ impl SecureDatagramSession {
         seq: u64,
         dir: SecureDatagramDirection,
         now_ms: u64,
+        key_version: u32,
     ) -> bool {
         let dir_idx = dir.idx();
         let mut rx = self.rx_slots.lock();
-        let mut should_prune = Self::evict_old_rx_slots(&mut rx, now_ms);
+        if rx.key_version != key_version {
+            return false;
+        }
+        let mut should_prune = Self::evict_old_rx_slots(&mut rx.slots, now_ms);
         let mut sync_rx_grace = self.lock_active_sync_rx_grace(now_ms, &mut should_prune);
 
         let accepted = if let Some(grace) = sync_rx_grace
@@ -695,21 +771,27 @@ impl SecureDatagramSession {
                     slot.window.accept(seq)
                 })
         } else {
-            let rx_dir = &mut rx[dir_idx];
+            let retired_epoch = rx.retired_epoch[dir_idx];
+            let rx_dir = &mut rx.slots[dir_idx];
             if !rx_dir[0].valid {
-                rx_dir[0] = EpochRxSlot {
-                    epoch,
-                    window: ReplayWindow256::default(),
-                    last_rx_ms: now_ms,
-                    valid: true,
-                };
-                should_prune = true;
-            }
-
-            if let Some(slot) = rx_dir.iter_mut().find(|s| s.valid && s.epoch == epoch) {
+                if retired_epoch.is_some_and(|retired| epoch <= retired) {
+                    false
+                } else {
+                    rx_dir[0] = EpochRxSlot {
+                        epoch,
+                        window: ReplayWindow256::default(),
+                        last_rx_ms: now_ms,
+                        valid: true,
+                    };
+                    should_prune = true;
+                    rx_dir[0].window.accept(seq)
+                }
+            } else if let Some(slot) = rx_dir.iter_mut().find(|s| s.valid && s.epoch == epoch) {
                 slot.last_rx_ms = now_ms;
                 slot.window.accept(seq)
-            } else if epoch > rx_dir[0].epoch && self.epoch_within_ahead_limit(rx_dir, epoch) {
+            } else if epoch > rx_dir[0].epoch
+                && self.epoch_within_ahead_limit(rx_dir, epoch, now_ms)
+            {
                 rx_dir[1] = rx_dir[0];
                 rx_dir[0] = EpochRxSlot {
                     epoch,
@@ -724,10 +806,37 @@ impl SecureDatagramSession {
             }
         };
 
+        if accepted && self.decrypt_fail_count.load(Ordering::Relaxed) != 0 {
+            self.decrypt_fail_count.store(0, Ordering::Relaxed);
+        }
         if should_prune {
-            self.prune_key_cache(&rx, sync_rx_grace.as_deref());
+            self.prune_key_cache(rx.key_version, &rx.slots, sync_rx_grace.as_deref());
         }
         accepted
+    }
+
+    #[cold]
+    fn record_decrypt_failure(&self, key_version: u32) {
+        let rx = self.rx_slots.lock();
+        if rx.key_version != key_version {
+            return;
+        }
+        let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= Self::DECRYPT_FAIL_THRESHOLD {
+            self.invalidate();
+            tracing::warn!(
+                count,
+                "secure datagram session auto-invalidated after consecutive decrypt failures"
+            );
+        }
+    }
+
+    #[cold]
+    fn invalidate_if_key_version(&self, key_version: u32) {
+        let rx = self.rx_slots.lock();
+        if rx.key_version == key_version {
+            self.invalidate();
+        }
     }
 
     pub fn encrypt_payload(
@@ -735,19 +844,24 @@ impl SecureDatagramSession {
         dir: SecureDatagramDirection,
         pkt: &mut ZCPacket,
     ) -> Result<(), anyhow::Error> {
-        if !self.is_valid() {
-            return Err(anyhow!("session invalidated"));
+        loop {
+            if !self.is_valid() {
+                return Err(anyhow!("session invalidated"));
+            }
+            let (key_version, epoch, _seq, nonce_bytes) = self.next_nonce(dir);
+            let Some(res) = self.with_encryptor(epoch, dir, key_version, true, |encryptor| {
+                encryptor.encrypt_with_nonce(pkt, Some(nonce_bytes.as_slice()))
+            }) else {
+                // 根密钥在取 nonce 后、填充缓存前发生切换，报文尚未改动，按新根密钥重试。
+                continue;
+            };
+            if let Err(e) = res {
+                tracing::warn!(?e, "secure datagram session encrypt failed, invalidating");
+                self.invalidate_if_key_version(key_version);
+                return Err(e.into());
+            }
+            return Ok(());
         }
-        let (epoch, _seq, nonce_bytes) = self.next_nonce(dir);
-        let res = self.with_encryptor(epoch, dir, self.session_generation(), true, |encryptor| {
-            encryptor.encrypt_with_nonce(pkt, Some(nonce_bytes.as_slice()))
-        });
-        if let Err(e) = res {
-            tracing::warn!(?e, "secure datagram session encrypt failed, invalidating");
-            self.invalidate();
-            return Err(e.into());
-        }
-        Ok(())
     }
 
     pub fn decrypt_payload(
@@ -757,6 +871,12 @@ impl SecureDatagramSession {
     ) -> Result<(), anyhow::Error> {
         if !self.is_valid() {
             return Err(anyhow!("session invalidated"));
+        }
+        if !ciphertext_with_tail
+            .peer_manager_header()
+            .is_some_and(|header| header.is_encrypted())
+        {
+            return Err(anyhow!("secure datagram is missing the encryption flag"));
         }
         let nonce_bytes =
             Self::parse_tail(ciphertext_with_tail.payload()).ok_or_else(|| anyhow!("no tail"))?;
@@ -781,29 +901,21 @@ impl SecureDatagramSession {
         let refresh_clock = (rx_count & Self::CLOCK_REFRESH_MASK) == 0
             || self.sync_rx_grace_expires_at_ms.load(Ordering::Relaxed) != 0;
         let now_ms = self.coarse_now_ms(refresh_clock);
-        if !self.precheck_replay(epoch, seq, dir, now_ms) {
+        let Some(key_version) = self.precheck_replay(epoch, seq, dir, now_ms) else {
             return Err(anyhow!("replay rejected"));
-        }
+        };
 
-        let res = self.with_encryptor(epoch, dir, self.session_generation(), false, |encryptor| {
+        let Some(res) = self.with_encryptor(epoch, dir, key_version, false, |encryptor| {
             encryptor.decrypt(ciphertext_with_tail)
-        });
+        }) else {
+            return Err(anyhow!("session root key rotated"));
+        };
         if let Err(e) = res {
-            let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if count >= Self::DECRYPT_FAIL_THRESHOLD {
-                self.invalidate();
-                tracing::warn!(
-                    count,
-                    "secure datagram session auto-invalidated after consecutive decrypt failures"
-                );
-            }
+            self.record_decrypt_failure(key_version);
             return Err(e.into());
         }
-        if self.decrypt_fail_count.load(Ordering::Relaxed) != 0 {
-            self.decrypt_fail_count.store(0, Ordering::Relaxed);
-        }
 
-        if !self.commit_replay(epoch, seq, dir, now_ms) {
+        if !self.commit_replay(epoch, seq, dir, now_ms, key_version) {
             return Err(anyhow!("replay rejected"));
         }
 
@@ -840,8 +952,8 @@ mod tests {
             dir: SecureDatagramDirection,
             now_ms: u64,
         ) -> bool {
-            if self.precheck_replay(epoch, seq, dir, now_ms) {
-                return self.commit_replay(epoch, seq, dir, now_ms);
+            if let Some(key_version) = self.precheck_replay(epoch, seq, dir, now_ms) {
+                return self.commit_replay(epoch, seq, dir, now_ms, key_version);
             }
 
             false
@@ -943,6 +1055,13 @@ mod tests {
         sender
             .encrypt_payload(SecureDatagramDirection::AToB, &mut pkt0)
             .unwrap();
+        pkt0.mut_peer_manager_header().unwrap().set_encrypted(false);
+        assert!(
+            receiver
+                .decrypt_payload(SecureDatagramDirection::AToB, &mut pkt0)
+                .is_err()
+        );
+        pkt0.mut_peer_manager_header().unwrap().set_encrypted(true);
         receiver
             .decrypt_payload(SecureDatagramDirection::AToB, &mut pkt0)
             .unwrap();
@@ -980,6 +1099,29 @@ mod tests {
     }
 
     #[test]
+    fn replay_window_preserves_sequence_width() {
+        let mut window = ReplayWindow256::default();
+        let high = (1u64 << 32) + 5;
+        assert!(window.accept(4));
+        assert!(window.accept(high));
+        assert!(!window.can_accept(3));
+        assert!(!window.accept(3));
+        assert!(window.can_accept(high - 1));
+        assert!(window.accept(high - 1));
+    }
+
+    #[test]
+    fn idle_session_retains_replay_history_and_can_catch_up() {
+        let session = test_aes256_session([1; 32]);
+        let dir = SecureDatagramDirection::AToB;
+        let later = SecureDatagramSession::EVICT_IDLE_AFTER_MS + 2;
+        assert!(session.check_replay_for_test(1, 5, dir, 1));
+        assert!(!session.check_replay_for_test(1, 5, dir, later));
+        assert!(!session.check_replay_for_test(0, 1, dir, later));
+        assert!(session.check_replay_for_test(10, 1, dir, later));
+    }
+
+    #[test]
     fn replay_window_shift_preserves_bits() {
         let mut w = ReplayWindow256::default();
         for i in 0..10u64 {
@@ -1006,6 +1148,16 @@ mod tests {
         for i in 0..=20u64 {
             assert!(!w.accept(i), "seq {i} should be rejected as replay");
         }
+    }
+
+    #[test]
+    fn repeated_sync_preserves_nonce_uniqueness() {
+        let key = [7; 32];
+        let session = test_aes256_session(key);
+        let dir = SecureDatagramDirection::AToB;
+        let first = session.next_nonce(dir).3;
+        session.sync_root_key(key, 1, 0, true);
+        assert_ne!(first, session.next_nonce(dir).3);
     }
 
     #[test]
@@ -1057,6 +1209,61 @@ mod tests {
     }
 
     #[test]
+    fn sync_root_key_rejects_replayed_old_epoch_after_grace_expires_without_new_traffic() {
+        let s = test_aes256_session(SecureDatagramSession::new_root_key());
+        let root_key = s.root_key();
+        let now = now_ms();
+        assert!(s.check_replay_for_test(0, 0, SecureDatagramDirection::AToB, now));
+        assert!(s.check_replay_for_test(1, 5, SecureDatagramDirection::AToB, now + 1));
+
+        s.sync_root_key(root_key, 2, 2, true);
+        let expires_at_ms = s.sync_rx_grace_expires_at_ms.load(Ordering::Relaxed);
+        // 宽限期结束后尚未收到新 epoch 首包，同密钥下的旧 epoch 仍不得被回放。
+        assert!(!s.check_replay_for_test(0, 0, SecureDatagramDirection::AToB, expires_at_ms));
+        assert!(!s.check_replay_for_test(1, 5, SecureDatagramDirection::AToB, expires_at_ms));
+        assert!(!s.check_replay_for_test(1, 6, SecureDatagramDirection::AToB, expires_at_ms));
+        // 新 epoch 可以正常接续。
+        assert!(s.check_replay_for_test(2, 0, SecureDatagramDirection::AToB, expires_at_ms));
+    }
+
+    #[test]
+    fn retiring_one_direction_preserves_the_other_deadline() {
+        let mut grace = SyncRxGrace::default();
+        let slot = EpochRxSlot {
+            valid: true,
+            ..Default::default()
+        };
+        let empty = [EpochRxSlot::default(); 2];
+        let active = [slot, EpochRxSlot::default()];
+        grace.retire(&[active, empty], 100);
+        grace.retire(&[empty, active], 150);
+        grace.retire(&[empty, empty], 200);
+        grace.maybe_expire(100);
+        assert!(!grace.slots[0][0].valid);
+        assert!(grace.slots[1][0].valid);
+        assert_eq!(grace.latest_deadline(), 150);
+        grace.maybe_expire(150);
+        assert_eq!(grace.latest_deadline(), 0);
+    }
+
+    #[test]
+    fn repeated_same_key_sync_preserves_in_flight_grace_slots() {
+        let s = test_aes256_session(SecureDatagramSession::new_root_key());
+        let root_key = s.root_key();
+        let now = now_ms();
+        assert!(s.check_replay_for_test(1, 0, SecureDatagramDirection::AToB, now));
+
+        s.sync_root_key(root_key, 2, 2, true);
+        // 第二次并发同密钥重同步时当前 rx_slots 仍为空，应保留仍在宽限期内的旧窗口。
+        s.sync_root_key(root_key, 2, 3, true);
+        let expires_at_ms = s.sync_rx_grace_expires_at_ms.load(Ordering::Relaxed);
+        assert!(expires_at_ms > 0);
+        assert!(!s.check_replay_for_test(1, 0, SecureDatagramDirection::AToB, expires_at_ms - 1));
+        assert!(s.check_replay_for_test(1, 1, SecureDatagramDirection::AToB, expires_at_ms - 1));
+        assert!(!s.check_replay_for_test(1, 2, SecureDatagramDirection::AToB, expires_at_ms));
+    }
+
+    #[test]
     fn sync_root_key_does_not_preserve_previous_epochs_when_root_key_changes() {
         let s = test_aes256_session(SecureDatagramSession::new_root_key());
 
@@ -1067,6 +1274,89 @@ mod tests {
         s.sync_root_key(SecureDatagramSession::new_root_key(), 2, 2, true);
         assert!(s.check_replay_for_test(2, 0, SecureDatagramDirection::AToB, now + 2));
         assert!(!s.check_replay_for_test(1, 1, SecureDatagramDirection::AToB, now + 3));
+    }
+
+    #[test]
+    fn cross_root_key_rotation_rejects_in_flight_commit_without_poisoning_new_window() {
+        let dir = SecureDatagramDirection::AToB;
+        let old_key = [0x11; 32];
+        let new_key = [0x22; 32];
+        let receiver = test_aes256_session(old_key);
+        let now = now_ms();
+
+        // 在途旧包已通过 precheck_replay 并完成解密，在 commit_replay 前发生跨根密钥切换。
+        let old_key_version = receiver
+            .precheck_replay(5, 10, dir, now)
+            .expect("precheck should pass before rotation");
+        receiver.sync_root_key(new_key, 2, 0, false);
+
+        assert!(
+            !receiver.commit_replay(5, 10, dir, now + 1, old_key_version),
+            "stale in-flight packet from old root key must not commit into new replay window"
+        );
+        // 新根密钥下的低 epoch 流量不得被旧密钥在途包污染而拒收。
+        assert!(receiver.check_replay_for_test(0, 0, dir, now + 2));
+    }
+
+    #[test]
+    fn cross_root_key_rotation_does_not_populate_stale_key_cache_slot() {
+        let dir = SecureDatagramDirection::AToB;
+        let old_key = [0x33; 32];
+        let new_key = [0x44; 32];
+        let receiver = test_aes256_session(old_key);
+        let now = now_ms();
+
+        let old_key_version = receiver
+            .precheck_replay(1, 0, dir, now)
+            .expect("precheck should pass before rotation");
+        receiver.sync_root_key(new_key, 2, 0, false);
+
+        let populated = receiver.with_encryptor(1, dir, old_key_version, false, |_| ());
+        assert!(populated.is_none());
+        let cache = receiver.key_cache[dir.idx()].load();
+        assert!(
+            cache
+                .slots
+                .iter()
+                .flatten()
+                .all(|slot| slot.key_version != old_key_version),
+            "stale key_version must not be cached with the rotated root key"
+        );
+    }
+
+    #[test]
+    fn cross_root_key_rotation_isolates_failure_accounting() {
+        let dir = SecureDatagramDirection::AToB;
+        let old_key = [0x55; 32];
+        let new_key = [0x66; 32];
+        let session = test_aes256_session(old_key);
+        let now = now_ms();
+
+        let old_key_version = session
+            .precheck_replay(1, 0, dir, now)
+            .expect("precheck should pass before rotation");
+        session.sync_root_key(new_key, 2, 0, false);
+
+        // 旧根密钥的在途加解密失败不得累进新根密钥的失败计数或使其失效。
+        for _ in 0..SecureDatagramSession::DECRYPT_FAIL_THRESHOLD {
+            session.record_decrypt_failure(old_key_version);
+        }
+        session.invalidate_if_key_version(old_key_version);
+        assert!(session.is_valid());
+        assert_eq!(session.decrypt_fail_count.load(Ordering::Relaxed), 0);
+
+        // 新根密钥出现失败计数后，旧根密钥的在途提交不得清零该计数。
+        let new_key_version = session
+            .precheck_replay(0, 0, dir, now + 1)
+            .expect("precheck should pass after rotation");
+        session.record_decrypt_failure(new_key_version);
+        assert_eq!(session.decrypt_fail_count.load(Ordering::Relaxed), 1);
+        assert!(!session.commit_replay(1, 0, dir, now + 2, old_key_version));
+        assert_eq!(session.decrypt_fail_count.load(Ordering::Relaxed), 1);
+
+        // 同代合法报文提交后正常清零失败计数。
+        assert!(session.commit_replay(0, 0, dir, now + 3, new_key_version));
+        assert_eq!(session.decrypt_fail_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -1,16 +1,17 @@
 //! 运行时配置、网络策略和短期凭证的更新。
 use super::PeerManagerCore;
+#[cfg(any(feature = "vpn-portal", test))]
+use crate::config::{peers::PeerGroupIdentity, runtime::CoreRuntimeConfigStore};
 use crate::events::CoreEventSink;
 use crate::{
-    config::{
-        P2pPolicyFlags, PeerId,
-        peers::{AclRuleConfig, PeerGroupIdentity},
-        runtime::{CoreInstanceRuntimeConfig, CoreRuntimeConfigStore},
-    },
+    config::{P2pPolicyFlags, PeerId, peers::AclRuleConfig, runtime::CoreInstanceRuntimeConfig},
     peers::credential_manager::CredentialManager,
 };
-use std::{collections::BTreeSet, net::IpAddr, sync::Arc};
+#[cfg(any(feature = "vpn-portal", test))]
+use std::collections::BTreeSet;
+use std::{net::IpAddr, sync::Arc};
 
+#[cfg(any(feature = "vpn-portal", test))]
 fn matching_group_memberships(
     declarations: &[PeerGroupIdentity],
     configured_groups: &[String],
@@ -23,6 +24,7 @@ fn matching_group_memberships(
         .collect()
 }
 
+#[cfg(any(feature = "vpn-portal", test))]
 fn first_missing_group<'a>(
     memberships: &[PeerGroupIdentity],
     configured_groups: &'a [String],
@@ -59,6 +61,7 @@ impl PeerManagerCore {
         self.context.trust.credential_manager()
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) fn register_ephemeral_credential(
         &self,
         public_key: [u8; 32],
@@ -72,6 +75,7 @@ impl PeerManagerCore {
         Ok(credential_id)
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) async fn update_ephemeral_credential_groups(
         &self,
         credential_id: uuid::Uuid,
@@ -87,6 +91,7 @@ impl PeerManagerCore {
         Some(changed)
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) fn revoke_ephemeral_credential(&self, credential_id: uuid::Uuid) -> bool {
         let revoked = self
             .credential_manager()
@@ -97,6 +102,7 @@ impl PeerManagerCore {
         revoked
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) async fn revoke_ephemeral_credential_and_refresh(
         &self,
         credential_id: uuid::Uuid,
@@ -130,6 +136,7 @@ impl PeerManagerCore {
             .emit(crate::events::CoreEvent::CredentialChanged);
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) async fn update_runtime_config(
         &self,
         config: CoreInstanceRuntimeConfig,
@@ -171,6 +178,7 @@ impl PeerManagerCore {
     }
 
     /// 持续从网络策略源同步 ACL 规则和组分配。管理器持有该订阅，并随其他运行任务一同停止。
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) async fn follow_network_policy(
         self: &Arc<Self>,
         source: CoreRuntimeConfigStore,
@@ -212,6 +220,7 @@ impl PeerManagerCore {
         Ok(())
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     async fn apply_network_policy(
         &self,
         source: &CoreRuntimeConfigStore,

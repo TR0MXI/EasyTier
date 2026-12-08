@@ -28,6 +28,11 @@ pub async fn compress_packet(
     accepted_compression_algo: CompressionAlgoPb,
     content: &[u8],
 ) -> Result<(Vec<u8>, CompressionAlgoPb), Error> {
+    if content.len() > MAX_RPC_MERGER_BYTES {
+        return Err(Error::MalformatRpcPacket(
+            "RPC message exceeds reassembly limits".into(),
+        ));
+    }
     let algo = CompressorAlgo::try_from(accepted_compression_algo)
         .ok()
         .filter(|algo| algo.is_available())
@@ -39,7 +44,10 @@ pub async fn compress_packet(
         .compress_raw(content, algo)
         .await
         .map_err(Error::from)?;
-    if compressed.len() >= content.len() {
+    // 对端只通告算法，发送时须兼容仍执行 32 倍上限的接收端。
+    if compressed.len() >= content.len()
+        || content.len() > crate::packet::compressor::decompressed_size_limit(compressed.len())
+    {
         Ok((content.to_vec(), CompressionAlgoPb::None))
     } else {
         Ok((
@@ -55,10 +63,34 @@ pub async fn decompress_packet(
     content: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let algo = CompressorAlgo::try_from(compression_algo).map_err(anyhow::Error::from)?;
-    crate::packet::compressor::DefaultCompressor::new()
-        .decompress_raw(content, algo)
-        .await
-        .map_err(Error::from)
+    crate::packet::compressor::decompress_payload(
+        content,
+        algo,
+        rpc_decompressed_size_limit(content.len()),
+    )
+    .map_err(Error::from)
+}
+
+fn rpc_decompressed_size_limit(compressed_len: usize) -> usize {
+    compressed_len
+        .saturating_mul(256)
+        .clamp(64 * 1024, MAX_RPC_MERGER_BYTES)
+}
+
+pub(super) async fn decode_rpc_body(
+    info: Option<RpcCompressionInfo>,
+    body: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
+    let algo = info.map_or(CompressionAlgoPb::None, |info| info.algo());
+    if algo == CompressionAlgoPb::None {
+        if body.len() > MAX_RPC_MERGER_BYTES {
+            return Err(Error::MalformatRpcPacket(
+                "RPC message exceeds reassembly limits".into(),
+            ));
+        }
+        return Ok(body);
+    }
+    decompress_packet(algo, &body).await
 }
 
 const MAX_RPC_PIECES: u32 = 32 * 1024;
@@ -184,7 +216,12 @@ impl PacketMerger {
             total_pieces,
         };
         if self.identity != Some(identity) {
-            tracing::trace!(?rpc_packet, "got first piece");
+            tracing::trace!(
+                from_peer = identity.from_peer,
+                transaction_id = identity.transaction_id,
+                total_pieces,
+                "started RPC reassembly"
+            );
             self.reset(identity, now);
         }
 
@@ -283,86 +320,98 @@ fn build_rpc_piece(
     }
 }
 
-fn pick_piece_len_for_budget(
-    base_encoded_len_without_body: usize,
-    remaining: usize,
-    max_encoded_len: usize,
-) -> usize {
-    if remaining == 0 {
-        return 0;
-    }
-
-    if base_encoded_len_without_body + 3 > max_encoded_len {
-        tracing::warn!(
-            base_encoded_len_without_body,
-            max_encoded_len,
-            "rpc metadata exceeds udp payload budget; falling back to a minimal piece"
-        );
-        return 1;
-    }
-
-    let budget = max_encoded_len - base_encoded_len_without_body;
-    let reserved_for_body_header = 1 + length_delimiter_len(budget);
-    remaining
-        .min(budget.saturating_sub(reserved_for_body_header))
-        .max(1)
+/// RPC 分片封装失败的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RpcPacketBuildError {
+    /// 消息长度或分片数量超过重组上限。
+    #[error("RPC message exceeds reassembly limits")]
+    MessageTooLarge,
+    /// 元数据超过单个分片能承载的大小。
+    #[error("RPC metadata exceeds fragment budget")]
+    MetadataTooLarge,
 }
 
-fn split_rpc_content_for_udp_budget(args: &BuildRpcPacketArgs<'_>) -> Vec<(usize, usize)> {
-    if args.content.is_empty() {
-        return vec![(0, 0)];
+fn piece_capacity(base_len: usize, max_encoded_len: usize) -> Result<usize, RpcPacketBuildError> {
+    let budget = max_encoded_len.saturating_sub(base_len);
+    // body 的字段标签和变长长度前缀也占帧预算。
+    let capacity = budget.saturating_sub(1 + length_delimiter_len(budget));
+    if capacity == 0 {
+        return Err(RpcPacketBuildError::MetadataTooLarge);
     }
-
-    let max_encoded_len = max_rpc_packet_encoded_len_for_udp().max(1);
-    let first_piece_base_len = build_rpc_piece(args, u32::MAX, 0, &[]).encoded_len();
-    let other_piece_base_len = build_rpc_piece(args, u32::MAX, u32::MAX, &[]).encoded_len();
-
-    let mut pieces = Vec::new();
-    let mut offset = 0usize;
-    while offset < args.content.len() {
-        let base_len = if pieces.is_empty() {
-            first_piece_base_len
-        } else {
-            other_piece_base_len
-        };
-        let piece_len =
-            pick_piece_len_for_budget(base_len, args.content.len() - offset, max_encoded_len);
-        pieces.push((offset, piece_len));
-        offset += piece_len;
-    }
-
-    pieces
+    Ok(capacity)
 }
 
-/// 根据报文大小和元数据封装 RPC 传输包。
+/// 根据报文大小和元数据封装 RPC 传输包。无法在传输预算内封装时返回空列表。
 pub fn build_rpc_packet(args: BuildRpcPacketArgs<'_>) -> Vec<ZCPacket> {
-    let mut ret = Vec::new();
-    let pieces = split_rpc_content_for_udp_budget(&args);
-    let total_pieces = pieces.len() as u32;
-    for (piece_idx, (offset, len)) in pieces.into_iter().enumerate() {
-        let cur_packet = build_rpc_piece(
-            &args,
-            total_pieces,
-            piece_idx as u32,
-            &args.content[offset..offset + len],
-        );
+    try_build_rpc_packet(args).unwrap_or_else(|error| {
+        tracing::warn!(%error, "cannot encode RPC packet");
+        Vec::new()
+    })
+}
 
-        let packet_type = if args.is_req {
-            PacketType::RpcReq
-        } else {
-            PacketType::RpcResp
-        };
-
-        let mut buf = Vec::new();
-        cur_packet
-            .encode(&mut buf)
-            .expect("Vec<u8> buffer grows to fit encoded RpcPacket");
-        let mut zc_packet = ZCPacket::new_with_payload(&buf);
-        zc_packet.fill_peer_manager_hdr(args.from_peer, args.to_peer, packet_type as u8);
-        ret.push(zc_packet);
+/// 封装 RPC 分片，消息或描述符超过传输预算时返回具体原因。
+pub fn try_build_rpc_packet(
+    args: BuildRpcPacketArgs<'_>,
+) -> Result<Vec<ZCPacket>, RpcPacketBuildError> {
+    let max_len = max_rpc_packet_encoded_len_for_udp();
+    if args.content.len() > MAX_RPC_MERGER_BYTES {
+        return Err(RpcPacketBuildError::MessageTooLarge);
     }
-
-    ret
+    if args.rpc_desc.encoded_len() > max_len {
+        return Err(RpcPacketBuildError::MetadataTooLarge);
+    }
+    let single = build_rpc_piece(&args, 1, 0, &[]);
+    let base = single.encoded_len();
+    let single_body_room = max_len.saturating_sub(base);
+    let fits_single = base <= max_len
+        && (args.content.is_empty()
+            || args
+                .content
+                .len()
+                .saturating_add(1 + length_delimiter_len(args.content.len()))
+                <= single_body_room);
+    let (first, rest) = if fits_single {
+        (args.content, &[][..])
+    } else {
+        let first_capacity = piece_capacity(
+            build_rpc_piece(&args, MAX_RPC_PIECES, 0, &[]).encoded_len(),
+            max_len,
+        )?;
+        args.content
+            .split_at(first_capacity.min(args.content.len()))
+    };
+    let rest_capacity = if rest.is_empty() {
+        1
+    } else {
+        piece_capacity(
+            build_rpc_piece(&args, MAX_RPC_PIECES, MAX_RPC_PIECES - 1, &[]).encoded_len(),
+            max_len,
+        )?
+    };
+    let count = 1 + rest.len().div_ceil(rest_capacity);
+    if count > MAX_RPC_PIECES as usize {
+        return Err(RpcPacketBuildError::MessageTooLarge);
+    }
+    let packet_type = if args.is_req {
+        PacketType::RpcReq
+    } else {
+        PacketType::RpcResp
+    };
+    let mut packets = Vec::with_capacity(count);
+    for (idx, body) in std::iter::once(first)
+        .chain(rest.chunks(rest_capacity))
+        .enumerate()
+    {
+        let piece = build_rpc_piece(&args, count as u32, idx as u32, body);
+        let mut packet = ZCPacket::with_payload_capacity(piece.encoded_len());
+        piece
+            .encode(packet.mut_inner())
+            .expect("BytesMut grows to fit encoded RpcPacket");
+        packet.fill_peer_manager_hdr(args.from_peer, args.to_peer, packet_type as u8);
+        packets.push(packet);
+    }
+    Ok(packets)
 }
 
 #[cfg(test)]
@@ -372,6 +421,82 @@ mod tests {
     use super::accepted_compression_algo;
     #[cfg(not(feature = "zstd"))]
     use super::compress_packet;
+
+    #[test]
+    fn fragment_budget_and_reassembly_agree() {
+        use super::*;
+        for len in [0, 1, 127, 128, 1200, 1300, 4096] {
+            let content = vec![42; len];
+            let mut args = BuildRpcPacketArgs {
+                from_peer: 1,
+                to_peer: 2,
+                rpc_desc: RpcDescriptor::default(),
+                transaction_id: -1,
+                is_req: true,
+                content: &content,
+                trace_id: -1,
+                compression_info: RpcCompressionInfo {
+                    algo: CompressionAlgoPb::None as i32,
+                    ..Default::default()
+                },
+            };
+            for descriptor_len in [0, 1000, 1400] {
+                args.rpc_desc.domain_name = "a".repeat(descriptor_len);
+                let result = try_build_rpc_packet(BuildRpcPacketArgs {
+                    rpc_desc: args.rpc_desc.clone(),
+                    ..args
+                });
+                if descriptor_len == 1400 {
+                    assert_eq!(result.unwrap_err(), RpcPacketBuildError::MetadataTooLarge);
+                    continue;
+                }
+                let mut merger = PacketMerger::new();
+                let mut assembled = None;
+                for packet in result.unwrap().into_iter().rev() {
+                    assert!(packet.payload_len() <= max_rpc_packet_encoded_len_for_udp());
+                    assembled = merger
+                        .feed(RpcPacket::decode(packet.payload()).unwrap())
+                        .unwrap();
+                }
+                assert_eq!(assembled.unwrap().body, content);
+            }
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[tokio::test]
+    async fn rpc_receive_accepts_high_ratio_snapshots_within_budget() {
+        use super::*;
+        use rand::{Rng, SeedableRng};
+        let mut chunk = vec![0; 8192];
+        rand::rngs::StdRng::seed_from_u64(7).fill_bytes(&mut chunk);
+        let snapshot = chunk.repeat(64);
+        let encoded = crate::packet::compressor::DefaultCompressor::new()
+            .compress_raw(&snapshot, CompressorAlgo::ZstdDefault)
+            .await
+            .unwrap();
+        assert!(snapshot.len() > crate::packet::compressor::decompressed_size_limit(encoded.len()));
+        assert_eq!(
+            decompress_packet(CompressionAlgoPb::Zstd, &encoded)
+                .await
+                .unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            rpc_decompressed_size_limit(usize::MAX),
+            MAX_RPC_MERGER_BYTES
+        );
+        let over_budget = chunk.repeat(512);
+        let encoded = crate::packet::compressor::DefaultCompressor::new()
+            .compress_raw(&over_budget, CompressorAlgo::ZstdDefault)
+            .await
+            .unwrap();
+        assert!(
+            decompress_packet(CompressionAlgoPb::Zstd, &encoded)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn accepted_compression_matches_build_capabilities() {

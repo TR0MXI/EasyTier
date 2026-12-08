@@ -27,8 +27,8 @@ use crate::{
         rpc_types::{__rt::RpcClientFactory, descriptor::ServiceDescriptor, handler::Handler},
     },
     rpc::packet::{
-        BuildRpcPacketArgs, PacketMerger, accepted_compression_algo, build_rpc_packet,
-        compress_packet, decompress_packet,
+        BuildRpcPacketArgs, PacketMerger, accepted_compression_algo, compress_packet,
+        decode_rpc_body, try_build_rpc_packet,
     },
     tunnel::{
         Tunnel, TunnelError, ZCPacketStream,
@@ -203,7 +203,10 @@ impl Client {
                 };
 
                 if packet.is_request {
-                    tracing::warn!(?packet, "Received non-response packet");
+                    tracing::warn!(
+                        transaction_id = packet.transaction_id,
+                        "Received non-response packet"
+                    );
                     continue;
                 }
 
@@ -218,7 +221,11 @@ impl Client {
                     continue;
                 };
 
-                tracing::trace!(?packet, "Received response packet");
+                tracing::trace!(
+                    ?key,
+                    piece_idx = packet.piece_idx,
+                    "Received response packet"
+                );
 
                 let ret = inflight_request.merger.feed(packet);
                 match ret {
@@ -227,10 +234,9 @@ impl Client {
                         drop(inflight_request);
                         inflight_requests.remove(&key);
                         if let Some(sender) = sender
-                            && let Err(err) = sender.send(rpc_packet)
+                            && sender.send(rpc_packet).is_err()
                         {
                             tracing::warn!(
-                                ?err,
                                 ?key,
                                 "RPC response receiver is gone, removing inflight request"
                             );
@@ -360,7 +366,7 @@ impl Client {
                         }
                     };
 
-                let packets = build_rpc_packet(BuildRpcPacketArgs {
+                let packets = try_build_rpc_packet(BuildRpcPacketArgs {
                     from_peer: self.from_peer_id,
                     to_peer: self.to_peer_id,
                     rpc_desc,
@@ -372,10 +378,11 @@ impl Client {
                         algo: c_algo.into(),
                         accepted_algo: accepted_compression_algo().into(),
                     },
-                });
+                })
+                .map_err(|error| Error::MalformatRpcPacket(error.to_string()))?;
                 let timeout_dur = std::time::Duration::from_millis(ctrl.timeout_ms() as u64);
                 let rpc_ret = timeout(timeout_dur, self.do_rpc(packets, rx)).await;
-                let mut rpc_packet = match rpc_ret {
+                let rpc_packet = match rpc_ret {
                     Ok(Ok(packet)) => packet,
                     Ok(Err(err)) => {
                         if let (Some(metrics), Some(labels)) = (&self.metrics, &labels) {
@@ -409,14 +416,10 @@ impl Client {
                             last_active: Some(crate::foundation::time::Instant::now()),
                         },
                     );
-
-                    rpc_packet.body =
-                        decompress_packet(compression_info.algo(), &rpc_packet.body).await?;
                 }
-
-                assert_eq!(rpc_packet.transaction_id, transaction_id);
-
-                let rpc_resp = RpcResponse::decode(Bytes::from(rpc_packet.body))?;
+                debug_assert_eq!(rpc_packet.transaction_id, transaction_id);
+                let body = decode_rpc_body(rpc_packet.compression_info, rpc_packet.body).await?;
+                let rpc_resp = RpcResponse::decode(Bytes::from(body))?;
 
                 if let Some(err) = &rpc_resp.error {
                     if let (Some(metrics), Some(labels)) = (&self.metrics, &labels) {

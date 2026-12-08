@@ -129,6 +129,7 @@ struct PortalRuntime {
 pub(crate) struct PortalModule<N: PortalNetwork> {
     operation: Mutex<()>,
     network: Arc<N>,
+    #[cfg(any(feature = "web-client", test))]
     stats: Arc<StatsManager>,
     runtime_config: CoreRuntimeConfigStore,
     config: Option<Arc<StdRwLock<PortalRuntimeConfig>>>,
@@ -174,6 +175,7 @@ impl<N: PortalNetwork> PortalModule<N> {
         Ok(Arc::new(Self {
             operation: Mutex::new(()),
             network,
+            #[cfg(any(feature = "web-client", test))]
             stats,
             runtime_config,
             config: config.map(|config| Arc::new(StdRwLock::new(config))),
@@ -198,6 +200,7 @@ impl<N: PortalNetwork> PortalModule<N> {
     }
 
     /// 热替换客户端集合。未修改的客户端保留原会话，变更或删除的客户端执行标准清理流程，之后可以重新握手。调用方提供完整补丁生效后的运行快照供校验。
+    #[cfg(any(feature = "web-client", test))]
     pub async fn update_clients(
         &self,
         clients: Vec<PortalClientConfig>,
@@ -207,17 +210,13 @@ impl<N: PortalNetwork> PortalModule<N> {
         let Some(config) = self.config.as_ref() else {
             anyhow::bail!("VPN portal is not configured");
         };
-        if self.host.is_none() {
+        let Some(host) = self.host.as_ref() else {
             anyhow::bail!("VPN portal has no host adapter");
-        }
+        };
         let candidate = PortalRuntimeConfig { clients };
         validate_clients(&candidate, runtime)?;
 
-        self.host
-            .as_ref()
-            .expect("checked above")
-            .update_clients(&candidate.clients)
-            .await?;
+        host.update_clients(&candidate.clients).await?;
 
         let applied: BTreeSet<String> = candidate
             .clients

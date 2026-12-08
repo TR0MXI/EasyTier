@@ -59,7 +59,14 @@ impl PeerRpcManager {
         let tspt = self.tspt.clone();
         self.tasks.lock().spawn(async move {
             while let Some(Ok(packet)) = rx.next().await {
-                let dst_peer_id = packet.peer_manager_header().unwrap().to_peer_id.into();
+                let Some(header) = packet.peer_manager_header() else {
+                    tracing::warn!(
+                        ?packet,
+                        "drop rpc outbound packet without peer manager header"
+                    );
+                    continue;
+                };
+                let dst_peer_id = header.to_peer_id.into();
                 if let Err(e) = tspt.send(packet, dst_peer_id).await {
                     tracing::error!("send to rpc tspt error: {:?}", e);
                 }

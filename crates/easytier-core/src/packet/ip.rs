@@ -47,6 +47,17 @@ fn parse_ipv4_packet(payload: &[u8]) -> Option<ParsedIpPacket<'_>> {
     let payload_len = total_length.saturating_sub(header_len);
     let payload_end = payload_start.saturating_add(payload_len).min(payload.len());
 
+    let fragment_field = u16::from_be_bytes([payload[6], payload[7]]);
+    let is_non_initial_fragment = fragment_field & 0x1fff != 0;
+    let raw_protocol = payload[9];
+    // 与 IPv6 尾片语义一致：缺少传输层首部时，只有 ICMP 尾片保留协议以匹配已有响应记录，
+    // 其余尾片归入未指定协议，避免将分片载荷误解析为端口或在短尾片上绕过 ACL。
+    let protocol = if is_non_initial_fragment && raw_protocol != IP_PROTO_ICMP {
+        IP_PROTO_UNSPECIFIED
+    } else {
+        raw_protocol
+    };
+
     Some(ParsedIpPacket {
         src_ip: IpAddr::V4(Ipv4Addr::new(
             payload[12],
@@ -60,10 +71,10 @@ fn parse_ipv4_packet(payload: &[u8]) -> Option<ParsedIpPacket<'_>> {
             payload[18],
             payload[19],
         )),
-        protocol: payload[9],
+        protocol,
         transport_payload: payload.get(payload_start..payload_end)?,
-        is_non_initial_fragment: u16::from_be_bytes([payload[6], payload[7]]) & 0x1fff != 0,
-        is_fragment: u16::from_be_bytes([payload[6], payload[7]]) & 0x3fff != 0,
+        is_non_initial_fragment,
+        is_fragment: fragment_field & 0x3fff != 0,
         has_valid_length: header_len >= 20
             && total_length >= header_len
             && total_length <= payload.len(),

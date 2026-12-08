@@ -247,6 +247,8 @@ pub async fn upgrade_client_tunnel(
 }
 
 /// 接受服务端隧道并按协议选择安全升级。
+///
+/// 返回值中的布尔值表示隧道是否已完成安全升级。要求加密的调用方应在交付隧道前检查该值。
 pub async fn accept_or_upgrade_server_tunnel(
     tunnel: Box<dyn Tunnel>,
 ) -> Result<(Box<dyn Tunnel>, bool), TunnelError> {

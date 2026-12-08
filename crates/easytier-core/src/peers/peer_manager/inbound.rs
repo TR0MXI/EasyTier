@@ -174,9 +174,11 @@ impl PeerPacketRouter {
                     Err(_) => break,
                 }
             };
-            if let Some(batch) = self.route_packet(envelope, &mut foreign_counters).await {
+            if let Some((batch, ingress)) = self.route_packet(envelope, &mut foreign_counters).await
+            {
                 for packet in batch.into_batch() {
-                    if let Some(local) = self.handle_relay(LocalPacket::new(packet)).await {
+                    if let Some(local) = self.handle_relay(LocalPacket::new(packet), ingress).await
+                    {
                         worker.deliver(local).await;
                     }
                 }
@@ -188,7 +190,7 @@ impl PeerPacketRouter {
         &self,
         envelope: PeerPacketEnvelope,
         foreign_counters: &mut HashMap<String, ForeignForwardCounters>,
-    ) -> Option<ZCPacket> {
+    ) -> Option<(ZCPacket, PeerPacketIngress)> {
         let (mut ret, ingress) = envelope.into_parts();
         let Some(header) = ret.peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet, skip");
@@ -220,7 +222,7 @@ impl PeerPacketRouter {
             }
         }
         if to_peer_id == self.my_peer_id {
-            return Some(ret);
+            return Some((ret, ingress));
         }
         self.forward_packet(ret).await;
         None
@@ -318,8 +320,13 @@ impl PeerPacketRouter {
         }
     }
 
-    async fn handle_relay(&self, mut local: LocalPacket) -> Option<LocalPacket> {
+    async fn handle_relay(
+        &self,
+        mut local: LocalPacket,
+        ingress: PeerPacketIngress,
+    ) -> Option<LocalPacket> {
         let header = local.packet.peer_manager_header()?;
+        let from_peer_id = header.from_peer_id.get();
         let packet_type = header.packet_type;
         let is_encrypted = header.is_encrypted();
         if packet_type == PacketType::RelayHandshake as u8 {
@@ -343,26 +350,50 @@ impl PeerPacketRouter {
                 .await;
             return None;
         }
-        if self.encoding.is_secure_mode_enabled && is_encrypted {
-            match self
-                .relay_peer_map
-                .decrypt_if_needed(&mut local.packet)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::error!("secure session not found");
-                    return None;
+        if self.encoding.is_secure_mode_enabled {
+            if is_encrypted {
+                match self
+                    .relay_peer_map
+                    .decrypt_if_needed(&mut local.packet)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::error!("secure session not found");
+                        return None;
+                    }
+                    Err(e) => {
+                        tracing::error!(?e, "secure decrypt failed");
+                        return None;
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(?e, "secure decrypt failed");
-                    return None;
-                }
+            } else if requires_end_to_end_relay_decryption(true, ingress, from_peer_id) {
+                tracing::warn!(
+                    ?from_peer_id,
+                    packet_type,
+                    connection = ?ingress.peer_connection(),
+                    "dropping unencrypted relayed or spoofed packet in secure mode"
+                );
+                return None;
             }
         }
 
         Some(local)
     }
+}
+
+fn requires_end_to_end_relay_decryption(
+    secure_mode_enabled: bool,
+    ingress: PeerPacketIngress,
+    from_peer_id: PeerId,
+) -> bool {
+    // 安全模式下直连包已由 PeerSessionTunnelFilter 按直连对端会话完成认证解密；
+    // 经由其他对端转发而来（from_peer_id != ingress_peer_id，含伪造 from_peer_id = 0）的包必须经端到端中继密文校验。
+    secure_mode_enabled
+        && matches!(
+            ingress,
+            PeerPacketIngress::Peer { peer_id, .. } if peer_id != from_peer_id
+        )
 }
 
 pub(super) fn is_relay_data_zc_packet(packet: &ZCPacket) -> bool {
@@ -411,25 +442,24 @@ async fn try_handle_foreign_network_packet(
     let from_peer_id = pm_header.from_peer_id.get();
     let to_peer_id = pm_header.to_peer_id.get();
 
-    let Some(foreign_hdr) = packet.foreign_network_hdr() else {
-        return Err(packet);
+    let Some((foreign_hdr, foreign_network_name, _)) = packet.foreign_network_parts() else {
+        return Ok(());
     };
-    let foreign_network_name = foreign_hdr.get_network_name(packet.payload());
     let foreign_peer_id = foreign_hdr.get_dst_peer_id();
 
     let foreign_network_my_peer_id =
-        foreign_network_manager.get_network_peer_id(&foreign_network_name);
+        foreign_network_manager.get_network_peer_id(foreign_network_name);
 
     let buf_len = packet.batch_buf_len() as u64;
     let packet_count = packet.batch_len() as u64;
-    let counters = if let Some(cached) = foreign_counters.get(&foreign_network_name) {
+    let counters = if let Some(cached) = foreign_counters.get(foreign_network_name) {
         cached.clone()
     } else {
-        let created = ForeignForwardCounters::new(stats_manager, &foreign_network_name);
+        let created = ForeignForwardCounters::new(stats_manager, foreign_network_name);
         if foreign_counters.len() >= MAX_CACHED_FOREIGN_NETWORK_COUNTERS {
             foreign_counters.clear();
         }
-        foreign_counters.insert(foreign_network_name.clone(), created.clone());
+        foreign_counters.insert(foreign_network_name.to_owned(), created.clone());
         created
     };
 
@@ -438,12 +468,12 @@ async fn try_handle_foreign_network_packet(
         // 解出发给本节点的外层封装，转发内部数据包。
         counters.rx_bytes.add(buf_len);
         counters.rx_packets.add(packet_count);
+        let foreign_network_name = foreign_network_name.to_owned();
+        let Some(inner) = packet.try_into_foreign_network_packet() else {
+            return Ok(());
+        };
         if let Err(e) = foreign_network_manager
-            .forward_foreign_network_packet(
-                &foreign_network_name,
-                foreign_peer_id,
-                packet.foreign_network_packet(),
-            )
+            .forward_foreign_network_packet(&foreign_network_name, foreign_peer_id, inner)
             .await
         {
             tracing::debug!(
@@ -456,7 +486,7 @@ async fn try_handle_foreign_network_packet(
         Ok(())
     } else if Some(from_peer_id) == foreign_network_my_peer_id {
         // 将外部网络视角下的目的标识换为原网络的目的标识。
-        let Some(to_peer_id) = peer_map.get_origin_my_peer_id(&foreign_network_name, to_peer_id)
+        let Some(to_peer_id) = peer_map.get_origin_my_peer_id(foreign_network_name, to_peer_id)
         else {
             tracing::debug!(
                 ?foreign_network_name,
@@ -507,5 +537,41 @@ impl PeerManagerCore {
     #[cfg(feature = "proxy-packet")]
     pub(crate) fn local_packet_sender(&self) -> crate::peers::PacketRecvChan {
         self.peers.local_packet_sender()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{PeerConnId, PeerConnectionOrigin};
+
+    #[test]
+    fn secure_mode_requires_e2e_decryption_for_relayed_and_spoofed_peer_packets() {
+        let relay_ingress = PeerPacketIngress::Peer {
+            peer_id: 20,
+            conn_id: PeerConnId::nil(),
+            origin: PeerConnectionOrigin::Listener,
+        };
+        assert!(!requires_end_to_end_relay_decryption(
+            true,
+            PeerPacketIngress::Local,
+            99
+        ));
+        assert!(!requires_end_to_end_relay_decryption(
+            true,
+            relay_ingress,
+            20
+        ));
+        assert!(requires_end_to_end_relay_decryption(
+            true,
+            relay_ingress,
+            10
+        ));
+        assert!(requires_end_to_end_relay_decryption(true, relay_ingress, 0));
+        assert!(!requires_end_to_end_relay_decryption(
+            false,
+            relay_ingress,
+            10
+        ));
     }
 }

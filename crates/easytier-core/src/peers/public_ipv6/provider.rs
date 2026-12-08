@@ -228,6 +228,7 @@ impl PublicIpv6ProviderRuntime {
         }
     }
 
+    #[cfg(feature = "web-client")]
     pub(crate) async fn reconcile(&self) -> bool {
         let Some(service) = &self.service else {
             return false;

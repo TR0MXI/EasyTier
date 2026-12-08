@@ -1109,21 +1109,19 @@ fn connector_addrs_from_request(
 ) -> rpc_types::error::Result<(u16, Vec<SocketAddr>, Option<crate::proto::common::Ipv6Addr>)> {
     let listener_port = u16::try_from(request.listener_port)
         .map_err(|_| anyhow::anyhow!("listener_port out of range: {}", request.listener_port))?;
-    let mut connector_addrs = request
-        .connector_addrs
-        .into_iter()
-        .map(SocketAddr::from)
-        .collect::<Vec<_>>();
-    if connector_addrs.is_empty() {
-        connector_addrs.push(
-            request
-                .connector_addr
-                .ok_or_else(|| anyhow::anyhow!("connector_addr is required"))?
-                .into(),
-        );
+    if request.connector_addrs.is_empty() {
+        let addr = request
+            .connector_addr
+            .ok_or_else(|| anyhow::anyhow!("connector_addr is required"))?;
+        return Ok((listener_port, vec![addr.into()], request.preferred_src_ipv6));
     }
-    let mut deduped = Vec::with_capacity(connector_addrs.len());
-    for addr in connector_addrs {
+    let mut deduped = Vec::with_capacity(
+        request
+            .connector_addrs
+            .len()
+            .min(MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS),
+    );
+    for addr in request.connector_addrs.into_iter().map(SocketAddr::from) {
         if !deduped.contains(&addr) {
             deduped.push(addr);
         }
@@ -1256,7 +1254,7 @@ mod tests {
             listener_port: 11010,
             ..Default::default()
         };
-        for port in 1..=20 {
+        for port in [1, 1].into_iter().chain(2..=20) {
             request
                 .connector_addrs
                 .push(SocketAddr::from(([127, 0, 0, 1], port)).into());
@@ -1267,7 +1265,10 @@ mod tests {
 
         let (_, addrs, _) = connector_addrs_from_request(request).unwrap();
         assert_eq!(addrs.len(), MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS);
-        assert_eq!(addrs[0], SocketAddr::from(([127, 0, 0, 1], 1)));
+        assert_eq!(
+            addrs.iter().map(SocketAddr::port).collect::<Vec<_>>(),
+            (1..=16).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

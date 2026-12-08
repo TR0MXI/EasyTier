@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::foundation::time::{AtomicTimestampMs, CoarseClock};
 use crate::peers::util::shrink_dashmap;
+use crate::tunnel::encrypt::validate_session_algorithms;
 use crate::tunnel::secure_datagram::{SecureDatagramDirection, SecureDatagramSession};
 use crate::{config::PeerId, packet::ZCPacket};
 
@@ -191,7 +192,8 @@ impl PeerSessionStore {
         if session.is_valid() {
             Some(session)
         } else {
-            self.sessions.remove(lookup_key);
+            self.sessions
+                .remove_if(lookup_key, |_, entry| Arc::ptr_eq(&entry.session, &session));
             None
         }
     }
@@ -221,43 +223,14 @@ impl PeerSessionStore {
         recv_algorithm: String,
         peer_static_pubkey: Option<[u8; 32]>,
     ) -> Result<UpsertResponderSessionReturn, anyhow::Error> {
+        validate_session_algorithms(&send_algorithm, &recv_algorithm)?;
         tracing::event!(tracing::Level::INFO, ?key, "upsert_responder_session");
         let now_ms = self.now_ms();
-        let existing = self
-            .sessions
-            .get(key)
-            .map(|v| {
-                v.touch(now_ms);
-                v.session.clone()
-            })
-            .filter(|s| s.is_valid());
-        match existing {
-            None => {
-                let root_key = PeerSession::new_root_key();
-                let session_generation = 1u32;
-                let initial_epoch = 0u32;
-                let session = Arc::new(PeerSession::new(
-                    key.peer_id,
-                    root_key,
-                    session_generation,
-                    initial_epoch,
-                    send_algorithm,
-                    recv_algorithm,
-                    peer_static_pubkey,
-                ));
-                self.sessions.insert(
-                    key.clone(),
-                    PeerSessionEntry::new(session.clone(), self.now_ms()),
-                );
-                Ok(UpsertResponderSessionReturn {
-                    session,
-                    action: PeerSessionAction::Create,
-                    session_generation,
-                    root_key: Some(root_key),
-                    initial_epoch,
-                })
-            }
-            Some(session) => {
+        match self.sessions.entry(key.clone()) {
+            Entry::Occupied(entry) if entry.get().session.is_valid() => {
+                let entry = entry.get();
+                entry.touch(now_ms);
+                let session = entry.session.clone();
                 session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
                 session.check_or_set_peer_static_pubkey(peer_static_pubkey)?;
                 let local_gen = session.session_generation();
@@ -281,6 +254,28 @@ impl PeerSessionStore {
                     })
                 }
             }
+            entry => {
+                let root_key = PeerSession::new_root_key();
+                let session_generation = 1u32;
+                let initial_epoch = 0u32;
+                let session = Arc::new(PeerSession::new(
+                    key.peer_id,
+                    root_key,
+                    session_generation,
+                    initial_epoch,
+                    send_algorithm,
+                    recv_algorithm,
+                    peer_static_pubkey,
+                ));
+                entry.insert(PeerSessionEntry::new(session.clone(), now_ms));
+                Ok(UpsertResponderSessionReturn {
+                    session,
+                    action: PeerSessionAction::Create,
+                    session_generation,
+                    root_key: Some(root_key),
+                    initial_epoch,
+                })
+            }
         }
     }
 
@@ -300,6 +295,7 @@ impl PeerSessionStore {
             recv_algorithm,
             peer_static_pubkey,
         } = negotiated;
+        validate_session_algorithms(&send_algorithm, &recv_algorithm)?;
         match action {
             PeerSessionAction::Join => {
                 let Some(session) = self.get(key) else {
@@ -314,40 +310,43 @@ impl PeerSessionStore {
             }
             PeerSessionAction::Sync | PeerSessionAction::Create => {
                 let root_key = root_key_32.ok_or_else(|| anyhow!("missing root_key"))?;
-                if let Some(existing) = self.sessions.get(key)
-                    && !existing.session.is_valid()
-                {
-                    drop(existing);
-                    self.sessions.remove(key);
-                }
                 let now_ms = self.now_ms();
-                let session = {
-                    let entry = self.sessions.entry(key.clone()).or_insert_with(|| {
-                        PeerSessionEntry::new(
-                            Arc::new(PeerSession::new(
-                                key.peer_id,
-                                root_key,
-                                b_session_generation,
-                                initial_epoch,
-                                send_algorithm.clone(),
-                                recv_algorithm.clone(),
-                                peer_static_pubkey,
-                            )),
-                            now_ms,
-                        )
-                    });
-                    entry.touch(now_ms);
-                    entry.session.clone()
-                };
-                session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
-                session.check_or_set_peer_static_pubkey(peer_static_pubkey)?;
-                session.sync_root_key(
-                    root_key,
-                    b_session_generation,
-                    initial_epoch,
-                    matches!(action, PeerSessionAction::Sync),
-                );
-                Ok(session)
+                match self.sessions.entry(key.clone()) {
+                    Entry::Occupied(entry) if entry.get().session.is_valid() => {
+                        let entry = entry.get();
+                        entry.touch(now_ms);
+                        let session = &entry.session;
+                        session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
+                        session.check_or_set_peer_static_pubkey(peer_static_pubkey)?;
+                        // 同一握手的 CREATE 可能晚于另一条连接上的 SYNC 到达。
+                        if action == PeerSessionAction::Create
+                            && session.session_generation() == b_session_generation
+                            && session.root_key() == root_key
+                        {
+                            return Ok(session.clone());
+                        }
+                        session.sync_root_key(
+                            root_key,
+                            b_session_generation,
+                            initial_epoch,
+                            matches!(action, PeerSessionAction::Sync),
+                        );
+                        Ok(session.clone())
+                    }
+                    entry => {
+                        let session = Arc::new(PeerSession::new(
+                            key.peer_id,
+                            root_key,
+                            b_session_generation,
+                            initial_epoch,
+                            send_algorithm,
+                            recv_algorithm,
+                            peer_static_pubkey,
+                        ));
+                        entry.insert(PeerSessionEntry::new(session.clone(), now_ms));
+                        Ok(session)
+                    }
+                }
             }
         }
     }
@@ -581,6 +580,81 @@ mod tests {
         sb.encrypt_payload(b, a, &mut pkt2).unwrap();
         sa.decrypt_payload(b, a, &mut pkt2).unwrap();
         assert_eq!(pkt2.payload(), plaintext2);
+    }
+
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
+    #[test]
+    fn concurrent_responder_handshakes_share_one_session() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("net".into(), 20);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        store
+                            .upsert_responder_session(
+                                &key,
+                                None,
+                                "aes-gcm".into(),
+                                "aes-gcm".into(),
+                                None,
+                            )
+                            .unwrap()
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect();
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|result| result.action == PeerSessionAction::Create)
+                    .count(),
+                1
+            );
+            let stored = store.get(&key).unwrap();
+            assert!(
+                results
+                    .iter()
+                    .all(|result| Arc::ptr_eq(&result.session, &stored))
+            );
+        });
+    }
+
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
+    #[test]
+    fn delayed_create_preserves_synchronized_epoch() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("net".into(), 20);
+        let negotiated = |action, initial_epoch| NegotiatedPeerSession {
+            action,
+            b_session_generation: 1,
+            root_key_32: Some([7; 32]),
+            initial_epoch,
+            send_algorithm: "aes-gcm".into(),
+            recv_algorithm: "aes-gcm".into(),
+            peer_static_pubkey: None,
+        };
+        let synchronized = store
+            .apply_initiator_action(&key, negotiated(PeerSessionAction::Sync, 4))
+            .unwrap();
+        let created = store
+            .apply_initiator_action(&key, negotiated(PeerSessionAction::Create, 0))
+            .unwrap();
+        assert!(Arc::ptr_eq(&synchronized, &created));
+        assert_eq!(created.next_sync_epoch(), 5);
     }
 
     #[test]

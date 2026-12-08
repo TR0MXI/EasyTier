@@ -157,6 +157,7 @@ impl CoreRuntimeConfigStore {
         self.inner.peer_changes.send_modify(|version| *version += 1);
     }
 
+    #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6", test))]
     pub(crate) fn update_peer_with(&self, update: impl FnOnce(&mut PeerRuntimeSnapshot)) {
         let _update = self.inner.update.lock();
         let mut config = self.inner.snapshot.load_full().as_ref().clone();

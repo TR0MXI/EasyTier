@@ -129,7 +129,6 @@ pub(super) fn decompress_into_uninit(
     expected_len: usize,
     out: &mut [MaybeUninit<u8>],
 ) -> anyhow::Result<usize> {
-    super::ensure_declared_decompressed_len(data.len(), expected_len)?;
     anyhow::ensure!(
         out.len() >= expected_len,
         "output spare capacity {} is smaller than expected length {}",
@@ -149,13 +148,18 @@ pub(super) fn decompress_into_uninit(
 }
 
 #[cfg(feature = "zstd")]
-pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decompress(
+    data: &[u8],
+    compress_algo: CompressorAlgo,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
     DCTX.with_borrow_mut(|dctx| {
-        let limit = super::decompressed_size_limit(data.len());
-
         // 优先遍历所有 Zstd 帧头读取精确解压总长度（兼容多帧拼接输入），一次分配完成。
         if let Some(expected) = bulk::Decompressor::upper_bound(data) {
-            super::ensure_declared_decompressed_len(data.len(), expected)?;
+            anyhow::ensure!(
+                expected <= limit,
+                "declared decompressed length {expected} exceeds limit {limit}"
+            );
             return dctx.decompress(data, expected).with_context(|| {
                 format!(
                     "Failed to decompress data with algorithm: {:?}",
@@ -168,6 +172,7 @@ pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::
         for capacity in [2, 4, 8, 16]
             .map(|factor| data.len().saturating_mul(factor))
             .into_iter()
+            .take_while(|&size| size < limit)
             .chain([limit])
         {
             match dctx.decompress(data, capacity) {
@@ -184,7 +189,11 @@ pub(super) fn decompress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(super) fn decompress(_data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decompress(
+    _data: &[u8],
+    compress_algo: CompressorAlgo,
+    _limit: usize,
+) -> anyhow::Result<Vec<u8>> {
     unavailable(compress_algo)
 }
 

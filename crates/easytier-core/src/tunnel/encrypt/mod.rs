@@ -435,6 +435,24 @@ pub(crate) fn validate_algorithm_with_factory(
     }
 }
 
+pub(crate) fn validate_session_algorithm(name: &str) -> Result<(), Error> {
+    let algorithm = name
+        .parse()
+        .map_err(|_| Error::InvalidAlgorithm(name.to_owned()))?;
+    if !is_aead_algorithm(algorithm) {
+        return Err(Error::InvalidAlgorithm(name.to_owned()));
+    }
+    if !algorithm_is_available(algorithm) {
+        return Err(Error::AlgorithmUnavailable(algorithm.to_string()));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_session_algorithms(send: &str, recv: &str) -> Result<(), Error> {
+    validate_session_algorithm(send)?;
+    validate_session_algorithm(recv)
+}
+
 #[cfg(test)]
 pub(crate) fn validate_algorithm(algorithm: &str) -> Result<(), Error> {
     validate_algorithm_with_factory(algorithm, None)
@@ -545,6 +563,18 @@ pub(super) mod tests {
         right.decrypt(&mut left_packet).unwrap();
         assert_eq!(left_packet.payload(), plaintext);
         assert_eq!(right_packet.payload(), plaintext);
+    }
+
+    #[test]
+    fn secure_session_requires_aead_in_both_directions() {
+        assert!(matches!(
+            validate_session_algorithms("xor", "xor"),
+            Err(Error::InvalidAlgorithm(_))
+        ));
+        if algorithm_is_available(EncryptionAlgorithm::AesGcm) {
+            assert!(validate_session_algorithms("aes-gcm", "xor").is_err());
+            assert!(validate_session_algorithms("aes-gcm", "aes-256-gcm").is_ok());
+        }
     }
 
     #[test]

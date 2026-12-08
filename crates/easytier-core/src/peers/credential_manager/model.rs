@@ -141,6 +141,7 @@ impl CredentialGrant {
         Ok(())
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(super) fn for_attached_peer(groups: Vec<String>) -> Self {
         Self {
             groups,

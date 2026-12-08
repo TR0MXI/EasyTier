@@ -178,14 +178,17 @@ impl IcmpProxyEngine {
         let Some((_, entry)) = self.nat_table.remove(&key) else {
             return Vec::new();
         };
-        let Some(payload_len) = packet.len().checked_sub(ipv4.header_len() as usize) else {
+        let header_len = usize::from(ipv4.header_len());
+        let Some(payload_len) = packet.len().checked_sub(header_len) else {
             return Vec::new();
         };
         let ip_id = ipv4.ident();
+        // compose_ipv4_packet 固定写回 20 字节标准 IPv4 首部，存在 IPv4 选项时前移切片起点以保留 ICMP 载荷对齐。
+        let options_len = header_len - IPV4_HEADER_LEN;
         let mut responses = Vec::new();
         let _ = compose_ipv4_packet(
             ComposeIpv4PacketArgs {
-                buf: packet,
+                buf: &mut packet[options_len..],
                 src_v4: &entry.mapped_destination,
                 dst_v4: &entry.source_ip,
                 next_protocol: IpProtocol::Icmp,
@@ -555,5 +558,64 @@ mod tests {
                 && header.to_peer_id.get() == 101
                 && header.is_no_proxy()
         }));
+    }
+
+    #[test]
+    fn socket_reply_with_ipv4_options_preserves_icmp_payload() {
+        let engine = engine(Some(ProxyCidrRule {
+            cidr: "127.0.0.0/24".parse().unwrap(),
+            mapped_cidr: Some("10.10.10.0/24".parse().unwrap()),
+        }));
+        let destination = "127.0.0.42".parse().unwrap();
+        let request = echo_request_with_payload(
+            "10.0.0.2".parse().unwrap(),
+            "10.10.10.42".parse().unwrap(),
+            b"hello-icmp",
+        );
+        assert!(matches!(
+            engine.handle_peer_packet(
+                &request,
+                IcmpProxyContext {
+                    virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
+                    ..Default::default()
+                },
+            ),
+            IcmpProxyAction::SendToSocket { .. }
+        ));
+
+        let icmp_len = ICMP_ECHO_HEADER_LEN + b"hello-icmp".len();
+        let header_len = IPV4_HEADER_LEN + 4;
+        let mut response = vec![0u8; header_len + icmp_len];
+        // 填充 4 字节非零选项，验证不会污染重写后的 ICMP 首部。
+        response[IPV4_HEADER_LEN..header_len].copy_from_slice(&[1, 1, 1, 1]);
+        {
+            let mut ipv4 = Ipv4Packet::new_unchecked(&mut response);
+            ipv4.set_version(4);
+            ipv4.set_header_len(header_len as u8);
+            ipv4.set_total_len((header_len + icmp_len) as u16);
+            ipv4.set_ident(99);
+            ipv4.set_hop_limit(64);
+            ipv4.set_next_header(IpProtocol::Icmp);
+            ipv4.set_src_addr(destination);
+            ipv4.set_dst_addr("10.0.0.1".parse().unwrap());
+            let mut reply = Icmpv4Packet::new_unchecked(ipv4.payload_mut());
+            reply.set_msg_type(Icmpv4Message::EchoReply);
+            reply.set_msg_code(0);
+            reply.set_echo_ident(7);
+            reply.set_echo_seq_no(11);
+            reply.data_mut().copy_from_slice(b"hello-icmp");
+            reply.fill_checksum();
+            ipv4.fill_checksum();
+        }
+
+        let replies = engine.handle_socket_response(destination, &mut response);
+        assert_eq!(replies.len(), 1);
+        let ipv4 = Ipv4Packet::new_checked(replies[0].payload()).unwrap();
+        assert_eq!(usize::from(ipv4.header_len()), IPV4_HEADER_LEN);
+        let reply = Icmpv4Packet::new_checked(ipv4.payload()).unwrap();
+        assert_eq!(reply.msg_type(), Icmpv4Message::EchoReply);
+        assert_eq!(reply.echo_ident(), 7);
+        assert_eq!(reply.echo_seq_no(), 11);
+        assert_eq!(reply.data(), b"hello-icmp");
     }
 }

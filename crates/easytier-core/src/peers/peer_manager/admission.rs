@@ -90,7 +90,7 @@ pub(crate) async fn close_peer_conn(
 ) -> Result<(), Error> {
     let ret = peers.close_peer_conn(peer_id, conn_id).await;
     tracing::info!("close_peer_conn in peer map: {:?}", ret);
-    if ret.is_ok() || !matches!(ret.as_ref().unwrap_err(), Error::NotFound) {
+    if !matches!(ret, Err(Error::NotFound)) {
         return ret;
     }
 
@@ -99,7 +99,7 @@ pub(crate) async fn close_peer_conn(
         .close_peer_conn(peer_id, conn_id)
         .await;
     tracing::info!("close_peer_conn in foreign network client: {:?}", ret);
-    if ret.is_ok() || !matches!(ret.as_ref().unwrap_err(), Error::NotFound) {
+    if !matches!(ret, Err(Error::NotFound)) {
         return ret;
     }
 
@@ -361,6 +361,7 @@ impl PeerManagerCore {
             .await
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) async fn add_attached_ring_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -386,6 +387,7 @@ impl PeerManagerCore {
             .await
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) async fn add_attached_ring_tunnel_as_server(
         &self,
         tunnel: Box<dyn Tunnel>,

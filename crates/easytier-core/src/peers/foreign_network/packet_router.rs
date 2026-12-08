@@ -110,13 +110,19 @@ impl ForeignNetworkPacketRouter {
 
                 for mut zc_packet in zc_packet.into_batch() {
                     let buf_len = zc_packet.buf_len();
-                    if !is_locally_originated {
+                    let Some(item_hdr) = zc_packet.peer_manager_header() else {
+                        tracing::warn!("invalid batched packet in foreign network, skip");
+                        continue;
+                    };
+                    let item_from_peer_id = item_hdr.from_peer_id.get();
+                    let item_packet_type = item_hdr.packet_type;
+                    let item_is_encrypted = item_hdr.is_encrypted();
+                    if item_from_peer_id != my_node_id {
                         traffic_metrics
-                            .record_rx(from_peer_id, packet_type, buf_len as u64)
+                            .record_rx(item_from_peer_id, item_packet_type, buf_len as u64)
                             .await;
                     }
-                    let hdr = zc_packet.peer_manager_header().unwrap();
-                    if relay_peer_map.is_secure_mode_enabled() && hdr.is_encrypted() {
+                    if relay_peer_map.is_secure_mode_enabled() && item_is_encrypted {
                         match relay_peer_map.decrypt_if_needed(&mut zc_packet).await {
                             Ok(true) => {}
                             Ok(false) => {
@@ -130,19 +136,23 @@ impl ForeignNetworkPacketRouter {
                         }
                     }
 
-                    if packet_type == PacketType::TaRpc as u8
-                        || packet_type == PacketType::RpcReq as u8
-                        || packet_type == PacketType::RpcResp as u8
+                    if item_packet_type == PacketType::TaRpc as u8
+                        || item_packet_type == PacketType::RpcReq as u8
+                        || item_packet_type == PacketType::RpcResp as u8
                     {
                         counters.rx_bytes.add(buf_len as u64);
                         counters.rx_packets.inc();
-                        rpc_sender.send(zc_packet).unwrap();
+                        if rpc_sender.send(zc_packet).is_err() {
+                            tracing::debug!(
+                                "foreign network rpc receiver closed, dropping rpc packet"
+                            );
+                        }
                         continue;
                     }
                     tracing::trace!(
-                        ?packet_type,
+                        packet_type = ?item_packet_type,
                         ?len,
-                        ?from_peer_id,
+                        from_peer_id = ?item_from_peer_id,
                         ?to_peer_id,
                         "ignore packet in foreign network"
                     );

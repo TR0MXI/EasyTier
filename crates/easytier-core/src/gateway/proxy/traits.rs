@@ -18,6 +18,7 @@ pub(crate) struct ProxyRuntimeSnapshot {
     pub enable_exit_node: bool,
     pub smoltcp_enabled: bool,
     pub latency_first: bool,
+    #[cfg(feature = "proxy-smoltcp-stack")]
     pub overlay_mtu: u16,
 }
 
@@ -30,6 +31,7 @@ impl Default for ProxyRuntimeSnapshot {
             enable_exit_node: false,
             smoltcp_enabled: false,
             latency_first: false,
+            #[cfg(feature = "proxy-smoltcp-stack")]
             overlay_mtu: 1280,
         }
     }

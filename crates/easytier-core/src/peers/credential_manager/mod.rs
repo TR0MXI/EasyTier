@@ -5,7 +5,6 @@ mod tests;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
-    time::Duration,
 };
 
 use atomic_shim::{AtomicI64, AtomicU64};
@@ -181,6 +180,8 @@ impl CredentialManager {
     ) -> Result<R, String> {
         self.ensure_storage_available()
             .map_err(|error| error.to_string())?;
+        // 所有可能占用新标识或公钥的写入均按 storage_lock → state 加锁，
+        // 避免持久化期间另一个来源预留同一身份。验证握手的读路径只使用 state。
         let _storage_guard = self.storage_lock.lock();
         let Some((updated, result)) = ({
             let state = self.state.lock();
@@ -267,13 +268,16 @@ impl CredentialManager {
                     CredentialGrant::new(groups, allow_relay, allowed_proxy_cidrs, reusable)
                         .map_err(|error| error.to_string())?;
 
+                let expiry_unix = i64::try_from(ttl.as_secs())
+                    .ok()
+                    .and_then(|seconds| now.checked_add(seconds))
+                    .ok_or("credential expiry exceeds the Unix timestamp range")?;
                 let (entry, secret) = loop {
-                    let generated = Self::build_entry(grant.clone(), ttl);
+                    let generated = Self::build_entry(grant.clone(), now, expiry_unix);
                     if !Self::pubkey_in_use_in(&updated, state, &generated.0.pubkey) {
                         break generated;
                     }
                 };
-                let expiry_unix = entry.expiry_unix;
                 updated.insert(id.clone(), entry);
                 Ok(Some((
                     updated,
@@ -290,14 +294,15 @@ impl CredentialManager {
         Ok(result.or(unchanged).expect("either changed or unchanged"))
     }
 
-    fn build_entry(grant: CredentialGrant, ttl: Duration) -> (CredentialEntry, String) {
+    fn build_entry(
+        grant: CredentialGrant,
+        now: i64,
+        expiry_unix: i64,
+    ) -> (CredentialEntry, String) {
         let private = StaticSecret::random();
         let public = PublicKey::from(&private);
         let pubkey = BASE64_STANDARD.encode(public.as_bytes());
         let secret = BASE64_STANDARD.encode(private.as_bytes());
-
-        let now = current_unix_timestamp();
-        let expiry_unix = now + ttl.as_secs() as i64;
 
         let entry = CredentialEntry {
             pubkey,
@@ -323,6 +328,7 @@ impl CredentialManager {
         )
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub fn register_ephemeral_credential(
         &self,
         public_key: [u8; 32],
@@ -336,6 +342,7 @@ impl CredentialManager {
             created_at_unix: current_unix_timestamp(),
         };
 
+        let _storage_guard = self.storage_lock.lock();
         let mut state = self.state.lock();
         if Self::pubkey_in_use_in(&state.base, &state, &entry.pubkey) {
             return Err("credential public key is already registered".to_owned());
@@ -347,6 +354,7 @@ impl CredentialManager {
         Ok(credential_id)
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub fn update_ephemeral_credential_groups(
         &self,
         credential_id: uuid::Uuid,
@@ -362,6 +370,7 @@ impl CredentialManager {
         Some(true)
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub fn revoke_ephemeral_credential(&self, credential_id: uuid::Uuid) -> bool {
         let mut state = self.state.lock();
         let removed = state.ephemeral.remove(&credential_id).is_some();
@@ -525,6 +534,7 @@ impl CredentialManager {
         self.ensure_storage_available()
             .map_err(|error| error.to_string())?;
         let replacement = Self::build_managed_entries(credentials, CredentialId::parse)?;
+        let _storage_guard = self.storage_lock.lock();
         let mut state = self.state.lock();
         Self::validate_managed_conflicts(&state, &replacement)?;
         state.managed = replacement;
@@ -539,6 +549,7 @@ impl CredentialManager {
         credentials: &[ManagedCredentialConfig],
     ) -> Result<ManagedCredentialReplacement<'_>, String> {
         let replacement = Self::build_managed_entries(credentials, CredentialId::parse)?;
+        let _storage_guard = self.storage_lock.lock();
         let mut state = self.state.lock();
         if state.pending_managed.is_some() {
             return Err("managed credential replacement is already pending".to_owned());

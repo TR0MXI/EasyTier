@@ -13,6 +13,8 @@ pub(super) mod consts {
 
     pub const SOCKS5_AUTH_METHOD_NONE:                 u8 = 0x00;
 
+    pub const SOCKS5_AUTH_NO_ACCEPTABLE_METHODS:      u8 = 0xff;
+
     pub const SOCKS5_CMD_TCP_CONNECT:                  u8 = 0x01;
 
     pub const SOCKS5_ADDR_TYPE_IPV4:                   u8 = 0x01;
@@ -35,6 +37,9 @@ pub(crate) enum SocksError {
 
     #[error("Unsupported SOCKS version `{0}`.")]
     UnsupportedSocksVersion(u8),
+
+    #[error("No acceptable SOCKS authentication method")]
+    NoAcceptableMethod,
 
     #[error("Error with reply: {0}.")]
     ReplyError(#[from] ReplyError),

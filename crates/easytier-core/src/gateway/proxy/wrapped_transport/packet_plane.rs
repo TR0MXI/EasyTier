@@ -52,6 +52,7 @@ pub(super) struct WrappedTransportPacketState {
 }
 
 impl WrappedTransportPacketState {
+    #[cfg(any(feature = "proxy-smoltcp-stack", test))]
     pub(super) fn source(&self, transport: WrappedTransportKind) -> &TransportSourceState {
         match transport {
             WrappedTransportKind::Kcp => &self.kcp,

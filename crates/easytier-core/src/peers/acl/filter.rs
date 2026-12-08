@@ -231,9 +231,16 @@ impl AclFilter {
         let payload = packet.payload();
 
         let parsed = parse_ip_packet(payload)?;
-        let (src_port, dst_port) =
-            parse_transport_ports(parsed.protocol, parsed.transport_payload)?;
-        let acl_protocol = acl_protocol(parsed.protocol);
+        let (protocol, (src_port, dst_port), can_use_allow_record) =
+            match parse_transport_ports(parsed.protocol, parsed.transport_payload) {
+                Some(ports) => (
+                    acl_protocol(parsed.protocol),
+                    ports,
+                    parsed.can_use_allow_record(is_in),
+                ),
+                // IP 地址仍可用于链判定；缺少传输首部时不匹配端口或登记响应记录。
+                None => (Protocol::Unspecified, (None, None), false),
+            };
 
         let src_groups = packet
             .get_src_peer_id()
@@ -250,12 +257,12 @@ impl AclFilter {
                 dst_ip: parsed.dst_ip,
                 src_port,
                 dst_port,
-                protocol: acl_protocol,
+                protocol,
                 packet_size: payload.len(),
                 src_groups,
                 dst_groups,
             },
-            parsed.can_use_allow_record(is_in),
+            can_use_allow_record,
         ))
     }
 
@@ -333,7 +340,7 @@ impl AclFilter {
         }
 
         let is_local_dst = match packet_info.dst_ip {
-            IpAddr::V4(dst) => dst == my_ipv4().unwrap_or(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(dst) => my_ipv4().is_some_and(|local| dst == local),
             IpAddr::V6(dst) => is_local_ipv6(dst),
         };
 
@@ -602,6 +609,71 @@ mod tests {
     }
 
     #[test]
+    fn classify_chain_type_keeps_unspecified_ipv4_as_forward_when_no_local_ipv4() {
+        let packet_info = packet_info(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        let chain = AclFilter::classify_chain_type(true, &packet_info, || None, |_| false);
+
+        assert_eq!(chain, ChainType::Forward);
+    }
+
+    #[test]
+    fn ipv4_non_initial_fragments_do_not_spoof_ports_or_fail_open_acl() {
+        let filter = AclFilter::new();
+        filter.reload_rules(Some(&Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "inbound".into(),
+                    chain_type: ChainType::Inbound as i32,
+                    enabled: true,
+                    default_action: Action::Drop as i32,
+                    rules: vec![Rule {
+                        name: "allow_tcp_8081".into(),
+                        enabled: true,
+                        action: Action::Allow as i32,
+                        protocol: Protocol::Tcp as i32,
+                        ports: vec!["8081".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        }));
+
+        for payload_len in [8usize, 24usize] {
+            let total_len = 20 + payload_len;
+            let mut bytes = vec![0u8; total_len];
+            bytes[0] = 0x45;
+            bytes[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            // 非首片（offset = 1 * 8 = 8）。
+            bytes[6..8].copy_from_slice(&1u16.to_be_bytes());
+            bytes[9] = IP_PROTO_TCP;
+            bytes[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            bytes[16..20].copy_from_slice(&[10, 0, 0, 2]);
+            // 在分片载荷前 4 字节伪造被放行的端口 8081。
+            bytes[20..22].copy_from_slice(&12345u16.to_be_bytes());
+            bytes[22..24].copy_from_slice(&8081u16.to_be_bytes());
+
+            let mut packet = ZCPacket::new_with_payload(&bytes);
+            packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            let (info, can_use_allow_record) = filter
+                .extract_packet_info(&packet, true, &TestRoute)
+                .expect("non-initial IPv4 fragment must still produce ACL info");
+            assert_eq!(info.protocol, Protocol::Unspecified);
+            assert_eq!((info.src_port, info.dst_port), (None, None));
+            assert!(!can_use_allow_record);
+            assert!(!filter.process_packet_with_acl(
+                &packet,
+                true,
+                || Some(Ipv4Addr::new(10, 0, 0, 2)),
+                |_| false,
+                &TestRoute,
+            ));
+        }
+    }
+
+    #[test]
     fn classify_chain_type_treats_public_ipv6_lease_as_inbound() {
         let leased_ipv6 = Ipv6Addr::new(0x2001, 0xdb8, 0x100, 0, 0, 0, 0, 0x123);
         let packet_info = packet_info(IpAddr::V6(leased_ipv6));
@@ -786,7 +858,7 @@ mod tests {
                         chain_type: ChainType::Inbound as i32,
                         enabled: true,
                         default_action: action as i32,
-                        rules: [Protocol::Tcp, Protocol::Udp]
+                        rules: [Protocol::Tcp, Protocol::Udp, Protocol::Any]
                             .into_iter()
                             .map(|protocol| Rule {
                                 name: format!("allow_{protocol:?}_8081"),
@@ -808,6 +880,13 @@ mod tests {
             );
             assert!(filter.process_packet_with_acl(&packet, false, || None, |_| false, &TestRoute));
             assert!(filter.outbound_allow_records.is_empty());
+        }
+    }
+
+    #[test]
+    fn incomplete_transport_headers_follow_the_ip_acl() {
+        for protocol in [IP_PROTO_TCP, IP_PROTO_UDP] {
+            assert_ipv6_unknown_payload_follows_acl(protocol, &[]);
         }
     }
 

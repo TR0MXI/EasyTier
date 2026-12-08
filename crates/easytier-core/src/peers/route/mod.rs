@@ -152,6 +152,7 @@ pub trait Route {
         None
     }
 
+    #[cfg(feature = "proxy-packet")]
     fn get_peer_id_by_ip(&self, ip: &std::net::IpAddr) -> Option<PeerId> {
         match ip {
             std::net::IpAddr::V4(v4) => self.get_peer_id_by_ipv4(v4),
@@ -193,6 +194,7 @@ pub trait Route {
 
     async fn refresh_acl_groups(&self) {}
 
+    #[cfg(feature = "proxy-packet")]
     fn get_peer_groups_by_ip(&self, ip: &std::net::IpAddr) -> Arc<Vec<String>> {
         match self.get_peer_id_by_ip(ip) {
             Some(peer_id) => self.get_peer_groups(peer_id),

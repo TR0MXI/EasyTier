@@ -310,14 +310,17 @@ impl SyncRouteSession {
         foreign_network: &RouteForeignNetworkInfos,
         dst_peer_id: PeerId,
     ) {
-        for item in foreign_network.infos.iter() {
-            if item.key.as_ref().unwrap().peer_id == dst_peer_id {
+        for item in &foreign_network.infos {
+            let (Some(key), Some(value)) = (&item.key, &item.value) else {
+                continue;
+            };
+            if key.peer_id == dst_peer_id {
                 continue;
             }
             self.dst_saved_foreign_network_versions
-                .entry(item.key.clone().unwrap())
+                .entry(key.clone())
                 .or_default()
-                .set_if_larger(item.value.as_ref().unwrap().version);
+                .set_if_larger(value.version);
         }
     }
 

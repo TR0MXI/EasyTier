@@ -1,6 +1,6 @@
 //! 在 UDP 套接字上响应 STUN 绑定请求。
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -31,6 +31,14 @@ pub fn build_stun_response(addr: SocketAddr, req_buf: &[u8]) -> anyhow::Result<S
         .map_err(|e| anyhow::anyhow!("stun decode error: {:?}", e))?
         .map_err(|e| anyhow::anyhow!("stun decode broken message error: {:?}", e))?;
 
+    if req_msg.class() != MessageClass::Request || req_msg.method() != BINDING {
+        anyhow::bail!(
+            "unexpected stun message class={:?} method={:?}",
+            req_msg.class(),
+            req_msg.method()
+        );
+    }
+
     let tid = req_msg.transaction_id();
     // 仅响应事务标识以 0xdeadbeef 开头的 EasyTier STUN 请求。
     if tid.as_bytes()[0..4] != [0xde, 0xad, 0xbe, 0xef] {
@@ -47,7 +55,7 @@ pub fn build_stun_response(addr: SocketAddr, req_buf: &[u8]) -> anyhow::Result<S
 
     let mut encoder = MessageEncoder::new();
     let bytes = encoder
-        .encode_into_bytes(resp_msg.clone())
+        .encode_into_bytes(resp_msg)
         .map_err(|e| anyhow::anyhow!("stun encode error: {:?}", e))?;
 
     let change_req = req_msg
@@ -85,9 +93,9 @@ where
         }
         StunResponseSendSource::NewSocket => {
             let bind_addr = if addr.is_ipv4() {
-                "0.0.0.0:0".parse().unwrap()
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
             } else {
-                "[::]:0".parse().unwrap()
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
             };
             let socket = factory
                 .bind_udp(
@@ -198,6 +206,16 @@ mod tests {
             )));
         }
         MessageEncoder::new().encode_into_bytes(request).unwrap()
+    }
+
+    #[test]
+    fn build_stun_response_rejects_non_request_messages() {
+        let response_msg =
+            Message::<Attribute>::new(MessageClass::SuccessResponse, BINDING, u32_to_tid(7));
+        let mut encoder = MessageEncoder::new();
+        let bytes = encoder.encode_into_bytes(response_msg).unwrap();
+
+        assert!(build_stun_response("127.0.0.1:1234".parse().unwrap(), &bytes).is_err());
     }
 
     #[test]

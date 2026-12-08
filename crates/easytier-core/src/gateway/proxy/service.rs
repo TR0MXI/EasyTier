@@ -59,6 +59,7 @@ fn runtime_snapshot(
         enable_exit_node: config.services.proxy.enable_exit_node,
         smoltcp_enabled,
         latency_first: config.peer.flags.latency_first && !config.peer.flags.p2p_only,
+        #[cfg(feature = "proxy-smoltcp-stack")]
         overlay_mtu: crate::packet::mss::effective_overlay_mtu(&config.peer.flags, true),
     }
 }

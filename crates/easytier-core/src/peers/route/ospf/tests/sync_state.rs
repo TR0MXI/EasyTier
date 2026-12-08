@@ -276,3 +276,43 @@ fn initiator_session_ignores_liveness_timeout() {
     assert!(!session.clear_stale_dst_initiator());
     assert!(session.dst_is_initiator.load(Ordering::Relaxed));
 }
+
+#[test]
+fn foreign_network_version_sync_skips_incomplete_entries() {
+    let session = SyncRouteSession::new(1, 2);
+    let missing_val_key = ForeignNetworkRouteInfoKey {
+        peer_id: 4,
+        network_name: "missing-val".to_owned(),
+    };
+    let valid_key = ForeignNetworkRouteInfoKey {
+        peer_id: 3,
+        network_name: "foreign-a".to_owned(),
+    };
+    let infos = RouteForeignNetworkInfos {
+        infos: vec![
+            route_foreign_network_infos::Info {
+                key: None,
+                value: Some(ForeignNetworkRouteInfoEntry {
+                    version: 1,
+                    ..Default::default()
+                }),
+            },
+            route_foreign_network_infos::Info {
+                key: Some(missing_val_key.clone()),
+                value: None,
+            },
+            route_foreign_network_infos::Info {
+                key: Some(valid_key.clone()),
+                value: Some(ForeignNetworkRouteInfoEntry {
+                    version: 7,
+                    ..Default::default()
+                }),
+            },
+        ],
+    };
+
+    session.update_dst_saved_foreign_network_version(&infos, 2);
+    assert!(!session.check_saved_foreign_network_version_update_to_date(&missing_val_key, 1));
+    assert!(session.check_saved_foreign_network_version_update_to_date(&valid_key, 7));
+    assert!(!session.check_saved_foreign_network_version_update_to_date(&valid_key, 8));
+}

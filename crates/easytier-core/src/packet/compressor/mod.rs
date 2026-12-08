@@ -111,12 +111,11 @@ fn hash_flow_key(key: &FlowKey) -> u32 {
     ((h >> 32) ^ h) as u32
 }
 
-#[cfg(any(feature = "zstd", feature = "lzo"))]
-fn decompressed_size_limit(compressed_len: usize) -> usize {
+pub(crate) fn decompressed_size_limit(compressed_len: usize) -> usize {
     compressed_len.saturating_mul(32).max(64 * 1024)
 }
 
-#[cfg(any(feature = "zstd", feature = "lzo"))]
+#[cfg(feature = "zstd")]
 fn ensure_declared_decompressed_len(
     compressed_len: usize,
     expected_len: usize,
@@ -298,7 +297,7 @@ impl DefaultCompressor {
             }
         }
 
-        let buf = decompress_payload(&zc_packet.payload()[..text_len], algo, Some(expected_len))?;
+        let buf = Self::decompress_raw(&zc_packet.payload()[..text_len], algo, expected_len)?;
 
         if buf.len() != expected_len {
             anyhow::bail!(
@@ -331,24 +330,34 @@ impl DefaultCompressor {
         }
     }
 
-    pub async fn decompress_raw(
-        &self,
+    fn decompress_raw(
         data: &[u8],
         compress_algo: CompressorAlgo,
+        max_output_len: usize,
     ) -> Result<Vec<u8>, Error> {
-        decompress_payload(data, compress_algo, None)
+        decompress_payload(
+            data,
+            compress_algo,
+            max_output_len.min(decompressed_size_limit(data.len())),
+        )
     }
 }
 
-fn decompress_payload(
+pub(crate) fn decompress_payload(
     data: &[u8],
     algo: CompressorAlgo,
-    expected_len: Option<usize>,
+    limit: usize,
 ) -> Result<Vec<u8>, Error> {
     match algo {
-        CompressorAlgo::ZstdDefault => zstd::decompress(data, algo),
-        CompressorAlgo::Lzo => lzo::decompress(data, algo, expected_len),
-        CompressorAlgo::None => Ok(data.to_vec()),
+        CompressorAlgo::ZstdDefault => zstd::decompress(data, algo, limit),
+        CompressorAlgo::Lzo => lzo::decompress(data, algo, limit),
+        CompressorAlgo::None => {
+            anyhow::ensure!(
+                data.len() <= limit,
+                "uncompressed payload exceeds limit {limit}"
+            );
+            Ok(data.to_vec())
+        }
     }
 }
 
@@ -510,11 +519,18 @@ pub mod tests {
             .compress_raw(&text, CompressorAlgo::ZstdDefault)
             .await
             .unwrap();
-        let restored = compressor
-            .decompress_raw(&compressed, CompressorAlgo::ZstdDefault)
-            .await
-            .unwrap();
+        let restored =
+            DefaultCompressor::decompress_raw(&compressed, CompressorAlgo::ZstdDefault, usize::MAX)
+                .unwrap();
         assert_eq!(restored, text);
+        assert!(
+            DefaultCompressor::decompress_raw(
+                &compressed,
+                CompressorAlgo::ZstdDefault,
+                text.len() - 1
+            )
+            .is_err()
+        );
 
         let oversized = vec![b'a'; 64 * 1024 + 1];
         let oversized_compressed = compressor
@@ -522,10 +538,12 @@ pub mod tests {
             .await
             .unwrap();
         assert!(
-            compressor
-                .decompress_raw(&oversized_compressed, CompressorAlgo::ZstdDefault)
-                .await
-                .is_err()
+            DefaultCompressor::decompress_raw(
+                &oversized_compressed,
+                CompressorAlgo::ZstdDefault,
+                usize::MAX
+            )
+            .is_err()
         );
     }
 
@@ -602,10 +620,9 @@ pub mod tests {
                 .unwrap(),
         );
 
-        let decompressed = compressor
-            .decompress_raw(&combined, CompressorAlgo::ZstdDefault)
-            .await
-            .unwrap();
+        let decompressed =
+            DefaultCompressor::decompress_raw(&combined, CompressorAlgo::ZstdDefault, usize::MAX)
+                .unwrap();
         let mut expected = part1;
         expected.extend_from_slice(&part2);
         assert_eq!(decompressed, expected);
@@ -645,9 +662,7 @@ pub mod tests {
             compressor
                 .compress_raw(b"payload", CompressorAlgo::Lzo)
                 .await,
-            compressor
-                .decompress_raw(b"payload", CompressorAlgo::Lzo)
-                .await,
+            DefaultCompressor::decompress_raw(b"payload", CompressorAlgo::Lzo, usize::MAX),
         ] {
             assert_eq!(
                 result.unwrap_err().to_string(),
@@ -668,9 +683,8 @@ pub mod tests {
                 .unwrap();
             assert!(compressed.len() * 32 < 64 * 1024);
 
-            let result = compressor
-                .decompress_raw(&compressed, CompressorAlgo::Lzo)
-                .await;
+            let result =
+                DefaultCompressor::decompress_raw(&compressed, CompressorAlgo::Lzo, usize::MAX);
             if size == 64 * 1024 {
                 assert_eq!(result.unwrap(), text);
             } else {

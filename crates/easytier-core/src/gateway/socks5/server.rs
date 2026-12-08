@@ -97,10 +97,19 @@ impl<T: AsyncRead + AsyncWrite + Unpin, C: AsyncTcpConnector> Socks5Socket<T, C>
             .context("Can't get methods.")?;
         debug!("methods supported sent by the client: {:?}", &methods);
 
+        let method = if methods.contains(&consts::SOCKS5_AUTH_METHOD_NONE) {
+            consts::SOCKS5_AUTH_METHOD_NONE
+        } else {
+            consts::SOCKS5_AUTH_NO_ACCEPTABLE_METHODS
+        };
         self.inner
-            .write_all(&[consts::SOCKS5_VERSION, consts::SOCKS5_AUTH_METHOD_NONE])
+            .write_all(&[consts::SOCKS5_VERSION, method])
             .await
-            .context("Can't reply with method auth-none")?;
+            .context("Can't send authentication method selection")?;
+        self.inner.flush().await?;
+        if method == consts::SOCKS5_AUTH_NO_ACCEPTABLE_METHODS {
+            return Err(SocksError::NoAcceptableMethod);
+        }
         Ok(())
     }
 
@@ -113,7 +122,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, C: AsyncTcpConnector> Socks5Socket<T, C>
 
     /// 按 SOCKS5 应答码向客户端报告错误。
     async fn reply_error(&mut self, error: &ReplyError) -> Result<()> {
-        let reply = new_reply(error, "0.0.0.0:0".parse().unwrap());
+        let reply = new_reply(error, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
         debug!("reply error to be written: {:?}", &reply);
 
         self.inner
@@ -408,6 +417,27 @@ mod tests {
         TestConnector {
             outbound: Mutex::new(Some(outbound)),
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_methods_without_no_auth() {
+        let (server, mut client) = tokio::io::duplex(64);
+        let (outbound, _destination) = tokio::io::duplex(64);
+        let socket = Socks5Socket::new(
+            server,
+            Socks5Config::default(),
+            connector(outbound),
+            Arc::new(TestRuntime),
+        );
+        let task = tokio::spawn(socket.upgrade_to_socks5());
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        let mut reply = [0; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0xff]);
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(SocksError::NoAcceptableMethod)
+        ));
     }
 
     #[tokio::test]

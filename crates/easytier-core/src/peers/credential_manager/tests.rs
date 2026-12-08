@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 fn managed_credential(
     credential_id: &str,
@@ -383,6 +384,23 @@ fn upsert_credential_rejects_public_key_assigned_to_another_id() {
     assert_eq!(credentials.len(), 1);
     assert_eq!(credentials[0].credential_id, "original-id");
     assert_eq!(credentials[0].groups, vec!["users".to_string()]);
+}
+
+#[test]
+fn unrepresentable_expiry_does_not_create_a_credential() {
+    let manager = CredentialManager::new();
+    for seconds in [i64::MAX as u64, u64::MAX] {
+        let result = manager.generate_credential_with_options(CredentialCreateOptions {
+            ttl: Duration::from_secs(seconds),
+            credential_id: None,
+            reusable: true,
+            groups: vec![],
+            allow_relay: false,
+            allowed_proxy_cidrs: vec![],
+        });
+        assert!(result.is_err());
+    }
+    assert!(manager.list_credentials().is_empty());
 }
 
 #[test]

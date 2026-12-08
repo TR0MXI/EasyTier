@@ -109,6 +109,7 @@ pub(crate) enum TcpProxyMode {
 }
 
 impl TcpProxyMode {
+    #[cfg(any(feature = "proxy-smoltcp-stack", test))]
     pub(super) const fn smoltcp_listener_port(self) -> u16 {
         match self {
             Self::Tcp => 8899,

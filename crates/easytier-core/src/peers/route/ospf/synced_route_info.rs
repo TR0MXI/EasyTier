@@ -637,28 +637,32 @@ impl SyncedRouteInfo {
         foreign_network: &RouteForeignNetworkInfos,
     ) -> bool {
         let mut changed = false;
-        for item in foreign_network.infos.iter().map(Clone::clone) {
-            let Some(key) = item.key else {
+        for item in &foreign_network.infos {
+            let (Some(key), Some(value)) = (&item.key, &item.value) else {
                 continue;
             };
-            let Some(mut entry) = item.value else {
+            if self
+                .foreign_network
+                .get(key)
+                .is_some_and(|old_entry| value.version <= old_entry.version)
+            {
                 continue;
-            };
+            }
 
+            let mut entry = value.clone();
             entry.last_update = Some(Timestamp::now());
-
-            self.foreign_network
-                .entry(key.clone())
-                .and_modify(|old_entry| {
-                    if entry.version > old_entry.version {
-                        *old_entry = entry.clone();
+            match self.foreign_network.entry(key.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
+                    if entry.version > occupied.get().version {
+                        occupied.insert(entry);
                         changed = true;
                     }
-                })
-                .or_insert_with(|| {
+                }
+                dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                    vacant.insert(entry);
                     changed = true;
-                    entry.clone()
-                });
+                }
+            }
         }
         changed
     }
@@ -758,22 +762,27 @@ impl SyncedRouteInfo {
                 assert!(!new_entry.foreign_peer_ids.is_empty());
                 if let Some(is_newer) = is_foreign_network_info_newer(&new_entry, entry) {
                     let need_renew = is_newer
-                        || now
-                            .duration_since(entry.last_update.unwrap().try_into().unwrap())
-                            .unwrap_or(Duration::from_secs(0))
-                            > UPDATE_PEER_INFO_PERIOD;
+                        || entry
+                            .last_update
+                            .and_then(|ts| SystemTime::try_from(ts).ok())
+                            .is_none_or(|last_update| {
+                                now.duration_since(last_update)
+                                    .unwrap_or(Duration::from_secs(0))
+                                    > UPDATE_PEER_INFO_PERIOD
+                            });
                     if need_renew {
-                        new_entry.version = std::cmp::max(new_entry.version + 1, now_version);
+                        new_entry.version =
+                            std::cmp::max(new_entry.version.saturating_add(1), now_version);
                         *entry = new_entry.clone();
                         updated = true;
                     }
                 }
                 drop(new_entry);
-                foreign_networks.remove(key).unwrap();
+                let _ = foreign_networks.remove(key);
             } else if !item.foreign_peer_ids.is_empty() {
                 item.foreign_peer_ids.clear();
                 item.last_update = Some(Timestamp::now());
-                item.version = std::cmp::max(item.version + 1, now_version);
+                item.version = std::cmp::max(item.version.saturating_add(1), now_version);
                 updated = true;
             }
         }

@@ -39,7 +39,7 @@ use crate::{
     proto::core_peer::peer::Route as CoreRoute,
     tunnel::encrypt::{
         Encryptor, NullCipher, create_encryptor_with_factory, derive_key_128, derive_key_256,
-        validate_algorithm_with_factory,
+        validate_algorithm_with_factory, validate_session_algorithm,
     },
 };
 
@@ -239,12 +239,16 @@ struct PeerRpcPacketProcessor {
 
 impl PeerRpcPacketProcessor {
     fn process_sync(&self, packet: ZCPacket) -> PeerPacketFilterResult {
-        let hdr = packet.peer_manager_header().unwrap();
+        let Some(hdr) = packet.peer_manager_header() else {
+            return PeerPacketFilterResult::Pass(packet);
+        };
         if hdr.packet_type == PacketType::TaRpc as u8
             || hdr.packet_type == PacketType::RpcReq as u8
             || hdr.packet_type == PacketType::RpcResp as u8
         {
-            self.peer_rpc_tspt_sender.send(packet).unwrap();
+            if self.peer_rpc_tspt_sender.send(packet).is_err() {
+                tracing::debug!("peer rpc transport receiver closed, dropping rpc packet");
+            }
             PeerPacketFilterResult::Consumed
         } else {
             PeerPacketFilterResult::Pass(packet)
@@ -431,6 +435,10 @@ impl PeerManagerCore {
             .as_deref()
             .unwrap_or_default();
         let aead_factory = adapters.aead_factory.as_deref();
+        if is_secure_mode_enabled {
+            // 会话派生的流量密钥使用进程默认 AEAD 工厂。
+            validate_session_algorithm(&flags.encryption_algorithm)?;
+        }
         let encryptor: Arc<dyn Encryptor> = if flags.enable_encryption {
             validate_algorithm_with_factory(&flags.encryption_algorithm, aead_factory)?;
             create_encryptor_with_factory(
@@ -685,6 +693,7 @@ impl PeerManagerCore {
     }
 
     /// 取得当前访问控制过滤器。
+    #[cfg(any(feature = "proxy-packet", test))]
     pub fn acl_filter(&self) -> Arc<AclFilter> {
         self.acl_filter.clone()
     }

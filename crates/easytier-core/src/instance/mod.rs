@@ -238,6 +238,7 @@ struct ServiceContext<'a, H: CoreInstanceHost> {
     platform: &'a host::InstancePlatform<H>,
     events: &'a Arc<dyn CoreEventSink>,
     peers: &'a Arc<PeerManagerCore>,
+    #[cfg(any(feature = "vpn-portal", feature = "wrapped-transport"))]
     config: &'a CoreRuntimeConfigStore,
 }
 
@@ -336,6 +337,7 @@ where
             platform: &adapters.platform,
             events: &events,
             peers: &peer_manager,
+            #[cfg(any(feature = "vpn-portal", feature = "wrapped-transport"))]
             config: &runtime_config,
         };
         let gateway = GatewayRuntime::new(

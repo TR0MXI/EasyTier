@@ -341,13 +341,22 @@ impl ForeignNetworkPacketHeader {
         }
     }
 
-    /// 从载荷中读取封装的网络名称。
+    /// 从载荷中借用网络名称，校验字段范围和 UTF-8 编码。
+    pub fn try_network_name<'a>(&self, payload: &'a [u8]) -> Option<&'a str> {
+        let header = payload.get(..self.get_header_len())?;
+        let offset = usize::from(self.network_name_offset.get());
+        if offset < size_of::<Self>() {
+            return None;
+        }
+        let len = usize::from(self.network_name_len.get());
+        std::str::from_utf8(header.get(offset..offset + len)?).ok()
+    }
+
+    /// 从已验证的载荷中复制网络名称。处理入站数据应使用 [`Self::try_network_name`]。
     pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> String {
-        let offset = self.network_name_offset.get() as usize;
-        let len = self.network_name_len.get() as usize;
-        std::str::from_utf8(&zc_packet_payload[offset..offset + len])
-            .unwrap()
-            .to_string()
+        self.try_network_name(zc_packet_payload)
+            .expect("invalid foreign network name")
+            .to_owned()
     }
 
     /// 读取外部网络目的节点标识。

@@ -165,7 +165,8 @@ async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) 
     // 单包路径不分配此队列。
     let mut pending = Vec::new();
     'packets: while let Some((mut packet, next)) = first.take().or_else(|| pending.pop()) {
-        for (index, pipeline) in pipelines[..next].iter().enumerate().rev() {
+        for index in (0..next).rev() {
+            let pipeline = &pipelines[index];
             let Some(filter) = pipeline.filter_if_active() else {
                 continue;
             };
@@ -182,6 +183,7 @@ async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) 
             match result {
                 PeerPacketFilterResult::Consumed => continue 'packets,
                 PeerPacketFilterResult::Pass(next) => packet = next,
+                #[cfg(any(feature = "proxy-smoltcp-stack", test))]
                 PeerPacketFilterResult::PassBatch(packets) => {
                     // 每个包从产生它的过滤器之后继续处理。
                     pending.extend(packets.into_iter().rev().map(|packet| (packet, index)));

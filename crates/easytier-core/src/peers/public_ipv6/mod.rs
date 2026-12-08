@@ -350,6 +350,7 @@ mod tests {
         inst_id: uuid::Uuid,
         network_name: String,
         reserved: Mutex<HashSet<Ipv6Addr>>,
+        reservation_gate: Option<Arc<tokio::sync::Notify>>,
         lease: Mutex<Option<Ipv6Inet>>,
     }
 
@@ -361,6 +362,7 @@ mod tests {
                 inst_id: uuid::Uuid::from_u128(1),
                 network_name: "default".to_string(),
                 reserved: Mutex::new(HashSet::new()),
+                reservation_gate: None,
                 lease: Mutex::new(None),
             }
         }
@@ -385,6 +387,9 @@ mod tests {
         }
 
         async fn collect_reserved_public_ipv6_addrs(&self, prefix: Ipv6Cidr) -> HashSet<Ipv6Addr> {
+            if let Some(gate) = &self.reservation_gate {
+                gate.notified().await;
+            }
             self.reserved
                 .lock()
                 .iter()
@@ -509,6 +514,67 @@ mod tests {
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].addr, leases[0].addr);
         assert!(next[0].reused);
+    }
+
+    #[tokio::test]
+    async fn lease_released_during_host_lookup_stays_released() {
+        use crate::proto::peer_rpc::{
+            AcquireIpv6PublicAddrLeaseRequest, PublicIpv6AddrRpc, ReleaseIpv6PublicAddrLeaseRequest,
+        };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut runtime = TestRuntime::new(false);
+        runtime.reservation_gate = Some(gate.clone());
+        let service = Arc::new(PublicIpv6Service::new(
+            Arc::new(runtime),
+            std::sync::Weak::new(),
+            Arc::new(TestRouteControl {
+                my_peer_id: 1,
+                peers: Mutex::new(vec![PublicIpv6PeerRouteInfo {
+                    peer_id: 1,
+                    inst_id: Some(uuid::Uuid::from_u128(1)),
+                    is_provider: true,
+                    prefix: Some("2001:db8::/64".parse().unwrap()),
+                    lease: None,
+                    reachable: true,
+                }]),
+            }),
+            Arc::new(TestSyncTrigger),
+        ));
+        let server = service.rpc_server();
+        let request = |peer_id: PeerId| AcquireIpv6PublicAddrLeaseRequest {
+            peer_id,
+            inst_id: Some(uuid::Uuid::from_u128(u128::from(peer_id)).into()),
+        };
+        gate.notify_one();
+        let first = request(2);
+        assert!(
+            server
+                .acquire_lease(Default::default(), first)
+                .await
+                .unwrap()
+                .leased_addr
+                .is_some()
+        );
+        let pending = server.acquire_lease(Default::default(), request(3));
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        server
+            .release_lease(
+                Default::default(),
+                ReleaseIpv6PublicAddrLeaseRequest {
+                    peer_id: first.peer_id,
+                    inst_id: first.inst_id,
+                },
+            )
+            .await
+            .unwrap();
+        gate.notify_one();
+        assert!(pending.await.unwrap().leased_addr.is_some());
+        let (_, leases) = service.local_provider_state().unwrap();
+        assert_eq!(
+            leases.iter().map(|lease| lease.peer_id).collect::<Vec<_>>(),
+            [3]
+        );
     }
 
     #[test]

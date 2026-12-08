@@ -123,10 +123,10 @@ pub struct ZCPacket {
 impl std::fmt::Debug for ZCPacket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZCPacket")
-            .field("inner", &self.inner)
+            .field("buf_len", &self.buf_len())
             .field("packet_type", &self.packet_type)
             .field("flow_key", &self.flow_key)
-            .field("batch", &self.batch)
+            .field("batch_len", &self.batch_len())
             .field("relay_encryptor", &self.relay_encryptor.is_some())
             .finish()
     }
@@ -225,11 +225,16 @@ impl ZCPacket {
 
     /// 根据给定载荷创建数据包。
     pub fn new_with_payload(payload: &[u8]) -> Self {
+        let mut packet = Self::with_payload_capacity(payload.len());
+        packet.inner.extend_from_slice(payload);
+        packet
+    }
+
+    pub(crate) fn with_payload_capacity(payload_len: usize) -> Self {
         let mut buf = BytesMut::with_capacity(
-            PAYLOAD_OFFSET_FOR_NIC_PACKET + payload.len() + TAIL_RESERVED_SIZE,
+            PAYLOAD_OFFSET_FOR_NIC_PACKET + payload_len + TAIL_RESERVED_SIZE,
         );
-        buf.extend_from_slice(&[0; PAYLOAD_OFFSET_FOR_NIC_PACKET]);
-        buf.extend_from_slice(payload);
+        buf.resize(PAYLOAD_OFFSET_FOR_NIC_PACKET, 0);
         Self::new_from_buf(buf, ZCPacketType::NIC)
     }
 
@@ -525,15 +530,22 @@ impl ZCPacket {
             .unwrap_or(false)
     }
 
-    /// 读取外部网络封装首部。
-    pub fn foreign_network_hdr(&self) -> Option<&ForeignNetworkPacketHeader> {
-        if self.peer_manager_header()?.packet_type == PacketType::ForeignNetworkPacket as u8 {
-            ForeignNetworkPacketHeader::ref_from_prefix(self.payload())
-                .ok()
-                .map(|(header, _)| header)
-        } else {
-            None
+    pub(crate) fn foreign_network_parts(
+        &self,
+    ) -> Option<(&ForeignNetworkPacketHeader, &str, &[u8])> {
+        if self.peer_manager_header()?.packet_type != PacketType::ForeignNetworkPacket as u8 {
+            return None;
         }
+        let payload = self.payload();
+        let (header, _) = ForeignNetworkPacketHeader::ref_from_prefix(payload).ok()?;
+        let name = header.try_network_name(payload)?;
+        let inner = &payload[header.get_header_len()..];
+        (inner.len() >= PEER_MANAGER_HEADER_SIZE).then_some((header, name, inner))
+    }
+
+    /// 读取已校验名称和内层节点包边界的外部网络封装首部。
+    pub fn foreign_network_hdr(&self) -> Option<&ForeignNetworkPacketHeader> {
+        self.foreign_network_parts().map(|(header, _, _)| header)
     }
 
     /// 读取封装内部的包类型。
@@ -544,24 +556,21 @@ impl ZCPacket {
 
     /// 读取内层节点包的类型及元数据。
     pub fn foreign_network_inner_packet_info(&self) -> Option<(&PeerManagerHeader, usize)> {
-        if self.peer_manager_header()?.packet_type != PacketType::ForeignNetworkPacket as u8 {
-            return None;
-        }
-
-        let payload = self.payload();
-        let hdr = ForeignNetworkPacketHeader::ref_from_prefix(payload).ok()?.0;
-        let inner_packet = payload.get(hdr.get_header_len()..)?;
+        let (_, _, inner_packet) = self.foreign_network_parts()?;
         let peer_manager_header = PeerManagerHeader::ref_from_prefix(inner_packet).ok()?.0;
         let payload_len = inner_packet.len() - PEER_MANAGER_HEADER_SIZE;
         Some((peer_manager_header, payload_len))
     }
 
     /// 取出外部网络封装中的节点包。
-    pub fn foreign_network_packet(mut self) -> Self {
+    pub fn foreign_network_packet(self) -> Self {
+        self.try_into_foreign_network_packet()
+            .expect("foreign_network_packet requires validated frames")
+    }
+
+    pub(crate) fn try_into_foreign_network_packet(mut self) -> Option<Self> {
         let batch = self.batch.take();
-        let hdr = self
-            .foreign_network_hdr()
-            .expect("foreign_network_packet called on verified foreign network packet");
+        let hdr = self.foreign_network_hdr()?;
         let foreign_hdr_len = hdr.get_header_len();
 
         let mut packet = Self::new_from_buf(
@@ -572,15 +581,14 @@ impl ZCPacket {
             ZCPacketType::DummyTunnel,
         );
         packet.flow_key = self.flow_key;
-        packet.batch = batch.map(|rest| {
-            Box::new(
-                (*rest)
-                    .into_iter()
-                    .map(Self::foreign_network_packet)
-                    .collect(),
-            )
-        });
-        packet
+        if let Some(rest) = batch {
+            packet.batch = Some(Box::new(
+                rest.into_iter()
+                    .map(Self::try_into_foreign_network_packet)
+                    .collect::<Option<Vec<_>>>()?,
+            ));
+        }
+        Some(packet)
     }
 
     /// 读取源节点标识。
@@ -623,6 +631,32 @@ mod tests {
     }
 
     #[cfg(feature = "aes-gcm")]
+    #[test]
+    fn foreign_envelope_validates_name_and_entire_inner_header() {
+        let inner = ZCPacket::new_with_payload(b"x");
+        let valid = ZCPacket::new_for_foreign_network(&"n".to_owned(), 2, &inner);
+        let mut invalid = valid.clone();
+        let (header, _) =
+            ForeignNetworkPacketHeader::mut_from_prefix(invalid.mut_payload()).unwrap();
+        header
+            .network_name_offset
+            .set(header.get_header_len() as u16);
+        assert!(invalid.foreign_network_parts().is_none());
+        let mut bad_utf8 = valid.clone();
+        bad_utf8.mut_payload()[size_of::<ForeignNetworkPacketHeader>()] = 0xff;
+        assert!(bad_utf8.foreign_network_inner_packet_info().is_none());
+        let mut short = valid.clone();
+        let end = short.payload_offset() + short.foreign_network_hdr().unwrap().get_header_len();
+        short
+            .mut_inner()
+            .truncate(end + PEER_MANAGER_HEADER_SIZE - 1);
+        assert!(
+            ZCPacket::batch(vec![valid, short])
+                .try_into_foreign_network_packet()
+                .is_none()
+        );
+    }
+
     #[test]
     fn rpc_batch_foreign_wrapping_preserves_each_wire_packet() {
         let packets: Vec<_> = (0u32..207)

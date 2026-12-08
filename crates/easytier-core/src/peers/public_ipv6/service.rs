@@ -137,21 +137,8 @@ impl PublicIpv6Service {
         Self::selected_provider_from_snapshot(&self.route_control.peer_route_snapshot())
     }
 
-    fn current_provider_state(&self) -> Option<PublicIpv6ProviderState> {
-        self.provider_state.lock().clone()
-    }
-
     fn current_client_state(&self) -> Option<PublicIpv6ClientState> {
         self.client_state.lock().clone()
-    }
-
-    fn set_provider_state(&self, next: Option<PublicIpv6ProviderState>) -> bool {
-        let mut guard = self.provider_state.lock();
-        if *guard == next {
-            return false;
-        }
-        *guard = next;
-        true
     }
 
     fn set_client_state(&self, next: Option<PublicIpv6ClientState>) -> bool {
@@ -190,11 +177,10 @@ impl PublicIpv6Service {
         &self,
         provider: Option<&PublicIpv6Provider>,
     ) -> bool {
-        let current = self.current_provider_state();
-        let should_clear = current
-            .as_ref()
-            .is_some_and(|state| provider != Some(&state.provider));
-        should_clear && self.set_provider_state(None)
+        self.provider_state
+            .lock()
+            .take_if(|state| provider != Some(&state.provider))
+            .is_some()
     }
 
     fn clear_client_state_if_provider_changed(
@@ -340,22 +326,6 @@ impl PublicIpv6Service {
             .await
     }
 
-    fn prune_expired_leases(
-        provider: &PublicIpv6Provider,
-        current: Option<PublicIpv6ProviderState>,
-    ) -> PublicIpv6ProviderState {
-        let mut state = current.unwrap_or_else(|| PublicIpv6ProviderState {
-            provider: provider.clone(),
-            leases: BTreeMap::new(),
-        });
-        state.provider = provider.clone();
-        let now = crate::foundation::time::Instant::now();
-        state
-            .leases
-            .retain(|_, lease| lease.local_valid_until > now);
-        state
-    }
-
     async fn acquire_lease(
         &self,
         requester_peer_id: PeerId,
@@ -371,19 +341,24 @@ impl PublicIpv6Service {
             return Err("this peer is not the selected ipv6 public address provider".to_string());
         }
 
-        let mut state = Self::prune_expired_leases(&provider, self.current_provider_state());
-        if let Some(existing) = state.leases.get_mut(&requester_inst_id) {
-            if requested_addr.is_some() && requested_addr != Some(existing.addr) {
-                return Err("requested lease does not match the active allocation".to_string());
+        {
+            let mut current = self.provider_state.lock();
+            if let Some(existing) = current
+                .as_mut()
+                .filter(|state| state.provider == provider)
+                .and_then(|state| state.leases.get_mut(&requester_inst_id))
+                .filter(|lease| lease.local_valid_until > crate::foundation::time::Instant::now())
+            {
+                if requested_addr.is_some() && requested_addr != Some(existing.addr) {
+                    return Err("requested lease does not match the active allocation".to_string());
+                }
+                existing.peer_id = requester_peer_id;
+                existing.valid_until = crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL;
+                existing.local_valid_until =
+                    crate::foundation::time::Instant::now() + PUBLIC_IPV6_LEASE_TTL;
+                existing.reused = true;
+                return Ok(existing.clone());
             }
-            existing.peer_id = requester_peer_id;
-            existing.valid_until = crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL;
-            existing.local_valid_until =
-                crate::foundation::time::Instant::now() + PUBLIC_IPV6_LEASE_TTL;
-            existing.reused = true;
-            let lease = existing.clone();
-            self.set_provider_state(Some(state));
-            return Ok(lease);
         }
 
         if renew_only {
@@ -391,17 +366,27 @@ impl PublicIpv6Service {
         }
 
         let mut reserved = self.collect_reserved_addrs(provider.prefix).await;
-        let old_map = state
+        if self.selected_provider().as_ref() != Some(&provider) {
+            return Err("ipv6 provider changed during address allocation".to_string());
+        }
+        // 宿主查询可能挂起；提交分配时使用当前租约，以保留并发释放和清理的结果。
+        let mut current = self.provider_state.lock();
+        current.take_if(|state| state.provider != provider);
+        let state = current.get_or_insert_with(|| PublicIpv6ProviderState {
+            provider: provider.clone(),
+            leases: BTreeMap::new(),
+        });
+        let now = crate::foundation::time::Instant::now();
+        state
             .leases
-            .iter()
-            .map(|(inst_id, lease)| {
-                reserved.insert(lease.addr.address());
-                (*inst_id, lease.addr)
-            })
-            .collect::<HashMap<_, _>>();
-
-        let mut allocated =
-            allocate_public_ipv6_leases(provider.prefix, &[requester_inst_id], &reserved, &old_map);
+            .retain(|_, lease| lease.local_valid_until > now);
+        reserved.extend(state.leases.values().map(|lease| lease.addr.address()));
+        let mut allocated = allocate_public_ipv6_leases(
+            provider.prefix,
+            &[requester_inst_id],
+            &reserved,
+            &HashMap::new(),
+        );
         let Some(mut lease) = allocated.pop() else {
             return Err(format!(
                 "no free ipv6 address left in provider prefix {}",
@@ -413,7 +398,6 @@ impl PublicIpv6Service {
         lease.local_valid_until = crate::foundation::time::Instant::now() + PUBLIC_IPV6_LEASE_TTL;
 
         state.leases.insert(requester_inst_id, lease.clone());
-        self.set_provider_state(Some(state));
         Ok(lease)
     }
 
@@ -425,18 +409,18 @@ impl PublicIpv6Service {
             return false;
         }
 
-        let mut state = Self::prune_expired_leases(&provider, self.current_provider_state());
-        let removed = state
-            .leases
-            .get(&requester_inst_id)
-            .map(|lease| lease.peer_id == requester_peer_id)
-            .unwrap_or(false);
-        if !removed {
+        let mut current = self.provider_state.lock();
+        let Some(state) = current.as_mut().filter(|state| state.provider == provider) else {
             return false;
+        };
+        if let std::collections::btree_map::Entry::Occupied(entry) =
+            state.leases.entry(requester_inst_id)
+            && entry.get().peer_id == requester_peer_id
+        {
+            entry.remove();
+            return true;
         }
-
-        state.leases.remove(&requester_inst_id);
-        self.set_provider_state(Some(state))
+        false
     }
 
     fn get_lease(
@@ -452,8 +436,13 @@ impl PublicIpv6Service {
             return Err("this peer is not the selected ipv6 public address provider".to_string());
         }
 
-        let state = Self::prune_expired_leases(&provider, self.current_provider_state());
-        let Some(lease) = state.leases.get(&requester_inst_id) else {
+        let current = self.provider_state.lock();
+        let Some(lease) = current
+            .as_ref()
+            .filter(|state| state.provider == provider)
+            .and_then(|state| state.leases.get(&requester_inst_id))
+            .filter(|lease| lease.local_valid_until > crate::foundation::time::Instant::now())
+        else {
             return Err("lease not found".to_string());
         };
         if lease.peer_id != requester_peer_id {
@@ -477,8 +466,17 @@ impl PublicIpv6Service {
             return;
         }
 
-        let state = Self::prune_expired_leases(&provider, self.current_provider_state());
-        self.set_provider_state(Some(state));
+        if let Some(state) = self
+            .provider_state
+            .lock()
+            .as_mut()
+            .filter(|state| state.provider == provider)
+        {
+            let now = crate::foundation::time::Instant::now();
+            state
+                .leases
+                .retain(|_, lease| lease.local_valid_until > now);
+        }
     }
 
     pub async fn sync_client_state(&self) -> bool {
@@ -672,8 +670,17 @@ impl PublicIpv6Service {
             return None;
         }
 
-        let state = Self::prune_expired_leases(&provider, self.current_provider_state());
-        let mut leases = state.leases.into_values().collect::<Vec<_>>();
+        let now = crate::foundation::time::Instant::now();
+        let mut leases = self
+            .provider_state
+            .lock()
+            .as_ref()
+            .filter(|state| state.provider == provider)
+            .into_iter()
+            .flat_map(|state| state.leases.values())
+            .filter(|lease| lease.local_valid_until > now)
+            .cloned()
+            .collect::<Vec<_>>();
         leases.sort_by_key(|lease| (lease.peer_id, lease.inst_id, lease.addr));
         Some((provider, leases))
     }

@@ -1,10 +1,14 @@
 //! 网卡出站和代理流量的目的节点选择、封装与转发。
 
+use super::PeerManagerCore;
+#[cfg(any(feature = "vpn-portal", test))]
+use super::PeerPacketBinding;
 #[cfg(test)]
 use super::{BoxNicPacketFilter, PipelineEntry};
-use super::{PeerManagerCore, PeerPacketBinding};
+use crate::foundation::task::ExternalTaskSignal;
 use crate::foundation::time::Instant;
-use crate::{foundation::task::ExternalTaskSignal, host::packet::HostPacketSender};
+#[cfg(any(feature = "vpn-portal", test))]
+use crate::host::packet::HostPacketSender;
 use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use std::{
@@ -46,6 +50,7 @@ impl DstPeers {
         }
     }
 
+    #[cfg(any(feature = "proxy-smoltcp-stack", feature = "test-utils", test))]
     fn into_vec(self) -> Vec<PeerId> {
         match self {
             DstPeers::Empty => Vec::new(),
@@ -264,6 +269,7 @@ impl PeerPacketIo {
         Ok(())
     }
 
+    #[cfg(feature = "proxy-packet")]
     async fn check_allow_wrapped_proxy_to_dst(
         &self,
         dst_ip: &IpAddr,
@@ -307,6 +313,7 @@ impl PeerPacketIo {
             .unwrap_or(false)
     }
 
+    #[cfg(feature = "proxy-packet")]
     pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
         self.check_allow_wrapped_proxy_to_dst(
             dst_ip,
@@ -316,6 +323,7 @@ impl PeerPacketIo {
         .await
     }
 
+    #[cfg(feature = "proxy-packet")]
     pub async fn check_allow_quic_to_dst(&self, dst_ip: &IpAddr) -> bool {
         self.check_allow_wrapped_proxy_to_dst(
             dst_ip,
@@ -372,6 +380,7 @@ impl PeerPacketIo {
         result
     }
 
+    #[cfg(any(feature = "proxy-smoltcp-stack", test))]
     pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
         match addr {
             IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(ipv4_addr).await,
@@ -469,11 +478,13 @@ impl PeerPacketIo {
         (dst_peers, is_exit_node)
     }
 
+    #[cfg(any(feature = "proxy-smoltcp-stack", feature = "test-utils", test))]
     pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
         let (peers, is_exit_node) = self.resolve_dst_peers_ipv4(ipv4_addr);
         (peers.into_vec(), is_exit_node)
     }
 
+    #[cfg(any(feature = "proxy-smoltcp-stack", test))]
     pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
         let (peers, is_exit_node) = self.resolve_dst_peers_ipv6(ipv6_addr);
         (peers.into_vec(), is_exit_node)
@@ -821,10 +832,12 @@ impl PeerManagerCore {
     }
 
     /// 替换出口节点地址列表。
+    #[cfg(any(feature = "web-client", test))]
     pub async fn update_exit_nodes(&self, exit_nodes: Vec<IpAddr>) {
         self.packet_io.exit_nodes.store(Arc::new(exit_nodes));
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) fn attached_packet_binding(
         &self,
         nic_channel: HostPacketSender,
@@ -835,6 +848,7 @@ impl PeerManagerCore {
         }
     }
 
+    #[cfg(any(feature = "wrapped-transport", test))]
     pub(crate) fn packet_io(&self) -> Arc<PeerPacketIo> {
         self.packet_io.clone()
     }

@@ -37,7 +37,7 @@ pin_project! {
         buf: BytesMut,
         max_packet_size: usize,
         _associate_data: Option<Box<dyn Any + Send + 'static>>,
-        error: Option<TunnelError>,
+        finished: bool,
     }
 }
 
@@ -55,11 +55,24 @@ impl<R> FramedReader<R> {
     ) -> Self {
         Self {
             reader,
-            buf: BytesMut::with_capacity(max_packet_size),
+            buf: BytesMut::new(),
             max_packet_size,
             _associate_data: associate_data,
-            error: None,
+            finished: false,
         }
+    }
+
+    fn read_headroom(buf: &BytesMut, max_packet_size: usize) -> (usize, usize) {
+        let max_frame = max_packet_size.saturating_add(TCP_TUNNEL_HEADER_SIZE);
+        let default_headroom = TCP_MTU_BYTES.min(max_frame).max(TCP_TUNNEL_HEADER_SIZE);
+        let needed = TCPTunnelHeader::ref_from_prefix(buf)
+            .ok()
+            .map(|(header, buffered_body)| {
+                (header.len.get() as usize).saturating_sub(buffered_body.len())
+            })
+            .unwrap_or(0);
+        let min_size = needed.clamp(default_headroom, MIN_READ_SLAB_BYTES);
+        (min_size, MIN_READ_SLAB_BYTES)
     }
 
     /// 从缓冲区提取一帧完整数据。
@@ -67,11 +80,7 @@ impl<R> FramedReader<R> {
         buf: &mut BytesMut,
         max_packet_size: usize,
     ) -> Option<Result<ZCPacket, TunnelError>> {
-        if buf.len() < TCP_TUNNEL_HEADER_SIZE {
-            return None;
-        }
-
-        let header = TCPTunnelHeader::ref_from_prefix(&buf[..]).unwrap().0;
+        let (header, buffered_body) = TCPTunnelHeader::ref_from_prefix(buf).ok()?;
         let body_len = header.len.get() as usize;
         if body_len > max_packet_size {
             return Some(Err(TunnelError::InvalidPacket("body too long".to_owned())));
@@ -81,7 +90,7 @@ impl<R> FramedReader<R> {
             return Some(Err(TunnelError::InvalidPacket("body too short".to_owned())));
         }
 
-        if buf.len() < TCP_TUNNEL_HEADER_SIZE + body_len {
+        if buffered_body.len() < body_len {
             return None;
         }
 
@@ -103,24 +112,27 @@ where
         let mut this = self.project();
 
         loop {
-            if let Some(error) = this.error.as_ref() {
-                tracing::warn!("poll_next on a failed FramedReader, {:?}", error);
+            if *this.finished {
                 return Poll::Ready(None);
             }
 
             if let Some(packet) = Self::extract_one_packet(this.buf, *this.max_packet_size) {
-                if let Err(TunnelError::InvalidPacket(msg)) = packet.as_ref() {
-                    this.error.replace(TunnelError::InvalidPacket(msg.clone()));
-                }
+                *this.finished = packet.is_err();
                 return Poll::Ready(Some(packet));
             }
 
-            let min_size = this.max_packet_size.saturating_add(TCP_TUNNEL_HEADER_SIZE);
-            let alloc_size = min_size.saturating_mul(4).max(MIN_READ_SLAB_BYTES);
+            let (min_size, alloc_size) = Self::read_headroom(this.buf, *this.max_packet_size);
             reserve_buf(this.buf, min_size, alloc_size);
 
             match ready!(poll_read_buf(this.reader.as_mut(), cx, this.buf)) {
-                Ok(0) => return Poll::Ready(None),
+                Ok(0) => {
+                    *this.finished = true;
+                    return Poll::Ready((!this.buf.is_empty()).then(|| {
+                        Err(TunnelError::IOError(
+                            std::io::ErrorKind::UnexpectedEof.into(),
+                        ))
+                    }));
+                }
                 Ok(_) => {}
                 Err(error) => return Poll::Ready(Some(Err(TunnelError::IOError(error)))),
             }
@@ -313,6 +325,38 @@ mod reader_tests {
     use super::*;
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn truncated_frame_reports_eof_once() {
+        let frame = TcpZCPacketToBytes
+            .zcpacket_into_bytes(ZCPacket::new_with_payload(b"payload"))
+            .unwrap();
+        for len in [1, TCP_TUNNEL_HEADER_SIZE, frame.len() - 1] {
+            let mut frames =
+                FramedReader::new(std::io::Cursor::new(frame.slice(..len)), usize::MAX);
+            assert!(
+                matches!(frames.next().await, Some(Err(TunnelError::IOError(err))) if err.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+            assert!(frames.next().await.is_none());
+        }
+    }
+
+    #[test]
+    fn read_headroom_avoids_tiny_reads_and_unbounded_prealloc() {
+        let empty = BytesMut::new();
+        assert_eq!(
+            FramedReader::<std::io::Cursor<&[u8]>>::read_headroom(&empty, usize::MAX),
+            (TCP_MTU_BYTES, MIN_READ_SLAB_BYTES)
+        );
+
+        let mut large_header = BytesMut::with_capacity(TCP_TUNNEL_HEADER_SIZE);
+        let large_body_len = (MIN_READ_SLAB_BYTES + 4096) as u32;
+        large_header.extend_from_slice(&large_body_len.to_le_bytes());
+        assert_eq!(
+            FramedReader::<std::io::Cursor<&[u8]>>::read_headroom(&large_header, 128 * 1024),
+            (MIN_READ_SLAB_BYTES, MIN_READ_SLAB_BYTES)
+        );
+    }
 
     #[tokio::test]
     async fn reads_fragmented_and_buffered_frames() {

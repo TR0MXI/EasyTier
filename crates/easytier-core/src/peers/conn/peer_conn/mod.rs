@@ -79,10 +79,18 @@ const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;
 
 /// 客户端持有网络密钥的证明。
-#[derive(Debug)]
 struct SecretProof {
     challenge: Vec<u8>,
     proof: Vec<u8>,
+}
+
+impl Debug for SecretProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretProof")
+            .field("challenge_len", &self.challenge.len())
+            .field("proof_len", &self.proof.len())
+            .finish()
+    }
 }
 
 enum HandshakeRole<'a> {

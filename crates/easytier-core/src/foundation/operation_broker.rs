@@ -141,9 +141,12 @@ where
         cancel: bool,
         complete: impl FnOnce(K, &mut M) -> O,
     ) -> bool {
-        let Some(mut operation) = self.operations.remove(&operation_id) else {
+        let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.operations.entry(operation_id)
+        else {
             return false;
         };
+        let operation = entry.get_mut();
         match operation.state {
             OperationState::Pending => {
                 if cancel {
@@ -158,20 +161,16 @@ where
                 );
                 let notify = self.completions.is_empty();
                 operation.state = OperationState::Queued(outcome);
-                self.operations.insert(operation_id, operation);
                 self.completions.push_back(operation_id);
                 notify
             }
             OperationState::Discarding => {
-                if cancel {
-                    self.operations.insert(operation_id, operation);
+                if !cancel {
+                    entry.remove();
                 }
                 false
             }
-            OperationState::Queued(_) | OperationState::Drained(_) => {
-                self.operations.insert(operation_id, operation);
-                false
-            }
+            OperationState::Queued(_) | OperationState::Drained(_) => false,
         }
     }
 

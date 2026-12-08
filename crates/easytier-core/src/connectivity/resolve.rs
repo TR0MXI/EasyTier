@@ -37,67 +37,27 @@ where
     }
     let mut next_item = iter.next();
 
-    while !tasks.is_empty() || next_item.is_some() {
+    while !tasks.is_empty() {
         let can_spawn_more =
             next_item.is_some() && max_in_flight.is_none_or(|limit| tasks.len() < limit);
-        if can_spawn_more {
-            tokio::select! {
-                res = tasks.join_next(), if !tasks.is_empty() => {
-                    match res {
-                        Some(Ok(Ok(value))) => {
-                            tasks.shutdown().await;
-                            return Ok(value);
-                        }
-                        Some(Ok(Err(err))) => {
-                            on_error(&err);
-                            last_error = Some(err);
-                            if let Some(item) = next_item.take() {
-                                tasks.spawn(make_fut(item));
-                                next_item = iter.next();
-                            }
-                        }
-                        Some(Err(_)) | None => {
-                            if let Some(item) = next_item.take() {
-                                tasks.spawn(make_fut(item));
-                                next_item = iter.next();
-                            }
-                        }
-                    }
-                }
-                _ = crate::foundation::time::sleep(stagger) => {
-                    if let Some(item) = next_item.take() {
-                        tasks.spawn(make_fut(item));
-                        next_item = iter.next();
-                    }
-                }
-            }
-        } else if let Some(res) = tasks.join_next().await {
-            match res {
-                Ok(Ok(value)) => {
+        tokio::select! {
+            result = tasks.join_next() => match result {
+                Some(Ok(Ok(value))) => {
                     tasks.shutdown().await;
                     return Ok(value);
                 }
-                Ok(Err(err)) => {
+                Some(Ok(Err(err))) => {
                     on_error(&err);
                     last_error = Some(err);
-                    if next_item.is_some()
-                        && max_in_flight.is_none_or(|limit| tasks.len() < limit)
-                        && let Some(item) = next_item.take()
-                    {
-                        tasks.spawn(make_fut(item));
-                        next_item = iter.next();
-                    }
                 }
-                Err(_join_err) => {
-                    if next_item.is_some()
-                        && max_in_flight.is_none_or(|limit| tasks.len() < limit)
-                        && let Some(item) = next_item.take()
-                    {
-                        tasks.spawn(make_fut(item));
-                        next_item = iter.next();
-                    }
-                }
-            }
+                Some(Err(_)) => {}
+                None => break,
+            },
+            _ = crate::foundation::time::sleep(stagger), if can_spawn_more => {}
+        }
+        if let Some(item) = next_item.take() {
+            tasks.spawn(make_fut(item));
+            next_item = iter.next();
         }
     }
 

@@ -27,15 +27,9 @@ pub(super) fn compress(_data: &[u8], compress_algo: CompressorAlgo) -> anyhow::R
 pub(super) fn decompress(
     data: &[u8],
     compress_algo: CompressorAlgo,
-    expected_len: Option<usize>,
+    limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let max_size = if let Some(len) = expected_len {
-        super::ensure_declared_decompressed_len(data.len(), len)?;
-        len
-    } else {
-        super::decompressed_size_limit(data.len())
-    };
-    lzokay_native::decompress_all_bounded(data, max_size).with_context(|| {
+    lzokay_native::decompress_all_bounded(data, limit).with_context(|| {
         format!(
             "Failed to decompress data with algorithm: {:?}",
             compress_algo
@@ -47,7 +41,7 @@ pub(super) fn decompress(
 pub(super) fn decompress(
     _data: &[u8],
     compress_algo: CompressorAlgo,
-    _expected_len: Option<usize>,
+    _limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
     Err(super::super::CompressionUnavailableError(compress_algo).into())
 }

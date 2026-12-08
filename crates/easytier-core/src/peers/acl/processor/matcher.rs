@@ -16,6 +16,12 @@ fn ip_matches_ranges(ranges: &[cidr::IpCidr], ip: IpAddr) -> bool {
         })
 }
 
+fn port_matches_ranges(ranges: Option<&[AclPortRange]>, port: Option<u16>) -> bool {
+    ranges.is_none_or(|ranges| {
+        port.is_some_and(|port| ranges.iter().any(|range| range.contains(port)))
+    })
+}
+
 fn groups_match(allowed: &std::collections::HashSet<String>, packet_groups: &[String]) -> bool {
     allowed.is_empty() || packet_groups.iter().any(|group| allowed.contains(group))
 }
@@ -30,13 +36,8 @@ impl AclProcessor {
         {
             return false;
         }
-        if let (Some(port), Some(ranges)) = (packet_info.src_port, &rule.src_port_ranges)
-            && !ranges.iter().any(|range| range.contains(port))
-        {
-            return false;
-        }
-        if let (Some(port), Some(ranges)) = (packet_info.dst_port, &rule.dst_port_ranges)
-            && !ranges.iter().any(|range| range.contains(port))
+        if !port_matches_ranges(rule.src_port_ranges.as_deref(), packet_info.src_port)
+            || !port_matches_ranges(rule.dst_port_ranges.as_deref(), packet_info.dst_port)
         {
             return false;
         }

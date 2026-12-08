@@ -304,12 +304,10 @@ fn parse_quic_initial_dcid_slice(data: &[u8]) -> Option<&[u8]> {
     }
     let token_len_offset = dcid_end + 1 + scid_len;
     let (token_len, token_len_size) = parse_quic_varint(data.get(token_len_offset..)?)?;
-    let packet_len_offset = token_len_offset + token_len_size + usize::try_from(token_len).ok()?;
-    let (packet_len, packet_len_size) = parse_quic_varint(data.get(packet_len_offset..)?)?;
-    let packet_offset = packet_len_offset + packet_len_size;
-    if packet_len == 0
-        || data.len().saturating_sub(packet_offset) < usize::try_from(packet_len).ok()?
-    {
+    let token_and_packet = &data[token_len_offset + token_len_size..];
+    let packet = token_and_packet.get(usize::try_from(token_len).ok()?..)?;
+    let (packet_len, packet_len_size) = parse_quic_varint(packet)?;
+    if packet_len == 0 || packet.len() - packet_len_size < usize::try_from(packet_len).ok()? {
         return None;
     }
 

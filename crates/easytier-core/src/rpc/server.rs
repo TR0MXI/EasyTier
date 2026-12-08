@@ -35,8 +35,8 @@ use super::{
     Transport,
     dispatch::dispatch_request,
     packet::{
-        FastPathPacket, PacketMerger, accepted_compression_algo, build_rpc_packet, compress_packet,
-        decompress_packet,
+        FastPathPacket, PacketMerger, accepted_compression_algo, compress_packet, decode_rpc_body,
+        try_build_rpc_packet,
     },
     service_registry::ServiceRegistry,
 };
@@ -184,7 +184,10 @@ impl Server {
                 };
 
                 if !packet.is_request {
-                    tracing::warn!(?packet, "Received non-request packet");
+                    tracing::warn!(
+                        transaction_id = packet.transaction_id,
+                        "Received non-request packet"
+                    );
                     continue;
                 }
 
@@ -192,7 +195,7 @@ impl Server {
                     FastPathPacket::Ready(single_packet) => Ok(Some(single_packet)),
                     FastPathPacket::MissingDescriptor(malformed) => {
                         tracing::error!(
-                            ?malformed,
+                            transaction_id = malformed.transaction_id,
                             "received single-piece RPC packet without descriptor"
                         );
                         continue;
@@ -202,7 +205,11 @@ impl Server {
                             from_peer_id: packet.from_peer,
                             transaction_id: packet.transaction_id,
                         };
-                        tracing::trace!(?key, ?packet, "Received fragmented request packet");
+                        tracing::trace!(
+                            ?key,
+                            piece_idx = packet.piece_idx,
+                            "Received fragmented request packet"
+                        );
 
                         let exists = packet_merges.contains_key(&key);
                         if !exists && packet_merges.len() >= MAX_SERVER_MERGERS {
@@ -319,15 +326,7 @@ impl Server {
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
     ) -> Result<Bytes> {
-        let body = if let Some(compression_info) = packet.compression_info {
-            decompress_packet(
-                compression_info.algo.try_into().unwrap_or_default(),
-                &packet.body,
-            )
-            .await?
-        } else {
-            packet.body
-        };
+        let body = decode_rpc_body(packet.compression_info, packet.body).await?;
         let rpc_request = RpcRequest::decode(Bytes::from(body))?;
         dispatch_request(reg.as_ref(), descriptor, rpc_request, tunnel_info).await
     }
@@ -405,7 +404,7 @@ impl Server {
             }
         };
 
-        let packets = build_rpc_packet(BuildRpcPacketArgs {
+        let packets = match try_build_rpc_packet(BuildRpcPacketArgs {
             from_peer: to_peer,
             to_peer: from_peer,
             rpc_desc: desc,
@@ -417,7 +416,13 @@ impl Server {
                 algo: algo.into(),
                 accepted_algo: accepted_compression_algo().into(),
             },
-        });
+        }) {
+            Ok(packets) => packets,
+            Err(error) => {
+                tracing::warn!(%error, transaction_id, "cannot encode RPC response");
+                return;
+            }
+        };
         if let Err(err) = sender.send(crate::packet::ZCPacket::batch(packets)).await {
             tracing::error!(?err, "Failed to send response packet");
         }

@@ -238,11 +238,7 @@ impl AclRuleConfig {
             });
         }
 
-        if self.acl.is_none() {
-            self.acl = Some(Acl::default());
-        }
-
-        let acl = self.acl.as_mut().expect("ACL was initialized above");
+        let acl = self.acl.get_or_insert_with(Acl::default);
         if let Some(acl_v1) = acl.acl_v1.as_mut() {
             acl_v1.chains.push(inbound_chain);
         } else {
@@ -258,6 +254,7 @@ impl AclRuleConfig {
         Ok(())
     }
 
+    #[cfg(any(feature = "vpn-portal", test))]
     pub(crate) fn for_credential_peer(&self) -> Self {
         let mut config = self.clone();
         if let Some(acl) = config.acl.as_mut().and_then(|acl| acl.acl_v1.as_mut()) {
