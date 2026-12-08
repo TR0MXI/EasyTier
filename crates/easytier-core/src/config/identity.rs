@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::hash_map::DefaultHasher,
+    fmt,
     hash::{Hash, Hasher},
 };
 
@@ -10,7 +11,7 @@ use std::{
 pub type NetworkSecretDigest = [u8; 32];
 
 /// 握手和网络匹配使用的网络身份。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkIdentity {
     /// 节点所属网络的名称。
     pub network_name: String,
@@ -19,6 +20,14 @@ pub struct NetworkIdentity {
     /// 已计算的共享密钥摘要。
     #[serde(skip)]
     pub network_secret_digest: Option<NetworkSecretDigest>,
+}
+
+impl fmt::Debug for NetworkIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetworkIdentity")
+            .field("network_name", &self.network_name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NetworkIdentity {
@@ -99,6 +108,15 @@ impl Default for NetworkIdentity {
 mod tests {
     use super::*;
     use std::hash::BuildHasher;
+
+    #[test]
+    fn network_identity_debug_only_exposes_network_name() {
+        let identity = NetworkIdentity::new("mesh".to_owned(), "test-fixture".to_owned());
+        assert_eq!(
+            format!("{identity:?}"),
+            r#"NetworkIdentity { network_name: "mesh", .. }"#
+        );
+    }
 
     #[test]
     fn network_identity_compares_effective_digests() {

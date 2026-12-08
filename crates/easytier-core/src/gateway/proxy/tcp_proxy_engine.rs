@@ -744,7 +744,8 @@ impl TcpProxyEngine {
                     return Some(real_ip);
                 }
                 let no_tun_local_virtual_ip = ctx.no_tun && Some(origin_ip) == ctx.virtual_ipv4;
-                (is_exit_node || no_tun_local_virtual_ip).then_some(origin_ip)
+                ((ctx.enable_exit_node && is_exit_node) || no_tun_local_virtual_ip)
+                    .then_some(origin_ip)
             }
             TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => Some(origin_ip),
         }
@@ -1326,6 +1327,32 @@ mod tests {
         assert_eq!(engine.flow_map.len(), 1);
         assert_eq!(engine.translated_src_map.len(), 1);
         assert_eq!(engine.conn_map.len(), 1);
+    }
+
+    #[test]
+    fn rejects_exit_node_flagged_packet_when_exit_node_is_disabled() {
+        let engine = tcp_engine();
+        let src = SocketAddrV4::new("10.144.144.206".parse().unwrap(), 50000);
+        let arbitrary_dst = SocketAddrV4::new("198.51.100.77".parse().unwrap(), 443);
+
+        let mut syn = build_tcp_packet(src, arbitrary_dst, true, false);
+        syn.mut_peer_manager_header().unwrap().set_exit_node(true);
+
+        let mut disabled_ctx = peer_ctx();
+        disabled_ctx.enable_exit_node = false;
+        disabled_ctx.no_tun = true;
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut syn, disabled_ctx),
+            TcpProxyPacketAction::Pass
+        );
+        assert!(engine.conn_map.is_empty());
+
+        let mut enabled_ctx = disabled_ctx;
+        enabled_ctx.enable_exit_node = true;
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut syn, enabled_ctx),
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
     }
 
     #[test]

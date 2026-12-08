@@ -253,6 +253,26 @@ impl SyncRouteSession {
         }
     }
 
+    pub(super) fn update_dst_saved_received_peer_info_version(
+        &self,
+        infos: &[RoutePeerInfo],
+        dst_peer_id: PeerId,
+        my_peer_id: PeerId,
+    ) {
+        for info in infos.iter() {
+            // 入站同步跳过对端自身与本机记录：本机记录已在 update_peer_infos 中被忽略，
+            // 不得记录对端宣称的虚高本机版本号，否则会抑制后续合法本机更新的同步。
+            if info.peer_id == dst_peer_id || info.peer_id == my_peer_id {
+                continue;
+            }
+
+            self.dst_saved_peer_info_versions
+                .entry(info.peer_id)
+                .or_default()
+                .set_if_larger(info.version);
+        }
+    }
+
     fn update_dst_saved_conn_bitmap_version(
         &self,
         conn_bitmap: &RouteConnBitmap,

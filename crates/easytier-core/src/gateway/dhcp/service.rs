@@ -142,8 +142,12 @@ impl DhcpAllocator<Ipv4Inet> {
         self.evaluate_with(
             has_routes,
             used,
-            |_| true,
+            |subnet| subnet.network_length() <= 30,
             |subnet, retry| {
+                let occupied = used
+                    .iter()
+                    .map(|peer| peer.address())
+                    .collect::<HashSet<_>>();
                 let first = u32::from(subnet.first_address());
                 let span = u32::from(subnet.last_address()) - first;
                 // 将同时启动的分配和冲突重试分散到子网内，仍通过路由通告发现地址冲突。
@@ -155,7 +159,7 @@ impl DhcpAllocator<Ipv4Inet> {
                 (offset..span).chain(1..offset).find_map(|offset| {
                     let candidate =
                         Ipv4Inet::new((first + offset).into(), subnet.network_length()).ok()?;
-                    (!used.contains(&candidate)).then_some(candidate)
+                    (!occupied.contains(&candidate.address())).then_some(candidate)
                 })
             },
         )
@@ -543,6 +547,36 @@ mod tests {
             DhcpDecision::Change {
                 previous: None,
                 next: Some("198.18.106.1/24".parse().unwrap()),
+            }
+        );
+    }
+
+    #[test]
+    fn skips_ipv4_address_occupied_with_a_different_prefix() {
+        let used = HashSet::from([
+            "10.1.2.1/25".parse().unwrap(),
+            "10.1.2.3/24".parse().unwrap(),
+        ]);
+        assert_eq!(
+            Ipv4Allocator::default().evaluate(true, &used),
+            DhcpDecision::Change {
+                previous: None,
+                next: Some("10.1.2.2/24".parse().unwrap()),
+            }
+        );
+    }
+
+    #[test]
+    fn selects_usable_ipv4_subnet_alongside_point_to_point_route() {
+        let used = HashSet::from([
+            "10.0.0.0/31".parse().unwrap(),
+            "10.1.2.3/24".parse().unwrap(),
+        ]);
+        assert_eq!(
+            Ipv4Allocator::default().evaluate(true, &used),
+            DhcpDecision::Change {
+                previous: None,
+                next: Some("10.1.2.1/24".parse().unwrap()),
             }
         );
     }

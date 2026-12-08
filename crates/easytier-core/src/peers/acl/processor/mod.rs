@@ -348,7 +348,8 @@ impl AclProcessor {
             let mut rate_limiter = None;
             // 已配置限速时获取或创建限速桶并检查剩余令牌。
             if rule.rate_limit > 0 {
-                let rule_key = RateLimitKey::new(chain_type, rule.priority);
+                let rule_key =
+                    RateLimitKey::new(chain_type, rule.priority, rule.rate_limit, rule.burst_limit);
                 let limiter = self.get_or_create_rate_limiter(
                     &rule_key,
                     rule.rate_limit,

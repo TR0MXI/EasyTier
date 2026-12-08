@@ -248,38 +248,6 @@ impl PeerRouteServiceImpl {
         }
     }
 
-    pub(super) async fn get_peer_identity_type_from_interface(
-        &self,
-        peer_id: PeerId,
-    ) -> Option<PeerIdentityType> {
-        let snapshot = self.interface_peer_snapshot().await;
-        if let Some(identity_type) = snapshot.identity_types.get(&peer_id) {
-            return *identity_type;
-        }
-
-        self.interface
-            .load_full()
-            .expect("OSPF route interface must be installed before queries")
-            .get_peer_identity_type(peer_id)
-            .await
-    }
-
-    pub(super) async fn get_peer_public_key_from_interface(
-        &self,
-        peer_id: PeerId,
-    ) -> Option<Vec<u8>> {
-        let snapshot = self.interface_peer_snapshot().await;
-        if let Some(public_key) = snapshot.public_keys.get(&peer_id) {
-            return public_key.clone();
-        }
-
-        self.interface
-            .load_full()
-            .expect("OSPF route interface must be installed before queries")
-            .get_peer_public_key(peer_id)
-            .await
-    }
-
     pub(super) fn derive_advertised_connected_peers(
         &self,
         snapshot: &InterfacePeerSnapshot,

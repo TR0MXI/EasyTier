@@ -194,6 +194,9 @@ impl Client {
                     }
                     Ok(packet) => packet,
                 };
+                let outer_header = packet
+                    .peer_manager_header()
+                    .map(|hdr| (hdr.from_peer_id.get(), hdr.to_peer_id.get()));
                 let packet = match RpcPacket::decode(packet.payload()) {
                     Err(err) => {
                         tracing::error!(?err, "Failed to decode packet");
@@ -201,6 +204,20 @@ impl Client {
                     }
                     Ok(packet) => packet,
                 };
+
+                if let Some((outer_from, outer_to)) = outer_header
+                    && (packet.from_peer != outer_from || packet.to_peer != outer_to)
+                {
+                    tracing::warn!(
+                        outer_from,
+                        outer_to,
+                        rpc_from = packet.from_peer,
+                        rpc_to = packet.to_peer,
+                        transaction_id = packet.transaction_id,
+                        "dropping RPC response with mismatched outer peer header"
+                    );
+                    continue;
+                }
 
                 if packet.is_request {
                     tracing::warn!(

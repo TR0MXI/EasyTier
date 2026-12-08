@@ -208,32 +208,37 @@ impl PeerMap {
         peer_id == self.my_peer_id
     }
 
-    pub async fn send_msg_directly(&self, msg: ZCPacket, dst_peer_id: PeerId) -> Result<(), Error> {
-        if dst_peer_id == self.my_peer_id {
-            match self.packet_send.try_send_packet(msg) {
-                crate::peers::TrySendPacketResult::Sent => return Ok(()),
-                crate::peers::TrySendPacketResult::Full(msg) => {
-                    // 控制面已有独立 64 槽通道；仅在极端拥塞下允许最多 16 个有界异步回环任务，防止无界 spawn。
-                    if let Ok(permit) = self.local_loopback_permits.clone().try_acquire_owned() {
-                        let packet_send = self.packet_send.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(err) = packet_send.send(msg).await {
-                                tracing::error!(?err, "send msg to self failed");
-                            }
-                        });
-                    } else {
-                        tracing::warn!(
-                            "dropping local loopback packet: queue and fallback saturated"
-                        );
-                    }
-                    return Ok(());
-                }
-                crate::peers::TrySendPacketResult::Closed => {
-                    tracing::error!("send msg to self failed: channel closed");
-                    return Ok(());
+    pub(crate) fn send_msg_to_self_with_ingress(
+        &self,
+        msg: ZCPacket,
+        ingress: crate::peers::PeerPacketIngress,
+    ) {
+        match self.packet_send.try_send_packet_with_ingress(msg, ingress) {
+            crate::peers::TrySendPacketResult::Sent => {}
+            crate::peers::TrySendPacketResult::Full(msg) => {
+                // 控制面已有独立 64 槽通道；仅在极端拥塞下允许最多 16 个有界异步回环任务，防止无界 spawn。
+                if let Ok(permit) = self.local_loopback_permits.clone().try_acquire_owned() {
+                    let packet_send = self.packet_send.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) = packet_send.send_with_ingress(msg, ingress).await {
+                            tracing::error!(?err, "send msg to self failed");
+                        }
+                    });
+                } else {
+                    tracing::warn!("dropping local loopback packet: queue and fallback saturated");
                 }
             }
+            crate::peers::TrySendPacketResult::Closed => {
+                tracing::error!("send msg to self failed: channel closed");
+            }
+        }
+    }
+
+    pub async fn send_msg_directly(&self, msg: ZCPacket, dst_peer_id: PeerId) -> Result<(), Error> {
+        if dst_peer_id == self.my_peer_id {
+            self.send_msg_to_self_with_ingress(msg, crate::peers::PeerPacketIngress::Local);
+            return Ok(());
         }
 
         match self.get_peer_by_id(dst_peer_id) {

@@ -849,8 +849,33 @@ impl RouteInterface for PeerManagerRouteInterface {
     }
 
     async fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {
-        let peer_map = self.peers.upgrade()?;
-        peer_map.get_peer_identity_type(peer_id)
+        if let Some(identity) = self
+            .peers
+            .upgrade()
+            .and_then(|peer_map| peer_map.get_peer_identity_type(peer_id))
+        {
+            return Some(identity);
+        }
+        self.foreign_network_client
+            .upgrade()
+            .and_then(|client| client.get_peer_map().get_peer_identity_type(peer_id))
+    }
+
+    async fn route_sync_identity(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<(PeerIdentityType, Option<Vec<u8>>)> {
+        self.peers
+            .upgrade()?
+            .get_peer_by_id(peer_id)
+            .and_then(|peer| peer.live_route_sync_identity())
+            .or_else(|| {
+                self.foreign_network_client
+                    .upgrade()?
+                    .get_peer_map()
+                    .get_peer_by_id(peer_id)?
+                    .live_route_sync_identity()
+            })
     }
 
     async fn list_foreign_networks(&self) -> ForeignNetworkRouteInfoMap {

@@ -4,7 +4,7 @@ mod target_addr;
 
 use std::io;
 pub(crate) use target_addr::TargetAddr;
-pub(super) use target_addr::{AddrError, read_address};
+pub(super) use target_addr::read_address;
 use thiserror::Error;
 
 #[rustfmt::skip]
@@ -24,6 +24,7 @@ pub(super) mod consts {
     pub const SOCKS5_REPLY_SUCCEEDED:                  u8 = 0x00;
     pub const SOCKS5_REPLY_CONNECTION_NOT_ALLOWED:     u8 = 0x02;
     pub const SOCKS5_REPLY_NETWORK_UNREACHABLE:        u8 = 0x03;
+    pub const SOCKS5_REPLY_HOST_UNREACHABLE:           u8 = 0x04;
     pub const SOCKS5_REPLY_CONNECTION_REFUSED:         u8 = 0x05;
     pub const SOCKS5_REPLY_TTL_EXPIRED:                u8 = 0x06;
     pub const SOCKS5_REPLY_COMMAND_NOT_SUPPORTED:      u8 = 0x07;
@@ -59,6 +60,8 @@ pub(crate) enum ReplyError {
     ConnectionNotAllowed,
     #[error("Network unreachable")]
     NetworkUnreachable,
+    #[error("Host unreachable")]
+    HostUnreachable,
     #[error("Connection refused")]
     ConnectionRefused,
     #[error("Connection timeout")]
@@ -77,6 +80,7 @@ impl ReplyError {
             ReplyError::Succeeded               => consts::SOCKS5_REPLY_SUCCEEDED,
             ReplyError::ConnectionNotAllowed    => consts::SOCKS5_REPLY_CONNECTION_NOT_ALLOWED,
             ReplyError::NetworkUnreachable      => consts::SOCKS5_REPLY_NETWORK_UNREACHABLE,
+            ReplyError::HostUnreachable         => consts::SOCKS5_REPLY_HOST_UNREACHABLE,
             ReplyError::ConnectionRefused       => consts::SOCKS5_REPLY_CONNECTION_REFUSED,
             ReplyError::ConnectionTimeout       => consts::SOCKS5_REPLY_TTL_EXPIRED,
             ReplyError::CommandNotSupported     => consts::SOCKS5_REPLY_COMMAND_NOT_SUPPORTED,

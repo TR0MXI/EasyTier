@@ -9,7 +9,7 @@ use crate::{
 };
 
 use super::{
-    codec::{AddrError, Result, SocksError, TargetAddr},
+    codec::{ReplyError, Result, TargetAddr},
     server::Socks5ServerRuntime,
 };
 
@@ -37,16 +37,13 @@ impl HostSocks5ServerRuntime {
                     .resolve(DnsQuery::new(domain.clone(), self.socket_context.clone()))
                     .await
                     .map_err(|error| {
-                        SocksError::Other(error.context(AddrError::DNSResolutionFailed))
+                        tracing::debug!(%domain, %error, "SOCKS DNS lookup failed");
+                        ReplyError::HostUnreachable
                     })?
                     .into_iter()
                     // TCP 数据面只路由 IPv4，保留其对纯 IPv6 目标的错误响应。
                     .min_by_key(IpAddr::is_ipv6)
-                    .ok_or_else(|| {
-                        SocksError::Other(anyhow::Error::new(AddrError::Custom(format!(
-                            "cannot resolve SOCKS domain {domain}"
-                        ))))
-                    })?;
+                    .ok_or(ReplyError::HostUnreachable)?;
                 let address = SocketAddr::new(address, port);
                 tracing::debug!(%address, "SOCKS domain resolved");
                 Ok(address)

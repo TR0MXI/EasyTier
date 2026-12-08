@@ -101,8 +101,26 @@ enum HandshakeRole<'a> {
     Responder,
 }
 
+/// 隐藏 `network_secret_digest` 的握手消息调试视图，避免在日志中输出网络密钥摘要。
+pub(super) struct RedactedHandshakeRequest<'a>(pub(super) &'a HandshakeRequest);
+
+impl Debug for RedactedHandshakeRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeRequest")
+            .field("magic", &self.0.magic)
+            .field("my_peer_id", &self.0.my_peer_id)
+            .field("version", &self.0.version)
+            .field("network_name", &self.0.network_name)
+            .field("features", &self.0.features)
+            .field(
+                "has_network_secret_digest",
+                &!self.0.network_secret_digest.is_empty(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 /// Noise 握手协商结果。
-#[derive(Debug)]
 struct NoiseHandshakeResult {
     peer_id: PeerId,
     session: Arc<PeerSession>,
@@ -117,6 +135,22 @@ struct NoiseHandshakeResult {
     // 外部网络管理器将质询发给已获准的节点，并用其返回的证明校验身份。
     client_secret_proof: Option<SecretProof>,
     remote_features: Vec<String>,
+}
+
+impl Debug for NoiseHandshakeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoiseHandshakeResult")
+            .field("peer_id", &self.peer_id)
+            .field("session", &self.session)
+            .field("local_static_pubkey", &self.local_static_pubkey)
+            .field("remote_static_pubkey", &self.remote_static_pubkey)
+            .field("secure_auth_level", &self.secure_auth_level)
+            .field("peer_identity_type", &self.peer_identity_type)
+            .field("remote_network_name", &self.remote_network_name)
+            .field("client_secret_proof", &self.client_secret_proof)
+            .field("remote_features", &self.remote_features)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct PeerConnCloseNotify {
@@ -204,7 +238,7 @@ impl Debug for PeerConn {
         f.debug_struct("PeerConn")
             .field("conn_id", &self.conn_id)
             .field("my_peer_id", &self.my_peer_id)
-            .field("info", &self.info)
+            .field("info", &self.info.as_ref().map(RedactedHandshakeRequest))
             .finish()
     }
 }
@@ -648,11 +682,7 @@ impl PeerConn {
                 .as_ref()
                 .map(|x| x.local_static_pubkey.clone())
                 .unwrap_or_default(),
-            noise_remote_static_pubkey: self
-                .noise_handshake_result
-                .as_ref()
-                .map(|x| x.remote_static_pubkey.clone())
-                .unwrap_or_default(),
+            noise_remote_static_pubkey: self.remote_static_pubkey().unwrap_or_default().to_vec(),
             secure_auth_level: self
                 .noise_handshake_result
                 .as_ref()
@@ -664,6 +694,23 @@ impl PeerConn {
                 .map(|x| x.peer_identity_type as i32)
                 .unwrap_or(PeerIdentityType::Admin as i32),
         }
+    }
+
+    pub(super) fn remote_static_pubkey(&self) -> Option<&[u8]> {
+        self.noise_handshake_result
+            .as_ref()
+            .map(|noise| noise.remote_static_pubkey.as_slice())
+    }
+
+    pub(crate) fn bind_session_peer_static_pubkey(&self) -> Result<(), Error> {
+        let Some(noise) = self.noise_handshake_result.as_ref() else {
+            return Ok(());
+        };
+        let remote_static_key = <[u8; 32]>::try_from(noise.remote_static_pubkey.as_slice()).ok();
+        noise
+            .session
+            .check_or_set_peer_static_pubkey(remote_static_key)
+            .map_err(Into::into)
     }
 
     pub fn get_peer_identity_type(&self) -> PeerIdentityType {

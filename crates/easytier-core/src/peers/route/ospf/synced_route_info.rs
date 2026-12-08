@@ -477,44 +477,13 @@ impl SyncedRouteInfo {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn get_peer_info_version_with_default(&self, peer_id: PeerId) -> Version {
         self.peer_infos
             .read()
             .get(&peer_id)
             .map(|x| x.version)
             .unwrap_or(0)
-    }
-
-    fn check_duplicate_peer_id(
-        &self,
-        my_peer_id: PeerId,
-        my_peer_route_id: u64,
-        dst_peer_id: PeerId,
-        dst_peer_route_id: Option<u64>,
-        info: &RoutePeerInfo,
-    ) -> Result<(), Error> {
-        // 检查本节点标识是否冲突。
-        if info.peer_id == my_peer_id {
-            if info.peer_route_id != my_peer_route_id
-                && info.version > self.get_peer_info_version_with_default(info.peer_id)
-            {
-                // 对端提供的本节点信息版本比本地更高，说明本节点标识发生冲突。
-                panic!("my peer id is duplicated");
-            }
-        } else if info.peer_id == dst_peer_id {
-            let Some(dst_peer_route_id) = dst_peer_route_id else {
-                return Ok(());
-            };
-
-            if dst_peer_route_id != info.peer_route_id
-                && info.version < self.get_peer_info_version_with_default(info.peer_id)
-            {
-                // 对端提供的自身信息版本比已知版本更低，可能存在相同标识的另一节点。
-                return Err(Error::DuplicatePeerId);
-            }
-        }
-
-        Ok(())
     }
 
     pub(super) fn update_peer_infos(
@@ -525,36 +494,50 @@ impl SyncedRouteInfo {
         peer_infos: &[RoutePeerInfo],
         raw_peer_infos: &[RawRoutePeerInfo],
     ) -> Result<(), Error> {
-        let mut need_inc_version = false;
-        for (idx, route_info) in peer_infos.iter().enumerate() {
-            let mut route_info = route_info.clone();
-            let raw_route_info = &raw_peer_infos[idx];
-            self.check_duplicate_peer_id(
-                my_peer_id,
-                my_peer_route_id,
-                dst_peer_id,
-                if route_info.peer_id == dst_peer_id {
-                    self.peer_infos
-                        .read()
-                        .get(&dst_peer_id)
-                        .map(|x| x.peer_route_id)
-                } else {
-                    None
-                },
-                &route_info,
-            )?;
+        // Reject the entire sync before publishing any decoded or raw records.
+        let mut current = self.peer_infos.write();
+        let local_version = current.get(&my_peer_id).map_or(0, |info| info.version);
+        let mut sender = current.get(&dst_peer_id);
+        for info in peer_infos {
+            if info.peer_id == my_peer_id {
+                if info.peer_route_id != my_peer_route_id && info.version > local_version {
+                    // v2.7.3 non-public peers panic on a DuplicatePeerId reply, even
+                    // when they merely forwarded another node's conflicting record.
+                    tracing::warn!(
+                        ?my_peer_id,
+                        ?dst_peer_id,
+                        "rejecting conflicting local peer record"
+                    );
+                    return Err(Error::Stopped);
+                }
+            } else if info.peer_id == dst_peer_id {
+                if sender.is_some_and(|old| {
+                    old.peer_route_id != info.peer_route_id && old.version > info.version
+                }) {
+                    return Err(Error::DuplicatePeerId);
+                }
+                if sender.is_none_or(|old| info.version > old.version) {
+                    sender = Some(info);
+                }
+            }
+        }
 
-            let mut guard = self.peer_infos.write();
+        let mut need_inc_version = false;
+        for (route_info, raw_route_info) in peer_infos.iter().zip(raw_peer_infos) {
+            if route_info.peer_id == my_peer_id {
+                continue;
+            }
+            let mut route_info = route_info.clone();
             // 各节点时钟可能不同，接受更高版本时使用本地时间记录更新时间。
             route_info.last_update = Some(Timestamp::now());
-            if guard
-                .get_mut(&route_info.peer_id)
+            if current
+                .get(&route_info.peer_id)
                 .is_none_or(|old| route_info.version > old.version)
             {
                 self.raw_peer_infos
                     .insert(route_info.peer_id, raw_route_info.clone());
                 self.verified_credentials_cache.remove(&route_info.peer_id);
-                guard.insert(route_info.peer_id, route_info);
+                current.insert(route_info.peer_id, route_info);
                 need_inc_version = true;
             }
         }
@@ -588,7 +571,26 @@ impl SyncedRouteInfo {
         false
     }
 
-    pub(super) fn update_conn_info_with_bitmap(&self, conn_bitmap: &RouteConnBitmap) {
+    pub(super) fn update_conn_info_with_bitmap(&self, conn_bitmap: &RouteConnBitmap) -> bool {
+        let peer_count = conn_bitmap.peer_ids.len();
+        let Some(total_bits) = peer_count.checked_mul(peer_count) else {
+            tracing::warn!(
+                peer_count,
+                "ignore malformed OSPF route conn bitmap with overflowing peer count"
+            );
+            return false;
+        };
+        let required_bytes = total_bits.div_ceil(8);
+        if conn_bitmap.bitmap.len() < required_bytes {
+            tracing::warn!(
+                peer_count,
+                bitmap_len = conn_bitmap.bitmap.len(),
+                required_bytes,
+                "ignore malformed OSPF route conn bitmap with truncated bitmap"
+            );
+            return false;
+        }
+
         self.fill_empty_peer_info(&conn_bitmap.peer_ids.iter().map(|x| x.peer_id).collect());
 
         let mut need_inc_version = false;
@@ -601,6 +603,7 @@ impl SyncedRouteInfo {
         if need_inc_version {
             self.version.inc();
         }
+        true
     }
 
     pub(super) fn update_conn_info_with_list(&self, conn_peer_list: &RouteConnPeerList) {
@@ -621,13 +624,12 @@ impl SyncedRouteInfo {
         }
     }
 
-    pub(super) fn update_conn_info(&self, conn_info: &ConnInfo) {
+    pub(super) fn update_conn_info(&self, conn_info: &ConnInfo) -> bool {
         match conn_info {
-            ConnInfo::ConnBitmap(conn_bitmap) => {
-                self.update_conn_info_with_bitmap(conn_bitmap);
-            }
+            ConnInfo::ConnBitmap(conn_bitmap) => self.update_conn_info_with_bitmap(conn_bitmap),
             ConnInfo::ConnPeerList(conn_peer_list) => {
                 self.update_conn_info_with_list(conn_peer_list);
+                true
             }
         }
     }

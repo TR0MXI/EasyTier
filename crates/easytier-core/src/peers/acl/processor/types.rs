@@ -21,18 +21,27 @@ pub(crate) const DEFAULT_MAX_CONN_TRACK: usize = 65_536;
 /// 粗粒度时间戳懒刷新的最小间隔（毫秒）。
 pub(crate) const TIMESTAMP_REFRESH_INTERVAL_MS: u64 = 1_000;
 
-// 限速键直接保存匹配字段，避免分配字符串。
+// 限速键包含速率与突发上限，确保同优先级规则热更新限速参数后立即启用新令牌桶。
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct RateLimitKey {
     pub chain_type: ChainType,
     pub rule_priority: u32,
+    pub rate_limit: u32,
+    pub burst_limit: u32,
 }
 
 impl RateLimitKey {
-    pub fn new(chain_type: ChainType, rule_priority: u32) -> Self {
+    pub fn new(
+        chain_type: ChainType,
+        rule_priority: u32,
+        rate_limit: u32,
+        burst_limit: u32,
+    ) -> Self {
         Self {
             chain_type,
             rule_priority,
+            rate_limit,
+            burst_limit,
         }
     }
 }

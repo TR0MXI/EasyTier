@@ -988,4 +988,70 @@ mod tests {
 
         assert_eq!(filter.outbound_allow_records.len(), 0);
     }
+
+    #[tokio::test]
+    async fn reload_rules_applies_updated_rate_and_burst_limit_for_same_priority() {
+        let make_acl = |rate_limit: u32, burst_limit: u32| Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "inbound".to_owned(),
+                    chain_type: ChainType::Inbound as i32,
+                    default_action: Action::Drop as i32,
+                    enabled: true,
+                    rules: vec![Rule {
+                        name: "limited".to_owned(),
+                        priority: 10,
+                        action: Action::Allow as i32,
+                        protocol: Protocol::Tcp as i32,
+                        enabled: true,
+                        rate_limit,
+                        burst_limit,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        };
+
+        let filter = AclFilter::new();
+        filter.reload_rules(Some(&make_acl(100, 100)));
+
+        let packet_info = crate::peers::acl::processor::PacketInfo {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            src_port: Some(12345),
+            dst_port: Some(80),
+            protocol: Protocol::Tcp,
+            packet_size: 64,
+            src_groups: Arc::new(Vec::new()),
+            dst_groups: Arc::new(Vec::new()),
+        };
+
+        // 在旧规则下消耗 1 个令牌，缓存下 burst=100 的令牌桶。
+        assert_eq!(
+            filter
+                .get_processor()
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
+            Action::Allow
+        );
+
+        // 热更新同一优先级规则，将限速与突发收紧为 1。
+        filter.reload_rules(Some(&make_acl(1, 1)));
+        let processor = filter.get_processor();
+        assert_eq!(
+            processor
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
+            Action::Allow
+        );
+        assert_eq!(
+            processor
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
+            Action::Drop,
+            "tightened burst_limit=1 on same priority must take effect immediately after reload"
+        );
+    }
 }

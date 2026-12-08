@@ -24,7 +24,7 @@ impl RxLossTracker {
             None => {
                 self.highest_id = Some(id);
                 // 发送端源包编号始终从 0 开始，首包丢失也能纳入初始窗口统计。
-                self.window_base = if id < BITMAP_BITS { 0 } else { id };
+                self.window_base = id.saturating_sub(BITMAP_BITS - 1);
                 self.seen = [0; BITMAP_WORDS];
                 self.recovered = [0; BITMAP_WORDS];
                 Self::set_bit(&mut self.seen, id);
@@ -262,6 +262,16 @@ mod tests {
             .expect("feedback fires exactly at deadline");
         assert_eq!(fb.raw_loss_bps, 0);
         assert_eq!(fb.unrecoverable_bps, 0);
+    }
+
+    #[test]
+    fn first_source_after_full_window_loss_reports_initial_gap() {
+        let mut tracker = RxLossTracker::default();
+        tracker.record_source(BITMAP_BITS);
+        let feedback = tracker.poll_feedback(Instant::now()).unwrap();
+        assert_eq!(feedback.max_burst, 255);
+        assert_eq!(feedback.raw_loss_bps, 9960);
+        assert_eq!(feedback.unrecoverable_bps, 9960);
     }
 
     #[test]

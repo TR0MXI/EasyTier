@@ -570,41 +570,52 @@ impl PublicIpv6Service {
 
         let mut state_changed = state_changed;
 
-        match reply {
-            Ok(reply) if reply.error_msg.is_none() => {
-                let Some(leased_addr) = reply.leased_addr.map(Into::into) else {
-                    return false;
-                };
-                let now_wall = crate::foundation::time::wall_now();
-                let parsed_valid_until = reply
-                    .valid_until
-                    .and_then(|ts| SystemTime::try_from(ts).ok());
-                let lease_ttl = client_lease_ttl_from_wire(parsed_valid_until, now_wall);
-                let valid_until = parsed_valid_until.unwrap_or(now_wall + lease_ttl);
-                let local_valid_until = crate::foundation::time::Instant::now() + lease_ttl;
-                let next_state = PublicIpv6ClientState {
-                    provider: provider.clone(),
-                    lease: PublicIpv6ProviderLease {
-                        peer_id: self.my_peer_id(),
-                        inst_id,
-                        addr: leased_addr,
-                        valid_until,
-                        local_valid_until,
-                        reused: reply.reused,
-                    },
-                    last_error: None,
-                };
-                state_changed |= self.set_client_state(Some(next_state));
-            }
-            Ok(_) | Err(_) => {
-                let now_mono = crate::foundation::time::Instant::now();
-                let should_clear = current
-                    .as_ref()
-                    .map(|state| state.lease.local_valid_until <= now_mono)
-                    .unwrap_or(true);
-                if should_clear {
-                    state_changed |= self.set_client_state(None);
-                }
+        let valid_reply = match reply {
+            Ok(reply) if reply.error_msg.is_none() => match reply.leased_addr {
+                Some(addr) => match try_parse_proto_ipv6_inet(addr) {
+                    Ok(leased_addr) => Some((reply, leased_addr)),
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "ignoring public ipv6 lease reply with malformed leased_addr"
+                        );
+                        None
+                    }
+                },
+                None => return false,
+            },
+            Ok(_) | Err(_) => None,
+        };
+
+        if let Some((reply, leased_addr)) = valid_reply {
+            let now_wall = crate::foundation::time::wall_now();
+            let parsed_valid_until = reply
+                .valid_until
+                .and_then(|ts| SystemTime::try_from(ts).ok());
+            let lease_ttl = client_lease_ttl_from_wire(parsed_valid_until, now_wall);
+            let valid_until = parsed_valid_until.unwrap_or(now_wall + lease_ttl);
+            let local_valid_until = crate::foundation::time::Instant::now() + lease_ttl;
+            let next_state = PublicIpv6ClientState {
+                provider: provider.clone(),
+                lease: PublicIpv6ProviderLease {
+                    peer_id: self.my_peer_id(),
+                    inst_id,
+                    addr: leased_addr,
+                    valid_until,
+                    local_valid_until,
+                    reused: reply.reused,
+                },
+                last_error: None,
+            };
+            state_changed |= self.set_client_state(Some(next_state));
+        } else {
+            let now_mono = crate::foundation::time::Instant::now();
+            let should_clear = current
+                .as_ref()
+                .map(|state| state.lease.local_valid_until <= now_mono)
+                .unwrap_or(true);
+            if should_clear {
+                state_changed |= self.set_client_state(None);
             }
         }
 
@@ -686,6 +697,17 @@ impl PublicIpv6Service {
     }
 }
 
+fn try_parse_proto_ipv6_inet(addr: crate::proto::common::Ipv6Inet) -> Result<Ipv6Inet, String> {
+    let ip: Ipv6Addr = addr
+        .address
+        .ok_or_else(|| "missing ipv6 address".to_owned())?
+        .into();
+    let prefix_len = u8::try_from(addr.network_length)
+        .map_err(|_| format!("invalid ipv6 prefix length {}", addr.network_length))?;
+    Ipv6Inet::new(ip, prefix_len)
+        .map_err(|err| format!("invalid ipv6 inet prefix length {prefix_len}: {err}"))
+}
+
 #[derive(Clone)]
 pub(crate) struct PublicIpv6AddrRpcServerImpl {
     service: Weak<PublicIpv6Service>,
@@ -710,6 +732,17 @@ impl PublicIpv6AddrRpcServerImpl {
             Some(error_msg),
         ))
     }
+    fn verify_sender_peer_id(request_peer_id: PeerId) -> rpc_types::error::Result<()> {
+        if let Some(authenticated_peer) = crate::rpc::dispatch::current_rpc_from_peer_id()
+            && authenticated_peer != request_peer_id
+        {
+            return Err(rpc_types::error::Error::MalformatRpcPacket(format!(
+                "public ipv6 lease peer_id {} does not match authenticated sender {}",
+                request_peer_id, authenticated_peer
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -721,6 +754,7 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
         _: BaseController,
         request: AcquireIpv6PublicAddrLeaseRequest,
     ) -> rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
+        Self::verify_sender_peer_id(request.peer_id)?;
         let Some(service) = self.service.upgrade() else {
             return Err(anyhow::anyhow!("public ipv6 service stopped").into());
         };
@@ -747,6 +781,7 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
         _: BaseController,
         request: RenewIpv6PublicAddrLeaseRequest,
     ) -> rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
+        Self::verify_sender_peer_id(request.peer_id)?;
         let Some(service) = self.service.upgrade() else {
             return Err(anyhow::anyhow!("public ipv6 service stopped").into());
         };
@@ -754,7 +789,11 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
             .inst_id
             .ok_or_else(|| anyhow::anyhow!("inst_id is required"))?
             .into();
-        let requested_addr = request.leased_addr.map(Into::into);
+        let requested_addr = request
+            .leased_addr
+            .map(try_parse_proto_ipv6_inet)
+            .transpose()
+            .map_err(rpc_types::error::Error::MalformatRpcPacket)?;
 
         match service
             .acquire_lease(request.peer_id, inst_id, true, requested_addr)
@@ -774,6 +813,7 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
         _: BaseController,
         request: ReleaseIpv6PublicAddrLeaseRequest,
     ) -> rpc_types::error::Result<Void> {
+        Self::verify_sender_peer_id(request.peer_id)?;
         let Some(service) = self.service.upgrade() else {
             return Err(anyhow::anyhow!("public ipv6 service stopped").into());
         };
@@ -790,6 +830,7 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
         _: BaseController,
         request: GetIpv6PublicAddrLeaseRequest,
     ) -> rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
+        Self::verify_sender_peer_id(request.peer_id)?;
         let Some(service) = self.service.upgrade() else {
             return Err(anyhow::anyhow!("public ipv6 service stopped").into());
         };

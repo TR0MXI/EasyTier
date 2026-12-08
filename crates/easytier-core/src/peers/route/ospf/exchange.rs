@@ -528,9 +528,18 @@ impl PeerRouteServiceImpl {
                         );
                         SyncStepResult::Idle
                     } else if err == Error::DuplicatePeerId as i32 {
-                        if !self.settings.feature_flags().is_public_server {
-                            panic!("duplicate peer id");
-                        }
+                        tracing::error!(
+                            ?ret,
+                            ?my_peer_id,
+                            ?dst_peer_id,
+                            "remote peer reported duplicate peer id during route sync"
+                        );
+                        session
+                            .consecutive_rpc_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        session
+                            .need_sync_initiator_info
+                            .store(true, Ordering::Relaxed);
                         SyncStepResult::Failed
                     } else {
                         tracing::error!(?ret, ?my_peer_id, ?dst_peer_id, "sync_route_info failed");

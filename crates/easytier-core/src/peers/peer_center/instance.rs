@@ -186,7 +186,6 @@ pub struct PeerCenterInstance {
     client: Arc<PeerCenterBase>,
     global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
     global_peer_map_digest: Arc<AtomicCell<Digest>>,
-    global_peer_map_update_time: Arc<AtomicCell<Instant>>,
 }
 
 impl PeerCenterInstance {
@@ -197,7 +196,6 @@ impl PeerCenterInstance {
             client: Arc::new(PeerCenterBase::new(peer_mgr.clone())),
             global_peer_map: Arc::new(ArcSwap::from_pointee(GlobalPeerMap::default())),
             global_peer_map_digest: Arc::new(AtomicCell::new(Digest::default())),
-            global_peer_map_update_time: Arc::new(AtomicCell::new(Instant::now())),
         }
     }
 
@@ -225,14 +223,12 @@ impl PeerCenterInstance {
         struct Ctx {
             global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
             global_peer_map_digest: Arc<AtomicCell<Digest>>,
-            global_peer_map_update_time: Arc<AtomicCell<Instant>>,
             last_center_peer: AtomicCell<PeerId>,
         }
 
         let ctx = Arc::new(Ctx {
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_digest: self.global_peer_map_digest.clone(),
-            global_peer_map_update_time: self.global_peer_map_update_time.clone(),
             last_center_peer: AtomicCell::new(PeerId::default()),
         });
 
@@ -282,9 +278,6 @@ impl PeerCenterInstance {
                 ctx.job_ctx
                     .global_peer_map_digest
                     .store(resp.digest.unwrap_or_default());
-                ctx.job_ctx
-                    .global_peer_map_update_time
-                    .store(Instant::now());
 
                 Ok(15000)
             })
@@ -387,9 +380,6 @@ impl PeerCenterInstance {
 
             global_peer_map_snapshot: Arc<GlobalPeerMap>,
             cached_local_costs: parking_lot::Mutex<BTreeMap<PeerId, (Option<i32>, bool)>>,
-
-            last_update_time: AtomicCell<Instant>,
-            global_peer_map_update_time: Arc<AtomicCell<Instant>>,
         }
 
         impl RouteCostCalculatorImpl {
@@ -452,13 +442,8 @@ impl PeerCenterInstance {
                 self.cached_local_costs.lock().clear();
             }
 
-            fn end_update(&mut self) {
-                self.last_update_time
-                    .store(self.global_peer_map_update_time.load());
-            }
-
             fn need_update(&self) -> bool {
-                self.last_update_time.load() < self.global_peer_map_update_time.load()
+                !Arc::ptr_eq(&self.global_peer_map_snapshot, &self.global_peer_map.load())
                     || self.local_direct_costs_shifted()
             }
         }
@@ -469,10 +454,41 @@ impl PeerCenterInstance {
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_snapshot: Arc::new(GlobalPeerMap::default()),
             cached_local_costs: parking_lot::Mutex::new(BTreeMap::new()),
-            last_update_time: AtomicCell::new(
-                self.global_peer_map_update_time.load() - Duration::from_secs(1),
-            ),
-            global_peer_map_update_time: self.global_peer_map_update_time.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::peers::{PeerNetworkConfig, PeerRuntimeSnapshot},
+        host::packet::host_packet_channel,
+        peers::peer_manager::PeerManagerCore,
+        proto::peer_rpc::DirectConnectedPeerInfo,
+    };
+
+    #[tokio::test]
+    async fn topology_published_during_route_build_requires_another_update() {
+        let (sender, _receiver) = host_packet_channel();
+        let config = PeerNetworkConfig::for_test(PeerRuntimeSnapshot::default().runtime);
+        let manager = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
+        let center = PeerCenterInstance::new(Arc::new(manager));
+        let mut calculator = center.get_cost_calculator();
+        calculator.begin_update();
+        let mut map = GlobalPeerMap::default();
+        map.map
+            .entry(1)
+            .or_default()
+            .direct_peers
+            .insert(2, DirectConnectedPeerInfo { latency_ms: 17 });
+        center.global_peer_map.store(Arc::new(map));
+        assert_eq!(calculator.calculate_cost(1, 2), 500);
+        calculator.end_update();
+        assert!(calculator.need_update());
+        calculator.begin_update();
+        assert_eq!(calculator.calculate_cost(1, 2), 17);
+        calculator.end_update();
+        assert!(!calculator.need_update());
     }
 }

@@ -352,3 +352,253 @@ async fn connection_origin_determines_hole_punch_and_ping_policy() {
         assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
     }
 }
+
+#[tokio::test]
+async fn debug_formatting_redacts_handshake_secret_digest() {
+    let secret_digest = [0xab; 32];
+    let session = Arc::new(PeerSession::new(
+        2,
+        [0xcd; 32],
+        1,
+        0,
+        "aes-gcm".to_owned(),
+        "aes-gcm".to_owned(),
+        None,
+    ));
+    let noise = NoiseHandshakeResult {
+        peer_id: 2,
+        session,
+        local_static_pubkey: vec![1; 32],
+        remote_static_pubkey: vec![2; 32],
+        secure_auth_level: SecureAuthLevel::NetworkSecretConfirmed,
+        peer_identity_type: PeerIdentityType::Admin,
+        remote_network_name: "demo".to_owned(),
+        secret_digest,
+        client_secret_proof: None,
+        remote_features: vec![],
+    };
+    let noise_debug = format!("{noise:?}");
+    assert!(
+        !noise_debug.contains("secret_digest"),
+        "NoiseHandshakeResult Debug leaked secret_digest: {noise_debug}"
+    );
+    assert!(
+        !noise_debug.contains("171, 171, 171"),
+        "NoiseHandshakeResult Debug leaked digest bytes: {noise_debug}"
+    );
+
+    let (tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+    let mut conn = PeerConn::new(
+        1,
+        Arc::new(TestPeerConfig::default().build()),
+        tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+    conn.info = Some(HandshakeRequest {
+        magic: MAGIC,
+        my_peer_id: 2,
+        version: VERSION,
+        network_name: "demo".to_owned(),
+        features: vec![],
+        network_secret_digest: secret_digest.to_vec(),
+    });
+    let conn_debug = format!("{conn:?}");
+    assert!(
+        !conn_debug.contains("171, 171, 171"),
+        "PeerConn Debug leaked network_secret_digest bytes: {conn_debug}"
+    );
+    assert!(conn_debug.contains("has_network_secret_digest: true"));
+}
+
+#[tokio::test]
+async fn noise_client_aborts_before_sending_msg3_when_server_auth_fails() {
+    use futures::SinkExt as _;
+
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
+    let client_keypair = snow::Builder::new(params).generate_keypair().unwrap();
+    let client_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            "secret-net".to_owned(),
+            "correct-secret".to_owned(),
+        ))
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(&client_keypair.private)),
+            local_public_key: Some(BASE64_STANDARD.encode(&client_keypair.public)),
+        })
+        .build(),
+    );
+    let mut client = PeerConn::new(
+        1,
+        client_ctx,
+        client_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    let rogue_server = tokio::spawn(async move {
+        let (mut rx, mut tx) = server_tunnel.split();
+        let msg1 = rx.next().await.expect("msg1").expect("msg1 ok");
+        let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
+        let keypair = snow::Builder::new(params.clone())
+            .generate_keypair()
+            .unwrap();
+        let mut hs = snow::Builder::new(params)
+            .prologue(b"easytier-peerconn-noise")
+            .unwrap()
+            .local_private_key(&keypair.private)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+        let mut plain = vec![0u8; msg1.payload().len() + 64];
+        let n = hs.read_message(msg1.payload(), &mut plain).unwrap();
+        let msg1_pb = PeerConnNoiseMsg1Pb::decode(&plain[..n]).unwrap();
+
+        let msg2_pb = PeerConnNoiseMsg2Pb {
+            b_network_name: "secret-net".to_owned(),
+            role_hint: 1,
+            action: PeerConnSessionActionPb::Create as i32,
+            b_session_generation: 1,
+            root_key_32: Some(vec![0x55; 32]),
+            initial_epoch: 0,
+            a_conn_id_echo: msg1_pb.a_conn_id,
+            b_conn_id: Some(uuid::Uuid::new_v4().into()),
+            server_encryption_algorithm: "aes-gcm".to_owned(),
+            secret_proof_32: Some(vec![0xee; 32]),
+            features: vec![],
+        };
+        let encoded = msg2_pb.encode_to_vec();
+        let mut out = vec![0u8; encoded.len() + 256];
+        let n = hs.write_message(&encoded, &mut out).unwrap();
+        let mut pkt = ZCPacket::new_with_payload(&out[..n]);
+        pkt.fill_peer_manager_hdr(2, 1, PacketType::NoiseHandshakeMsg2 as u8);
+        tx.send(pkt).await.unwrap();
+
+        // Wait briefly for any msg3; the client must abort without sending msg3.
+        crate::foundation::time::timeout(Duration::from_millis(200), rx.next()).await
+    });
+
+    let err = client
+        .do_handshake_as_client()
+        .await
+        .expect_err("rogue server with invalid secret_proof_32 must be rejected");
+    assert!(
+        matches!(&err, Error::WaitRespError(msg) if msg.contains("authentication failed")),
+        "unexpected err: {err:?}"
+    );
+    drop(client);
+
+    let rogue_received = rogue_server.await.unwrap();
+    match rogue_received {
+        Ok(None) | Err(_) => {}
+        Ok(Some(Ok(pkt))) => panic!(
+            "client leaked msg3 to unauthenticated server: packet_type={:?}",
+            pkt.peer_manager_header().map(|h| h.packet_type)
+        ),
+        Ok(Some(Err(_))) => {}
+    }
+}
+
+#[tokio::test]
+async fn same_network_responder_classifies_trusted_credential_with_invalid_proof_as_credential() {
+    use futures::SinkExt as _;
+
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
+    let client_keypair = snow::Builder::new(params.clone())
+        .generate_keypair()
+        .unwrap();
+    let server_keypair = snow::Builder::new(params.clone())
+        .generate_keypair()
+        .unwrap();
+
+    let server_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            "secret-net".to_owned(),
+            "correct-secret".to_owned(),
+        ))
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(&server_keypair.private)),
+            local_public_key: Some(BASE64_STANDARD.encode(&server_keypair.public)),
+        })
+        .build(),
+    );
+    server_ctx.trusted_key_manager().update_trusted_keys(
+        "secret-net",
+        std::collections::HashMap::from([(
+            client_keypair.public.clone(),
+            crate::peers::context::TrustedKeyMetadata {
+                source: crate::peers::context::TrustedKeySource::OspfCredential,
+                expiry_unix: None,
+            },
+        )]),
+    );
+
+    let mut server = PeerConn::new(
+        2,
+        server_ctx,
+        server_tunnel,
+        Arc::new(PeerSessionStore::new()),
+    );
+
+    let rogue_credential_client = tokio::spawn(async move {
+        let (mut rx, mut tx) = client_tunnel.split();
+        let mut hs = snow::Builder::new(params)
+            .prologue(b"easytier-peerconn-noise")
+            .unwrap()
+            .local_private_key(&client_keypair.private)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let a_conn_id = uuid::Uuid::new_v4();
+        let msg1_pb = PeerConnNoiseMsg1Pb {
+            version: VERSION,
+            a_network_name: "secret-net".to_owned(),
+            a_session_generation: None,
+            a_conn_id: Some(a_conn_id.into()),
+            client_encryption_algorithm: "aes-gcm".to_owned(),
+            features: vec![],
+        };
+        let encoded = msg1_pb.encode_to_vec();
+        let mut out = vec![0u8; encoded.len() + 256];
+        let n = hs.write_message(&encoded, &mut out).unwrap();
+        let mut pkt = ZCPacket::new_with_payload(&out[..n]);
+        pkt.fill_peer_manager_hdr(1, 0, PacketType::NoiseHandshakeMsg1 as u8);
+        tx.send(pkt).await.unwrap();
+
+        let msg2 = rx.next().await.expect("msg2").expect("msg2 ok");
+        let mut plain = vec![0u8; msg2.payload().len() + 64];
+        let n = hs.read_message(msg2.payload(), &mut plain).unwrap();
+        let msg2_pb = PeerConnNoiseMsg2Pb::decode(&plain[..n]).unwrap();
+
+        // 受信凭证客户端伪造错误的 secret_proof_32，不得借此提权为 Admin。
+        let msg3_pb = PeerConnNoiseMsg3Pb {
+            a_conn_id_echo: Some(a_conn_id.into()),
+            b_conn_id_echo: msg2_pb.b_conn_id,
+            secret_proof_32: Some(vec![0xaa; 32]),
+            secret_digest: vec![0u8; 32],
+        };
+        let encoded = msg3_pb.encode_to_vec();
+        let mut out = vec![0u8; encoded.len() + 256];
+        let n = hs.write_message(&encoded, &mut out).unwrap();
+        let mut pkt = ZCPacket::new_with_payload(&out[..n]);
+        pkt.fill_peer_manager_hdr(1, 2, PacketType::NoiseHandshakeMsg3 as u8);
+        tx.send(pkt).await.unwrap();
+    });
+
+    server
+        .do_handshake_as_server_ext(|_, _| Ok(()))
+        .await
+        .unwrap();
+    rogue_credential_client.await.unwrap();
+
+    assert_eq!(
+        server.get_peer_identity_type(),
+        PeerIdentityType::Credential
+    );
+    assert_eq!(
+        server.get_conn_info().secure_auth_level,
+        SecureAuthLevel::PeerVerified as i32
+    );
+}

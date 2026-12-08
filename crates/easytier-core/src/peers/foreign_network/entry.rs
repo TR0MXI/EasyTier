@@ -43,6 +43,30 @@ impl RouteInterface for ForeignNetworkRouteInterface {
         peer_map.get_peer_public_key(peer_id)
     }
 
+    async fn route_sync_identity(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<(PeerIdentityType, Option<Vec<u8>>)> {
+        if peer_id == self.my_peer_id {
+            return None;
+        }
+        if let Some(identity) = self
+            .peer_map
+            .upgrade()?
+            .get_peer_by_id(peer_id)
+            .and_then(|peer| peer.live_route_sync_identity())
+        {
+            return Some(identity);
+        }
+        // Sibling public servers are adjacent through the parent network.
+        self.global_peer_map
+            .upgrade()?
+            .list_peers_own_foreign_network(&self.network_identity)
+            .await
+            .contains(&peer_id)
+            .then_some((PeerIdentityType::Admin, None))
+    }
+
     async fn close_peer(&self, peer_id: PeerId) {
         if let Some(peer_map) = self.peer_map.upgrade() {
             let _ = peer_map.close_peer(peer_id).await;

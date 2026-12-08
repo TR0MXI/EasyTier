@@ -55,6 +55,10 @@ pub(crate) enum PeerPacketIngress {
         conn_id: PeerConnId,
         origin: PeerConnectionOrigin,
     },
+    /// 经父网络解封的外网路由包，携带经父网络校验的同级公网服务器外部网络节点 ID；未通过父网络来源校验时为 `None`。
+    ForeignParent {
+        peer_id: Option<PeerId>,
+    },
 }
 
 impl PeerPacketIngress {
@@ -70,11 +74,26 @@ impl PeerPacketIngress {
 
     pub(crate) fn peer_connection(self) -> Option<(PeerId, PeerConnId)> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::ForeignParent { .. } => None,
             Self::Peer {
                 peer_id, conn_id, ..
             } => Some((peer_id, conn_id)),
         }
+    }
+
+    pub(crate) fn requires_end_to_end_relay_decryption(
+        self,
+        secure_mode_enabled: bool,
+        from_peer_id: PeerId,
+    ) -> bool {
+        // 安全模式下直连包已由对端会话认证解密；父网络解封的同级公网服务器包须先经父网络验证来源且内层源 ID 一致；
+        // 其余跨跳或伪造源 ID（含 from_peer_id = 0）的包必须经端到端中继密文校验。
+        secure_mode_enabled
+            && match self {
+                Self::Local => false,
+                Self::Peer { peer_id, .. } => peer_id != from_peer_id,
+                Self::ForeignParent { peer_id } => peer_id != Some(from_peer_id),
+            }
     }
 }
 
@@ -85,11 +104,8 @@ pub(crate) struct PeerPacketEnvelope {
 }
 
 impl PeerPacketEnvelope {
-    fn local(packet: ZCPacket) -> Self {
-        Self {
-            packet,
-            ingress: PeerPacketIngress::Local,
-        }
+    fn with_ingress(packet: ZCPacket, ingress: PeerPacketIngress) -> Self {
+        Self { packet, ingress }
     }
 
     fn from_peer(packet: ZCPacket, ingress: PeerPacketIngress) -> Self {
@@ -128,12 +144,21 @@ impl PacketRecvChan {
     #[cfg(feature = "proxy-packet")]
     pub(crate) fn try_send(&self, packet: ZCPacket) -> bool {
         let target = self.target(&packet);
-        target.try_send(PeerPacketEnvelope::local(packet)).is_ok()
+        target
+            .try_send(PeerPacketEnvelope::with_ingress(
+                packet,
+                PeerPacketIngress::Local,
+            ))
+            .is_ok()
     }
 
-    pub(crate) fn try_send_packet(&self, packet: ZCPacket) -> TrySendPacketResult {
+    pub(crate) fn try_send_packet_with_ingress(
+        &self,
+        packet: ZCPacket,
+        ingress: PeerPacketIngress,
+    ) -> TrySendPacketResult {
         let target = self.target(&packet);
-        match target.try_send(PeerPacketEnvelope::local(packet)) {
+        match target.try_send(PeerPacketEnvelope::with_ingress(packet, ingress)) {
             Ok(()) => TrySendPacketResult::Sent,
             Err(mpsc::error::TrySendError::Full(envelope)) => {
                 TrySendPacketResult::Full(envelope.packet)
@@ -144,9 +169,18 @@ impl PacketRecvChan {
 
     /// 注入由本地子系统产生的数据包。节点层将它标记为本地来源，附属连接的权限仅随经过认证的连接传递。
     pub async fn send(&self, packet: ZCPacket) -> Result<(), SendError<ZCPacket>> {
+        self.send_with_ingress(packet, PeerPacketIngress::Local)
+            .await
+    }
+
+    pub(crate) async fn send_with_ingress(
+        &self,
+        packet: ZCPacket,
+        ingress: PeerPacketIngress,
+    ) -> Result<(), SendError<ZCPacket>> {
         let target = self.target(&packet);
         target
-            .send(PeerPacketEnvelope::local(packet))
+            .send(PeerPacketEnvelope::with_ingress(packet, ingress))
             .await
             .map_err(|error| SendError(error.0.packet))
     }
@@ -309,6 +343,7 @@ pub(crate) async fn recv_packet_envelope_from_chan(
 }
 
 /// 等待并取出下一个节点包。
+#[cfg(test)]
 pub(crate) async fn recv_packet_from_chan(
     packet_recv_chan_receiver: &mut PacketRecvChanReceiver,
 ) -> Result<ZCPacket, anyhow::Error> {

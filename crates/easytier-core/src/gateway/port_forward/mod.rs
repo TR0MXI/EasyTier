@@ -581,6 +581,9 @@ where
                         let response_flow = flow.clone();
                         let response_client = client_addr;
                         let response_slot = slot;
+                        let response_clients = Arc::downgrade(&udp_clients);
+                        let response_tasks_map = Arc::downgrade(&response_tasks);
+                        let response_config = task_config.clone();
                         response_tasks.insert(
                             key,
                             AbortOnDropHandle::new(response_tracker.spawn(async move {
@@ -599,14 +602,26 @@ where
                                                 inbound.send_to(&buf[..len], response_client).await
                                             {
                                                 tracing::error!(?error, "send UDP response failed");
-                                                return;
+                                                break;
                                             }
                                         }
                                         Err(error) => {
                                             tracing::error!(?error, "receive UDP response failed");
-                                            return;
+                                            break;
                                         }
                                     }
+                                }
+                                // 响应任务异常退出后在配置锁下同步清理对应的客户端记录与任务句柄；使用 Weak 避免与映射表形成强引用环。
+                                let _config_guard = response_config.lock();
+                                if let Some(response_clients) = response_clients.upgrade()
+                                    && response_clients
+                                        .remove_if(&key, |_, existing| {
+                                            Arc::ptr_eq(&existing.flow, &response_flow)
+                                        })
+                                        .is_some()
+                                    && let Some(response_tasks_map) = response_tasks_map.upgrade()
+                                {
+                                    response_tasks_map.remove(&key);
                                 }
                             })),
                         );

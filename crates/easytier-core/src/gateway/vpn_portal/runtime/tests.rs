@@ -501,6 +501,7 @@ impl SessionHarness {
             Arc::new(PortalSessions {
                 network: peer_manager.clone(),
                 config: Arc::new(StdRwLock::new(config)),
+                config_barrier: Arc::new(RwLock::new(())),
                 statuses: statuses.clone(),
                 session_locks,
                 traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
@@ -1281,4 +1282,267 @@ async fn portal_module_update_clients_requires_configured_portal() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("not configured"));
+}
+
+#[tokio::test]
+async fn portal_session_re_reads_updated_client_config_after_waiting_on_session_lock() {
+    #[derive(Default)]
+    struct CapturingNetwork {
+        attached_clients: StdRwLock<Vec<PortalClientConfig>>,
+    }
+
+    struct DummyAttachedSession;
+
+    impl PortalPeerSession for DummyAttachedSession {
+        fn peer_id(&self) -> u32 {
+            77
+        }
+
+        async fn send_packet(&self, _packet: &[u8]) -> anyhow::Result<PortalDelivery> {
+            Ok(PortalDelivery::Delivered)
+        }
+
+        async fn recv_packet(&self) -> Option<Vec<u8>> {
+            None
+        }
+
+        async fn close(&self) {}
+    }
+
+    impl PortalNetwork for CapturingNetwork {
+        type Session = DummyAttachedSession;
+
+        async fn advertised_proxy_cidrs(&self) -> BTreeSet<String> {
+            BTreeSet::new()
+        }
+
+        async fn attach(
+            self: Arc<Self>,
+            client: &PortalClientConfig,
+            _key: [u8; 32],
+        ) -> anyhow::Result<Arc<Self::Session>> {
+            self.attached_clients.write().push(client.clone());
+            Ok(Arc::new(DummyAttachedSession))
+        }
+    }
+
+    let (peer_manager, _) = network_runtime();
+    let network = Arc::new(CapturingNetwork::default());
+    let config = Arc::new(StdRwLock::new(PortalRuntimeConfig {
+        clients: vec![client(
+            "alice",
+            Ipv4Addr::new(10, 82, 0, 2),
+            &["ops", "admin"],
+        )],
+    }));
+    let config_barrier = Arc::new(RwLock::new(()));
+    let session_locks = Arc::new(RwLock::new(BTreeMap::new()));
+    let alice_lock = Arc::new(Mutex::new(()));
+    session_locks
+        .write()
+        .await
+        .insert("alice".to_owned(), alice_lock.clone());
+
+    // 模拟现有会话仍持有 session_lock，新重连会话在锁前排队。
+    let active_guard = alice_lock.lock().await;
+    let (_to_tx, to_rx) = mpsc::channel(1);
+    let (from_tx, _from_rx) = mpsc::channel(1);
+    let (_endpoint_tx, endpoint_rx) = watch::channel("portal://reconnect".to_owned());
+    let session = PortalSession {
+        client_name: "alice".to_owned(),
+        identity_private_key: [11u8; 32],
+        from_client: to_rx,
+        to_client: from_tx,
+        endpoint: endpoint_rx,
+    };
+    let shared = Arc::new(PortalSessions {
+        network: network.clone(),
+        config: config.clone(),
+        config_barrier: config_barrier.clone(),
+        statuses: Arc::new(RwLock::new(BTreeMap::new())),
+        session_locks: session_locks.clone(),
+        traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
+        events: Arc::new(RecordingEvents::default()),
+        cancel: CancellationToken::new(),
+    });
+
+    let (retired_endpoint, retired_rx) = watch::channel("portal://old".to_owned());
+    let (_from_old, from_client) = mpsc::channel(1);
+    let (to_client, _to_old) = mpsc::channel(1);
+    let retired = PortalSession {
+        client_name: "alice".to_owned(),
+        identity_private_key: [11; 32],
+        endpoint: retired_rx,
+        from_client,
+        to_client,
+    };
+    let url: url::Url = "portal://listener".parse().unwrap();
+    let mut retired = Box::pin(PortalModule::run_session(
+        retired,
+        url.clone(),
+        shared.clone(),
+    ));
+    let mut reconnect = Box::pin(PortalModule::run_session(session, url, shared));
+    assert!(futures::poll!(&mut retired).is_pending());
+    assert!(futures::poll!(&mut reconnect).is_pending());
+    drop(retired_endpoint);
+
+    // 期间热更新撤销 "admin" 组并修改虚拟 IP。
+    let updated_client = client("alice", Ipv4Addr::new(10, 82, 0, 9), &["ops"]);
+    {
+        let _barrier = config_barrier.write().await;
+        config.write().clients = vec![updated_client.clone()];
+    }
+    drop(active_guard);
+
+    tokio::join!(retired, reconnect);
+
+    let attached = network.attached_clients.read();
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].virtual_ip, updated_client.virtual_ip);
+    assert_eq!(attached[0].groups, updated_client.groups);
+}
+
+#[tokio::test]
+async fn portal_session_serializes_attach_with_config_barrier_and_drops_retired_attach() {
+    struct PausingNetwork {
+        release_attach: Arc<Notify>,
+        completed_attaches: Arc<AtomicUsize>,
+        sent_packets: Arc<AtomicUsize>,
+        closed_sessions: Arc<AtomicUsize>,
+    }
+
+    struct TrackingAttachedSession {
+        sent_packets: Arc<AtomicUsize>,
+        closed_sessions: Arc<AtomicUsize>,
+    }
+
+    impl PortalPeerSession for TrackingAttachedSession {
+        fn peer_id(&self) -> u32 {
+            88
+        }
+
+        async fn send_packet(&self, _packet: &[u8]) -> anyhow::Result<PortalDelivery> {
+            self.sent_packets.fetch_add(1, Ordering::SeqCst);
+            Ok(PortalDelivery::Delivered)
+        }
+
+        async fn recv_packet(&self) -> Option<Vec<u8>> {
+            None
+        }
+
+        async fn close(&self) {
+            self.closed_sessions.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl PortalNetwork for PausingNetwork {
+        type Session = TrackingAttachedSession;
+
+        async fn advertised_proxy_cidrs(&self) -> BTreeSet<String> {
+            BTreeSet::new()
+        }
+
+        async fn attach(
+            self: Arc<Self>,
+            _client: &PortalClientConfig,
+            _key: [u8; 32],
+        ) -> anyhow::Result<Arc<Self::Session>> {
+            self.release_attach.notified().await;
+            self.completed_attaches.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(TrackingAttachedSession {
+                sent_packets: self.sent_packets.clone(),
+                closed_sessions: self.closed_sessions.clone(),
+            }))
+        }
+    }
+
+    let (peer_manager, _) = network_runtime();
+    let release_attach = Arc::new(Notify::new());
+    let completed_attaches = Arc::new(AtomicUsize::new(0));
+    let sent_packets = Arc::new(AtomicUsize::new(0));
+    let closed_sessions = Arc::new(AtomicUsize::new(0));
+    let network = Arc::new(PausingNetwork {
+        release_attach: release_attach.clone(),
+        completed_attaches: completed_attaches.clone(),
+        sent_packets: sent_packets.clone(),
+        closed_sessions: closed_sessions.clone(),
+    });
+    let config = Arc::new(StdRwLock::new(PortalRuntimeConfig {
+        clients: vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
+    }));
+    let config_barrier = Arc::new(RwLock::new(()));
+    let statuses = Arc::new(RwLock::new(BTreeMap::new()));
+    let events = Arc::new(RecordingEvents::default());
+    let shared = Arc::new(PortalSessions {
+        network,
+        config,
+        config_barrier: config_barrier.clone(),
+        statuses: statuses.clone(),
+        session_locks: Arc::new(RwLock::new(BTreeMap::new())),
+        traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
+        events: events.clone(),
+        cancel: CancellationToken::new(),
+    });
+
+    let (from_tx, from_rx) = mpsc::channel(4);
+    from_tx
+        .send(raw_ipv4(
+            Ipv4Addr::new(10, 82, 0, 2),
+            Ipv4Addr::new(10, 82, 0, 1),
+        ))
+        .await
+        .unwrap();
+    let (to_tx, _to_rx) = mpsc::channel(4);
+    let (endpoint_tx, endpoint_rx) = watch::channel("portal://peer".to_owned());
+    let session = PortalSession {
+        client_name: "alice".to_owned(),
+        identity_private_key: [7u8; 32],
+        from_client: from_rx,
+        to_client: to_tx,
+        endpoint: endpoint_rx,
+    };
+
+    let mut task = Box::pin(PortalModule::run_session(
+        session,
+        "portal://listener".parse().unwrap(),
+        shared,
+    ));
+
+    // 1. 驱动 run_session 进入 attach().await 暂停，此时必须持续持有 config_barrier 读锁。
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    assert_eq!(completed_attaches.load(Ordering::SeqCst), 0);
+    assert!(
+        config_barrier.try_write().is_err(),
+        "config_barrier must stay held while attach registers credential groups"
+    );
+
+    // 2. 持住 statuses 读锁后放行 attach 并再次 poll，使 run_session 确定性地完成 attach
+    //    并阻塞在 statuses.write().await 上，之后再关闭 endpoint 模拟等待写锁期间退役。
+    let statuses_read_guard = statuses.read().await;
+    release_attach.notify_one();
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    assert_eq!(
+        completed_attaches.load(Ordering::SeqCst),
+        1,
+        "attach must have returned before retirement so run_session is blocked on statuses.write()"
+    );
+    drop(endpoint_tx);
+    drop(statuses_read_guard);
+    task.await;
+
+    assert_eq!(closed_sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(sent_packets.load(Ordering::SeqCst), 0);
+    assert!(
+        events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|ev| !matches!(ev, CoreEvent::VpnPortalClientConnected { .. })),
+        "retired attachment must not emit VpnPortalClientConnected"
+    );
+    let status = statuses.read().await.get("alice").cloned().unwrap();
+    assert_eq!(status.state, PortalClientState::Offline);
+    assert_eq!(status.peer_id, None);
 }

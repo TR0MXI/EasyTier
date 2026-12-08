@@ -83,18 +83,20 @@ where
         &self.registry
     }
 
-    async fn serve_loop(
-        listener: &mut L,
-        inflight: Arc<AtomicU32>,
+    async fn run_bound_listener<G>(
+        mut bound_listener: BoundListener<L, G>,
+        inflight_server: Arc<AtomicU32>,
         registry: Arc<ServiceRegistry>,
         hook: Arc<dyn RpcServerHook>,
         rx_timeout: Option<Duration>,
-    ) -> Result<(), Error> {
+    ) where
+        G: Send + 'static,
+    {
         let mut client_tasks = JoinSet::new();
 
         loop {
             let accepted = {
-                let accept = listener.accept();
+                let accept = bound_listener.listener.accept();
                 tokio::pin!(accept);
                 loop {
                     tokio::select! {
@@ -103,10 +105,17 @@ where
                     }
                 }
             };
-            let tunnel = accepted?;
+            let tunnel = match accepted {
+                Ok(tunnel) => tunnel,
+                Err(error) => {
+                    tracing::error!(?error, url = %bound_listener.listener.local_url(), "standalone RPC accept failed");
+                    crate::foundation::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
             let tunnel_info = tunnel.info();
             let registry = registry.clone();
-            let inflight_server = inflight.clone();
+            let inflight_server = inflight_server.clone();
             let hook = hook.clone();
 
             let tunnel_info = match hook.on_new_client(tunnel_info).await {
@@ -126,36 +135,6 @@ where
                 hook.on_client_disconnected(tunnel_info).await;
                 inflight_server.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
-        }
-    }
-
-    async fn run_bound_listener<G>(
-        mut bound_listener: BoundListener<L, G>,
-        inflight_server: Arc<AtomicU32>,
-        registry: Arc<ServiceRegistry>,
-        hook: Arc<dyn RpcServerHook>,
-        rx_timeout: Option<Duration>,
-    ) where
-        G: Send + 'static,
-    {
-        loop {
-            let ret = Self::serve_loop(
-                &mut bound_listener.listener,
-                inflight_server.clone(),
-                registry.clone(),
-                hook.clone(),
-                rx_timeout,
-            )
-            .await;
-            if let Err(error) = ret {
-                tracing::error!(
-                    ?error,
-                    url = ?bound_listener.listener.local_url(),
-                    "serve_loop exit unexpectedly"
-                );
-            }
-
-            crate::foundation::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -634,6 +613,41 @@ mod tests {
         })
         .await
         .unwrap();
+        assert_eq!(hook.disconnected.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_error_preserves_active_client_and_disconnect_hook() {
+        let (sender, receiver) = mpsc::channel(1);
+        let tracker = Arc::new(AcceptTracker::default());
+        let hook = Arc::new(CountingHook::default());
+        let mut server = StandAloneServer::new(TestListener {
+            accepted: receiver,
+            accept_tracker: Some(tracker.clone()),
+        });
+        server.set_hook(hook.clone());
+        server.serve().await.unwrap();
+
+        let (client, accepted) = create_ring_tunnel_pair();
+        sender.send(accepted).await.unwrap();
+        drop(sender);
+        timeout(Duration::from_secs(4), async {
+            while tracker.started.load(Ordering::Relaxed) < 3 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(server.inflight_server(), 1);
+
+        drop(client);
+        timeout(Duration::from_secs(2), async {
+            while server.inflight_server() != 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the accepted client must finish its disconnect hook");
         assert_eq!(hook.disconnected.load(Ordering::Relaxed), 1);
     }
 

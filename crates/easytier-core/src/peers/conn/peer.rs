@@ -242,15 +242,13 @@ impl Peer {
     pub fn add_peer_conn(&self, mut conn: PeerConn) -> Result<(), Error> {
         let conn_identity_type = conn.get_peer_identity_type();
         let peer_identity_type = self.peer_identity_type.load();
-        if let Some(peer_identity_type) = peer_identity_type {
-            if peer_identity_type != conn_identity_type {
-                return Err(Error::SecretKeyError(format!(
-                    "peer identity type mismatch. peer: {:?}, conn: {:?}",
-                    peer_identity_type, conn_identity_type
-                )));
-            }
-        } else {
-            self.peer_identity_type.store(Some(conn_identity_type));
+        if let Some(peer_identity_type) = peer_identity_type
+            && peer_identity_type != conn_identity_type
+        {
+            return Err(Error::SecretKeyError(format!(
+                "peer identity type mismatch. peer: {:?}, conn: {:?}",
+                peer_identity_type, conn_identity_type
+            )));
         }
 
         let close_notifier = conn.get_close_notifier();
@@ -258,18 +256,25 @@ impl Peer {
         let conn_pubkey = conn_info.noise_remote_static_pubkey.clone();
         {
             let mut peer_pubkey = self.peer_public_key.write();
-            if let Some(existing_pubkey) = peer_pubkey.as_ref() {
-                if existing_pubkey != &conn_pubkey {
-                    return Err(Error::SecretKeyError(format!(
-                        "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
-                        self.peer_node_id,
-                        existing_pubkey.len(),
-                        conn_pubkey.len()
-                    )));
-                }
-            } else {
+            if let Some(existing_pubkey) = peer_pubkey.as_ref()
+                && existing_pubkey != &conn_pubkey
+            {
+                return Err(Error::SecretKeyError(format!(
+                    "peer public key mismatch. peer_id: {}, existing_len: {}, new_len: {}",
+                    self.peer_node_id,
+                    existing_pubkey.len(),
+                    conn_pubkey.len()
+                )));
+            }
+            // 在节点级身份与公钥校验均通过后、发布连接前绑定共享会话静态公钥，
+            // 避免因旧明文连接或身份冲突被拒绝的 Noise 连接污染未绑定的会话条目。
+            conn.bind_session_peer_static_pubkey()?;
+            if peer_pubkey.is_none() {
                 *peer_pubkey = Some(conn_pubkey);
             }
+        }
+        if peer_identity_type.is_none() {
+            self.peer_identity_type.store(Some(conn_identity_type));
         }
 
         let data_sender = self
@@ -584,6 +589,14 @@ impl Peer {
             .as_ref()
             .map(|conn| conn.get_conn_id())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn live_route_sync_identity(&self) -> Option<(PeerIdentityType, Option<Vec<u8>>)> {
+        let conn = self.conns.iter().find(|conn| !conn.is_closed())?;
+        Some((
+            conn.get_peer_identity_type(),
+            conn.remote_static_pubkey().map(<[u8]>::to_vec),
+        ))
     }
 
     pub fn get_peer_identity_type(&self) -> Option<PeerIdentityType> {

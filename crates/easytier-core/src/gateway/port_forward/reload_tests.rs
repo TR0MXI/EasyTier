@@ -18,7 +18,7 @@ type Datagram = (Vec<u8>, SocketAddr);
 
 struct ReloadUdpSocket {
     address: SocketAddr,
-    incoming: Option<Mutex<mpsc::UnboundedReceiver<Datagram>>>,
+    incoming: Option<Mutex<mpsc::UnboundedReceiver<io::Result<Datagram>>>>,
     sent: mpsc::UnboundedSender<Datagram>,
 }
 
@@ -40,14 +40,15 @@ impl VirtualUdpSocket for ReloadUdpSocket {
         let Some(incoming) = &self.incoming else {
             return std::future::pending().await;
         };
-        let (data, address) = incoming.lock().await.recv().await.unwrap();
+        let (data, address) = incoming.lock().await.recv().await.unwrap()?;
         buf[..data.len()].copy_from_slice(&data);
         Ok((data.len(), address))
     }
 }
 
 struct ReloadUdpHost {
-    incoming: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Datagram>>>,
+    incoming: std::sync::Mutex<Option<mpsc::UnboundedReceiver<io::Result<Datagram>>>>,
+    upstream_incoming: std::sync::Mutex<Vec<mpsc::UnboundedReceiver<io::Result<Datagram>>>>,
     sent: mpsc::UnboundedSender<Datagram>,
     sockets: std::sync::Mutex<Vec<Weak<ReloadUdpSocket>>>,
     open_started: Notify,
@@ -86,7 +87,8 @@ impl VirtualUdpSocketFactory for ReloadUdpHost {
                 self.open_started.notify_one();
                 release.await.unwrap();
             }
-            None
+            let mut queue = self.upstream_incoming.lock().unwrap();
+            (!queue.is_empty()).then(|| Mutex::new(queue.remove(0)))
         };
         let socket = Arc::new(ReloadUdpSocket {
             address,
@@ -101,7 +103,7 @@ impl VirtualUdpSocketFactory for ReloadUdpHost {
 struct UdpReloadTest {
     adapter: Arc<PortForwardAdapter<ReloadUdpHost>>,
     host: Arc<ReloadUdpHost>,
-    incoming: mpsc::UnboundedSender<Datagram>,
+    incoming: mpsc::UnboundedSender<io::Result<Datagram>>,
     sent: mpsc::UnboundedReceiver<Datagram>,
     _peer_manager: Arc<PeerManagerCore>,
     _packets: HostPacketReceiver,
@@ -123,6 +125,7 @@ impl UdpReloadTest {
         let (sent, sent_receiver) = mpsc::unbounded_channel();
         let host = Arc::new(ReloadUdpHost {
             incoming: std::sync::Mutex::new(Some(receiver)),
+            upstream_incoming: std::sync::Mutex::new(Vec::new()),
             sent,
             sockets: std::sync::Mutex::new(Vec::new()),
             open_started: Notify::new(),
@@ -174,7 +177,7 @@ impl UdpReloadTest {
 
     fn send(&self, payload: &[u8]) {
         self.incoming
-            .send((payload.to_vec(), "127.0.0.1:40000".parse().unwrap()))
+            .send(Ok((payload.to_vec(), "127.0.0.1:40000".parse().unwrap())))
             .unwrap();
     }
 
@@ -287,4 +290,113 @@ async fn udp_removal_waits_for_response_tasks_already_removed_from_map() {
     );
     assert!(test.host.sockets.lock().unwrap()[0].upgrade().is_none());
     test.stop().await;
+}
+
+#[tokio::test]
+async fn udp_response_task_exit_evicts_stale_client_and_recovers_on_next_packet() {
+    let mut test = UdpReloadTest::new().await;
+    let (first_tx, first_rx) = mpsc::unbounded_channel();
+    let (second_tx, second_rx) = mpsc::unbounded_channel();
+    test.host
+        .upstream_incoming
+        .lock()
+        .unwrap()
+        .extend([first_rx, second_rx]);
+
+    let forward = test.apply(19385).await;
+    let client_addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    let key = UdpClientKey {
+        client_addr,
+        bind_addr: forward.bind_addr,
+        dst_addr: forward.dst_addr,
+    };
+
+    test.incoming
+        .send(Ok((b"first".to_vec(), client_addr)))
+        .unwrap();
+    let first_out = tokio::time::timeout(Duration::from_secs(1), test.sent.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_out.0, b"first");
+    assert!(test.adapter.udp_clients.contains_key(&key));
+
+    // 上游回包接收失败导致响应任务退出，必须立即清理失效的客户端条目与槽位许可。
+    first_tx
+        .send(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "upstream flow closed",
+        )))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while test.adapter.udp_clients.contains_key(&key)
+            || test.adapter.udp_response_tasks.contains_key(&key)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("response task exit must evict stale udp_clients and udp_response_tasks");
+    assert_eq!(
+        test.adapter.udp_client_slots.available_permits(),
+        MAX_ACTIVE_UDP_CLIENTS
+    );
+
+    // 同一客户端再次发送报文，必须重建上游流并恢复回包转发。
+    test.incoming
+        .send(Ok((b"second".to_vec(), client_addr)))
+        .unwrap();
+    let second_out = tokio::time::timeout(Duration::from_secs(1), test.sent.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_out.0, b"second");
+    second_tx
+        .send(Ok((b"reply".to_vec(), forward.dst_addr)))
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(1), test.sent.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, (b"reply".to_vec(), client_addr));
+
+    test.stop().await;
+}
+
+#[tokio::test]
+async fn dropping_port_forward_adapter_aborts_pending_udp_response_task() {
+    let mut test = UdpReloadTest::new().await;
+    let (_upstream_tx, upstream_rx) = mpsc::unbounded_channel();
+    test.host
+        .upstream_incoming
+        .lock()
+        .unwrap()
+        .push(upstream_rx);
+
+    let _forward = test.apply(19386).await;
+    let client_addr: SocketAddr = "127.0.0.1:41235".parse().unwrap();
+    test.incoming
+        .send(Ok((b"hold-open".to_vec(), client_addr)))
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), test.sent.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let slots = test.adapter.udp_client_slots.clone();
+    let sockets = test.host.sockets.lock().unwrap().clone();
+    assert_eq!(slots.available_permits(), MAX_ACTIVE_UDP_CLIENTS - 1);
+
+    // 不调用 stop() 直接 drop 适配器，必须中止挂起在 recv_from 的响应任务并释放槽位与套接字。
+    drop(test);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while slots.available_permits() != MAX_ACTIVE_UDP_CLIENTS
+            || sockets.iter().any(|socket| socket.upgrade().is_some())
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping adapter must abort pending UDP response tasks without reference cycle");
 }

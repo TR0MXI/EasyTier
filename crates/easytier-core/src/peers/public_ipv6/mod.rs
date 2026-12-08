@@ -807,4 +807,184 @@ mod tests {
                 if message.contains("detected prefix")
         ));
     }
+
+    #[tokio::test]
+    async fn public_ipv6_rpc_rejects_malformed_ipv6_prefix_in_request_and_reply() {
+        use crate::{
+            peers::peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
+            proto::{
+                common::Ipv6Inet as ProtoIpv6Inet,
+                peer_rpc::{
+                    AcquireIpv6PublicAddrLeaseRequest, GetIpv6PublicAddrLeaseRequest,
+                    Ipv6PublicAddrLeaseReply, PublicIpv6AddrRpc, PublicIpv6AddrRpcServer,
+                    ReleaseIpv6PublicAddrLeaseRequest, RenewIpv6PublicAddrLeaseRequest,
+                },
+                rpc_types::controller::BaseController,
+            },
+        };
+
+        // 1. 服务端 renew_lease 收到越界前缀长度时返回 MalformatRpcPacket 而不 panic。
+        let service = Arc::new(PublicIpv6Service::new(
+            Arc::new(TestRuntime::new(false)),
+            std::sync::Weak::new(),
+            Arc::new(TestRouteControl {
+                my_peer_id: 1,
+                peers: Mutex::new(vec![PublicIpv6PeerRouteInfo {
+                    peer_id: 1,
+                    inst_id: Some(uuid::Uuid::from_u128(1)),
+                    is_provider: true,
+                    prefix: Some("2001:db8::/64".parse().unwrap()),
+                    lease: None,
+                    reachable: true,
+                }]),
+            }),
+            Arc::new(TestSyncTrigger),
+        ));
+        let server = service.rpc_server();
+        let invalid_inet = ProtoIpv6Inet {
+            address: Some("2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into()),
+            network_length: 129,
+        };
+        let err = server
+            .renew_lease(
+                BaseController::default(),
+                RenewIpv6PublicAddrLeaseRequest {
+                    peer_id: 2,
+                    inst_id: Some(uuid::Uuid::from_u128(2).into()),
+                    leased_addr: Some(invalid_inet),
+                },
+            )
+            .await
+            .expect_err("malformed ipv6 prefix length in renew_lease must return error");
+        assert!(
+            matches!(
+                err,
+                crate::proto::rpc_types::error::Error::MalformatRpcPacket(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // 2. 客户端 sync_client_state 收到携带越界前缀长度的租约响应时安全丢弃而不 panic。
+        #[derive(Clone)]
+        struct MalformedReplyServer;
+
+        #[async_trait::async_trait]
+        impl PublicIpv6AddrRpc for MalformedReplyServer {
+            type Controller = BaseController;
+
+            async fn acquire_lease(
+                &self,
+                _: BaseController,
+                _: AcquireIpv6PublicAddrLeaseRequest,
+            ) -> crate::proto::rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
+                Ok(Ipv6PublicAddrLeaseReply {
+                    provider_peer_id: 1,
+                    provider_inst_id: Some(uuid::Uuid::from_u128(1).into()),
+                    provider_prefix: None,
+                    leased_addr: Some(ProtoIpv6Inet {
+                        address: Some("2001:db8::2".parse::<std::net::Ipv6Addr>().unwrap().into()),
+                        network_length: 129,
+                    }),
+                    valid_until: None,
+                    reused: false,
+                    error_msg: None,
+                })
+            }
+
+            async fn renew_lease(
+                &self,
+                _: BaseController,
+                _: RenewIpv6PublicAddrLeaseRequest,
+            ) -> crate::proto::rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
+                unreachable!()
+            }
+
+            async fn release_lease(
+                &self,
+                _: BaseController,
+                _: ReleaseIpv6PublicAddrLeaseRequest,
+            ) -> crate::proto::rpc_types::error::Result<crate::proto::common::Void> {
+                Ok(Default::default())
+            }
+
+            async fn get_lease(
+                &self,
+                _: BaseController,
+                _: GetIpv6PublicAddrLeaseRequest,
+            ) -> crate::proto::rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
+                unreachable!()
+            }
+        }
+
+        struct ChannelTransport {
+            my_peer_id: PeerId,
+            tx: tokio::sync::mpsc::UnboundedSender<crate::packet::ZCPacket>,
+            rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<crate::packet::ZCPacket>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PeerRpcManagerTransport for ChannelTransport {
+            fn my_peer_id(&self) -> PeerId {
+                self.my_peer_id
+            }
+
+            async fn send(
+                &self,
+                msg: crate::packet::ZCPacket,
+                _dst_peer_id: PeerId,
+            ) -> anyhow::Result<()> {
+                self.tx.send(msg).map_err(|e| anyhow::anyhow!("{e}"))
+            }
+
+            async fn recv(&self) -> anyhow::Result<crate::packet::ZCPacket> {
+                self.rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("closed"))
+            }
+        }
+
+        let (c_to_s_tx, c_to_s_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (s_to_c_tx, s_to_c_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client_rpc = Arc::new(PeerRpcManager::new(ChannelTransport {
+            my_peer_id: 2,
+            tx: c_to_s_tx,
+            rx: tokio::sync::Mutex::new(s_to_c_rx),
+        }));
+        let server_rpc = Arc::new(PeerRpcManager::new(ChannelTransport {
+            my_peer_id: 1,
+            tx: s_to_c_tx,
+            rx: tokio::sync::Mutex::new(c_to_s_rx),
+        }));
+        server_rpc
+            .rpc_server()
+            .registry()
+            .register(PublicIpv6AddrRpcServer::new(MalformedReplyServer), "test");
+        client_rpc.run();
+        server_rpc.run();
+
+        let client_service = Arc::new(PublicIpv6Service::new(
+            Arc::new(TestRuntime::new(true)),
+            Arc::downgrade(&client_rpc),
+            Arc::new(TestRouteControl {
+                my_peer_id: 2,
+                peers: Mutex::new(vec![PublicIpv6PeerRouteInfo {
+                    peer_id: 1,
+                    inst_id: Some(uuid::Uuid::from_u128(1)),
+                    is_provider: true,
+                    prefix: Some("2001:db8::/64".parse().unwrap()),
+                    lease: None,
+                    reachable: true,
+                }]),
+            }),
+            Arc::new(TestSyncTrigger),
+        ));
+        assert!(!client_service.sync_client_state().await);
+        assert_eq!(client_service.my_addr(), None);
+
+        client_rpc.stop().await;
+        server_rpc.stop().await;
+    }
 }

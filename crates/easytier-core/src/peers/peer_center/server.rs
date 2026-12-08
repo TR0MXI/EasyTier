@@ -101,6 +101,14 @@ impl PeerCenterRpc for PeerCenterServer {
         req: ReportPeersRequest,
     ) -> Result<ReportPeersResponse, rpc_types::error::Error> {
         let my_peer_id = req.my_peer_id;
+        if let Some(authenticated_peer) = crate::rpc::dispatch::current_rpc_from_peer_id()
+            && authenticated_peer != my_peer_id
+        {
+            return Err(rpc_types::error::Error::MalformatRpcPacket(format!(
+                "report_peers my_peer_id {} does not match authenticated sender {}",
+                my_peer_id, authenticated_peer
+            )));
+        }
         let peers = req.peer_infos.unwrap_or_default();
 
         tracing::debug!("receive report_peers");
@@ -387,5 +395,79 @@ mod tests {
             "expired peer did not change digest"
         );
         assert!(!updated.global_peer_map.contains_key(&99));
+    }
+
+    #[tokio::test]
+    async fn report_peers_rejects_mismatched_authenticated_sender_over_rpc_server() {
+        use futures::StreamExt as _;
+        use prost::Message as _;
+
+        let center = PeerCenterServer::new();
+        let rpc_server = crate::rpc::server::Server::new();
+        let svc = crate::proto::peer_rpc::PeerCenterRpcServer::new(center.clone());
+        let desc = crate::proto::rpc_types::handler::Handler::service_descriptor(&svc);
+        let rpc_desc = crate::proto::common::RpcDescriptor {
+            domain_name: "net".to_owned(),
+            proto_name: crate::proto::rpc_types::descriptor::ServiceDescriptor::proto_name(&desc)
+                .to_owned(),
+            service_name: crate::proto::rpc_types::descriptor::ServiceDescriptor::name(&desc)
+                .to_owned(),
+            method_index: 1,
+        };
+        rpc_server.registry().register(svc, "net");
+        rpc_server.run();
+
+        let rpc_req = crate::proto::common::RpcRequest {
+            request: ReportPeersRequest {
+                my_peer_id: 99,
+                peer_infos: Some(PeerInfoForGlobalMap::default()),
+            }
+            .encode_to_vec(),
+            timeout_ms: 1000,
+            ..Default::default()
+        };
+        let mut stream = rpc_server.get_transport_stream();
+        for from_peer in [42, 0] {
+            let pkt =
+                crate::rpc::packet::try_build_rpc_packet(crate::rpc::packet::BuildRpcPacketArgs {
+                    from_peer,
+                    to_peer: 1,
+                    rpc_desc: rpc_desc.clone(),
+                    transaction_id: 7,
+                    is_req: true,
+                    content: &rpc_req.encode_to_vec(),
+                    trace_id: 0,
+                    compression_info: crate::proto::common::RpcCompressionInfo {
+                        algo: crate::proto::common::CompressionAlgoPb::None as i32,
+                        accepted_algo: crate::proto::common::CompressionAlgoPb::None as i32,
+                    },
+                })
+                .unwrap()
+                .pop()
+                .unwrap();
+
+            rpc_server.get_transport_sink().send(pkt).await.unwrap();
+            let resp_pkt =
+                crate::foundation::time::timeout(std::time::Duration::from_secs(2), stream.next())
+                    .await
+                    .expect("expected RPC response")
+                    .expect("stream closed")
+                    .expect("stream error");
+            let rpc_pkt = crate::proto::common::RpcPacket::decode(resp_pkt.payload()).unwrap();
+            let rpc_resp =
+                crate::proto::common::RpcResponse::decode(rpc_pkt.body.as_slice()).unwrap();
+            let err = rpc_resp
+                .error
+                .expect("spoofed report_peers my_peer_id must be rejected");
+            assert!(
+                matches!(
+                    err.error_kind,
+                    Some(crate::proto::error::error::ErrorKind::MalformatRpcPacket(_))
+                ),
+                "expected MalformatRpcPacket, got {err:?}"
+            );
+            assert!(center.data.state.read().peer_infos.is_empty());
+        }
+        rpc_server.stop().await;
     }
 }

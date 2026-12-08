@@ -390,3 +390,305 @@ fn foreign_context_resources_are_assembled_in_core() {
         64
     );
 }
+
+#[tokio::test]
+async fn rejected_foreign_admission_does_not_pin_responder_session_static_key() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use easytier_proto::common::SecureModeConfig;
+
+    use crate::{
+        peers::{
+            conn::{peer_conn::PeerConn, peer_session::SessionKey},
+            test_support::TestPeerConfig,
+        },
+        tunnel::ring::create_ring_tunnel_pair,
+    };
+
+    let params: snow::params::NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
+    let server_kp = snow::Builder::new(params.clone())
+        .generate_keypair()
+        .unwrap();
+    let legit_kp = snow::Builder::new(params.clone())
+        .generate_keypair()
+        .unwrap();
+    let attacker_kp = snow::Builder::new(params).generate_keypair().unwrap();
+
+    let mut server_flags = Flags::default();
+    server_flags.relay_network_whitelist = "*".to_owned();
+    let server_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            "parent-net".to_owned(),
+            "parent-secret".to_owned(),
+        ))
+        .with_flags(server_flags)
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(&server_kp.private)),
+            local_public_key: Some(BASE64_STANDARD.encode(&server_kp.public)),
+        })
+        .build(),
+    );
+    let session_store = Arc::new(PeerSessionStore::new());
+    let (packet_tx, _packet_rx) = packet_recv_chan_with_capacity(16);
+    let global_peer_map = Arc::new(PeerMap::new(packet_tx.clone(), server_ctx.clone(), 1));
+    let foreign_mgr = ForeignNetworkManager::new(
+        Arc::new(()),
+        server_ctx.clone(),
+        Flags::default(),
+        session_store.clone(),
+        packet_tx,
+        Arc::downgrade(&global_peer_map),
+    );
+
+    let foreign_name = "victim-foreign".to_owned();
+    let server_foreign_id = 500;
+    let victim_peer_id = 77;
+
+    // 1. 先由合法外网节点 10 建立受保护的外部网络条目。
+    let seed_kp = snow::Builder::new("Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap())
+        .generate_keypair()
+        .unwrap();
+    let seed_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            foreign_name.clone(),
+            "real-foreign-secret".to_owned(),
+        ))
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(&seed_kp.private)),
+            local_public_key: Some(BASE64_STANDARD.encode(&seed_kp.public)),
+        })
+        .build(),
+    );
+    let (seed_c_tun, seed_s_tun) = create_ring_tunnel_pair();
+    let mut seed_client =
+        PeerConn::new(10, seed_ctx, seed_c_tun, Arc::new(PeerSessionStore::new()));
+    let mut seed_server = PeerConn::new(
+        server_foreign_id,
+        server_ctx.clone(),
+        seed_s_tun,
+        session_store.clone(),
+    );
+    let (r1, r2) = tokio::join!(
+        seed_client.do_handshake_as_client(),
+        seed_server.do_handshake_as_server_ext(|_, _| Ok(())),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    foreign_mgr.add_peer_conn(seed_server).await.unwrap();
+
+    // 2. 持有错误密钥的攻击者冒用 victim_peer_id 完成外网 Noise 握手并在外网准入阶段被拒绝。
+    let attacker_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            foreign_name.clone(),
+            "wrong-secret".to_owned(),
+        ))
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(&attacker_kp.private)),
+            local_public_key: Some(BASE64_STANDARD.encode(&attacker_kp.public)),
+        })
+        .build(),
+    );
+    let (att_c_tun, att_s_tun) = create_ring_tunnel_pair();
+    let mut attacker_client = PeerConn::new(
+        victim_peer_id,
+        attacker_ctx,
+        att_c_tun,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut attacker_server = PeerConn::new(
+        server_foreign_id,
+        server_ctx.clone(),
+        att_s_tun,
+        session_store.clone(),
+    );
+    let (r1, r2) = tokio::join!(
+        attacker_client.do_handshake_as_client(),
+        attacker_server.do_handshake_as_server_ext(|_, _| Ok(())),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    assert!(
+        foreign_mgr.add_peer_conn(attacker_server).await.is_err(),
+        "wrong foreign secret must be rejected by foreign admission"
+    );
+
+    // 3. 合法的 victim_peer_id 使用自身静态公钥连接外网时不得被攻击者的公钥锁定拒绝。
+    let legit_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            foreign_name.clone(),
+            "real-foreign-secret".to_owned(),
+        ))
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(&legit_kp.private)),
+            local_public_key: Some(BASE64_STANDARD.encode(&legit_kp.public)),
+        })
+        .build(),
+    );
+    let (legit_c_tun, legit_s_tun) = create_ring_tunnel_pair();
+    let mut legit_client = PeerConn::new(
+        victim_peer_id,
+        legit_ctx,
+        legit_c_tun,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut legit_server = PeerConn::new(
+        server_foreign_id,
+        server_ctx,
+        legit_s_tun,
+        session_store.clone(),
+    );
+    let (r1, r2) = tokio::join!(
+        legit_client.do_handshake_as_client(),
+        legit_server.do_handshake_as_server_ext(|_, _| Ok(())),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    foreign_mgr
+        .add_peer_conn(legit_server)
+        .await
+        .expect("legitimate foreign peer must not be locked out by rejected peer");
+
+    let pinned = session_store
+        .get(&SessionKey::new(foreign_name, victim_peer_id))
+        .expect("session exists");
+    let legit_key: [u8; 32] = legit_kp.public.as_slice().try_into().unwrap();
+    assert!(
+        pinned
+            .check_or_set_peer_static_pubkey(Some(legit_key))
+            .is_ok()
+    );
+
+    foreign_mgr.stop().await;
+}
+
+#[tokio::test]
+async fn rejected_noise_conn_against_existing_legacy_foreign_peer_does_not_pin_session() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use easytier_proto::common::SecureModeConfig;
+
+    use crate::{
+        peers::{
+            conn::{peer_conn::PeerConn, peer_session::SessionKey},
+            test_support::TestPeerConfig,
+        },
+        tunnel::ring::create_ring_tunnel_pair,
+    };
+
+    let params: snow::params::NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
+    let server_kp = snow::Builder::new(params.clone())
+        .generate_keypair()
+        .unwrap();
+    let attacker_kp = snow::Builder::new(params.clone())
+        .generate_keypair()
+        .unwrap();
+    let other_kp = snow::Builder::new(params).generate_keypair().unwrap();
+
+    let mut server_flags = Flags::default();
+    server_flags.relay_network_whitelist = "*".to_owned();
+    let server_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            "parent-net".to_owned(),
+            "parent-secret".to_owned(),
+        ))
+        .with_flags(server_flags)
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(&server_kp.private)),
+            local_public_key: Some(BASE64_STANDARD.encode(&server_kp.public)),
+        })
+        .build(),
+    );
+    let session_store = Arc::new(PeerSessionStore::new());
+    let (packet_tx, _packet_rx) = packet_recv_chan_with_capacity(16);
+    let global_peer_map = Arc::new(PeerMap::new(packet_tx.clone(), server_ctx.clone(), 1));
+    let foreign_mgr = ForeignNetworkManager::new(
+        Arc::new(()),
+        server_ctx.clone(),
+        Flags::default(),
+        session_store.clone(),
+        packet_tx,
+        Arc::downgrade(&global_peer_map),
+    );
+
+    let foreign_name = "mixed-foreign".to_owned();
+    let server_foreign_id = 501;
+    let peer_id = 88;
+
+    // 1. 旧明文客户端（无 Noise 静态公钥）先接入外部网络。
+    let legacy_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            foreign_name.clone(),
+            "real-foreign-secret".to_owned(),
+        ))
+        .build(),
+    );
+    let (leg_c, leg_s) = create_ring_tunnel_pair();
+    let mut legacy_client = PeerConn::new(
+        peer_id,
+        legacy_ctx,
+        leg_c,
+        Arc::new(PeerSessionStore::new()),
+    );
+    let mut legacy_server = PeerConn::new(
+        server_foreign_id,
+        server_ctx.clone(),
+        leg_s,
+        session_store.clone(),
+    );
+    let (r1, r2) = tokio::join!(
+        legacy_client.do_handshake_as_client(),
+        legacy_server.do_handshake_as_server_ext(|_, _| Ok(())),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    foreign_mgr.add_peer_conn(legacy_server).await.unwrap();
+    assert!(
+        session_store
+            .get(&SessionKey::new(foreign_name.clone(), peer_id))
+            .is_none()
+    );
+
+    // 2. 同 peer_id 的 Noise 客户端在 Peer::add_peer_conn 阶段因公钥长度冲突被拒，不得污染会话静态公钥。
+    let noise_ctx = Arc::new(
+        TestPeerConfig::new(NetworkIdentity::new(
+            foreign_name.clone(),
+            "real-foreign-secret".to_owned(),
+        ))
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(&attacker_kp.private)),
+            local_public_key: Some(BASE64_STANDARD.encode(&attacker_kp.public)),
+        })
+        .build(),
+    );
+    let (n_c, n_s) = create_ring_tunnel_pair();
+    let mut noise_client =
+        PeerConn::new(peer_id, noise_ctx, n_c, Arc::new(PeerSessionStore::new()));
+    let mut noise_server = PeerConn::new(server_foreign_id, server_ctx, n_s, session_store.clone());
+    let (r1, r2) = tokio::join!(
+        noise_client.do_handshake_as_client(),
+        noise_server.do_handshake_as_server_ext(|_, _| Ok(())),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    assert!(
+        foreign_mgr.add_peer_conn(noise_server).await.is_err(),
+        "Noise conn conflicting with existing legacy peer must be rejected"
+    );
+
+    let session = session_store
+        .get(&SessionKey::new(foreign_name, peer_id))
+        .expect("responder session created during Noise handshake");
+    let other_key: [u8; 32] = other_kp.public.as_slice().try_into().unwrap();
+    assert!(
+        session
+            .check_or_set_peer_static_pubkey(Some(other_key))
+            .is_ok(),
+        "rejected Noise conn must leave responder session static pubkey unpinned"
+    );
+
+    foreign_mgr.stop().await;
+}

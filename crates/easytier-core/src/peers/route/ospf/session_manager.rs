@@ -32,6 +32,14 @@ impl OspfRouteRpc for RouteSessionManager {
         request: SyncRouteInfoRequest,
     ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
         let from_peer_id = request.my_peer_id;
+        if let Some(authenticated_peer) = crate::rpc::dispatch::current_rpc_from_peer_id()
+            && authenticated_peer != from_peer_id
+        {
+            return Err(rpc_types::error::Error::MalformatRpcPacket(format!(
+                "OSPF route request my_peer_id {} does not match authenticated sender {}",
+                from_peer_id, authenticated_peer
+            )));
+        }
         let from_session_id = request.my_session_id;
         let is_initiator = request.is_initiator;
         let peer_infos = request.peer_infos.map(|x| x.items);
@@ -193,6 +201,18 @@ impl RouteSessionManager {
         }
     }
 
+    fn start_session_under_operation(
+        &self,
+        service_impl: &PeerRouteServiceImpl,
+        peer_id: PeerId,
+    ) -> Arc<SyncRouteSession> {
+        tracing::info!(?service_impl.my_peer_id, ?peer_id, "start ospf sync session");
+
+        let session = service_impl.get_or_create_session(peer_id);
+        self.start_session_task(&session);
+        session
+    }
+
     pub(super) fn get_or_start_session(
         &self,
         peer_id: PeerId,
@@ -204,11 +224,7 @@ impl RouteSessionManager {
             return Err(Error::Stopped);
         }
 
-        tracing::info!(?service_impl.my_peer_id, ?peer_id, "start ospf sync session");
-
-        let session = service_impl.get_or_create_session(peer_id);
-        self.start_session_task(&session);
-        Ok(session)
+        Ok(self.start_session_under_operation(&service_impl, peer_id))
     }
 
     pub(super) async fn maintain_sessions(&self, service_impl: Arc<PeerRouteServiceImpl>) -> bool {
@@ -435,32 +451,27 @@ impl RouteSessionManager {
         }
 
         let my_peer_id = service_impl.my_peer_id;
-        let session = if let Some(session) = service_impl.get_session(from_peer_id) {
-            session
-        } else if is_initiator {
-            self.get_or_start_session(from_peer_id)?
-        } else {
+        let existing_session = service_impl.get_session(from_peer_id);
+        if existing_session.is_none() && !is_initiator {
             tracing::debug!(
                 ?from_peer_id,
                 "ignore stale route sync from non-initiator without a session"
             );
             return Err(Error::Stopped);
-        };
+        }
 
-        let from_identity_type = service_impl
-            .get_peer_identity_type_from_interface(from_peer_id)
+        let interface = service_impl.interface.load_full().ok_or(Error::Stopped)?;
+        let (from_identity_type, key) = interface
+            .route_sync_identity(from_peer_id)
             .await
-            .unwrap_or(PeerIdentityType::Admin);
-        let from_is_credential = matches!(from_identity_type, PeerIdentityType::Credential);
+            .ok_or(Error::Stopped)?;
+        let from_is_credential = from_identity_type == PeerIdentityType::Credential;
         let credential_info = if from_is_credential {
-            service_impl
-                .get_peer_public_key_from_interface(from_peer_id)
-                .await
-                .and_then(|pubkey| {
-                    service_impl
-                        .synced_route_info
-                        .get_credential_info_by_pubkey(&pubkey)
-                })
+            key.and_then(|pubkey| {
+                service_impl
+                    .synced_route_info
+                    .get_credential_info_by_pubkey(&pubkey)
+            })
         } else {
             None
         };
@@ -468,6 +479,11 @@ impl RouteSessionManager {
             // 未找到对应凭证。
             return Err(Error::Stopped);
         }
+
+        let session = match existing_session {
+            Some(session) => session,
+            None => self.start_session_under_operation(&service_impl, from_peer_id),
+        };
 
         let _session_lock = session.lock.lock();
 
@@ -530,7 +546,7 @@ impl RouteSessionManager {
                         &service_impl.settings.acl_group_declarations(),
                         trust_admin_groups_without_proof,
                     );
-                session.update_dst_saved_peer_info_version(pi, from_peer_id);
+                session.update_dst_saved_received_peer_info_version(pi, from_peer_id, my_peer_id);
                 need_update_route_table = true;
             }
         }
@@ -539,8 +555,7 @@ impl RouteSessionManager {
         if let Some(conn_info) = &conn_info {
             let accept_conn_info =
                 !from_is_credential || credential_info.map(|tc| tc.allow_relay).unwrap_or(false);
-            if accept_conn_info {
-                service_impl.synced_route_info.update_conn_info(conn_info);
+            if accept_conn_info && service_impl.synced_route_info.update_conn_info(conn_info) {
                 session.update_dst_saved_conn_info_version(conn_info, from_peer_id);
                 accepted_conn_info = Some(conn_info);
                 need_update_route_table = true;

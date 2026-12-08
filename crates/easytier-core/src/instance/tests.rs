@@ -888,6 +888,121 @@ mod portable_runtime {
 
     #[cfg(feature = "management-server")]
     #[tokio::test]
+    async fn invalid_patch_addresses_return_errors_before_persistence() {
+        use easytier_proto::api::config::{
+            ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, PortForwardPatch,
+            ProxyNetworkPatch, RoutePatch, UrlPatch,
+        };
+        use easytier_proto::common::{
+            IpAddr, Ipv4Inet, Ipv6Inet, PortForwardConfigPb, SocketAddr as ProtoSocketAddr,
+            SocketType, Url, socket_addr,
+        };
+
+        let (sink, _receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str("dhcp = false\ndhcpv6 = false").unwrap();
+        let instance = CoreInstance::from_toml(config, adapters(None, Arc::new(sink))).unwrap();
+        instance.start().await.unwrap();
+        let persistence = RecordingConfigPatchPersistence {
+            writes: std::sync::Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        };
+        let action = ConfigPatchAction::Add as i32;
+        let invalid_url = UrlPatch {
+            action,
+            url: Some(Url {
+                url: "missing-scheme".into(),
+            }),
+        };
+        let invalid_cidr = Ipv4Inet {
+            address: None,
+            network_length: 33,
+        };
+        let valid_sock: ProtoSocketAddr = "127.0.0.1:8080"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .into();
+        let out_of_range_port_sock = ProtoSocketAddr {
+            ip: Some(socket_addr::Ip::Ipv4(std::net::Ipv4Addr::LOCALHOST.into())),
+            port: u32::from(u16::MAX) + 81,
+        };
+        for patch in [
+            InstanceConfigPatch {
+                mapped_listeners: vec![invalid_url.clone()],
+                ..Default::default()
+            },
+            InstanceConfigPatch {
+                connectors: vec![invalid_url],
+                ..Default::default()
+            },
+            InstanceConfigPatch {
+                ipv4: Some(invalid_cidr),
+                ..Default::default()
+            },
+            InstanceConfigPatch {
+                ipv6: Some(Ipv6Inet {
+                    address: None,
+                    network_length: 256,
+                }),
+                ..Default::default()
+            },
+            InstanceConfigPatch {
+                routes: vec![RoutePatch {
+                    action,
+                    cidr: Some(invalid_cidr),
+                }],
+                ..Default::default()
+            },
+            InstanceConfigPatch {
+                proxy_networks: vec![ProxyNetworkPatch {
+                    action,
+                    cidr: Some(invalid_cidr),
+                    mapped_cidr: None,
+                }],
+                ..Default::default()
+            },
+            InstanceConfigPatch {
+                exit_nodes: vec![ExitNodePatch {
+                    action,
+                    node: Some(IpAddr { ip: None }),
+                }],
+                ..Default::default()
+            },
+            InstanceConfigPatch {
+                port_forwards: vec![PortForwardPatch {
+                    action,
+                    cfg: Some(PortForwardConfigPb {
+                        bind_addr: Some(valid_sock),
+                        dst_addr: Some(out_of_range_port_sock),
+                        socket_type: SocketType::Tcp as i32,
+                    }),
+                }],
+                ..Default::default()
+            },
+            InstanceConfigPatch {
+                port_forwards: vec![PortForwardPatch {
+                    action,
+                    cfg: Some(PortForwardConfigPb {
+                        bind_addr: Some(out_of_range_port_sock),
+                        dst_addr: Some(valid_sock),
+                        socket_type: SocketType::Tcp as i32,
+                    }),
+                }],
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                instance
+                    .apply_config_patch(patch, Some(&persistence))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(persistence.writes.lock().unwrap().is_empty());
+        instance.stop().await;
+    }
+
+    #[cfg(feature = "management-server")]
+    #[tokio::test]
     async fn config_patch_batches_pure_config_sections_into_single_persistence() {
         use easytier_proto::api::config::{
             ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, ProxyNetworkPatch, RoutePatch,

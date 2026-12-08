@@ -394,6 +394,50 @@ async fn peer_conn_handshake_matches_plaintext_secret_identity() {
     assert!(server.matches_local_network_secret());
 }
 
+#[cfg(any(
+    feature = "aes-gcm",
+    feature = "openssl-crypto",
+    feature = "ring-crypto"
+))]
+#[tokio::test]
+async fn rejected_credential_does_not_pin_responder_session_identity() {
+    let context = |identity, key| {
+        Arc::new(
+            TestPeerConfig::new(identity)
+                .with_secure_mode(secure_mode_config(key))
+                .build(),
+        )
+    };
+    let network = NetworkIdentity::new("mesh".into(), "test-secret".into());
+    let server_context = context(network.clone(), 2);
+    let sessions = Arc::new(PeerSessionStore::new());
+    for (identity, authorized) in [
+        (NetworkIdentity::new_credential("mesh".into()), false),
+        (network, true),
+    ] {
+        let (left, right) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(
+            1,
+            context(identity, if authorized { 1 } else { 3 }),
+            left,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let mut server = PeerConn::new(2, server_context.clone(), right, sessions.clone());
+        let (client_result, server_result) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server(),
+        );
+        client_result.unwrap();
+        if authorized {
+            server_result.expect("a rejected credential must leave the peer identity unbound");
+        } else {
+            assert!(
+                matches!(server_result, Err(Error::WaitRespError(ref err)) if err.contains("authentication failed"))
+            );
+        }
+    }
+}
+
 /// Test-only Noise endpoint that speaks the PeerConn handshake over one end of
 /// a memory tunnel. It lets tests send msg3 fields a current PeerConn never
 /// sends, and read the msg3 a real PeerConn puts on the wire.

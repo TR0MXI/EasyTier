@@ -293,8 +293,14 @@ impl PeerConn {
                 PeerIdentityType::Credential
             }
         } else {
+            let local_has_network_secret = self
+                .context
+                .settings
+                .network_identity()
+                .network_secret
+                .is_some();
             if matches!(secure_auth_level, SecureAuthLevel::NetworkSecretConfirmed)
-                || remote_sent_secret_proof
+                || (!local_has_network_secret && remote_sent_secret_proof)
             {
                 return PeerIdentityType::Admin;
             }
@@ -386,6 +392,35 @@ impl PeerConn {
             ));
         }
 
+        let remote_static = hs
+            .get_remote_static()
+            .map(|x: &[u8]| x.to_vec())
+            .unwrap_or_default();
+        let remote_static_key = <[u8; 32]>::try_from(remote_static.as_slice()).ok();
+
+        // 在发送携带本地密钥摘要与证明的 msg3 之前先完成服务端身份验证，避免向未认证对端泄露密钥材料。
+        let secure_auth_level = if msg2_pb.role_hint != 1 && pinned_remote_pubkey.is_none() {
+            SecureAuthLevel::EncryptedUnauthenticated
+        } else {
+            self.verify_remote_auth(
+                msg2_pb.secret_proof_32.as_deref(),
+                &server_handshake_hash,
+                &remote_static,
+                HandshakeRole::Initiator {
+                    pinned_pubkey: pinned_remote_pubkey.as_deref(),
+                    has_network_secret: network.network_secret.is_some(),
+                },
+                &remote_network_name,
+            )?
+        };
+        let peer_identity_type = self.classify_remote_identity(
+            &remote_network_name,
+            secure_auth_level,
+            msg2_pb.role_hint == 1,
+            remote_sent_secret_proof,
+            true,
+        );
+
         let handshake_hash_for_proof = hs.get_handshake_hash().to_vec();
         let secret_proof_32 = self
             .context
@@ -409,35 +444,6 @@ impl PeerConn {
             &mut hs,
         )
         .await?;
-
-        let remote_static = hs
-            .get_remote_static()
-            .map(|x: &[u8]| x.to_vec())
-            .unwrap_or_default();
-        let remote_static_key = <[u8; 32]>::try_from(remote_static.as_slice()).ok();
-
-        // 用统一的认证逻辑校验服务端。
-        let secure_auth_level = if msg2_pb.role_hint != 1 && pinned_remote_pubkey.is_none() {
-            SecureAuthLevel::EncryptedUnauthenticated
-        } else {
-            self.verify_remote_auth(
-                msg2_pb.secret_proof_32.as_deref(),
-                &server_handshake_hash,
-                &remote_static,
-                HandshakeRole::Initiator {
-                    pinned_pubkey: pinned_remote_pubkey.as_deref(),
-                    has_network_secret: network.network_secret.is_some(),
-                },
-                &remote_network_name,
-            )?
-        };
-        let peer_identity_type = self.classify_remote_identity(
-            &remote_network_name,
-            secure_auth_level,
-            msg2_pb.role_hint == 1,
-            remote_sent_secret_proof,
-            true,
-        );
 
         let algo = self.context.settings.flags().encryption_algorithm.clone();
         let root_key = msg2_pb
@@ -659,18 +665,20 @@ impl PeerConn {
             .map(|x: &[u8]| x.to_vec())
             .unwrap_or_default();
         let remote_static_key = <[u8; 32]>::try_from(remote_static.as_slice()).ok();
-        session.check_or_set_peer_static_pubkey(remote_static_key)?;
 
         // 用统一逻辑校验客户端。服务端担任回应方，不使用固定的远端公钥。
         let secure_auth_level = if role_hint == 1 {
-            self.verify_remote_auth(
+            let level = self.verify_remote_auth(
                 msg3_pb.secret_proof_32.as_deref(),
                 &handshake_hash_for_proof,
                 &remote_static,
                 HandshakeRole::Responder,
                 &remote_network_name,
-            )?
+            )?;
+            session.check_or_set_peer_static_pubkey(remote_static_key)?;
+            level
         } else {
+            // 外部网络回应方在握手阶段尚未通过外网准入，会话静态公钥延后至外网准入通过后再绑定。
             SecureAuthLevel::EncryptedUnauthenticated
         };
         let peer_identity_type = self.classify_remote_identity(
@@ -746,7 +754,7 @@ impl PeerConn {
         } else if hdr.packet_type == PacketType::HandShake as u8 {
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
             handshake_recved(self, &rsp.network_name)?;
-            tracing::info!("handshake request: {:?}", rsp);
+            tracing::info!("handshake request: {:?}", RedactedHandshakeRequest(&rsp));
             self.record_control_rx(&rsp.network_name, first_pkt.buf_len() as u64);
             self.info = Some(rsp);
             self.is_client = Some(false);
@@ -809,7 +817,7 @@ impl PeerConn {
                 .await?;
             tracing::info!("waiting for handshake request from server");
             let rsp = self.wait_handshake_loop().await?;
-            tracing::info!("handshake response: {:?}", rsp);
+            tracing::info!("handshake response: {:?}", RedactedHandshakeRequest(&rsp));
             self.info = Some(rsp);
             self.is_client = Some(true);
         }

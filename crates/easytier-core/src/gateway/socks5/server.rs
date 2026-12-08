@@ -481,6 +481,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_dns_failure_returns_socks_connect_reply() {
+        use crate::{
+            gateway::socks5::HostSocks5ServerRuntime,
+            host::dns::{DnsQuery, DnsResolver},
+        };
+        struct EmptyDns;
+        #[async_trait::async_trait]
+        impl DnsResolver for EmptyDns {
+            async fn resolve(&self, _: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+                Ok(Vec::new())
+            }
+        }
+        let (server, mut client) = tokio::io::duplex(64);
+        let (outbound, _dest) = tokio::io::duplex(64);
+        let socket = Socks5Socket::new(
+            server,
+            Socks5Config::default(),
+            connector(outbound),
+            Arc::new(HostSocks5ServerRuntime::new(
+                Arc::new(EmptyDns),
+                Default::default(),
+            )),
+        );
+        client
+            .write_all(&[5, 1, 0, 5, 1, 0, 3, 4, b'p', b'e', b'e', b'r', 0, 80])
+            .await
+            .unwrap();
+        assert!(socket.upgrade_to_socks5().await.is_err());
+        let mut replies = Vec::new();
+        client.read_to_end(&mut replies).await.unwrap();
+        assert_eq!(replies, [5, 0, 5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
     async fn unresolved_domain_keeps_dns_disabled_failure_semantics() {
         let (server_stream, _client_stream) = tokio::io::duplex(128);
         let (outbound, _destination_stream) = tokio::io::duplex(128);

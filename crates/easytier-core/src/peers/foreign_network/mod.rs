@@ -35,7 +35,9 @@ use crate::{
     },
     packet::{PacketType, ZCPacket},
     peers::peer_center::instance::{PeerCenterInstance, PeerCenterPeerManagerTrait},
-    peers::{PacketRecvChan, PacketRecvChanReceiver, recv_packet_from_chan},
+    peers::{
+        PacketRecvChan, PacketRecvChanReceiver, PeerPacketIngress, recv_packet_envelope_from_chan,
+    },
     proto::core_peer::peer::{PeerConnInfo, Route as CoreRoute},
     socket::SocketContext,
 };
@@ -945,6 +947,7 @@ impl ForeignNetworkManager {
     pub async fn forward_foreign_network_packet(
         &self,
         network_name: &str,
+        verified_parent_peer_id: Option<PeerId>,
         dst_peer_id: PeerId,
         msg: ZCPacket,
     ) -> Result<(), Error> {
@@ -955,6 +958,19 @@ impl ForeignNetworkManager {
                 .unwrap_or(0);
             let msg_len = msg.batch_buf_len() as u64;
             let packet_count = msg.batch_len() as u64;
+            if dst_peer_id == entry.my_peer_id {
+                entry.peer_map.send_msg_to_self_with_ingress(
+                    msg,
+                    PeerPacketIngress::ForeignParent {
+                        peer_id: verified_parent_peer_id,
+                    },
+                );
+                entry
+                    .traffic_metrics
+                    .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
+                    .await;
+                return Ok(());
+            }
             let send_result = entry
                 .peer_map
                 .send_msg(msg, dst_peer_id, NextHopPolicy::LeastHop)

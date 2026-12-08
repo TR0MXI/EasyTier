@@ -60,6 +60,25 @@ pub trait RouteInterface {
     async fn get_peer_identity_type(&self, _peer_id: PeerId) -> Option<PeerIdentityType> {
         None
     }
+    /// Resolve a current adjacency for inbound route sync. Topology snapshots can lag disconnects.
+    async fn route_sync_identity(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<(PeerIdentityType, Option<Vec<u8>>)> {
+        if !self.list_peers().await.contains(&peer_id) {
+            return None;
+        }
+        let identity = self
+            .get_peer_identity_type(peer_id)
+            .await
+            .unwrap_or(PeerIdentityType::Admin);
+        let key = if identity == PeerIdentityType::Credential {
+            self.get_peer_public_key(peer_id).await
+        } else {
+            None
+        };
+        Some((identity, key))
+    }
     async fn list_foreign_networks(&self) -> ForeignNetworkRouteInfoMap {
         DashMap::new()
     }

@@ -14,6 +14,7 @@ use prost::Message;
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::{
+    config::PeerId,
     foundation::{
         small_map_shard_amount,
         stats::{ArcRpcMetrics, RpcMetricLabels, RpcMetricsProvider},
@@ -175,6 +176,9 @@ impl Server {
                     }
                     Ok(packet) => packet,
                 };
+                let outer_header = packet
+                    .peer_manager_header()
+                    .map(|hdr| (hdr.from_peer_id.get(), hdr.to_peer_id.get()));
                 let packet = match common::RpcPacket::decode(packet.payload()) {
                     Err(err) => {
                         tracing::error!(?err, "Failed to decode packet");
@@ -182,6 +186,21 @@ impl Server {
                     }
                     Ok(packet) => packet,
                 };
+
+                if let Some((outer_from, outer_to)) = outer_header
+                    && (packet.from_peer != outer_from || packet.to_peer != outer_to)
+                {
+                    tracing::warn!(
+                        outer_from,
+                        outer_to,
+                        rpc_from = packet.from_peer,
+                        rpc_to = packet.to_peer,
+                        transaction_id = packet.transaction_id,
+                        "dropping RPC request with mismatched outer peer header"
+                    );
+                    continue;
+                }
+                let authenticated_from_peer = outer_header.map(|(outer_from, _)| outer_from);
 
                 if !packet.is_request {
                     tracing::warn!(
@@ -282,7 +301,15 @@ impl Server {
                         let metrics = metrics.clone();
                         handler_tasks.spawn(async move {
                             let _permit = permit;
-                            Self::handle_rpc(sender, packet, reg, tunnel_info, metrics).await;
+                            Self::handle_rpc(
+                                sender,
+                                packet,
+                                reg,
+                                tunnel_info,
+                                metrics,
+                                authenticated_from_peer,
+                            )
+                            .await;
                         });
                     }
                     Ok(None) => {}
@@ -325,10 +352,18 @@ impl Server {
         descriptor: common::RpcDescriptor,
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
+        authenticated_from_peer: Option<PeerId>,
     ) -> Result<Bytes> {
         let body = decode_rpc_body(packet.compression_info, packet.body).await?;
         let rpc_request = RpcRequest::decode(Bytes::from(body))?;
-        dispatch_request(reg.as_ref(), descriptor, rpc_request, tunnel_info).await
+        dispatch_request(
+            reg.as_ref(),
+            descriptor,
+            rpc_request,
+            tunnel_info,
+            authenticated_from_peer,
+        )
+        .await
     }
 
     async fn handle_rpc(
@@ -337,6 +372,7 @@ impl Server {
         reg: Arc<ServiceRegistry>,
         tunnel_info: Option<TunnelInfo>,
         metrics: Option<ArcRpcMetrics>,
+        authenticated_from_peer: Option<PeerId>,
     ) {
         let from_peer = packet.from_peer;
         let to_peer = packet.to_peer;
@@ -365,7 +401,14 @@ impl Server {
         let now = crate::foundation::time::Instant::now();
 
         let compression_info = packet.compression_info;
-        let resp_bytes = Self::handle_rpc_request(packet, desc.clone(), reg, tunnel_info).await;
+        let resp_bytes = Self::handle_rpc_request(
+            packet,
+            desc.clone(),
+            reg,
+            tunnel_info,
+            authenticated_from_peer,
+        )
+        .await;
 
         match resp_bytes {
             Ok(r) => {
@@ -461,5 +504,132 @@ mod test_utils {
         pub fn inflight_count(&self) -> usize {
             self.packet_mergers.len()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+    use crate::proto::{
+        peer_rpc::{
+            GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, PeerCenterRpc, PeerCenterRpcServer,
+            ReportPeersRequest, ReportPeersResponse,
+        },
+        rpc_types::{self, controller::BaseController, descriptor::ServiceDescriptor},
+    };
+
+    #[derive(Clone)]
+    struct CapturingPeerCenter {
+        last_authenticated_sender: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerCenterRpc for CapturingPeerCenter {
+        type Controller = BaseController;
+
+        async fn report_peers(
+            &self,
+            _: BaseController,
+            _req: ReportPeersRequest,
+        ) -> std::result::Result<ReportPeersResponse, rpc_types::error::Error> {
+            let sender = crate::rpc::dispatch::current_rpc_from_peer_id().unwrap_or(0);
+            self.last_authenticated_sender
+                .store(sender, Ordering::Release);
+            Ok(ReportPeersResponse::default())
+        }
+
+        async fn get_global_peer_map(
+            &self,
+            _: BaseController,
+            _req: GetGlobalPeerMapRequest,
+        ) -> std::result::Result<GetGlobalPeerMapResponse, rpc_types::error::Error> {
+            Ok(GetGlobalPeerMapResponse::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn server_drops_mismatched_outer_peer_header_and_exposes_authenticated_sender() {
+        let server = Server::new();
+        let captured = Arc::new(AtomicU32::new(0));
+        let svc = PeerCenterRpcServer::new(CapturingPeerCenter {
+            last_authenticated_sender: captured.clone(),
+        });
+        let desc = crate::proto::rpc_types::handler::Handler::service_descriptor(&svc);
+        server.registry().register(svc, "net");
+        server.run();
+
+        let sink = server.get_transport_sink();
+        let mut stream = server.get_transport_stream();
+        let rpc_desc = common::RpcDescriptor {
+            domain_name: "net".to_owned(),
+            proto_name: desc.proto_name().to_owned(),
+            service_name: desc.name().to_owned(),
+            method_index: 1,
+        };
+        let rpc_req = RpcRequest {
+            request: ReportPeersRequest {
+                my_peer_id: 22,
+                peer_infos: None,
+            }
+            .encode_to_vec(),
+            timeout_ms: 1000,
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        let no_compression = RpcCompressionInfo {
+            algo: common::CompressionAlgoPb::None as i32,
+            accepted_algo: common::CompressionAlgoPb::None as i32,
+        };
+        // 1. Forged inner RpcPacket.from_peer (99) vs outer PeerManagerHeader.from_peer_id (22) must be dropped.
+        let mut forged = try_build_rpc_packet(BuildRpcPacketArgs {
+            from_peer: 99,
+            to_peer: 10,
+            rpc_desc: rpc_desc.clone(),
+            transaction_id: 1,
+            is_req: true,
+            content: &rpc_req,
+            trace_id: 0,
+            compression_info: no_compression,
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+        forged
+            .mut_peer_manager_header()
+            .unwrap()
+            .from_peer_id
+            .set(22);
+        sink.send(forged).await.unwrap();
+
+        // 2. Valid packet with matching outer/inner headers succeeds and exposes authenticated sender (22).
+        let valid = try_build_rpc_packet(BuildRpcPacketArgs {
+            from_peer: 22,
+            to_peer: 10,
+            rpc_desc,
+            transaction_id: 2,
+            is_req: true,
+            content: &rpc_req,
+            trace_id: 0,
+            compression_info: no_compression,
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+        sink.send(valid).await.unwrap();
+
+        let resp_pkt =
+            crate::foundation::time::timeout(std::time::Duration::from_secs(2), stream.next())
+                .await
+                .expect("expected RPC response")
+                .expect("stream closed")
+                .expect("stream error");
+        let resp = RpcPacket::decode(resp_pkt.payload()).unwrap();
+        assert_eq!(resp.transaction_id, 2);
+        assert_eq!(captured.load(Ordering::Acquire), 22);
+
+        server.stop().await;
     }
 }

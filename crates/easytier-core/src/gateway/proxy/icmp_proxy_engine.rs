@@ -95,7 +95,8 @@ impl IcmpProxyEngine {
         let mapped_destination = ipv4.dst_addr();
         let real_destination = self.cidr_table.lookup_v4(mapped_destination);
         let is_local_no_tun = context.no_tun && mapped_destination == virtual_ipv4;
-        if real_destination.is_none() && !header.is_exit_node() && !is_local_no_tun {
+        let allow_exit_node = context.enable_exit_node && header.is_exit_node();
+        if real_destination.is_none() && !allow_exit_node && !is_local_no_tun {
             return IcmpProxyAction::Pass;
         }
 
@@ -617,5 +618,42 @@ mod tests {
         assert_eq!(reply.echo_ident(), 7);
         assert_eq!(reply.echo_seq_no(), 11);
         assert_eq!(reply.data(), b"hello-icmp");
+    }
+
+    #[test]
+    fn rejects_exit_node_flagged_icmp_when_exit_node_is_disabled() {
+        let engine = engine(Some(ProxyCidrRule {
+            cidr: "127.0.0.0/24".parse().unwrap(),
+            mapped_cidr: Some("10.10.10.0/24".parse().unwrap()),
+        }));
+        let mut request = echo_request_with_payload(
+            "10.0.0.2".parse().unwrap(),
+            "198.51.100.88".parse().unwrap(),
+            b"ping",
+        );
+        request
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_exit_node(true);
+
+        let disabled_ctx = IcmpProxyContext {
+            virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
+            enable_exit_node: false,
+            no_tun: true,
+        };
+        assert!(matches!(
+            engine.handle_peer_packet(&request, disabled_ctx),
+            IcmpProxyAction::Pass
+        ));
+        assert!(engine.nat_table.is_empty());
+
+        let enabled_ctx = IcmpProxyContext {
+            enable_exit_node: true,
+            ..disabled_ctx
+        };
+        assert!(matches!(
+            engine.handle_peer_packet(&request, enabled_ctx),
+            IcmpProxyAction::SendToSocket { .. }
+        ));
     }
 }

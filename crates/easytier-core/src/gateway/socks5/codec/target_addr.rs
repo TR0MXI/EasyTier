@@ -11,8 +11,6 @@ use tracing::debug;
 /// SOCKS5 地址解析错误。
 #[derive(Error, Debug)]
 pub enum AddrError {
-    #[error("DNS Resolution failed")]
-    DNSResolutionFailed,
     #[error("Can't read IPv4")]
     IPv4Unreadable,
     #[error("Can't read IPv6")]
@@ -27,8 +25,6 @@ pub enum AddrError {
     Utf8,
     #[error("Unknown address type")]
     IncorrectAddressType,
-    #[error("{0}")]
-    Custom(String),
 }
 
 /// SOCKS5 客户端指定的连接目标。

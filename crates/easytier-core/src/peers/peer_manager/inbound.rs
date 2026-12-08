@@ -208,6 +208,7 @@ impl PeerPacketRouter {
             if foreign {
                 match try_handle_foreign_network_packet(
                     ret,
+                    ingress,
                     self.my_peer_id,
                     &self.peers,
                     &self.foreign_network_manager,
@@ -387,13 +388,7 @@ fn requires_end_to_end_relay_decryption(
     ingress: PeerPacketIngress,
     from_peer_id: PeerId,
 ) -> bool {
-    // 安全模式下直连包已由 PeerSessionTunnelFilter 按直连对端会话完成认证解密；
-    // 经由其他对端转发而来（from_peer_id != ingress_peer_id，含伪造 from_peer_id = 0）的包必须经端到端中继密文校验。
-    secure_mode_enabled
-        && matches!(
-            ingress,
-            PeerPacketIngress::Peer { peer_id, .. } if peer_id != from_peer_id
-        )
+    ingress.requires_end_to_end_relay_decryption(secure_mode_enabled, from_peer_id)
 }
 
 pub(super) fn is_relay_data_zc_packet(packet: &ZCPacket) -> bool {
@@ -428,8 +423,59 @@ pub(super) fn should_drop_relay_data(
         && !destination_is_attached()
 }
 
+fn get_or_create_foreign_counters(
+    stats_manager: &StatsManager,
+    foreign_counters: &mut HashMap<String, ForeignForwardCounters>,
+    foreign_network_name: &str,
+) -> ForeignForwardCounters {
+    if let Some(cached) = foreign_counters.get(foreign_network_name) {
+        return cached.clone();
+    }
+    let created = ForeignForwardCounters::new(stats_manager, foreign_network_name);
+    if foreign_counters.len() >= MAX_CACHED_FOREIGN_NETWORK_COUNTERS {
+        foreign_counters.clear();
+    }
+    foreign_counters.insert(foreign_network_name.to_owned(), created.clone());
+    created
+}
+
+fn is_live_parent_admin_ingress(ingress: PeerPacketIngress, peer_map: &PeerMap) -> bool {
+    match ingress {
+        PeerPacketIngress::Local => true,
+        PeerPacketIngress::Peer {
+            peer_id: ingress_parent_peer_id,
+            ..
+        } => peer_map
+            .get_peer_by_id(ingress_parent_peer_id)
+            .and_then(|peer| peer.live_route_sync_identity())
+            .is_some_and(|(identity, _)| {
+                identity == crate::proto::peer_rpc::PeerIdentityType::Admin
+            }),
+        PeerPacketIngress::ForeignParent { .. } => false,
+    }
+}
+
+fn verified_foreign_parent_peer_id(
+    ingress: PeerPacketIngress,
+    peer_map: &PeerMap,
+    foreign_network_name: &str,
+    outer_from_peer_id: PeerId,
+) -> Option<PeerId> {
+    match ingress {
+        PeerPacketIngress::Local => Some(outer_from_peer_id),
+        PeerPacketIngress::Peer { .. } => {
+            // 仅当外层源 ID 在父网络路由中归属于已知外部网络宿主，且父连接对端是活跃 Admin 节点时，
+            // 才将外层源 ID 视为经认证的同级公网服务器；凭证节点或未知来源一律降级为 None，要求内层端到端密文校验。
+            peer_map.get_origin_my_peer_id(foreign_network_name, outer_from_peer_id)?;
+            is_live_parent_admin_ingress(ingress, peer_map).then_some(outer_from_peer_id)
+        }
+        PeerPacketIngress::ForeignParent { .. } => None,
+    }
+}
+
 async fn try_handle_foreign_network_packet(
     mut packet: ZCPacket,
+    ingress: PeerPacketIngress,
     my_peer_id: PeerId,
     peer_map: &PeerMap,
     foreign_network_manager: &ForeignNetworkManager,
@@ -452,28 +498,36 @@ async fn try_handle_foreign_network_packet(
 
     let buf_len = packet.batch_buf_len() as u64;
     let packet_count = packet.batch_len() as u64;
-    let counters = if let Some(cached) = foreign_counters.get(foreign_network_name) {
-        cached.clone()
-    } else {
-        let created = ForeignForwardCounters::new(stats_manager, foreign_network_name);
-        if foreign_counters.len() >= MAX_CACHED_FOREIGN_NETWORK_COUNTERS {
-            foreign_counters.clear();
-        }
-        foreign_counters.insert(foreign_network_name.to_owned(), created.clone());
-        created
-    };
 
     // 源端已将目的标识从外部网络中的本节点标识换为原网络标识。
     if to_peer_id == my_peer_id {
+        // 本节点未托管该外部网络时直接丢弃，避免攻击者用随机网络名放大 StatsManager 指标基数。
+        if foreign_network_my_peer_id.is_none() {
+            tracing::debug!(
+                ?foreign_network_name,
+                ?foreign_peer_id,
+                "drop foreign network packet for unknown local foreign network"
+            );
+            return Ok(());
+        }
+        let counters =
+            get_or_create_foreign_counters(stats_manager, foreign_counters, foreign_network_name);
         // 解出发给本节点的外层封装，转发内部数据包。
         counters.rx_bytes.add(buf_len);
         counters.rx_packets.add(packet_count);
+        let verified_parent_peer_id =
+            verified_foreign_parent_peer_id(ingress, peer_map, foreign_network_name, from_peer_id);
         let foreign_network_name = foreign_network_name.to_owned();
         let Some(inner) = packet.try_into_foreign_network_packet() else {
             return Ok(());
         };
         if let Err(e) = foreign_network_manager
-            .forward_foreign_network_packet(&foreign_network_name, foreign_peer_id, inner)
+            .forward_foreign_network_packet(
+                &foreign_network_name,
+                verified_parent_peer_id,
+                foreign_peer_id,
+                inner,
+            )
             .await
         {
             tracing::debug!(
@@ -485,6 +539,16 @@ async fn try_handle_foreign_network_packet(
         }
         Ok(())
     } else if Some(from_peer_id) == foreign_network_my_peer_id {
+        if !matches!(ingress, PeerPacketIngress::Local) {
+            tracing::warn!(
+                ?ingress,
+                ?foreign_network_name,
+                ?from_peer_id,
+                ?to_peer_id,
+                "dropping remote foreign network packet spoofing local foreign peer id"
+            );
+            return Ok(());
+        }
         // 将外部网络视角下的目的标识换为原网络的目的标识。
         let Some(to_peer_id) = peer_map.get_origin_my_peer_id(foreign_network_name, to_peer_id)
         else {
@@ -496,6 +560,8 @@ async fn try_handle_foreign_network_packet(
             return Err(packet);
         };
 
+        let counters =
+            get_or_create_foreign_counters(stats_manager, foreign_counters, foreign_network_name);
         counters.tx_bytes.add(buf_len);
         counters.tx_packets.add(packet_count);
 
@@ -517,9 +583,33 @@ async fn try_handle_foreign_network_packet(
         }
         Ok(())
     } else {
-        // 目的节点不是本地，先查询其原网络标识再转发。
-        counters.forwarded_bytes.add(buf_len);
-        counters.forwarded_packets.add(packet_count);
+        // 父网络凭证节点不得托管外部网络，也不得借助父网络 Admin 节点中转伪造的 ForeignNetworkPacket。
+        if !is_live_parent_admin_ingress(ingress, peer_map) {
+            tracing::warn!(
+                ?ingress,
+                ?foreign_network_name,
+                ?from_peer_id,
+                ?to_peer_id,
+                "dropping transit foreign network packet from non-admin parent peer"
+            );
+            return Ok(());
+        }
+        // The envelope retains the source server's foreign peer ID across transit hops.
+        let policy = crate::peers::route::forwarded_next_hop_policy(packet.peer_manager_header());
+        if (foreign_network_my_peer_id.is_some()
+            || peer_map
+                .get_origin_my_peer_id(foreign_network_name, from_peer_id)
+                .is_some())
+            && peer_map.get_gateway_peer_id(to_peer_id, policy).is_some()
+        {
+            let counters = get_or_create_foreign_counters(
+                stats_manager,
+                foreign_counters,
+                foreign_network_name,
+            );
+            counters.forwarded_bytes.add(buf_len);
+            counters.forwarded_packets.add(packet_count);
+        }
         Err(packet)
     }
 }
@@ -573,5 +663,387 @@ mod tests {
             relay_ingress,
             10
         ));
+    }
+
+    #[tokio::test]
+    async fn unknown_foreign_network_packet_does_not_allocate_stats_counters() {
+        let context = Arc::new(crate::peers::test_support::TestPeerConfig::default().build());
+        let (packet_tx, _packet_rx) = crate::peers::packet_recv_chan_with_capacity(8);
+        let peer_map = Arc::new(PeerMap::new(packet_tx.clone(), context.clone(), 1));
+        let foreign_mgr = ForeignNetworkManager::new(
+            Arc::new(()),
+            context.clone(),
+            Default::default(),
+            Arc::new(crate::peers::conn::peer_session::PeerSessionStore::new()),
+            packet_tx,
+            Arc::downgrade(&peer_map),
+        );
+        let stats = StatsManager::new();
+        let mut foreign_counters = HashMap::new();
+
+        let mut inner = ZCPacket::new_with_payload(b"probe");
+        inner.fill_peer_manager_hdr(2, 3, PacketType::Data as u8);
+        let unknown_net = "attacker-random-net-1".to_owned();
+        let mut forged = ZCPacket::new_for_foreign_network(&unknown_net, 3, &inner);
+        forged.fill_peer_manager_hdr(2, 1, PacketType::ForeignNetworkPacket as u8);
+
+        assert!(
+            try_handle_foreign_network_packet(
+                forged,
+                PeerPacketIngress::Local,
+                1,
+                &peer_map,
+                &foreign_mgr,
+                &stats,
+                &mut foreign_counters,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            foreign_counters.is_empty(),
+            "unknown foreign network must not allocate stats counters"
+        );
+        assert!(stats.get_all_metrics().is_empty());
+        // A reachable transit destination alone does not establish a network label.
+        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+        use crate::peers::conn::{peer_conn::PeerConn, peer_session::PeerSessionStore};
+        let mut client = PeerConn::new(1, context.clone(), left, Arc::new(PeerSessionStore::new()));
+        let mut server = PeerConn::new(3, context, right, Arc::new(PeerSessionStore::new()));
+        let (client_result, server_result) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        client_result.unwrap();
+        server_result.unwrap();
+        peer_map.add_new_peer_conn(client).await.unwrap();
+        let mut transit = ZCPacket::new_for_foreign_network(&unknown_net, 3, &inner);
+        transit.fill_peer_manager_hdr(2, 3, PacketType::ForeignNetworkPacket as u8);
+        assert!(
+            try_handle_foreign_network_packet(
+                transit,
+                PeerPacketIngress::Local,
+                1,
+                &peer_map,
+                &foreign_mgr,
+                &stats,
+                &mut foreign_counters,
+            )
+            .await
+            .is_err(),
+            "normal transit forwarding must continue"
+        );
+        assert!(stats.get_all_metrics().is_empty());
+        foreign_mgr.stop().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_parent_envelope_authenticates_parent_ingress_before_local_delivery() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+        use easytier_proto::common::{Flags, SecureModeConfig};
+
+        use crate::peers::{
+            conn::{peer_conn::PeerConn, peer_session::PeerSessionStore},
+            context::{NetworkIdentity, TrustedKeyMetadata, TrustedKeySource},
+            route::{NextHopPolicy, Route},
+            test_support::TestPeerConfig,
+        };
+        use crate::proto::peer_rpc::{PeerIdentityType, RoutePeerInfo};
+
+        struct StubSiblingRoute {
+            network_name: String,
+            sibling_foreign_id: PeerId,
+            sibling_parent_id: PeerId,
+        }
+
+        #[async_trait::async_trait]
+        impl Route for StubSiblingRoute {
+            async fn open(
+                &self,
+                _interface: Box<dyn crate::peers::route::RouteInterface + Send + Sync>,
+            ) -> Result<u8, ()> {
+                Ok(0)
+            }
+            async fn close(&self) {}
+            fn get_next_hop(&self, _dst_peer_id: PeerId) -> Option<PeerId> {
+                None
+            }
+            fn get_next_hop_with_policy(
+                &self,
+                _dst_peer_id: PeerId,
+                _policy: NextHopPolicy,
+            ) -> Option<PeerId> {
+                None
+            }
+            async fn list_routes(&self) -> Vec<crate::proto::core_peer::peer::Route> {
+                vec![]
+            }
+            async fn list_proxy_cidrs(&self) -> std::collections::BTreeSet<cidr::Ipv4Cidr> {
+                std::collections::BTreeSet::new()
+            }
+            async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+                None
+            }
+            async fn get_peer_info_last_update_time(&self) -> crate::foundation::time::Instant {
+                crate::foundation::time::Instant::now()
+            }
+            fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+                Arc::new(vec![])
+            }
+            fn get_origin_my_peer_id(
+                &self,
+                network_name: &str,
+                foreign_my_peer_id: PeerId,
+            ) -> Option<PeerId> {
+                (network_name == self.network_name && foreign_my_peer_id == self.sibling_foreign_id)
+                    .then_some(self.sibling_parent_id)
+            }
+        }
+
+        let params: snow::params::NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
+        let server_kp = snow::Builder::new(params.clone())
+            .generate_keypair()
+            .unwrap();
+        let admin_kp = snow::Builder::new(params.clone())
+            .generate_keypair()
+            .unwrap();
+        let cred_kp = snow::Builder::new(params).generate_keypair().unwrap();
+
+        let flags = Flags {
+            relay_network_whitelist: "*".to_owned(),
+            ..Default::default()
+        };
+        let server_ctx = Arc::new(
+            TestPeerConfig::new(NetworkIdentity::new(
+                "parent-net".to_owned(),
+                "parent-secret".to_owned(),
+            ))
+            .with_flags(flags)
+            .with_secure_mode(SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(BASE64_STANDARD.encode(&server_kp.private)),
+                local_public_key: Some(BASE64_STANDARD.encode(&server_kp.public)),
+            })
+            .build(),
+        );
+        server_ctx.trusted_key_manager().update_trusted_keys(
+            "parent-net",
+            HashMap::from([(
+                cred_kp.public.clone(),
+                TrustedKeyMetadata {
+                    source: TrustedKeySource::OspfCredential,
+                    expiry_unix: None,
+                },
+            )]),
+        );
+
+        let (packet_tx, _packet_rx) = crate::peers::packet_recv_chan_with_capacity(16);
+        let peer_map = Arc::new(PeerMap::new(packet_tx, server_ctx.clone(), 1));
+        peer_map
+            .add_route(Arc::new(StubSiblingRoute {
+                network_name: "hosted-net".to_owned(),
+                sibling_foreign_id: 300,
+                sibling_parent_id: 20,
+            }))
+            .await;
+
+        // 1. 建立父网络 Admin 同级服务器连接 (peer_id = 20)。
+        let admin_ctx = Arc::new(
+            TestPeerConfig::new(NetworkIdentity::new(
+                "parent-net".to_owned(),
+                "parent-secret".to_owned(),
+            ))
+            .with_secure_mode(SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(BASE64_STANDARD.encode(&admin_kp.private)),
+                local_public_key: Some(BASE64_STANDARD.encode(&admin_kp.public)),
+            })
+            .build(),
+        );
+        let (a_c, a_s) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let mut admin_client = PeerConn::new(20, admin_ctx, a_c, Arc::new(PeerSessionStore::new()));
+        let mut admin_server = PeerConn::new(
+            1,
+            server_ctx.clone(),
+            a_s,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let (r1, r2) = tokio::join!(
+            admin_client.do_handshake_as_client(),
+            admin_server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(
+            admin_server.get_peer_identity_type(),
+            PeerIdentityType::Admin
+        );
+        peer_map.add_new_peer_conn(admin_server).await.unwrap();
+
+        // 2. 建立父网络 Credential 节点连接 (peer_id = 10)。
+        let cred_ctx = Arc::new(
+            TestPeerConfig::new(NetworkIdentity::new_credential("parent-net".to_owned()))
+                .with_secure_mode(SecureModeConfig {
+                    enabled: true,
+                    local_private_key: Some(BASE64_STANDARD.encode(&cred_kp.private)),
+                    local_public_key: Some(BASE64_STANDARD.encode(&cred_kp.public)),
+                })
+                .build(),
+        );
+        let (c_c, c_s) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let mut cred_client = PeerConn::new(10, cred_ctx, c_c, Arc::new(PeerSessionStore::new()));
+        let mut cred_server = PeerConn::new(
+            1,
+            server_ctx.clone(),
+            c_s,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let (r1, r2) = tokio::join!(
+            cred_client.do_handshake_as_client(),
+            cred_server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(
+            cred_server.get_peer_identity_type(),
+            PeerIdentityType::Credential
+        );
+        peer_map.add_new_peer_conn(cred_server).await.unwrap();
+
+        let admin_ingress = PeerPacketIngress::Peer {
+            peer_id: 20,
+            conn_id: PeerConnId::nil(),
+            origin: PeerConnectionOrigin::Listener,
+        };
+        let cred_ingress = PeerPacketIngress::Peer {
+            peer_id: 10,
+            conn_id: PeerConnId::nil(),
+            origin: PeerConnectionOrigin::Listener,
+        };
+
+        // 父网络凭证节点伪造同级公网服务器外层源 300：不得通过来源认证，须降级为 None（要求内层 E2E 密文）。
+        assert_eq!(
+            verified_foreign_parent_peer_id(cred_ingress, &peer_map, "hosted-net", 300),
+            None
+        );
+        assert!(
+            PeerPacketIngress::ForeignParent { peer_id: None }
+                .requires_end_to_end_relay_decryption(true, 300)
+        );
+        // 父网络活跃 Admin 同级服务器发送未知外层源 999：不得通过来源认证。
+        assert_eq!(
+            verified_foreign_parent_peer_id(admin_ingress, &peer_map, "hosted-net", 999),
+            None
+        );
+        // 父网络活跃 Admin 同级服务器发送已注册的外部网络宿主 ID 300：通过认证并放行其自身内层包。
+        assert_eq!(
+            verified_foreign_parent_peer_id(admin_ingress, &peer_map, "hosted-net", 300),
+            Some(300)
+        );
+        assert!(
+            !PeerPacketIngress::ForeignParent { peer_id: Some(300) }
+                .requires_end_to_end_relay_decryption(true, 300)
+        );
+
+        // 中转边界：父网络凭证节点发往其他目标的 ForeignNetworkPacket 必须在中转 Admin 节点被直接丢弃（Ok(())），
+        // 不得继续转发给目标公网服务器；活跃 Admin 邻居的合法中转包继续正常转发（Err(packet)）。
+        let hosted_net = "hosted-net".to_owned();
+        let foreign_mgr = ForeignNetworkManager::new(
+            Arc::new(()),
+            server_ctx.clone(),
+            Flags::default(),
+            Arc::new(PeerSessionStore::new()),
+            peer_map.local_packet_sender(),
+            Arc::downgrade(&peer_map),
+        );
+        let stats = StatsManager::new();
+        let mut foreign_counters = HashMap::new();
+        let mut inner = ZCPacket::new_with_payload(b"ospf-spoof");
+        inner.fill_peer_manager_hdr(300, 400, PacketType::RpcReq as u8);
+
+        let mut cred_transit = ZCPacket::new_for_foreign_network(&hosted_net, 400, &inner);
+        cred_transit.fill_peer_manager_hdr(300, 99, PacketType::ForeignNetworkPacket as u8);
+        assert!(
+            try_handle_foreign_network_packet(
+                cred_transit,
+                cred_ingress,
+                1,
+                &peer_map,
+                &foreign_mgr,
+                &stats,
+                &mut foreign_counters,
+            )
+            .await
+            .is_ok(),
+            "transit foreign network packet from credential parent peer must be dropped"
+        );
+
+        let mut admin_transit = ZCPacket::new_for_foreign_network(&hosted_net, 400, &inner);
+        admin_transit.fill_peer_manager_hdr(300, 99, PacketType::ForeignNetworkPacket as u8);
+        assert!(
+            try_handle_foreign_network_packet(
+                admin_transit,
+                admin_ingress,
+                1,
+                &peer_map,
+                &foreign_mgr,
+                &stats,
+                &mut foreign_counters,
+            )
+            .await
+            .is_err(),
+            "transit foreign network packet from live admin parent peer must continue forwarding"
+        );
+
+        // 本机托管 hosted-net 后，远端父网络凭证节点冒用本机 foreign_network_my_peer_id (400)
+        // 不得进入本地外网出站分支，必须直接丢弃且不分配统计指标。
+        let foreign_client_ctx = Arc::new(
+            TestPeerConfig::new(NetworkIdentity::new(
+                hosted_net.clone(),
+                "hosted-secret".to_owned(),
+            ))
+            .build(),
+        );
+        let (f_c, f_s) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let mut foreign_client = PeerConn::new(
+            77,
+            foreign_client_ctx,
+            f_c,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let mut foreign_server =
+            PeerConn::new(400, server_ctx, f_s, Arc::new(PeerSessionStore::new()));
+        let (r1, r2) = tokio::join!(
+            foreign_client.do_handshake_as_client(),
+            foreign_server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        foreign_mgr.add_peer_conn(foreign_server).await.unwrap();
+        assert_eq!(foreign_mgr.get_network_peer_id(&hosted_net), Some(400));
+
+        let spoof_stats = StatsManager::new();
+        let mut spoof_counters = HashMap::new();
+        let mut spoof_local_foreign = ZCPacket::new_for_foreign_network(&hosted_net, 300, &inner);
+        spoof_local_foreign.fill_peer_manager_hdr(400, 300, PacketType::ForeignNetworkPacket as u8);
+        assert!(
+            try_handle_foreign_network_packet(
+                spoof_local_foreign,
+                cred_ingress,
+                1,
+                &peer_map,
+                &foreign_mgr,
+                &spoof_stats,
+                &mut spoof_counters,
+            )
+            .await
+            .is_ok(),
+            "remote packet spoofing local foreign_network_my_peer_id must be dropped"
+        );
+        assert!(
+            spoof_counters.is_empty() && spoof_stats.get_all_metrics().is_empty(),
+            "spoofed local foreign packet must not enter outbound branch or allocate tx counters"
+        );
+        foreign_mgr.stop().await;
     }
 }
