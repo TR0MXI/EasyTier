@@ -65,31 +65,6 @@ impl VirtualTcpSocket for HttpTestSocket {
     }
 }
 
-struct HttpTestHost {
-    stream: Mutex<Option<DuplexStream>>,
-    connects: Mutex<Vec<TcpConnectOptions>>,
-}
-
-#[async_trait]
-impl VirtualTcpSocketFactory for HttpTestHost {
-    type Socket = HttpTestSocket;
-
-    async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
-        self.connects.lock().unwrap().push(options.clone());
-        let stream = self
-            .stream
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("test socket already connected"))?;
-        Ok(HttpTestSocket {
-            stream,
-            local_addr: "192.0.2.2:40000".parse().unwrap(),
-            peer_addr: options.remote_addr,
-        })
-    }
-}
-
 struct HttpTestDns {
     queries: Mutex<Vec<DnsQuery>>,
 }
@@ -97,6 +72,19 @@ struct HttpTestDns {
 struct SequentialTestHost {
     streams: Mutex<VecDeque<DuplexStream>>,
     connects: Mutex<Vec<TcpConnectOptions>>,
+}
+
+impl SequentialTestHost {
+    fn new(streams: impl IntoIterator<Item = DuplexStream>) -> Self {
+        Self {
+            streams: Mutex::new(streams.into_iter().collect()),
+            connects: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn empty() -> Self {
+        Self::new([])
+    }
 }
 
 #[async_trait]
@@ -127,28 +115,29 @@ impl DnsResolver for HttpTestDns {
     }
 }
 
+async fn read_http_headers(stream: &mut DuplexStream) -> String {
+    let mut request = Vec::new();
+    loop {
+        let mut chunk = [0; 1024];
+        let len = stream.read(&mut chunk).await.unwrap();
+        assert_ne!(len, 0, "HTTP request ended before its headers");
+        request.extend_from_slice(&chunk[..len]);
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8(request).unwrap().to_ascii_lowercase()
+}
+
 #[tokio::test]
 async fn http_fetch_uses_host_dns_and_socket_while_core_drives_io() {
     let (client, mut server) = tokio::io::duplex(8192);
-    let host = Arc::new(HttpTestHost {
-        stream: Mutex::new(Some(client)),
-        connects: Mutex::new(Vec::new()),
-    });
+    let host = Arc::new(SequentialTestHost::new([client]));
     let dns = HttpTestDns {
         queries: Mutex::new(Vec::new()),
     };
     let server_task = tokio::spawn(async move {
-        let mut request = Vec::new();
-        loop {
-            let mut chunk = [0; 1024];
-            let len = server.read(&mut chunk).await.unwrap();
-            assert_ne!(len, 0, "HTTP request ended before its headers");
-            request.extend_from_slice(&chunk[..len]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+        let request = read_http_headers(&mut server).await;
         assert!(request.starts_with("get /lookup?kind=peer http/1.1\r\n"));
         assert!(request.contains("host: discovery.example:18080\r\n"));
         assert!(request.contains("user-agent: easytier/test\r\n"));
@@ -214,10 +203,7 @@ async fn http_fetch_uses_host_dns_and_socket_while_core_drives_io() {
 async fn https_fetch_reaches_tls_handshake_without_global_provider() {
     // 同时启用 rustls/aws_lc_rs 时也应能发送 ClientHello，避免因特性合并而触发 panic（#2607）。
     let (client, mut server) = tokio::io::duplex(8192);
-    let host = Arc::new(HttpTestHost {
-        stream: Mutex::new(Some(client)),
-        connects: Mutex::new(Vec::new()),
-    });
+    let host = Arc::new(SequentialTestHost::new([client]));
     let dns = HttpTestDns {
         queries: Mutex::new(Vec::new()),
     };
@@ -275,10 +261,7 @@ async fn bench_txt_resolver() {
         queries: Mutex::new(Vec::with_capacity(100_000)),
     });
     let resolver = CoreManualEndpointResolver::new(
-        Arc::new(HttpTestHost {
-            stream: Mutex::new(None),
-            connects: Mutex::new(Vec::new()),
-        }),
+        Arc::new(SequentialTestHost::empty()),
         Arc::new(HttpTestDns {
             queries: Mutex::new(Vec::new()),
         }),
@@ -301,10 +284,7 @@ async fn bench_txt_resolver() {
 
 #[tokio::test]
 async fn core_endpoint_resolver_owns_record_scheme_dispatch() {
-    let host = Arc::new(HttpTestHost {
-        stream: Mutex::new(None),
-        connects: Mutex::new(Vec::new()),
-    });
+    let host = Arc::new(SequentialTestHost::empty());
     let dns: Arc<dyn DnsResolver> = Arc::new(HttpTestDns {
         queries: Mutex::new(Vec::new()),
     });
@@ -361,10 +341,7 @@ async fn core_endpoint_resolver_owns_record_scheme_dispatch() {
 #[tokio::test]
 async fn core_endpoint_resolver_passes_http_config_and_error_classification() {
     let (client, mut server) = tokio::io::duplex(8192);
-    let host = Arc::new(HttpTestHost {
-        stream: Mutex::new(Some(client)),
-        connects: Mutex::new(Vec::new()),
-    });
+    let host = Arc::new(SequentialTestHost::new([client]));
     let dns = Arc::new(HttpTestDns {
         queries: Mutex::new(Vec::new()),
     });
@@ -374,17 +351,7 @@ async fn core_endpoint_resolver_passes_http_config_and_error_classification() {
         queries: Mutex::new(Vec::new()),
     });
     let server_task = tokio::spawn(async move {
-        let mut request = Vec::new();
-        loop {
-            let mut chunk = [0; 1024];
-            let len = server.read(&mut chunk).await.unwrap();
-            assert_ne!(len, 0, "HTTP request ended before its headers");
-            request.extend_from_slice(&chunk[..len]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+        let request = read_http_headers(&mut server).await;
         assert!(request.contains("user-agent: easytier/facade-test\r\n"));
         assert!(request.contains("x-network-name: facade-network\r\n"));
         server
@@ -442,17 +409,7 @@ async fn serve_http_response(
     expected_host: &'static str,
     response: &'static str,
 ) {
-    let mut request = Vec::new();
-    loop {
-        let mut chunk = [0; 1024];
-        let len = stream.read(&mut chunk).await.unwrap();
-        assert_ne!(len, 0, "HTTP request ended before its headers");
-        request.extend_from_slice(&chunk[..len]);
-        if request.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-    }
-    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+    let request = read_http_headers(&mut stream).await;
     assert!(
         request.contains(&format!("host: {expected_host}\r\n")),
         "unexpected request host in {request:?}"
@@ -466,10 +423,7 @@ async fn resolver_follows_plain_http_redirects_across_real_requests() {
     // 第一个服务器以 308 重定向到普通 HTTP 地址，第二个以 200 返回连接地址列表。两跳均通过真实 HTTP，模拟 CDN 别名。
     let (first_client, first_server) = tokio::io::duplex(8192);
     let (second_client, second_server) = tokio::io::duplex(8192);
-    let host = Arc::new(SequentialTestHost {
-        streams: Mutex::new(VecDeque::from([first_client, second_client])),
-        connects: Mutex::new(Vec::new()),
-    });
+    let host = Arc::new(SequentialTestHost::new([first_client, second_client]));
     let dns: Arc<dyn DnsResolver> = Arc::new(HttpTestDns {
         queries: Mutex::new(Vec::new()),
     });

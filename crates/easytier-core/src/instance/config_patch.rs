@@ -1,4 +1,4 @@
-use std::{fmt::Debug, sync::Arc};
+use std::fmt::Debug;
 
 use anyhow::Context as _;
 use easytier_proto::api::config::{
@@ -9,7 +9,10 @@ use easytier_proto::common::{self, FlagsPatch};
 use optionize::Optionized as _;
 
 use crate::{
-    config::{peers::AclRuleConfig, runtime::CoreInstanceRuntimeConfig, toml::TomlConfig},
+    config::{
+        gateway::PortForwardConfig, peers::AclRuleConfig, runtime::CoreInstanceRuntimeConfig,
+        toml::TomlConfig,
+    },
     instance::{CoreInstance, CoreInstanceConfig, CoreInstanceHost, CoreInstanceState},
     peers::credential_manager::CredentialManager,
 };
@@ -163,7 +166,9 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("VPN portal is not configured"))?;
                     if let Err(error) = self
-                        .update_vpn_portal_clients(portal.clients, &runtime)
+                        .gateway
+                        .vpn_portal
+                        .update_clients(portal.clients, &runtime)
                         .await
                     {
                         if let Some(persistence) = persistence
@@ -254,7 +259,7 @@ impl<H: CoreInstanceHost> CoreInstance<H> {
         }
         #[cfg(feature = "public-ipv6-provider")]
         if provider_config_changed && self.state() == CoreInstanceState::Running {
-            self.reconcile_public_ipv6_provider().await;
+            self.public_ipv6_provider.reconcile().await;
         }
         #[cfg(not(feature = "public-ipv6-provider"))]
         let _ = provider_config_changed;
@@ -332,16 +337,6 @@ where
     Ok(true)
 }
 
-impl CoreInstanceConfig {
-    /// 从已规范化的实例配置生成可发布的运行时快照。
-    pub fn runtime_snapshot(&self) -> CoreInstanceRuntimeConfig {
-        CoreInstanceRuntimeConfig {
-            services: self.connectivity.runtime.clone(),
-            peer: Arc::new(self.peer.snapshot.clone()),
-        }
-    }
-}
-
 fn parse_ipv6_public_addr_prefix_patch(
     prefix: Option<&str>,
 ) -> anyhow::Result<Option<Option<cidr::Ipv6Cidr>>> {
@@ -375,51 +370,35 @@ fn trace_patchables<T: Debug>(patches: &[Patchable<T>]) {
     }
 }
 
-fn patch_socket_addr(
-    addr: Option<common::SocketAddr>,
-    field: &str,
-) -> anyhow::Result<std::net::SocketAddr> {
-    let addr = addr.ok_or_else(|| anyhow::anyhow!("port forward {field} is missing"))?;
-    let port = u16::try_from(addr.port)
-        .map_err(|_| anyhow::anyhow!("port forward {field} port out of range: {}", addr.port))?;
-    let ip = match addr
-        .ip
-        .ok_or_else(|| anyhow::anyhow!("port forward {field} has no IP address"))?
-    {
-        common::socket_addr::Ip::Ipv4(ip) => std::net::IpAddr::V4(ip.into()),
-        common::socket_addr::Ip::Ipv6(ip) => std::net::IpAddr::V6(ip.into()),
-    };
-    Ok(std::net::SocketAddr::new(ip, port))
-}
-
-fn patch_port_forward_config(
-    cfg: common::PortForwardConfigPb,
-) -> anyhow::Result<crate::config::gateway::PortForwardConfig> {
-    let bind_addr = patch_socket_addr(cfg.bind_addr, "bind_addr")?;
-    let dst_addr = patch_socket_addr(cfg.dst_addr, "dst_addr")?;
-    let proto = match common::SocketType::try_from(cfg.socket_type) {
-        Ok(common::SocketType::Tcp) => "tcp".to_owned(),
-        Ok(common::SocketType::Udp) => "udp".to_owned(),
-        _ => anyhow::bail!("invalid port forward socket_type: {}", cfg.socket_type),
-    };
-    Ok(crate::config::gateway::PortForwardConfig {
-        bind_addr,
-        dst_addr,
-        proto,
-    })
+fn apply_collection_patch<P, T, U>(
+    target: &mut Vec<U>,
+    patches: Vec<P>,
+    split: impl Fn(P) -> (i32, Option<T>),
+    decode: impl Fn(T) -> anyhow::Result<U>,
+) -> anyhow::Result<()>
+where
+    U: Debug + PartialEq,
+{
+    let patches = patches
+        .into_iter()
+        .map(|patch| {
+            let (action, value) = split(patch);
+            collection_patch(action, value, &decode)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    trace_patchables(&patches);
+    config::patch_vec(target, patches);
+    Ok(())
 }
 
 fn patch_port_forwards(config: &TomlConfig, patches: Vec<PortForwardPatch>) -> anyhow::Result<()> {
-    if patches.is_empty() {
-        return Ok(());
-    }
     let mut current = config.get_port_forwards();
-    let patches = patches
-        .into_iter()
-        .map(|patch| collection_patch(patch.action, patch.cfg, patch_port_forward_config))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    trace_patchables(&patches);
-    config::patch_vec(&mut current, patches);
+    apply_collection_patch(
+        &mut current,
+        patches,
+        |patch| (patch.action, patch.cfg),
+        PortForwardConfig::try_from_pb,
+    )?;
     config.set_port_forwards(current);
     Ok(())
 }
@@ -437,23 +416,15 @@ fn patch_acl(config: &TomlConfig, patch: Option<AclPatch>) -> anyhow::Result<()>
     if let Some(next) = patch.acl {
         acl.acl = Some(next);
     }
-    if !patch.tcp_whitelist.is_empty() {
-        let patches = patch
-            .tcp_whitelist
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>();
-        trace_patchables(&patches);
-        config::patch_vec(&mut acl.tcp_whitelist, patches);
-    }
-    if !patch.udp_whitelist.is_empty() {
-        let patches = patch
-            .udp_whitelist
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>();
-        trace_patchables(&patches);
-        config::patch_vec(&mut acl.udp_whitelist, patches);
+    for (target, raw_patches) in [
+        (&mut acl.tcp_whitelist, patch.tcp_whitelist),
+        (&mut acl.udp_whitelist, patch.udp_whitelist),
+    ] {
+        if !raw_patches.is_empty() {
+            let patches = raw_patches.into_iter().map(Into::into).collect::<Vec<_>>();
+            trace_patchables(&patches);
+            config::patch_vec(target, patches);
+        }
     }
     acl.build()?;
     config.set_acl(acl.acl);
@@ -519,16 +490,13 @@ fn patch_routes(
     patches: Vec<RoutePatch>,
     enable_manual_routes: Option<bool>,
 ) -> anyhow::Result<()> {
-    if patches.is_empty() && enable_manual_routes.is_none() {
-        return Ok(());
-    }
     let mut current = config.get_routes().unwrap_or_default();
-    let patches = patches
-        .into_iter()
-        .map(|p| collection_patch(p.action, p.cidr, patch_cidr))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    trace_patchables(&patches);
-    config::patch_vec(&mut current, patches);
+    apply_collection_patch(
+        &mut current,
+        patches,
+        |patch| (patch.action, patch.cidr),
+        patch_cidr,
+    )?;
     // 模式与路由列表共同构成一次更新；显式模式支持空的手动路由，省略模式时沿用旧语义。
     config.set_routes(
         enable_manual_routes
@@ -538,40 +506,29 @@ fn patch_routes(
     Ok(())
 }
 
-fn patch_exit_nodes_config(
-    config: &TomlConfig,
-    patches: Vec<ExitNodePatch>,
-) -> anyhow::Result<Vec<std::net::IpAddr>> {
-    if patches.is_empty() {
-        return Ok(config.get_exit_nodes());
-    }
+fn patch_exit_nodes_config(config: &TomlConfig, patches: Vec<ExitNodePatch>) -> anyhow::Result<()> {
     let mut current = config.get_exit_nodes();
-    let patches = patches
-        .into_iter()
-        .map(|p| {
-            collection_patch(p.action, p.node, |addr| {
-                anyhow::ensure!(addr.ip.is_some(), "exit node has no IP address");
-                Ok(addr.into())
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    trace_patchables(&patches);
-    config::patch_vec(&mut current, patches);
-    config.set_exit_nodes(current.clone());
-    Ok(current)
+    apply_collection_patch(
+        &mut current,
+        patches,
+        |patch| (patch.action, patch.node),
+        |addr| {
+            anyhow::ensure!(addr.ip.is_some(), "exit node has no IP address");
+            Ok(addr.into())
+        },
+    )?;
+    config.set_exit_nodes(current);
+    Ok(())
 }
 
 fn patch_mapped_listeners(config: &TomlConfig, patches: Vec<UrlPatch>) -> anyhow::Result<()> {
-    if patches.is_empty() {
-        return Ok(());
-    }
     let mut current = config.get_mapped_listeners();
-    let patches = patches
-        .into_iter()
-        .map(|p| collection_patch(p.action, p.url, |url| Ok((&url).try_into()?)))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    trace_patchables(&patches);
-    config::patch_vec(&mut current, patches);
+    apply_collection_patch(
+        &mut current,
+        patches,
+        |patch| (patch.action, patch.url),
+        |url| Ok((&url).try_into()?),
+    )?;
     config.set_mapped_listeners((!current.is_empty()).then_some(current));
     Ok(())
 }

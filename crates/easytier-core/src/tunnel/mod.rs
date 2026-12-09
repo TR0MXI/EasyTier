@@ -58,9 +58,6 @@ pub enum TunnelError {
     /// 隧道内部处理失败。
     #[error("internal error {0}")]
     InternalError(String),
-    /// 连接编号与当前会话不符。
-    #[error("conn id not match, expect: {0}, actual: {1}")]
-    ConnIdNotMatch(u32, u32),
     /// 发送队列容量已满。
     #[error("buffer full")]
     BufferFull,
@@ -79,9 +76,6 @@ pub enum TunnelError {
     /// 协议协商或处理失败。
     #[error("{0}")]
     ProtocolError(String),
-    /// 虚拟网卡操作失败。
-    #[error("tunnel error: {0}")]
-    TunError(String),
 }
 
 impl From<TunnelError> for crate::proto::rpc_types::error::Error {

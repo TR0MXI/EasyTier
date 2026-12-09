@@ -6,15 +6,10 @@ use anyhow::Context as _;
 #[cfg(feature = "zstd")]
 use zstd::bulk;
 
-use super::CompressorAlgo;
+use super::{CompressorAlgo, ZCPacket};
 
 #[cfg(feature = "zstd")]
 const ZSTD_FAST_LEVEL: i32 = 1;
-
-#[cfg(feature = "zstd")]
-pub(super) const AVAILABLE: bool = true;
-#[cfg(not(feature = "zstd"))]
-pub(super) const AVAILABLE: bool = false;
 
 #[cfg(feature = "zstd")]
 thread_local! {
@@ -41,30 +36,28 @@ pub(super) fn compress(data: &[u8], compress_algo: CompressorAlgo) -> anyhow::Re
 }
 
 #[cfg(feature = "zstd")]
-pub(super) fn compress_to_scratch(
-    data: &[u8],
+pub(super) fn compress_packet_to_scratch<R>(
+    zc_packet: &mut ZCPacket,
     compress_algo: CompressorAlgo,
-) -> anyhow::Result<usize> {
-    let bound = zstd::zstd_safe::compress_bound(data.len());
+    f: impl FnOnce(&mut ZCPacket, &[u8]) -> R,
+) -> anyhow::Result<R> {
+    let bound = zstd::zstd_safe::compress_bound(zc_packet.payload().len());
     CTX.with_borrow_mut(|ctx| {
         SCRATCH.with_borrow_mut(|scratch| {
             scratch.clear();
             if scratch.capacity() < bound {
                 scratch.reserve(bound);
             }
-            ctx.compress_to_buffer(data, scratch).with_context(|| {
-                format!(
-                    "Failed to compress data with algorithm: {:?}",
-                    compress_algo
-                )
-            })
+            ctx.compress_to_buffer(zc_packet.payload(), scratch)
+                .with_context(|| {
+                    format!(
+                        "Failed to compress data with algorithm: {:?}",
+                        compress_algo
+                    )
+                })?;
+            Ok(f(zc_packet, scratch.as_slice()))
         })
     })
-}
-
-#[cfg(feature = "zstd")]
-pub(super) fn with_scratch<R>(f: impl FnOnce(&[u8]) -> R) -> R {
-    SCRATCH.with_borrow(|scratch| f(scratch.as_slice()))
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -73,16 +66,12 @@ pub(super) fn compress(_data: &[u8], compress_algo: CompressorAlgo) -> anyhow::R
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(super) fn compress_to_scratch(
-    _data: &[u8],
+pub(super) fn compress_packet_to_scratch<R>(
+    _zc_packet: &mut ZCPacket,
     compress_algo: CompressorAlgo,
-) -> anyhow::Result<usize> {
+    _f: impl FnOnce(&mut ZCPacket, &[u8]) -> R,
+) -> anyhow::Result<R> {
     unavailable(compress_algo)
-}
-
-#[cfg(not(feature = "zstd"))]
-pub(super) fn with_scratch<R>(f: impl FnOnce(&[u8]) -> R) -> R {
-    f(&[])
 }
 
 #[cfg(feature = "zstd")]
@@ -126,17 +115,10 @@ unsafe impl zstd::zstd_safe::WriteBuf for UninitWriteBuf<'_> {
 pub(super) fn decompress_into_uninit(
     data: &[u8],
     compress_algo: CompressorAlgo,
-    expected_len: usize,
     out: &mut [MaybeUninit<u8>],
 ) -> anyhow::Result<usize> {
-    anyhow::ensure!(
-        out.len() >= expected_len,
-        "output spare capacity {} is smaller than expected length {}",
-        out.len(),
-        expected_len
-    );
     DCTX.with_borrow_mut(|dctx| {
-        let mut target = UninitWriteBuf::new(&mut out[..expected_len]);
+        let mut target = UninitWriteBuf::new(out);
         dctx.decompress_to_buffer(data, &mut target)
             .with_context(|| {
                 format!(

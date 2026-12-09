@@ -230,34 +230,30 @@ struct ActiveStopGuard {
     notifier: Arc<tokio::sync::Notify>,
 }
 
-#[derive(Default)]
-struct InstanceStateChanges {
-    generation: AtomicUsize,
-    notify: tokio::sync::Notify,
+struct InstanceStateChanges(tokio::sync::watch::Sender<usize>);
+
+impl Default for InstanceStateChanges {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(0).0)
+    }
 }
 
 impl InstanceStateChanges {
     fn generation(&self) -> usize {
-        self.generation.load(Ordering::Acquire)
+        *self.0.borrow()
     }
 
     fn mark_changed(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.notify.notify_waiters();
+        self.0
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     async fn wait_for_change(&self, generation: usize) -> usize {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            // 读取版本前先登记等待方。notify_waiters 不会保存许可，若先读版本再等待可能错过中间发生的变更。
-            notified.as_mut().enable();
-            let current = self.generation();
-            if current != generation {
-                return current;
-            }
-            notified.await;
-        }
+        let mut rx = self.0.subscribe();
+        rx.wait_for(|current| *current != generation)
+            .await
+            .map(|current| *current)
+            .unwrap_or_else(|_| self.generation())
     }
 }
 

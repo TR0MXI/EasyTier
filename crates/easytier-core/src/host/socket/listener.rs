@@ -332,33 +332,7 @@ mod tests {
         }
     }
 
-    impl HostTcpIo for TestHostIo {
-        fn submit_read(
-            &self,
-            _handle: HostSocketHandle,
-            _operation: HostOperationId,
-            _capacity: usize,
-        ) -> io::Result<()> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-
-        fn take_read(&self, _operation: HostOperationId) -> Poll<io::Result<Vec<u8>>> {
-            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
-        }
-
-        fn submit_write(
-            &self,
-            _handle: HostSocketHandle,
-            _operation: HostOperationId,
-            _source: &[u8],
-        ) -> io::Result<()> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-
-        fn take_write(&self, _operation: HostOperationId) -> Poll<io::Result<()>> {
-            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
-        }
-    }
+    super::super::impl_unsupported_host_tcp_io!(TestHostIo);
 
     fn listener(
         runtime: &HostSocketRuntime,

@@ -7,7 +7,7 @@ pub use send::UdpSessionSendBurst;
 use send::forward_udp_session_to_socket;
 use std::{
     io,
-    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
 };
 
@@ -33,7 +33,7 @@ use super::{
     MAX_UDP_SESSION_DATAGRAM_SIZE, UDP_SESSION_RX_QUEUE_CAPACITY, UDP_SESSION_RX_RESERVED_CAPACITY,
     UDP_SESSION_TX_QUEUE_CAPACITY,
     packet::{new_data_packet, udp_session_payload_len},
-    virtual_socket::{PreferredIpv6Source, UdpBindOptions, UdpSocketRecvMeta, VirtualUdpSocket},
+    virtual_socket::{UdpBindOptions, UdpSocketRecvMeta, VirtualUdpSocket},
 };
 
 #[derive(Debug)]
@@ -149,34 +149,6 @@ impl UdpSessionProtocol {
     }
 }
 
-/// 建立指定协议 UDP 会话的请求。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UdpSessionConnectRequest {
-    /// 远端套接字地址。
-    pub remote_addr: SocketAddr,
-    /// 建立会话时使用的本地绑定选项。
-    pub bind: UdpBindOptions,
-    /// 期望承载的 UDP 协议。
-    pub protocol: UdpSessionProtocol,
-}
-
-impl UdpSessionConnectRequest {
-    /// 创建 WireGuard 会话的拨号请求。
-    pub fn wireguard(remote_addr: SocketAddr) -> Self {
-        Self {
-            remote_addr,
-            bind: UdpBindOptions::direct_connect(),
-            protocol: UdpSessionProtocol::WireGuard,
-        }
-    }
-
-    /// 替换请求中的绑定选项。
-    pub fn with_bind(mut self, bind: UdpBindOptions) -> Self {
-        self.bind = bind;
-        self
-    }
-}
-
 /// 开始监听 UDP 会话的请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UdpSessionListenRequest {
@@ -189,33 +161,6 @@ impl UdpSessionListenRequest {
     pub fn new(bind: UdpBindOptions) -> Self {
         Self { bind }
     }
-}
-
-/// 建立出站 UDP 会话的接口。
-#[async_trait]
-pub trait UdpSessionConnector: Send {
-    /// 连接器或监听器交付的会话类型。
-    type Session: UdpSessionSocket;
-
-    /// 根据请求建立出站会话。
-    async fn connect(&mut self, request: UdpSessionConnectRequest)
-    -> anyhow::Result<Self::Session>;
-}
-
-/// 接收入站 UDP 会话的接口。
-#[async_trait]
-pub trait UdpSessionListener: Send {
-    /// 连接器或监听器交付的会话类型。
-    type Session: UdpSessionSocket;
-
-    /// 开始监听指定的本地端点。
-    async fn listen(&mut self, request: UdpSessionListenRequest) -> anyhow::Result<()>;
-
-    /// 查询会话的本地地址。
-    fn local_addr(&self) -> std::io::Result<SocketAddr>;
-
-    /// 等待一个新的 UDP 会话。
-    async fn accept(&mut self) -> anyhow::Result<Self::Session>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -410,34 +355,6 @@ pub(super) struct PendingUdpSessionConnect {
 pub(super) enum UdpConnectControl {
     HolePunch { recv_addr: SocketAddr },
     InvalidPacket(String),
-}
-
-/// 会话层分离出的控制数据报。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UdpSessionLayerControl {
-    /// 收到 STUN 请求。
-    Stun {
-        /// 远端套接字地址。
-        remote_addr: SocketAddr,
-        /// 完整的控制数据报。
-        datagram: BytesMut,
-    },
-    /// IPv4 打洞控制请求。
-    V4HolePunch {
-        /// 远端套接字地址。
-        remote_addr: SocketAddr,
-        /// 请求指定的打洞目标地址。
-        dst_addr: SocketAddrV4,
-    },
-    /// IPv6 打洞控制请求。
-    V6HolePunch {
-        /// 远端套接字地址。
-        remote_addr: SocketAddr,
-        /// 请求指定的打洞目标地址。
-        dst_addr: SocketAddrV6,
-        /// 请求建议使用的 IPv6 源地址。
-        preferred_src: Option<PreferredIpv6Source>,
-    },
 }
 
 /// 向固定对端收发数据报的会话。

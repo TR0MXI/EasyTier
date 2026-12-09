@@ -30,8 +30,7 @@ use crate::{
 };
 
 use super::{
-    AsyncTcpConnector, HostSocks5ServerRuntime, Result, Socks5Config, Socks5Socket, SocksError,
-    codec::ReplyError,
+    AsyncTcpConnector, HostSocks5ServerRuntime, Result, Socks5Socket, SocksError, codec::ReplyError,
 };
 
 struct Socks5DataPlaneConnector<H>
@@ -85,7 +84,6 @@ fn map_data_plane_error(error: DataPlaneError) -> SocksError {
 
 async fn handle_socks5_stream<H, S>(
     stream: S,
-    config: Socks5Config,
     data_plane: Arc<DataPlaneRuntime<H>>,
     source_addr: SocketAddr,
     command_runtime: Arc<HostSocks5ServerRuntime>,
@@ -97,7 +95,7 @@ async fn handle_socks5_stream<H, S>(
         data_plane,
         source_addr,
     };
-    let socket = Socks5Socket::new(stream, config, connector, command_runtime);
+    let socket = Socks5Socket::new(stream, connector, command_runtime);
     if let Err(error) = socket.upgrade_to_socks5().await {
         tracing::error!(?error, "SOCKS5 session failed");
     }
@@ -160,7 +158,6 @@ where
         ));
         let data_plane = self.data_plane.clone();
         let command_runtime = self.command_runtime.clone();
-        let socks5_config = Socks5Config::default();
         let session_tasks = self.tasks.clone();
         self.tasks.lock().spawn(async move {
             loop {
@@ -169,7 +166,6 @@ where
                         tracing::info!(?source_addr, "accepted a SOCKS5 connection");
                         session_tasks.lock().spawn(handle_socks5_stream(
                             socket,
-                            socks5_config,
                             data_plane.clone(),
                             source_addr,
                             command_runtime.clone(),

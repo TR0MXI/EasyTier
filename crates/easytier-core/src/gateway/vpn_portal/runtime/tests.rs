@@ -31,26 +31,107 @@ impl CoreEventSink for RecordingEvents {
     }
 }
 
-struct StaticPortalHost {
-    listeners: StdMutex<Option<Vec<PortalListener>>>,
+#[derive(Debug)]
+enum ListenerMode {
+    Pending(Arc<AtomicUsize>),
+    FailListen {
+        listening: Arc<Notify>,
+        fail: Arc<Notify>,
+    },
+    FailAccept,
 }
 
-impl StaticPortalHost {
-    fn new(listeners: Vec<PortalListener>) -> Arc<Self> {
-        Arc::new(Self {
-            listeners: StdMutex::new(Some(listeners)),
+#[derive(Debug)]
+struct TestPortalListener {
+    url: url::Url,
+    mode: ListenerMode,
+}
+
+impl TestPortalListener {
+    fn pending(url: &str, accept_calls: Arc<AtomicUsize>) -> PortalListener {
+        Box::new(Self {
+            url: url.parse().unwrap(),
+            mode: ListenerMode::Pending(accept_calls),
+        })
+    }
+
+    fn fail_listen(url: &str, listening: Arc<Notify>, fail: Arc<Notify>) -> PortalListener {
+        Box::new(Self {
+            url: url.parse().unwrap(),
+            mode: ListenerMode::FailListen { listening, fail },
+        })
+    }
+
+    fn fail_accept(url: &str) -> PortalListener {
+        Box::new(Self {
+            url: url.parse().unwrap(),
+            mode: ListenerMode::FailAccept,
         })
     }
 }
 
 #[async_trait]
-impl PortalHost for StaticPortalHost {
+impl SocketListener for TestPortalListener {
+    type Accepted = PortalSession;
+
+    async fn listen(&mut self) -> anyhow::Result<()> {
+        if let ListenerMode::FailListen { listening, fail } = &self.mode {
+            listening.notify_one();
+            fail.notified().await;
+            anyhow::bail!("listener setup failed")
+        }
+        Ok(())
+    }
+
+    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+        match &self.mode {
+            ListenerMode::Pending(calls) => {
+                calls.fetch_add(1, Ordering::SeqCst);
+                pending().await
+            }
+            ListenerMode::FailListen { .. } => unreachable!("failed listeners cannot accept"),
+            ListenerMode::FailAccept => anyhow::bail!("listener receive failed"),
+        }
+    }
+
+    fn local_url(&self) -> url::Url {
+        self.url.clone()
+    }
+}
+
+#[derive(Default)]
+struct TestPortalHost {
+    listener_batches: StdMutex<Vec<Vec<PortalListener>>>,
+    starts: AtomicUsize,
+    updates: StdMutex<Vec<Vec<PortalClientConfig>>>,
+}
+
+impl TestPortalHost {
+    fn with_listeners(listeners: Vec<PortalListener>) -> Arc<Self> {
+        Self::with_batches(vec![listeners])
+    }
+
+    fn with_batches(batches: Vec<Vec<PortalListener>>) -> Arc<Self> {
+        Arc::new(Self {
+            listener_batches: StdMutex::new(batches),
+            ..Default::default()
+        })
+    }
+
+    fn recorded_updates(&self) -> Vec<Vec<PortalClientConfig>> {
+        self.updates.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PortalHost for TestPortalHost {
     async fn start_listeners(&self) -> anyhow::Result<Vec<PortalListener>> {
-        self.listeners
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("test listeners already started"))
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        let mut batches = self.listener_batches.lock().unwrap();
+        if batches.is_empty() {
+            anyhow::bail!("test listeners already started");
+        }
+        Ok(batches.remove(0))
     }
 
     fn name(&self) -> String {
@@ -65,108 +146,67 @@ impl PortalHost for StaticPortalHost {
             plan.allowed_ips.join(",")
         )
     }
-}
 
-#[derive(Debug)]
-struct PendingPortalListener {
-    url: url::Url,
-    accept_calls: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl SocketListener for PendingPortalListener {
-    type Accepted = PortalSession;
-
-    async fn listen(&mut self) -> anyhow::Result<()> {
+    async fn update_clients(&self, clients: &[PortalClientConfig]) -> anyhow::Result<()> {
+        self.updates.lock().unwrap().push(clients.to_vec());
         Ok(())
     }
+}
 
-    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
-        self.accept_calls.fetch_add(1, Ordering::SeqCst);
-        pending().await
+#[derive(Default)]
+struct RecordingPortalNetwork {
+    release_attach: Option<Arc<Notify>>,
+    attached_clients: StdRwLock<Vec<PortalClientConfig>>,
+    completed_attaches: Arc<AtomicUsize>,
+    sent_packets: Arc<AtomicUsize>,
+    closed_sessions: Arc<AtomicUsize>,
+}
+
+struct RecordingAttachedSession {
+    sent_packets: Arc<AtomicUsize>,
+    closed_sessions: Arc<AtomicUsize>,
+}
+
+impl PortalPeerSession for RecordingAttachedSession {
+    fn peer_id(&self) -> u32 {
+        88
     }
 
-    fn local_url(&self) -> url::Url {
-        self.url.clone()
+    async fn send_packet(&self, _packet: &[u8]) -> anyhow::Result<PortalDelivery> {
+        self.sent_packets.fetch_add(1, Ordering::SeqCst);
+        Ok(PortalDelivery::Delivered)
+    }
+
+    async fn recv_packet(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    async fn close(&self) {
+        self.closed_sessions.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-#[derive(Debug)]
-struct FailingListenPortalListener {
-    url: url::Url,
-    listening: Arc<Notify>,
-    fail: Arc<Notify>,
-}
+impl PortalNetwork for RecordingPortalNetwork {
+    type Session = RecordingAttachedSession;
 
-#[async_trait]
-impl SocketListener for FailingListenPortalListener {
-    type Accepted = PortalSession;
-
-    async fn listen(&mut self) -> anyhow::Result<()> {
-        self.listening.notify_one();
-        self.fail.notified().await;
-        anyhow::bail!("listener setup failed")
+    async fn advertised_proxy_cidrs(&self) -> BTreeSet<String> {
+        BTreeSet::new()
     }
 
-    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
-        unreachable!("failed listeners cannot accept")
-    }
-
-    fn local_url(&self) -> url::Url {
-        self.url.clone()
-    }
-}
-
-#[derive(Debug)]
-struct FailingAcceptPortalListener {
-    url: url::Url,
-}
-
-#[async_trait]
-impl SocketListener for FailingAcceptPortalListener {
-    type Accepted = PortalSession;
-
-    async fn listen(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
-        anyhow::bail!("listener receive failed")
-    }
-
-    fn local_url(&self) -> url::Url {
-        self.url.clone()
-    }
-}
-
-struct RestartingPortalHost {
-    starts: AtomicUsize,
-    accept_calls: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl PortalHost for RestartingPortalHost {
-    async fn start_listeners(&self) -> anyhow::Result<Vec<PortalListener>> {
-        let attempt = self.starts.fetch_add(1, Ordering::SeqCst);
-        let url = format!("test://127.0.0.1:{}", 10000 + attempt)
-            .parse()
-            .unwrap();
-        if attempt == 0 {
-            Ok(vec![Box::new(FailingAcceptPortalListener { url })])
-        } else {
-            Ok(vec![Box::new(PendingPortalListener {
-                url,
-                accept_calls: self.accept_calls.clone(),
-            })])
+    async fn attach(
+        self: Arc<Self>,
+        client: &PortalClientConfig,
+        _key: [u8; 32],
+    ) -> anyhow::Result<Arc<Self::Session>> {
+        if let Some(release) = &self.release_attach {
+            release.notified().await;
         }
-    }
-
-    fn name(&self) -> String {
-        "test".to_owned()
-    }
-
-    fn render_client_config(&self, plan: &PortalClientConfigPlan) -> String {
-        format!("config:{}", plan.name)
+        self.completed_attaches.fetch_add(1, Ordering::SeqCst);
+        self.attached_clients.write().push(client.clone());
+        Ok(Arc::new(RecordingAttachedSession {
+            sent_packets: self.sent_packets.clone(),
+            closed_sessions: self.closed_sessions.clone(),
+        }))
     }
 }
 
@@ -220,22 +260,77 @@ fn client(name: &str, virtual_ip: Ipv4Addr, groups: &[&str]) -> PortalClientConf
     }
 }
 
-fn traffic_metrics(
-    peer_manager: &PeerManagerCore,
-    clients: &[&str],
-) -> Arc<StdRwLock<BTreeMap<String, PortalClientTrafficMetrics>>> {
-    let stats = peer_manager.stats_manager();
-    Arc::new(StdRwLock::new(
-        clients
-            .iter()
-            .map(|name| {
-                (
-                    (*name).to_owned(),
-                    PortalClientTrafficMetrics::new(&stats, "portal-test", name),
-                )
-            })
-            .collect(),
-    ))
+type TestPortalSession = (
+    PortalSession,
+    mpsc::Sender<Vec<u8>>,
+    mpsc::Receiver<Vec<u8>>,
+    watch::Sender<String>,
+);
+
+fn test_session(
+    client_name: &str,
+    endpoint: &str,
+    identity_private_key: [u8; 32],
+    capacity: usize,
+) -> TestPortalSession {
+    let (to_runtime, from_client) = mpsc::channel(capacity);
+    let (to_client, from_runtime) = mpsc::channel(capacity);
+    let (endpoint_sender, endpoint) = watch::channel(endpoint.to_owned());
+    (
+        PortalSession {
+            client_name: client_name.to_owned(),
+            endpoint,
+            identity_private_key,
+            from_client,
+            to_client,
+        },
+        to_runtime,
+        from_runtime,
+        endpoint_sender,
+    )
+}
+
+fn test_sessions<N: PortalNetwork>(
+    network: Arc<N>,
+    clients: Vec<PortalClientConfig>,
+    stats: &StatsManager,
+    events: Arc<dyn CoreEventSink>,
+    cancel: CancellationToken,
+) -> Arc<PortalSessions<N>> {
+    let registry = PortalClientRegistry::new(PortalRuntimeConfig { clients }, stats, "portal-test");
+    Arc::new(PortalSessions {
+        shared: Arc::new(PortalShared {
+            network,
+            registry: Some(StdRwLock::new(registry)),
+            config_barrier: RwLock::new(()),
+            statuses: Arc::new(RwLock::new(BTreeMap::new())),
+            session_locks: RwLock::new(BTreeMap::new()),
+            events,
+        }),
+        cancel,
+    })
+}
+
+fn test_module(
+    config: Option<PortalRuntimeConfig>,
+    host: Option<Arc<dyn PortalHost>>,
+    events: Arc<dyn CoreEventSink>,
+) -> (
+    Arc<PortalModule<PeerManagerCore>>,
+    Arc<PeerManagerCore>,
+    CoreRuntimeConfigStore,
+) {
+    let (peer_manager, runtime_config) = network_runtime();
+    let module = PortalModule::new(
+        peer_manager.clone(),
+        peer_manager.stats_manager(),
+        runtime_config.clone(),
+        config,
+        host,
+        events,
+    )
+    .unwrap();
+    (module, peer_manager, runtime_config)
 }
 
 fn raw_ipv4(source: Ipv4Addr, destination: Ipv4Addr) -> Vec<u8> {
@@ -472,42 +567,30 @@ impl SessionHarness {
         identity_private_key: [u8; 32],
         input_capacity: usize,
     ) -> Self {
-        let config = PortalRuntimeConfig {
-            clients: vec![client("alice", virtual_ip, &["ops"])],
-        };
-        let statuses = Arc::new(RwLock::new(BTreeMap::from([(
-            "alice".to_owned(),
-            ClientStatus::default(),
-        )])));
-        let session_locks = Arc::new(RwLock::new(BTreeMap::from([(
-            "alice".to_owned(),
-            Arc::new(Mutex::new(())),
-        )])));
-        let (to_runtime, from_client) = mpsc::channel(input_capacity);
-        let (to_client, from_runtime) = mpsc::channel(1);
-        let (endpoint_sender, endpoint) = tokio::sync::watch::channel("portal://alice".to_owned());
-        let session = PortalSession {
-            client_name: "alice".to_owned(),
-            endpoint,
-            identity_private_key,
-            from_client,
-            to_client,
-        };
         let cancel = CancellationToken::new();
         let events = Arc::new(RecordingEvents::default());
+        let sessions = test_sessions(
+            peer_manager.clone(),
+            vec![client("alice", virtual_ip, &["ops"])],
+            &peer_manager.stats_manager(),
+            events.clone(),
+            cancel.clone(),
+        );
+        let statuses = sessions.shared.statuses.clone();
+        statuses
+            .write()
+            .await
+            .insert("alice".to_owned(), ClientStatus::default());
+        let (session, to_runtime, from_runtime, endpoint_sender) = test_session(
+            "alice",
+            "portal://alice",
+            identity_private_key,
+            input_capacity,
+        );
         let task = tokio::spawn(PortalModule::run_session(
             session,
             "portal://listener".parse().unwrap(),
-            Arc::new(PortalSessions {
-                network: peer_manager.clone(),
-                config: Arc::new(StdRwLock::new(config)),
-                config_barrier: Arc::new(RwLock::new(())),
-                statuses: statuses.clone(),
-                session_locks,
-                traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
-                events: events.clone(),
-                cancel: cancel.clone(),
-            }),
+            sessions,
         ));
         Self {
             peer_manager,
@@ -927,33 +1010,25 @@ async fn check_portal_session_queue_full(close_output: bool) {
 
 #[tokio::test]
 async fn portal_start_does_not_accept_before_all_listeners_are_ready() {
-    let (peer_manager, runtime_config) = network_runtime();
     let first_accept_calls = Arc::new(AtomicUsize::new(0));
     let second_listening = Arc::new(Notify::new());
     let fail_second = Arc::new(Notify::new());
-    let host = StaticPortalHost::new(vec![
-        Box::new(PendingPortalListener {
-            url: "test://127.0.0.1:10001".parse().unwrap(),
-            accept_calls: first_accept_calls.clone(),
-        }),
-        Box::new(FailingListenPortalListener {
-            url: "test://127.0.0.1:10002".parse().unwrap(),
-            listening: second_listening.clone(),
-            fail: fail_second.clone(),
-        }),
+    let host = TestPortalHost::with_listeners(vec![
+        TestPortalListener::pending("test://127.0.0.1:10001", first_accept_calls.clone()),
+        TestPortalListener::fail_listen(
+            "test://127.0.0.1:10002",
+            second_listening.clone(),
+            fail_second.clone(),
+        ),
     ]);
     let events = Arc::new(RecordingEvents::default());
-    let module = PortalModule::new(
-        peer_manager.clone(),
-        peer_manager.stats_manager(),
-        runtime_config,
+    let (module, peer_manager, _) = test_module(
         Some(PortalRuntimeConfig {
             clients: vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
         }),
         Some(host),
         events.clone(),
-    )
-    .unwrap();
+    );
     let start = tokio::spawn({
         let module = module.clone();
         async move { module.start().await }
@@ -990,24 +1065,16 @@ async fn portal_start_does_not_accept_before_all_listeners_are_ready() {
 
 #[tokio::test]
 async fn portal_started_event_observes_installed_runtime() {
-    let (peer_manager, runtime_config) = network_runtime();
     let events = Arc::new(RuntimeObservingEvents::default());
-    let module = PortalModule::new(
-        peer_manager.clone(),
-        peer_manager.stats_manager(),
-        runtime_config,
+    let (module, peer_manager, _) = test_module(
         Some(PortalRuntimeConfig {
             clients: vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
         }),
-        Some(StaticPortalHost::new(vec![Box::new(
-            PendingPortalListener {
-                url: "test://127.0.0.1:10003".parse().unwrap(),
-                accept_calls: Arc::new(AtomicUsize::new(0)),
-            },
-        )])),
+        Some(TestPortalHost::with_listeners(vec![
+            TestPortalListener::pending("test://127.0.0.1:10003", Arc::new(AtomicUsize::new(0))),
+        ])),
         events.clone(),
-    )
-    .unwrap();
+    );
     *events.module.lock().unwrap() = Arc::downgrade(&module);
 
     module.start().await.unwrap();
@@ -1022,11 +1089,7 @@ async fn portal_started_event_observes_installed_runtime() {
 
 #[tokio::test]
 async fn portal_client_config_routes_its_own_network_not_the_host_network() {
-    let (peer_manager, runtime_config) = network_runtime();
-    let module = PortalModule::new(
-        peer_manager.clone(),
-        peer_manager.stats_manager(),
-        runtime_config,
+    let (module, peer_manager, _) = test_module(
         Some(PortalRuntimeConfig {
             clients: vec![PortalClientConfig {
                 name: "alice".to_owned(),
@@ -1034,15 +1097,11 @@ async fn portal_client_config_routes_its_own_network_not_the_host_network() {
                 groups: vec!["ops".to_owned()],
             }],
         }),
-        Some(StaticPortalHost::new(vec![Box::new(
-            PendingPortalListener {
-                url: "test://127.0.0.1:10004".parse().unwrap(),
-                accept_calls: Arc::new(AtomicUsize::new(0)),
-            },
-        )])),
+        Some(TestPortalHost::with_listeners(vec![
+            TestPortalListener::pending("test://127.0.0.1:10004", Arc::new(AtomicUsize::new(0))),
+        ])),
         Arc::new(()),
-    )
-    .unwrap();
+    );
 
     module.start().await.unwrap();
     let snapshot = module.info_snapshot().await;
@@ -1056,22 +1115,20 @@ async fn portal_client_config_routes_its_own_network_not_the_host_network() {
 
 #[tokio::test]
 async fn portal_restarts_after_listener_accept_failure() {
-    let (peer_manager, runtime_config) = network_runtime();
-    let host = Arc::new(RestartingPortalHost {
-        starts: AtomicUsize::new(0),
-        accept_calls: Arc::new(AtomicUsize::new(0)),
-    });
-    let module = PortalModule::new(
-        peer_manager.clone(),
-        peer_manager.stats_manager(),
-        runtime_config,
+    let host = TestPortalHost::with_batches(vec![
+        vec![TestPortalListener::fail_accept("test://127.0.0.1:10000")],
+        vec![TestPortalListener::pending(
+            "test://127.0.0.1:10001",
+            Arc::new(AtomicUsize::new(0)),
+        )],
+    ]);
+    let (module, peer_manager, _) = test_module(
         Some(PortalRuntimeConfig {
             clients: vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
         }),
         Some(host.clone()),
         Arc::new(()),
-    )
-    .unwrap();
+    );
     module.start().await.unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -1144,55 +1201,16 @@ fn client_names_are_dns_safe() {
     assert!(validate_client_name("").is_err());
 }
 
-#[derive(Default)]
-struct RecordingPortalHost {
-    updates: StdMutex<Vec<Vec<PortalClientConfig>>>,
-}
-
-impl RecordingPortalHost {
-    fn recorded(&self) -> Vec<Vec<PortalClientConfig>> {
-        self.updates.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl PortalHost for RecordingPortalHost {
-    async fn start_listeners(&self) -> anyhow::Result<Vec<PortalListener>> {
-        anyhow::bail!("recording host never starts listeners")
-    }
-
-    fn name(&self) -> String {
-        "recording".to_owned()
-    }
-
-    fn render_client_config(&self, plan: &PortalClientConfigPlan) -> String {
-        format!("config:{}", plan.name)
-    }
-
-    async fn update_clients(&self, clients: &[PortalClientConfig]) -> anyhow::Result<()> {
-        self.updates.lock().unwrap().push(clients.to_vec());
-        Ok(())
-    }
-}
-
 fn portal_module_with_recording_host(
     initial: PortalRuntimeConfig,
 ) -> (
     Arc<PortalModule<PeerManagerCore>>,
-    Arc<RecordingPortalHost>,
+    Arc<TestPortalHost>,
     CoreRuntimeConfigStore,
 ) {
-    let (peer_manager, runtime_config) = network_runtime();
-    let host = Arc::new(RecordingPortalHost::default());
-    let module = PortalModule::new(
-        peer_manager.clone(),
-        peer_manager.stats_manager(),
-        runtime_config.clone(),
-        Some(initial),
-        Some(host.clone()),
-        Arc::new(()),
-    )
-    .unwrap();
+    let host = Arc::new(TestPortalHost::default());
+    let (module, _peer_manager, runtime_config) =
+        test_module(Some(initial), Some(host.clone()), Arc::new(()));
     (module, host, runtime_config)
 }
 
@@ -1252,7 +1270,7 @@ async fn portal_module_update_clients_replaces_shared_state_and_notifies_host() 
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].name, "bob");
 
-    let recorded = host.recorded();
+    let recorded = host.recorded_updates();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].len(), 1);
     assert_eq!(recorded[0][0].name, "bob");
@@ -1264,16 +1282,7 @@ async fn portal_module_update_clients_replaces_shared_state_and_notifies_host() 
 
 #[tokio::test]
 async fn portal_module_update_clients_requires_configured_portal() {
-    let (peer_manager, runtime_config) = network_runtime();
-    let module = PortalModule::new(
-        peer_manager.clone(),
-        peer_manager.stats_manager(),
-        runtime_config.clone(),
-        None,
-        None,
-        Arc::new(()),
-    )
-    .unwrap();
+    let (module, _peer_manager, runtime_config) = test_module(None, None, Arc::new(()));
     let error = module
         .update_clients(
             vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
@@ -1286,103 +1295,40 @@ async fn portal_module_update_clients_requires_configured_portal() {
 
 #[tokio::test]
 async fn portal_session_re_reads_updated_client_config_after_waiting_on_session_lock() {
-    #[derive(Default)]
-    struct CapturingNetwork {
-        attached_clients: StdRwLock<Vec<PortalClientConfig>>,
-    }
-
-    struct DummyAttachedSession;
-
-    impl PortalPeerSession for DummyAttachedSession {
-        fn peer_id(&self) -> u32 {
-            77
-        }
-
-        async fn send_packet(&self, _packet: &[u8]) -> anyhow::Result<PortalDelivery> {
-            Ok(PortalDelivery::Delivered)
-        }
-
-        async fn recv_packet(&self) -> Option<Vec<u8>> {
-            None
-        }
-
-        async fn close(&self) {}
-    }
-
-    impl PortalNetwork for CapturingNetwork {
-        type Session = DummyAttachedSession;
-
-        async fn advertised_proxy_cidrs(&self) -> BTreeSet<String> {
-            BTreeSet::new()
-        }
-
-        async fn attach(
-            self: Arc<Self>,
-            client: &PortalClientConfig,
-            _key: [u8; 32],
-        ) -> anyhow::Result<Arc<Self::Session>> {
-            self.attached_clients.write().push(client.clone());
-            Ok(Arc::new(DummyAttachedSession))
-        }
-    }
-
-    let (peer_manager, _) = network_runtime();
-    let network = Arc::new(CapturingNetwork::default());
-    let config = Arc::new(StdRwLock::new(PortalRuntimeConfig {
-        clients: vec![client(
+    let stats = StatsManager::new();
+    let network = Arc::new(RecordingPortalNetwork::default());
+    let sessions = test_sessions(
+        network.clone(),
+        vec![client(
             "alice",
             Ipv4Addr::new(10, 82, 0, 2),
             &["ops", "admin"],
         )],
-    }));
-    let config_barrier = Arc::new(RwLock::new(()));
-    let session_locks = Arc::new(RwLock::new(BTreeMap::new()));
+        &stats,
+        Arc::new(RecordingEvents::default()),
+        CancellationToken::new(),
+    );
     let alice_lock = Arc::new(Mutex::new(()));
-    session_locks
+    sessions
+        .shared
+        .session_locks
         .write()
         .await
         .insert("alice".to_owned(), alice_lock.clone());
 
     // 模拟现有会话仍持有 session_lock，新重连会话在锁前排队。
     let active_guard = alice_lock.lock().await;
-    let (_to_tx, to_rx) = mpsc::channel(1);
-    let (from_tx, _from_rx) = mpsc::channel(1);
-    let (_endpoint_tx, endpoint_rx) = watch::channel("portal://reconnect".to_owned());
-    let session = PortalSession {
-        client_name: "alice".to_owned(),
-        identity_private_key: [11u8; 32],
-        from_client: to_rx,
-        to_client: from_tx,
-        endpoint: endpoint_rx,
-    };
-    let shared = Arc::new(PortalSessions {
-        network: network.clone(),
-        config: config.clone(),
-        config_barrier: config_barrier.clone(),
-        statuses: Arc::new(RwLock::new(BTreeMap::new())),
-        session_locks: session_locks.clone(),
-        traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
-        events: Arc::new(RecordingEvents::default()),
-        cancel: CancellationToken::new(),
-    });
-
-    let (retired_endpoint, retired_rx) = watch::channel("portal://old".to_owned());
-    let (_from_old, from_client) = mpsc::channel(1);
-    let (to_client, _to_old) = mpsc::channel(1);
-    let retired = PortalSession {
-        client_name: "alice".to_owned(),
-        identity_private_key: [11; 32],
-        endpoint: retired_rx,
-        from_client,
-        to_client,
-    };
+    let (session, _to_tx, _from_rx, _endpoint_tx) =
+        test_session("alice", "portal://reconnect", [11u8; 32], 1);
+    let (retired_session, _from_old, _to_old, retired_endpoint) =
+        test_session("alice", "portal://old", [11u8; 32], 1);
     let url: url::Url = "portal://listener".parse().unwrap();
     let mut retired = Box::pin(PortalModule::run_session(
-        retired,
+        retired_session,
         url.clone(),
-        shared.clone(),
+        sessions.clone(),
     ));
-    let mut reconnect = Box::pin(PortalModule::run_session(session, url, shared));
+    let mut reconnect = Box::pin(PortalModule::run_session(session, url, sessions.clone()));
     assert!(futures::poll!(&mut retired).is_pending());
     assert!(futures::poll!(&mut reconnect).is_pending());
     drop(retired_endpoint);
@@ -1390,102 +1336,48 @@ async fn portal_session_re_reads_updated_client_config_after_waiting_on_session_
     // 期间热更新撤销 "admin" 组并修改虚拟 IP。
     let updated_client = client("alice", Ipv4Addr::new(10, 82, 0, 9), &["ops"]);
     {
-        let _barrier = config_barrier.write().await;
-        config.write().clients = vec![updated_client.clone()];
+        let _barrier = sessions.shared.config_barrier.write().await;
+        sessions
+            .shared
+            .registry
+            .as_ref()
+            .unwrap()
+            .write()
+            .config
+            .clients = vec![updated_client.clone()];
     }
     drop(active_guard);
 
     tokio::join!(retired, reconnect);
 
-    let attached = network.attached_clients.read();
-    assert_eq!(attached.len(), 1);
-    assert_eq!(attached[0].virtual_ip, updated_client.virtual_ip);
-    assert_eq!(attached[0].groups, updated_client.groups);
+    {
+        let attached = network.attached_clients.read();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].virtual_ip, updated_client.virtual_ip);
+        assert_eq!(attached[0].groups, updated_client.groups);
+    }
+    stats.stop_cleanup_task().await;
 }
 
 #[tokio::test]
 async fn portal_session_serializes_attach_with_config_barrier_and_drops_retired_attach() {
-    struct PausingNetwork {
-        release_attach: Arc<Notify>,
-        completed_attaches: Arc<AtomicUsize>,
-        sent_packets: Arc<AtomicUsize>,
-        closed_sessions: Arc<AtomicUsize>,
-    }
-
-    struct TrackingAttachedSession {
-        sent_packets: Arc<AtomicUsize>,
-        closed_sessions: Arc<AtomicUsize>,
-    }
-
-    impl PortalPeerSession for TrackingAttachedSession {
-        fn peer_id(&self) -> u32 {
-            88
-        }
-
-        async fn send_packet(&self, _packet: &[u8]) -> anyhow::Result<PortalDelivery> {
-            self.sent_packets.fetch_add(1, Ordering::SeqCst);
-            Ok(PortalDelivery::Delivered)
-        }
-
-        async fn recv_packet(&self) -> Option<Vec<u8>> {
-            None
-        }
-
-        async fn close(&self) {
-            self.closed_sessions.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    impl PortalNetwork for PausingNetwork {
-        type Session = TrackingAttachedSession;
-
-        async fn advertised_proxy_cidrs(&self) -> BTreeSet<String> {
-            BTreeSet::new()
-        }
-
-        async fn attach(
-            self: Arc<Self>,
-            _client: &PortalClientConfig,
-            _key: [u8; 32],
-        ) -> anyhow::Result<Arc<Self::Session>> {
-            self.release_attach.notified().await;
-            self.completed_attaches.fetch_add(1, Ordering::SeqCst);
-            Ok(Arc::new(TrackingAttachedSession {
-                sent_packets: self.sent_packets.clone(),
-                closed_sessions: self.closed_sessions.clone(),
-            }))
-        }
-    }
-
-    let (peer_manager, _) = network_runtime();
+    let stats = StatsManager::new();
     let release_attach = Arc::new(Notify::new());
-    let completed_attaches = Arc::new(AtomicUsize::new(0));
-    let sent_packets = Arc::new(AtomicUsize::new(0));
-    let closed_sessions = Arc::new(AtomicUsize::new(0));
-    let network = Arc::new(PausingNetwork {
-        release_attach: release_attach.clone(),
-        completed_attaches: completed_attaches.clone(),
-        sent_packets: sent_packets.clone(),
-        closed_sessions: closed_sessions.clone(),
+    let network = Arc::new(RecordingPortalNetwork {
+        release_attach: Some(release_attach.clone()),
+        ..Default::default()
     });
-    let config = Arc::new(StdRwLock::new(PortalRuntimeConfig {
-        clients: vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
-    }));
-    let config_barrier = Arc::new(RwLock::new(()));
-    let statuses = Arc::new(RwLock::new(BTreeMap::new()));
     let events = Arc::new(RecordingEvents::default());
-    let shared = Arc::new(PortalSessions {
-        network,
-        config,
-        config_barrier: config_barrier.clone(),
-        statuses: statuses.clone(),
-        session_locks: Arc::new(RwLock::new(BTreeMap::new())),
-        traffic_metrics: traffic_metrics(&peer_manager, &["alice"]),
-        events: events.clone(),
-        cancel: CancellationToken::new(),
-    });
+    let sessions = test_sessions(
+        network.clone(),
+        vec![client("alice", Ipv4Addr::new(10, 82, 0, 2), &["ops"])],
+        &stats,
+        events.clone(),
+        CancellationToken::new(),
+    );
 
-    let (from_tx, from_rx) = mpsc::channel(4);
+    let (session, from_tx, _to_rx, endpoint_tx) =
+        test_session("alice", "portal://peer", [7u8; 32], 4);
     from_tx
         .send(raw_ipv4(
             Ipv4Addr::new(10, 82, 0, 2),
@@ -1493,37 +1385,28 @@ async fn portal_session_serializes_attach_with_config_barrier_and_drops_retired_
         ))
         .await
         .unwrap();
-    let (to_tx, _to_rx) = mpsc::channel(4);
-    let (endpoint_tx, endpoint_rx) = watch::channel("portal://peer".to_owned());
-    let session = PortalSession {
-        client_name: "alice".to_owned(),
-        identity_private_key: [7u8; 32],
-        from_client: from_rx,
-        to_client: to_tx,
-        endpoint: endpoint_rx,
-    };
 
     let mut task = Box::pin(PortalModule::run_session(
         session,
         "portal://listener".parse().unwrap(),
-        shared,
+        sessions.clone(),
     ));
 
     // 1. 驱动 run_session 进入 attach().await 暂停，此时必须持续持有 config_barrier 读锁。
     assert!(futures::poll!(task.as_mut()).is_pending());
-    assert_eq!(completed_attaches.load(Ordering::SeqCst), 0);
+    assert_eq!(network.completed_attaches.load(Ordering::SeqCst), 0);
     assert!(
-        config_barrier.try_write().is_err(),
+        sessions.shared.config_barrier.try_write().is_err(),
         "config_barrier must stay held while attach registers credential groups"
     );
 
     // 2. 持住 statuses 读锁后放行 attach 并再次 poll，使 run_session 确定性地完成 attach
     //    并阻塞在 statuses.write().await 上，之后再关闭 endpoint 模拟等待写锁期间退役。
-    let statuses_read_guard = statuses.read().await;
+    let statuses_read_guard = sessions.shared.statuses.read().await;
     release_attach.notify_one();
     assert!(futures::poll!(task.as_mut()).is_pending());
     assert_eq!(
-        completed_attaches.load(Ordering::SeqCst),
+        network.completed_attaches.load(Ordering::SeqCst),
         1,
         "attach must have returned before retirement so run_session is blocked on statuses.write()"
     );
@@ -1531,8 +1414,8 @@ async fn portal_session_serializes_attach_with_config_barrier_and_drops_retired_
     drop(statuses_read_guard);
     task.await;
 
-    assert_eq!(closed_sessions.load(Ordering::SeqCst), 1);
-    assert_eq!(sent_packets.load(Ordering::SeqCst), 0);
+    assert_eq!(network.closed_sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(network.sent_packets.load(Ordering::SeqCst), 0);
     assert!(
         events
             .0
@@ -1542,7 +1425,15 @@ async fn portal_session_serializes_attach_with_config_barrier_and_drops_retired_
             .all(|ev| !matches!(ev, CoreEvent::VpnPortalClientConnected { .. })),
         "retired attachment must not emit VpnPortalClientConnected"
     );
-    let status = statuses.read().await.get("alice").cloned().unwrap();
+    let status = sessions
+        .shared
+        .statuses
+        .read()
+        .await
+        .get("alice")
+        .cloned()
+        .unwrap();
     assert_eq!(status.state, PortalClientState::Offline);
     assert_eq!(status.peer_id, None);
+    stats.stop_cleanup_task().await;
 }

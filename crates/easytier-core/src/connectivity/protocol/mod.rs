@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -261,7 +261,6 @@ pub struct CoreServerProtocolConfig {
 pub struct CoreServerProtocolUpgrader<TcpSocket> {
     config: CoreServerProtocolConfig,
     external: Option<Arc<dyn ServerProtocolUpgrader<TcpSocket>>>,
-    tcp_socket: PhantomData<fn() -> TcpSocket>,
 }
 
 impl<TcpSocket: 'static> CoreServerProtocolUpgrader<TcpSocket> {
@@ -270,7 +269,6 @@ impl<TcpSocket: 'static> CoreServerProtocolUpgrader<TcpSocket> {
         Self {
             config,
             external: None,
-            tcp_socket: PhantomData,
         }
     }
 
@@ -282,7 +280,6 @@ impl<TcpSocket: 'static> CoreServerProtocolUpgrader<TcpSocket> {
         Self {
             config,
             external: Some(external),
-            tcp_socket: PhantomData,
         }
     }
 
@@ -333,9 +330,13 @@ where
         local_url: Url,
     ) -> anyhow::Result<ServerProtocolUpgrade> {
         match local_url.scheme() {
-            "tcp" | "faketcp" => Ok(ServerProtocolUpgrade::Tunnel(
-                upgrade_accepted_tcp(socket, local_url, self.config).await?,
+            "tcp" => Ok(ServerProtocolUpgrade::Tunnel(
+                raw::upgrade_accepted_tcp_with_local_url(socket, local_url)?,
             )),
+            "faketcp" if self.config.faketcp => Ok(ServerProtocolUpgrade::Tunnel(
+                raw::upgrade_accepted_tcp_with_local_url(socket, local_url)?,
+            )),
+            "faketcp" => anyhow::bail!("unsupported server protocol upgrader: faketcp"),
             "udp" | "wg" | "quic" => {
                 anyhow::bail!("{} protocol requires a UDP session", local_url.scheme())
             }
@@ -353,9 +354,9 @@ where
         admission: Option<ServerProtocolAdmission>,
     ) -> anyhow::Result<ServerProtocolUpgrade> {
         match local_url.scheme() {
-            "udp" => Ok(ServerProtocolUpgrade::Tunnel(upgrade_accepted_udp(
-                session, &local_url,
-            )?)),
+            "udp" => Ok(ServerProtocolUpgrade::Tunnel(
+                raw::upgrade_accepted_udp_with_local_url(session, local_url)?,
+            )),
             "tcp" | "faketcp" => {
                 anyhow::bail!("{} protocol requires a TCP transport", local_url.scheme())
             }
@@ -399,127 +400,31 @@ where
     }
 }
 
-pub(crate) async fn upgrade_accepted_tcp<TcpSocket>(
-    socket: TcpSocket,
-    local_url: Url,
-    config: CoreServerProtocolConfig,
-) -> anyhow::Result<Box<dyn Tunnel>>
-where
-    TcpSocket: VirtualTcpSocket,
-{
-    match local_url.scheme() {
-        "tcp" => Ok(raw::upgrade_accepted_tcp_with_local_url(socket, local_url)?),
-        "faketcp" if config.faketcp => {
-            Ok(raw::upgrade_accepted_tcp_with_local_url(socket, local_url)?)
-        }
-        scheme => anyhow::bail!("unsupported TCP listener protocol: {scheme}"),
-    }
-}
-
-pub(crate) fn upgrade_accepted_udp(
-    session: UdpSession,
-    local_url: &Url,
-) -> anyhow::Result<Box<dyn Tunnel>> {
-    match local_url.scheme() {
-        "udp" => Ok(raw::upgrade_accepted_udp_with_local_url(
-            session,
-            local_url.clone(),
-        )?),
-        scheme => anyhow::bail!("unsupported UDP listener protocol: {scheme}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        net::SocketAddr,
-        pin::Pin,
-        sync::Arc,
-        task::{Context, Poll},
-    };
-
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use std::sync::Arc;
 
     use super::*;
-    use crate::socket::udp::{UdpSessionKind, VirtualUdpSocket};
+    use crate::{
+        host::testkit::{TestTcpSocket, TestUdpSocket},
+        socket::udp::UdpSessionKind,
+    };
 
-    struct MockTcpSocket;
-
-    impl AsyncRead for MockTcpSocket {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    impl AsyncWrite for MockTcpSocket {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &[u8],
-        ) -> Poll<Result<usize, io::Error>> {
-            Poll::Pending
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<Result<(), io::Error>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl VirtualTcpSocket for MockTcpSocket {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok("127.0.0.1:1000".parse().unwrap())
-        }
-
-        fn peer_addr(&self) -> io::Result<SocketAddr> {
-            Ok("127.0.0.1:2000".parse().unwrap())
-        }
-    }
-
-    struct MockUdpSocket {
-        local_addr: SocketAddr,
-    }
-
-    impl VirtualUdpSocket for MockUdpSocket {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok(self.local_addr)
-        }
-
-        fn prepare_session(&self) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
-            Ok(data.len())
-        }
-
-        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            std::future::pending().await
-        }
+    fn test_tcp_socket() -> TestTcpSocket {
+        TestTcpSocket(tokio::io::duplex(64).0)
     }
 
     struct MockExternalUpgrader;
 
     #[async_trait]
-    impl ClientProtocolUpgrader<MockTcpSocket> for MockExternalUpgrader {
+    impl ClientProtocolUpgrader<TestTcpSocket> for MockExternalUpgrader {
         fn supports_scheme(&self, _scheme: &str) -> bool {
             true
         }
 
         async fn upgrade_client(
             &self,
-            _connected: ConnectedTransport<MockTcpSocket>,
+            _connected: ConnectedTransport<TestTcpSocket>,
             _requested_url: Url,
         ) -> anyhow::Result<Box<dyn Tunnel>> {
             anyhow::bail!("external protocol invoked")
@@ -527,14 +432,14 @@ mod tests {
     }
 
     #[async_trait]
-    impl ServerProtocolUpgrader<MockTcpSocket> for MockExternalUpgrader {
+    impl ServerProtocolUpgrader<TestTcpSocket> for MockExternalUpgrader {
         fn supports_scheme(&self, scheme: &str) -> bool {
             matches!(scheme, "external" | "ring" | "unix")
         }
 
         async fn upgrade_tcp(
             &self,
-            _socket: MockTcpSocket,
+            _socket: TestTcpSocket,
             _local_url: Url,
         ) -> anyhow::Result<ServerProtocolUpgrade> {
             anyhow::bail!("external server protocol invoked")
@@ -551,7 +456,7 @@ mod tests {
 
         async fn upgrade_byte_stream(
             &self,
-            _socket: MockTcpSocket,
+            _socket: TestTcpSocket,
             _local_url: Url,
             _remote_url: Option<Url>,
         ) -> anyhow::Result<ServerProtocolUpgrade> {
@@ -562,14 +467,14 @@ mod tests {
     #[tokio::test]
     async fn default_core_upgrader_rejects_external_and_mismatched_protocols() {
         let upgrader =
-            CoreClientProtocolUpgrader::<MockTcpSocket>::new(CoreClientProtocolConfig::default());
+            CoreClientProtocolUpgrader::<TestTcpSocket>::new(CoreClientProtocolConfig::default());
 
         assert!(upgrader.supports_scheme("ring"));
         assert!(!upgrader.supports_scheme("unix"));
 
         let unsupported = upgrader
             .upgrade_client(
-                ConnectedTransport::Tcp(MockTcpSocket),
+                ConnectedTransport::Tcp(test_tcp_socket()),
                 "ws://127.0.0.1:2000".parse().unwrap(),
             )
             .await;
@@ -577,7 +482,7 @@ mod tests {
 
         let mismatched = upgrader
             .upgrade_client(
-                ConnectedTransport::Tcp(MockTcpSocket),
+                ConnectedTransport::Tcp(test_tcp_socket()),
                 "udp://127.0.0.1:2000".parse().unwrap(),
             )
             .await;
@@ -602,7 +507,7 @@ mod tests {
 
         let external = upgrader
             .upgrade_client(
-                ConnectedTransport::Tcp(MockTcpSocket),
+                ConnectedTransport::Tcp(test_tcp_socket()),
                 "ws://127.0.0.1:2000".parse().unwrap(),
             )
             .await
@@ -611,7 +516,7 @@ mod tests {
 
         let disabled_builtin = upgrader
             .upgrade_client(
-                ConnectedTransport::Tcp(MockTcpSocket),
+                ConnectedTransport::Tcp(test_tcp_socket()),
                 "faketcp://127.0.0.1:2000".parse().unwrap(),
             )
             .await
@@ -624,7 +529,7 @@ mod tests {
 
         let mismatched_udp = upgrader
             .upgrade_client(
-                ConnectedTransport::Tcp(MockTcpSocket),
+                ConnectedTransport::Tcp(test_tcp_socket()),
                 "udp://127.0.0.1:2000".parse().unwrap(),
             )
             .await
@@ -637,7 +542,7 @@ mod tests {
         let mismatched_tcp = upgrader
             .upgrade_client(
                 ConnectedTransport::ByteStream(crate::host::connector::ConnectedByteStream::new(
-                    MockTcpSocket,
+                    test_tcp_socket(),
                     None,
                     "ring://remote".parse().unwrap(),
                     None,
@@ -654,51 +559,66 @@ mod tests {
 
     #[tokio::test]
     async fn core_server_dispatches_raw_tcp_and_enforces_host_capabilities() {
-        let tunnel = upgrade_accepted_tcp(
-            MockTcpSocket,
-            "tcp://0.0.0.0:2000".parse().unwrap(),
-            CoreServerProtocolConfig::default(),
-        )
-        .await
-        .unwrap();
+        let upgrader =
+            CoreServerProtocolUpgrader::<TestTcpSocket>::new(CoreServerProtocolConfig::default());
+        let ServerProtocolUpgrade::Tunnel(tunnel) = upgrader
+            .upgrade_tcp(test_tcp_socket(), "tcp://0.0.0.0:2000".parse().unwrap())
+            .await
+            .unwrap()
+        else {
+            panic!("raw tcp upgrade should yield a tunnel");
+        };
         assert_eq!(
             tunnel.info().unwrap().local_addr.unwrap().url,
             "tcp://0.0.0.0:2000"
         );
 
-        let disabled = upgrade_accepted_tcp(
-            MockTcpSocket,
-            "ws://0.0.0.0:2000".parse().unwrap(),
-            CoreServerProtocolConfig::default(),
-        )
-        .await
-        .unwrap_err();
+        let disabled_faketcp = upgrader
+            .upgrade_tcp(test_tcp_socket(), "faketcp://0.0.0.0:2000".parse().unwrap())
+            .await
+            .err()
+            .unwrap();
         assert_eq!(
-            disabled.to_string(),
-            "unsupported TCP listener protocol: ws"
+            disabled_faketcp.to_string(),
+            "unsupported server protocol upgrader: faketcp"
+        );
+
+        let disabled_ws = upgrader
+            .upgrade_tcp(test_tcp_socket(), "ws://0.0.0.0:2000".parse().unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            disabled_ws.to_string(),
+            "unsupported server protocol upgrader: ws"
         );
     }
 
     #[tokio::test]
     async fn core_server_raw_udp_preserves_explicit_listener_url() {
+        let upgrader =
+            CoreServerProtocolUpgrader::<TestTcpSocket>::new(CoreServerProtocolConfig::default());
         let local_url: Url = "udp://listener.example:1000/path?bind_device=eth0"
             .parse()
             .unwrap();
         let session = UdpSession::identity_standalone(
-            Arc::new(MockUdpSocket {
-                local_addr: "127.0.0.1:1000".parse().unwrap(),
-            }),
+            Arc::new(TestUdpSocket("127.0.0.1:1000".parse().unwrap())),
             "127.0.0.1:2000".parse().unwrap(),
             UdpSessionKind::EasyTierMux,
         )
         .unwrap();
 
-        let tunnel = upgrade_accepted_udp(session, &local_url).unwrap();
+        let ServerProtocolUpgrade::Tunnel(tunnel) = upgrader
+            .upgrade_udp(session, local_url.clone(), None)
+            .await
+            .unwrap()
+        else {
+            panic!("raw udp upgrade should yield a tunnel");
+        };
+        let info = tunnel.info().unwrap();
 
-        assert_eq!(
-            tunnel.info().unwrap().local_addr.unwrap().url,
-            local_url.as_str()
-        );
+        assert_eq!(info.local_addr.unwrap().url, local_url.as_str());
+        assert_eq!(info.remote_addr, info.resolved_remote_addr);
     }
 
     #[tokio::test]
@@ -717,14 +637,17 @@ mod tests {
         assert!(upgrader.supports_scheme("external"));
 
         let external = upgrader
-            .upgrade_tcp(MockTcpSocket, "external://0.0.0.0:2000".parse().unwrap())
+            .upgrade_tcp(
+                test_tcp_socket(),
+                "external://0.0.0.0:2000".parse().unwrap(),
+            )
             .await
             .err()
             .unwrap();
         assert_eq!(external.to_string(), "external server protocol invoked");
 
         let mismatched = upgrader
-            .upgrade_tcp(MockTcpSocket, "quic://0.0.0.0:2000".parse().unwrap())
+            .upgrade_tcp(test_tcp_socket(), "quic://0.0.0.0:2000".parse().unwrap())
             .await
             .err()
             .unwrap();
@@ -734,7 +657,7 @@ mod tests {
         );
 
         let wrong_ring_transport = upgrader
-            .upgrade_tcp(MockTcpSocket, "ring://local".parse().unwrap())
+            .upgrade_tcp(test_tcp_socket(), "ring://local".parse().unwrap())
             .await
             .err()
             .unwrap();
@@ -745,7 +668,7 @@ mod tests {
 
         let disabled_unix = upgrader
             .upgrade_byte_stream(
-                MockTcpSocket,
+                test_tcp_socket(),
                 "unix:///tmp/easytier.sock".parse().unwrap(),
                 None,
             )

@@ -40,9 +40,7 @@ fn parse_ipv4_packet(payload: &[u8]) -> Option<ParsedIpPacket<'_>> {
         return None;
     }
     let header_len = usize::from(payload[0] & 0x0f) * 4;
-    let options_len = header_len.saturating_sub(20);
-    let payload_offset = 20 + options_len;
-    let payload_start = payload_offset.min(payload.len());
+    let payload_start = header_len.max(20).min(payload.len());
     let total_length = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
     let payload_len = total_length.saturating_sub(header_len);
     let payload_end = payload_start.saturating_add(payload_len).min(payload.len());

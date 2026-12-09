@@ -25,6 +25,19 @@ pub(crate) fn current_rpc_from_peer_id() -> Option<PeerId> {
     RPC_FROM_PEER_ID.try_with(|peer_id| *peer_id).ok().flatten()
 }
 
+pub(crate) fn verify_rpc_sender_peer_id(claimed_peer_id: PeerId, context: &str) -> Result<()> {
+    if let Some(authenticated_peer) = current_rpc_from_peer_id()
+        && authenticated_peer != claimed_peer_id
+    {
+        return Err(crate::proto::rpc_types::error::Error::MalformatRpcPacket(
+            format!(
+                "{context} {claimed_peer_id} does not match authenticated sender {authenticated_peer}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn dispatch_request(
     registry: &ServiceRegistry,
     descriptor: RpcDescriptor,
@@ -62,4 +75,31 @@ pub(crate) async fn dispatch_payload(
         None => call.await?,
     };
     Ok(controller.get_raw_output().unwrap_or(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::rpc_types::error::Error;
+
+    #[tokio::test]
+    async fn verify_rpc_sender_peer_id_checks_authenticated_task_local() {
+        assert!(verify_rpc_sender_peer_id(10, "ctx").is_ok());
+        RPC_FROM_PEER_ID
+            .scope(None, async {
+                assert!(verify_rpc_sender_peer_id(10, "ctx").is_ok());
+            })
+            .await;
+        RPC_FROM_PEER_ID
+            .scope(Some(0), async {
+                assert!(verify_rpc_sender_peer_id(0, "ctx").is_ok());
+                let err = verify_rpc_sender_peer_id(1, "report_peers my_peer_id").unwrap_err();
+                assert!(matches!(
+                    err,
+                    Error::MalformatRpcPacket(msg)
+                        if msg == "report_peers my_peer_id 1 does not match authenticated sender 0"
+                ));
+            })
+            .await;
+    }
 }

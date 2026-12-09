@@ -648,17 +648,17 @@ mod tests {
         recv: PacketRecvChan,
         rtt: Option<u32>,
     ) -> (PeerConnId, PeerConn) {
-        let (left, right) = create_ring_tunnel_pair();
         let sessions = Arc::new(PeerSessionStore::new());
         let context = Arc::new(TestPeerConfig::default().build());
-        let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
-        let mut server = PeerConn::new(2, context, right, sessions);
-        let (left, right) = tokio::join!(
-            client.do_handshake_as_client(),
-            server.do_handshake_as_server_ext(|_, _| Ok(())),
-        );
-        left.unwrap();
-        right.unwrap();
+        let (client, mut server) = crate::peers::test_support::connect_peer_conn_pair(
+            1,
+            context.clone(),
+            sessions.clone(),
+            2,
+            context,
+            sessions,
+        )
+        .await;
         server.start_recv_loop(recv).await;
         if let Some(rtt) = rtt {
             client.record_latency_for_test(rtt);
@@ -691,16 +691,16 @@ mod tests {
             let map = map.clone();
             let barrier = barrier.clone();
             connections.spawn(async move {
-                let (left, right) = create_ring_tunnel_pair();
                 let sessions = Arc::new(PeerSessionStore::new());
-                let mut local = PeerConn::new(1, context.clone(), left, sessions.clone());
-                let mut remote = PeerConn::new(2, context, right, sessions);
-                let (a, b) = tokio::join!(
-                    local.do_handshake_as_client(),
-                    remote.do_handshake_as_server_ext(|_, _| Ok(()))
-                );
-                a.unwrap();
-                b.unwrap();
+                let (local, remote) = crate::peers::test_support::connect_peer_conn_pair(
+                    1,
+                    context.clone(),
+                    sessions.clone(),
+                    2,
+                    context,
+                    sessions,
+                )
+                .await;
                 barrier.wait().await;
                 map.add_new_peer_conn(local).await.unwrap();
                 remote

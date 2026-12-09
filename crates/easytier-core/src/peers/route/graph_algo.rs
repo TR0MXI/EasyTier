@@ -9,7 +9,7 @@ use std::{collections::BinaryHeap, hash::Hash};
 
 /// 将分值与对象配对，并按分值逆序实现全序比较，使 `BinaryHeap` 可以先取最低分项。支持浮点分值。
 #[derive(Copy, Clone, Debug)]
-pub struct MinScored<K, T>(pub K, pub T);
+struct MinScored<K, T>(K, T);
 
 impl<K: PartialOrd, T> PartialEq for MinScored<K, T> {
     #[inline]
@@ -82,30 +82,26 @@ where
                 continue;
             }
             let next_score = node_score + edge_cost(edge);
-            match scores.entry(next) {
-                Occupied(mut ent) => {
-                    if next_score < *ent.get() {
-                        *ent.get_mut() = next_score;
-                        visit_next.push(MinScored(next_score, next));
-                        // 继承前驱的 first_hop，或自己就是第一跳
-                        let hop = if node == start {
-                            (next, 0)
-                        } else {
-                            first_hop[&node]
-                        };
-                        first_hop.insert(next, (hop.0, hop.1 + 1));
-                    }
+            let improved = match scores.entry(next) {
+                Occupied(mut ent) if next_score < *ent.get() => {
+                    *ent.get_mut() = next_score;
+                    true
                 }
+                Occupied(_) => false,
                 Vacant(ent) => {
                     ent.insert(next_score);
-                    visit_next.push(MinScored(next_score, next));
-                    let hop = if node == start {
-                        (next, 0)
-                    } else {
-                        first_hop[&node]
-                    };
-                    first_hop.insert(next, (hop.0, hop.1 + 1));
+                    true
                 }
+            };
+            if improved {
+                visit_next.push(MinScored(next_score, next));
+                // 继承前驱的 first_hop，或自己就是第一跳
+                let hop = if node == start {
+                    (next, 0)
+                } else {
+                    first_hop[&node]
+                };
+                first_hop.insert(next, (hop.0, hop.1 + 1));
             }
         }
         visited.visit(node);

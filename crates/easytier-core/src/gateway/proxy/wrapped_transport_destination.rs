@@ -166,8 +166,60 @@ where
         })
     }
 
-    pub(crate) async fn start(
-        self: &Arc<Self>,
+    async fn handle_destination(&self, accepted: AcceptedDestination) -> anyhow::Result<()> {
+        if !self.active.load(Ordering::Acquire) {
+            anyhow::bail!("wrapped transport destination is not active");
+        }
+
+        let entry_id = uuid::Uuid::new_v4();
+        let entry = Arc::new(DestinationEntry::new(
+            accepted.transport,
+            accepted.stream.src,
+            accepted.stream.dst,
+        ));
+        self.entries.insert(entry_id, entry.clone());
+        defer! {
+            self.remove_entry(entry_id);
+        }
+
+        let plan = plan_wrapped_tcp_destination(
+            WrappedTcpDestinationRequest {
+                src: accepted.stream.src,
+                dst: accepted.stream.dst,
+                initial_packet_size: accepted.stream.initial_acl_packet_size,
+            },
+            self.cidr_table.as_ref(),
+            self.runtime.as_ref(),
+            self.route.as_ref(),
+            self.acl.clone(),
+        )?;
+        entry.set_mapped_dst(plan.socket_dst);
+
+        tracing::debug!(dst = ?plan.socket_dst, "wrapped transport connect to destination");
+        let destination = self
+            .connector
+            .connect(SocketAddr::from(([0, 0, 0, 0], 0)), plan.socket_dst)
+            .await?;
+        entry.set_state(TcpNatEntryState::Connected);
+
+        plan.acl_handler
+            .copy_bidirection_with_acl(accepted.stream.stream, destination)
+            .await
+    }
+
+    fn remove_entry(&self, id: uuid::Uuid) {
+        self.entries.remove(&id);
+        self.entries_capacity.shrink_if_sparse(&self.entries);
+    }
+}
+
+#[async_trait::async_trait]
+impl<H> WrappedTransportDestinationLifecycle for WrappedTransportDestinationModule<H>
+where
+    H: DirectConnectorHost + TcpHolePunchHost,
+{
+    async fn start(
+        self: Arc<Self>,
         kcp: bool,
         quic: bool,
     ) -> anyhow::Result<WrappedTransportDestinationIngresses> {
@@ -179,7 +231,7 @@ where
         let (accepted, mut receiver) = tokio::sync::mpsc::channel(Self::INGRESS_CAPACITY);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
-        let owner = Arc::downgrade(self);
+        let owner = Arc::downgrade(&self);
         let supervisor = tokio::spawn(async move {
             let mut sessions = JoinSet::new();
             loop {
@@ -215,17 +267,14 @@ where
         })
     }
 
-    pub(crate) async fn stop(&self) {
+    async fn stop(&self) {
         self.active.store(false, Ordering::Release);
         self.enabled.store(0, Ordering::Release);
         stop_destination_run(&self.run).await;
         self.entries.clear();
     }
 
-    pub(crate) fn entry_snapshots(
-        &self,
-        transport: WrappedTransportKind,
-    ) -> Vec<TcpNatEntrySnapshot> {
+    fn entry_snapshots(&self, transport: WrappedTransportKind) -> Vec<TcpNatEntrySnapshot> {
         self.entries
             .iter()
             .filter(|entry| entry.value().transport == transport)
@@ -233,85 +282,12 @@ where
             .collect()
     }
 
-    pub(crate) fn is_started(&self, transport: WrappedTransportKind) -> bool {
+    fn is_started(&self, transport: WrappedTransportKind) -> bool {
         let mask = match transport {
             WrappedTransportKind::Kcp => 1,
             WrappedTransportKind::Quic => 2,
         };
         self.active.load(Ordering::Acquire) && self.enabled.load(Ordering::Acquire) & mask != 0
-    }
-
-    async fn handle_destination(&self, accepted: AcceptedDestination) -> anyhow::Result<()> {
-        if !self.active.load(Ordering::Acquire) {
-            anyhow::bail!("wrapped transport destination is not active");
-        }
-
-        let entry_id = uuid::Uuid::new_v4();
-        let entry = Arc::new(DestinationEntry::new(
-            accepted.transport,
-            accepted.stream.src,
-            accepted.stream.dst,
-        ));
-        self.entries.insert(entry_id, entry.clone());
-        defer! {
-            self.remove_entry(entry_id);
-        }
-
-        let plan = plan_wrapped_tcp_destination(
-            WrappedTcpDestinationRequest {
-                src: accepted.stream.src,
-                dst: accepted.stream.dst,
-                initial_packet_size: accepted.stream.initial_acl_packet_size,
-            },
-            self.cidr_table.as_ref(),
-            self.runtime.as_ref(),
-            self.route.as_ref(),
-            self.acl.clone(),
-        )
-        .await?;
-        entry.set_mapped_dst(plan.socket_dst);
-
-        tracing::debug!(dst = ?plan.socket_dst, "wrapped transport connect to destination");
-        let destination = self
-            .connector
-            .connect("0.0.0.0:0".parse().unwrap(), plan.socket_dst)
-            .await?;
-        entry.set_state(TcpNatEntryState::Connected);
-
-        plan.acl_handler
-            .copy_bidirection_with_acl(accepted.stream.stream, destination)
-            .await
-    }
-
-    fn remove_entry(&self, id: uuid::Uuid) {
-        self.entries.remove(&id);
-        self.entries_capacity.shrink_if_sparse(&self.entries);
-    }
-}
-
-#[async_trait::async_trait]
-impl<H> WrappedTransportDestinationLifecycle for WrappedTransportDestinationModule<H>
-where
-    H: DirectConnectorHost + TcpHolePunchHost,
-{
-    async fn start(
-        self: Arc<Self>,
-        kcp: bool,
-        quic: bool,
-    ) -> anyhow::Result<WrappedTransportDestinationIngresses> {
-        WrappedTransportDestinationModule::start(&self, kcp, quic).await
-    }
-
-    async fn stop(&self) {
-        WrappedTransportDestinationModule::stop(self).await;
-    }
-
-    fn entry_snapshots(&self, transport: WrappedTransportKind) -> Vec<TcpNatEntrySnapshot> {
-        WrappedTransportDestinationModule::entry_snapshots(self, transport)
-    }
-
-    fn is_started(&self, transport: WrappedTransportKind) -> bool {
-        WrappedTransportDestinationModule::is_started(self, transport)
     }
 }
 

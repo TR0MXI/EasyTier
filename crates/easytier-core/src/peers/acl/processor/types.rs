@@ -213,22 +213,11 @@ impl ConnTrackTable {
 }
 
 // 使用数值规则标识，避免分配字符串。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleId {
     Priority(u32),
     Stateful(u32),
     Default,
-}
-
-impl RuleId {
-    /// 获取用于热路径日志的字符串表示。
-    pub fn as_str(&self) -> String {
-        match self {
-            RuleId::Priority(p) => p.to_string(),
-            RuleId::Stateful(p) => format!("stateful-{p}"),
-            RuleId::Default => "default".to_string(),
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -305,7 +294,6 @@ impl AclCacheKey {
 
 // 带粗粒度访问时间戳与直接限速器引用的缓存项，命中时无需持写锁或二次查表。
 pub(crate) struct AclCacheEntry {
-    pub matched_rule: RuleId,
     pub last_access_ms: AtomicTimestampMs,
     // 记录匹配规则是否需要执行有状态连接跟踪。
     pub conn_track_key: Option<ConnTrackKey>,
@@ -336,58 +324,10 @@ pub struct PacketInfo {
 }
 
 // ACL 处理结果。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AclResult {
     pub action: Action,
-    pub matched_rule: Option<RuleId>,
-    pub should_log: bool,
-    pub log_context: Option<AclLogContext>,
-}
-
-impl AclResult {
-    /// 借用命中规则的文本表示以记录日志。
-    pub fn matched_rule_str(&self) -> Option<String> {
-        self.matched_rule.as_ref().map(|r| r.as_str())
-    }
-}
-
-// 延迟构造日志消息所需的上下文。
-#[derive(Debug, Clone)]
-pub enum AclLogContext {
-    StatefulMatch {
-        src_ip: IpAddr,
-        dst_ip: IpAddr,
-    },
-    RuleMatch {
-        src_ip: IpAddr,
-        dst_ip: IpAddr,
-        action: Action,
-    },
-    DefaultDrop,
-    DefaultAllow,
-    UnsupportedChainType,
-    RateLimitDrop,
-}
-
-impl AclLogContext {
-    pub fn to_message(&self) -> String {
-        match self {
-            AclLogContext::StatefulMatch { src_ip, dst_ip } => {
-                format!("Stateful match: {} -> {}", src_ip, dst_ip)
-            }
-            AclLogContext::RuleMatch {
-                src_ip,
-                dst_ip,
-                action,
-            } => {
-                format!("Rule match: {} -> {} action: {:?}", src_ip, dst_ip, action)
-            }
-            AclLogContext::DefaultDrop => "No matching rule, default drop".to_string(),
-            AclLogContext::DefaultAllow => "No matching rule, default allow".to_string(),
-            AclLogContext::UnsupportedChainType => "Unsupported chain type".to_string(),
-            AclLogContext::RateLimitDrop => "Rate limit drop".to_string(),
-        }
-    }
+    pub matched_rule: RuleId,
 }
 
 /// 固定数组实现的无锁 ACL 统计计数器，消除热路径哈希表查找与写锁。

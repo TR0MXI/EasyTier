@@ -140,8 +140,4 @@ impl MagicDnsRouteSource for CorePacketPlane {
     async fn snapshot(&self) -> MagicDnsRouteSnapshot {
         MagicDnsRouteSource::snapshot(self.peer_manager.as_ref()).await
     }
-
-    async fn revision(&self) -> crate::foundation::time::Instant {
-        MagicDnsRouteSource::revision(self.peer_manager.as_ref()).await
-    }
 }

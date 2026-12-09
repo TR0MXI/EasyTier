@@ -339,7 +339,7 @@ pub fn normalize_udp_broadcast_packet(
         ipv4_packet.set_src_addr(virtual_ipv4);
         ipv4_packet.set_dst_addr(destination);
         ipv4_packet.set_total_len(packet_len as u16);
-        ipv4_packet.set_checksum(0);
+        ipv4_packet.fill_checksum();
     }
 
     {
@@ -348,10 +348,6 @@ pub fn normalize_udp_broadcast_packet(
             &IpAddress::Ipv4(virtual_ipv4),
             &IpAddress::Ipv4(destination),
         );
-    }
-
-    {
-        Ipv4Packet::new_unchecked(&mut normalized).fill_checksum();
     }
 
     Ok(NormalizedPacket {
@@ -454,154 +450,100 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_limited_broadcast() {
-        let packet = build_udp_packet(Ipv4Addr::new(192, 168, 1, 7), Ipv4Addr::BROADCAST, b"hello");
-
-        let normalized = normalize_udp_broadcast_packet(&packet, &config()).unwrap();
-        let ipv4_packet = Ipv4Packet::new_checked(&normalized.packet).unwrap();
-
-        assert_eq!(normalized.destination, Ipv4Addr::BROADCAST);
-        assert_eq!(ipv4_packet.src_addr(), Ipv4Addr::new(10, 144, 144, 1));
-        assert_eq!(ipv4_packet.dst_addr(), Ipv4Addr::BROADCAST);
-        assert_eq!(&ipv4_packet.payload()[8..], b"hello");
-        assert_valid_checksums(&normalized.packet);
-    }
-
-    #[test]
-    fn rewrites_directed_broadcast() {
-        let packet = build_udp_packet(
-            Ipv4Addr::new(192, 168, 1, 7),
-            Ipv4Addr::new(192, 168, 1, 255),
-            b"directed",
-        );
-
-        let normalized = normalize_udp_broadcast_packet(&packet, &config()).unwrap();
-        let ipv4_packet = Ipv4Packet::new_checked(&normalized.packet).unwrap();
-
-        assert_eq!(normalized.destination, Ipv4Addr::new(10, 144, 144, 255));
-        assert_eq!(ipv4_packet.src_addr(), Ipv4Addr::new(10, 144, 144, 1));
-        assert_eq!(ipv4_packet.dst_addr(), Ipv4Addr::new(10, 144, 144, 255));
-        assert_eq!(&ipv4_packet.payload()[8..], b"directed");
-        assert_valid_checksums(&normalized.packet);
-    }
-
-    #[test]
-    fn preserves_multicast_destination() {
+    fn normalizes_broadcast_and_multicast_packets() {
+        let phys_ip = Ipv4Addr::new(192, 168, 1, 7);
         let multicast = Ipv4Addr::new(239, 255, 255, 250);
-        let packet = build_udp_packet(Ipv4Addr::new(192, 168, 1, 7), multicast, b"multicast");
+        let cfg = config();
+        let cases: &[(Ipv4Addr, &[u8], Ipv4Addr)] = &[
+            (Ipv4Addr::BROADCAST, b"hello", Ipv4Addr::BROADCAST),
+            (
+                Ipv4Addr::new(192, 168, 1, 255),
+                b"directed",
+                Ipv4Addr::new(10, 144, 144, 255),
+            ),
+            (multicast, b"multicast", multicast),
+        ];
 
-        let normalized = normalize_udp_broadcast_packet(&packet, &config()).unwrap();
-        let ipv4_packet = Ipv4Packet::new_checked(&normalized.packet).unwrap();
+        for &(dst, payload, expected_dst) in cases {
+            let packet = build_udp_packet(phys_ip, dst, payload);
+            let normalized = normalize_udp_broadcast_packet(&packet, &cfg).unwrap();
+            let ipv4_packet = Ipv4Packet::new_checked(&normalized.packet).unwrap();
 
-        assert_eq!(normalized.destination, multicast);
-        assert_eq!(ipv4_packet.src_addr(), Ipv4Addr::new(10, 144, 144, 1));
-        assert_eq!(ipv4_packet.dst_addr(), multicast);
-        assert_eq!(&ipv4_packet.payload()[8..], b"multicast");
-        assert_valid_checksums(&normalized.packet);
-    }
-
-    #[test]
-    fn rejects_malformed_packets() {
-        assert_eq!(
-            normalize_udp_broadcast_packet(&[], &config()),
-            Err(UdpBroadcastPacketRejection::MalformedIpv4)
-        );
-
-        let mut packet =
-            build_udp_packet(Ipv4Addr::new(192, 168, 1, 7), Ipv4Addr::BROADCAST, b"bad");
-        packet[2..4].copy_from_slice(&10u16.to_be_bytes());
-        assert_eq!(
-            normalize_udp_broadcast_packet(&packet, &config()),
-            Err(UdpBroadcastPacketRejection::BadIpv4Length)
-        );
-    }
-
-    #[test]
-    fn rejects_fragments() {
-        let mut packet = build_udp_packet(
-            Ipv4Addr::new(192, 168, 1, 7),
-            Ipv4Addr::BROADCAST,
-            b"fragment",
-        );
-        {
-            let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut packet);
-            ipv4_packet.set_more_frags(true);
+            assert_eq!(normalized.destination, expected_dst);
+            assert_eq!(ipv4_packet.src_addr(), Ipv4Addr::new(10, 144, 144, 1));
+            assert_eq!(ipv4_packet.dst_addr(), expected_dst);
+            assert_eq!(&ipv4_packet.payload()[8..], payload);
+            assert_valid_checksums(&normalized.packet);
         }
-
-        assert_eq!(
-            normalize_udp_broadcast_packet(&packet, &config()),
-            Err(UdpBroadcastPacketRejection::Fragmented)
-        );
     }
 
     #[test]
-    fn rejects_non_broadcast_destinations() {
-        let packet = build_udp_packet(
-            Ipv4Addr::new(192, 168, 1, 7),
-            Ipv4Addr::new(192, 168, 1, 10),
-            b"unicast",
-        );
-
-        assert_eq!(
-            normalize_udp_broadcast_packet(&packet, &config()),
-            Err(UdpBroadcastPacketRejection::UnsupportedDestination)
-        );
-    }
-
-    #[test]
-    fn rejects_virtual_source_duplicates() {
-        let packet = build_udp_packet(Ipv4Addr::new(10, 144, 144, 1), Ipv4Addr::BROADCAST, b"loop");
-
-        assert_eq!(
-            normalize_udp_broadcast_packet(&packet, &config()),
-            Err(UdpBroadcastPacketRejection::VirtualSourceDuplicate)
-        );
-    }
-
-    #[test]
-    fn rejects_non_udp_ipv4_packets() {
-        let mut packet =
-            build_udp_packet(Ipv4Addr::new(192, 168, 1, 7), Ipv4Addr::BROADCAST, b"tcp");
-        Ipv4Packet::new_unchecked(&mut packet).set_next_header(IpProtocol::Tcp);
-
-        assert_eq!(
-            normalize_udp_broadcast_packet(&packet, &config()),
-            Err(UdpBroadcastPacketRejection::NotUdpIpv4)
-        );
-    }
-
-    #[test]
-    fn rejects_ignored_and_non_physical_sources() {
-        let ignored = build_udp_packet(Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST, b"ignored");
-        assert_eq!(
-            normalize_udp_broadcast_packet(&ignored, &config()),
-            Err(UdpBroadcastPacketRejection::IgnoredSource)
-        );
-
-        let non_physical =
-            build_udp_packet(Ipv4Addr::new(192, 168, 1, 8), Ipv4Addr::BROADCAST, b"other");
-        assert_eq!(
-            normalize_udp_broadcast_packet(&non_physical, &config()),
-            Err(UdpBroadcastPacketRejection::NonPhysicalSource)
-        );
-    }
-
-    #[test]
-    fn rejects_loopback_destination_after_mapping() {
-        let config = BroadcastRelayConfig::new(
+    fn rejects_invalid_or_disallowed_broadcast_packets() {
+        let phys_ip = Ipv4Addr::new(192, 168, 1, 7);
+        let default_cfg = config();
+        let loopback_cfg = BroadcastRelayConfig::new(
             "127.0.0.1/24".parse().unwrap(),
-            vec![PhysicalInterface::from_ip_and_prefix(Ipv4Addr::new(192, 168, 1, 7), 24).unwrap()],
-        );
-        let packet = build_udp_packet(
-            Ipv4Addr::new(192, 168, 1, 7),
-            Ipv4Addr::new(192, 168, 1, 255),
-            b"loopback",
+            vec![PhysicalInterface::from_ip_and_prefix(phys_ip, 24).unwrap()],
         );
 
-        assert_eq!(
-            normalize_udp_broadcast_packet(&packet, &config),
-            Err(UdpBroadcastPacketRejection::LoopbackDestination)
-        );
+        let mut bad_ipv4_len = build_udp_packet(phys_ip, Ipv4Addr::BROADCAST, b"bad");
+        bad_ipv4_len[2..4].copy_from_slice(&10u16.to_be_bytes());
+        let mut fragmented = build_udp_packet(phys_ip, Ipv4Addr::BROADCAST, b"fragment");
+        Ipv4Packet::new_unchecked(&mut fragmented).set_more_frags(true);
+        let mut non_udp = build_udp_packet(phys_ip, Ipv4Addr::BROADCAST, b"tcp");
+        Ipv4Packet::new_unchecked(&mut non_udp).set_next_header(IpProtocol::Tcp);
+
+        let cases = [
+            (
+                Vec::new(),
+                &default_cfg,
+                UdpBroadcastPacketRejection::MalformedIpv4,
+            ),
+            (
+                bad_ipv4_len,
+                &default_cfg,
+                UdpBroadcastPacketRejection::BadIpv4Length,
+            ),
+            (
+                fragmented,
+                &default_cfg,
+                UdpBroadcastPacketRejection::Fragmented,
+            ),
+            (
+                build_udp_packet(phys_ip, Ipv4Addr::new(192, 168, 1, 10), b"unicast"),
+                &default_cfg,
+                UdpBroadcastPacketRejection::UnsupportedDestination,
+            ),
+            (
+                build_udp_packet(Ipv4Addr::new(10, 144, 144, 1), Ipv4Addr::BROADCAST, b"loop"),
+                &default_cfg,
+                UdpBroadcastPacketRejection::VirtualSourceDuplicate,
+            ),
+            (
+                non_udp,
+                &default_cfg,
+                UdpBroadcastPacketRejection::NotUdpIpv4,
+            ),
+            (
+                build_udp_packet(Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST, b"ignored"),
+                &default_cfg,
+                UdpBroadcastPacketRejection::IgnoredSource,
+            ),
+            (
+                build_udp_packet(Ipv4Addr::new(192, 168, 1, 8), Ipv4Addr::BROADCAST, b"other"),
+                &default_cfg,
+                UdpBroadcastPacketRejection::NonPhysicalSource,
+            ),
+            (
+                build_udp_packet(phys_ip, Ipv4Addr::new(192, 168, 1, 255), b"loopback"),
+                &loopback_cfg,
+                UdpBroadcastPacketRejection::LoopbackDestination,
+            ),
+        ];
+
+        for (packet, cfg, expected) in cases {
+            assert_eq!(normalize_udp_broadcast_packet(&packet, cfg), Err(expected));
+        }
     }
 
     #[test]

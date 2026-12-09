@@ -100,34 +100,30 @@ impl CoreProcessRuntime {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        net::SocketAddr,
-        pin::Pin,
-        sync::Mutex,
-        task::{Context, Poll},
-    };
+    use std::net::SocketAddr;
+    #[cfg(feature = "endpoint-discovery")]
+    use std::sync::Mutex;
 
     use async_trait::async_trait;
     use futures::{SinkExt, StreamExt};
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::*;
+    #[cfg(feature = "endpoint-discovery")]
+    use crate::socket::NetNamespace;
     use crate::{
         connectivity::protocol::{CoreClientProtocolConfig, CoreClientProtocolUpgrader},
         host::{
             connector::ManualInterfaceAddrs,
             dns::{DnsQuery, DnsRecordResolver, DnsSrvRecord},
+            testkit::{TestTcpSocket, TestUdpSocket},
         },
         packet::ZCPacket,
         socket::{
-            IpVersion, NetNamespace, SocketContext,
-            tcp::{TcpConnectOptions, VirtualTcpSocket},
-            udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
+            IpVersion, SocketContext,
+            tcp::TcpConnectOptions,
+            udp::{UdpBindOptions, VirtualUdpSocketFactory},
         },
     };
-
-    struct TestTcpSocket;
 
     #[test]
     fn protected_tcp_port_leases_are_ref_counted_and_runtime_scoped() {
@@ -144,64 +140,6 @@ mod tests {
 
         drop(second);
         assert!(!runtime.protected_tcp_ports().contains(15888));
-    }
-
-    impl AsyncRead for TestTcpSocket {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    impl AsyncWrite for TestTcpSocket {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Pending
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl VirtualTcpSocket for TestTcpSocket {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok("127.0.0.1:1".parse().unwrap())
-        }
-
-        fn peer_addr(&self) -> io::Result<SocketAddr> {
-            Ok("127.0.0.1:2".parse().unwrap())
-        }
-    }
-
-    struct TestUdpSocket;
-
-    impl VirtualUdpSocket for TestUdpSocket {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok("127.0.0.1:1".parse().unwrap())
-        }
-
-        fn prepare_session(&self) -> io::Result<()> {
-            unreachable!("Ring connector must not use UDP")
-        }
-
-        async fn send_to(&self, _data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
-            unreachable!("Ring connector must not use UDP")
-        }
-
-        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            unreachable!("Ring connector must not use UDP")
-        }
     }
 
     struct TestHost;
@@ -259,11 +197,13 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "endpoint-discovery")]
     struct RecordingDnsRecords {
         endpoint: String,
         queries: Arc<Mutex<Vec<DnsQuery>>>,
     }
 
+    #[cfg(feature = "endpoint-discovery")]
     #[async_trait]
     impl DnsRecordResolver for RecordingDnsRecords {
         async fn resolve_txt(&self, query: DnsQuery) -> anyhow::Result<String> {

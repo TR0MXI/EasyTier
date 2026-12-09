@@ -310,9 +310,7 @@ impl PeerRouteServiceImpl {
             .read()
             .get(&dst_peer_id)
             .and_then(|p| p.feature_flag)
-            .map(|x| x.support_conn_list_sync)
-            .unwrap_or(false)
-            || FORCE_USE_CONN_LIST.load(Ordering::Relaxed);
+            .is_some_and(|x| x.support_conn_list_sync);
 
         // 对端支持两种编码时，选择较紧凑的表示。
         let mut conn_list_estimated_size = 0;
@@ -450,9 +448,9 @@ impl PeerRouteServiceImpl {
             my_peer_id,
             my_session_id: request_snapshot.my_session_id,
             is_initiator: request_snapshot.is_initiator,
-            peer_infos: peer_infos.clone().map(|x| RoutePeerInfos { items: x }),
-            conn_info: conn_info.clone(),
-            foreign_network_infos: foreign_network.clone(),
+            peer_infos: peer_infos.map(|items| RoutePeerInfos { items }),
+            conn_info,
+            foreign_network_infos: foreign_network,
         };
 
         let mut ctrl = BaseController::default();
@@ -497,6 +495,16 @@ impl PeerRouteServiceImpl {
             return SyncStepResult::Failed;
         }
 
+        let record_failure = || {
+            session
+                .consecutive_rpc_failures
+                .fetch_add(1, Ordering::Relaxed);
+            session
+                .need_sync_initiator_info
+                .store(true, Ordering::Relaxed);
+            SyncStepResult::Failed
+        };
+
         match ret.as_ref() {
             Err(e) => {
                 tracing::error!(
@@ -506,13 +514,7 @@ impl PeerRouteServiceImpl {
                     ?e,
                     "sync_route_info failed"
                 );
-                session
-                    .consecutive_rpc_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                session
-                    .need_sync_initiator_info
-                    .store(true, Ordering::Relaxed);
-                SyncStepResult::Failed
+                record_failure()
             }
             Ok(resp) => {
                 if let Some(err) = resp.error {
@@ -527,29 +529,23 @@ impl PeerRouteServiceImpl {
                             "stale non-initiator route sync rejected"
                         );
                         SyncStepResult::Idle
-                    } else if err == Error::DuplicatePeerId as i32 {
-                        tracing::error!(
-                            ?ret,
-                            ?my_peer_id,
-                            ?dst_peer_id,
-                            "remote peer reported duplicate peer id during route sync"
-                        );
-                        session
-                            .consecutive_rpc_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        session
-                            .need_sync_initiator_info
-                            .store(true, Ordering::Relaxed);
-                        SyncStepResult::Failed
                     } else {
-                        tracing::error!(?ret, ?my_peer_id, ?dst_peer_id, "sync_route_info failed");
-                        session
-                            .consecutive_rpc_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        session
-                            .need_sync_initiator_info
-                            .store(true, Ordering::Relaxed);
-                        SyncStepResult::Failed
+                        if err == Error::DuplicatePeerId as i32 {
+                            tracing::error!(
+                                ?ret,
+                                ?my_peer_id,
+                                ?dst_peer_id,
+                                "remote peer reported duplicate peer id during route sync"
+                            );
+                        } else {
+                            tracing::error!(
+                                ?ret,
+                                ?my_peer_id,
+                                ?dst_peer_id,
+                                "sync_route_info failed"
+                            );
+                        }
+                        record_failure()
                     }
                 } else {
                     session.rpc_tx_count.fetch_add(1, Ordering::Relaxed);
@@ -558,17 +554,14 @@ impl PeerRouteServiceImpl {
 
                     session.update_remote_state_locked(resp.session_id, resp.is_initiator);
 
-                    if let Some(peer_infos) = &peer_infos {
-                        session.update_dst_saved_peer_info_version(peer_infos, dst_peer_id);
+                    if let Some(peer_infos) = &sync_route_info_req.peer_infos {
+                        session.record_peer_info_versions(&peer_infos.items, false);
                     }
-
-                    if let Some(conn_info) = &conn_info {
-                        session.update_dst_saved_conn_info_version(conn_info, dst_peer_id);
+                    if let Some(conn_info) = &sync_route_info_req.conn_info {
+                        session.record_conn_info_versions(conn_info, false);
                     }
-
-                    if let Some(foreign_network) = &foreign_network {
-                        session
-                            .update_dst_saved_foreign_network_version(foreign_network, dst_peer_id);
+                    if let Some(foreign_network) = &sync_route_info_req.foreign_network_infos {
+                        session.record_foreign_network_versions(foreign_network, false);
                     }
                     session.update_last_sync_succ_timestamp(next_last_sync_succ_timestamp);
                     self.request_missing_peer_infos(&session, resp);

@@ -205,26 +205,16 @@ fn core_instance_config_round_trips_as_normalized_json() {
     assert_eq!(decoded.instance_name, "default");
 }
 
-#[test]
-fn acl_config_rejects_invalid_whitelist() {
-    let config = crate::config::peers::AclRuleConfig {
-        tcp_whitelist: vec!["9000-8000".to_owned()],
-        ..Default::default()
-    };
-
-    let error = config.build().unwrap_err();
-
-    assert!(error.to_string().contains("Start port must be <= end port"));
-}
-
 mod portable_runtime {
     #[cfg(feature = "proxy-smoltcp-stack")]
     use crate::config::gateway::PortForwardConfig;
     use crate::{
         gateway::dhcp::DhcpHost, host::packet::PacketSink, process_runtime::CoreProcessRuntime,
     };
+    #[cfg(feature = "wrapped-transport")]
+    use std::net::IpAddr;
     use std::{
-        net::{IpAddr, SocketAddr},
+        net::SocketAddr,
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -241,9 +231,8 @@ mod portable_runtime {
     use super::*;
     use crate::{
         config::{
-            CoreConfig, NetworkIdentity, ProxyNetworkConfig,
+            CoreConfig, NetworkIdentity,
             peers::{HostRoutingPolicy, PeerNetworkConfig, PeerRuntimeConfig},
-            runtime::CoreInstanceRuntimeConfig,
         },
         connectivity::manual::ManualEndpointResolver,
         host::testkit::{TestDns, TestHost, TestTcpSocket},
@@ -302,15 +291,12 @@ mod portable_runtime {
         config
     }
 
-    fn runtime_snapshot(config: &CoreInstanceConfig) -> CoreInstanceRuntimeConfig {
-        CoreInstanceRuntimeConfig {
-            services: config.connectivity.runtime.clone(),
-            peer: Arc::new(config.peer.snapshot.clone()),
-        }
-    }
-
-    fn proxy_network(real: &str, mapped: Option<&str>) -> ProxyNetworkConfig {
-        ProxyNetworkConfig {
+    #[cfg(any(
+        feature = "wrapped-transport",
+        all(feature = "test-utils", feature = "dhcp-ipv4")
+    ))]
+    fn proxy_network(real: &str, mapped: Option<&str>) -> crate::config::ProxyNetworkConfig {
+        crate::config::ProxyNetworkConfig {
             real: real.parse().unwrap(),
             mapped: mapped.map(|cidr| cidr.parse().unwrap()),
         }
@@ -379,6 +365,21 @@ mod portable_runtime {
     ) -> CoreHostAdapters<TestHost> {
         let (packet_sink, _) = tokio::sync::mpsc::channel(16);
         adapters(listener, Arc::new(packet_sink))
+    }
+
+    #[cfg(feature = "management-server")]
+    async fn start_toml_instance(
+        toml: &str,
+    ) -> (
+        Arc<CoreInstance<TestHost>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let (packet_sink, packet_receiver) = tokio::sync::mpsc::channel(16);
+        let config = TomlConfig::new_from_str(toml).unwrap();
+        let instance =
+            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
+        instance.start().await.unwrap();
+        (instance, packet_receiver)
     }
 
     #[tokio::test]
@@ -539,9 +540,20 @@ mod portable_runtime {
     }
 
     #[cfg(feature = "management-server")]
+    #[derive(Default)]
     struct RecordingConfigPatchPersistence {
         writes: std::sync::Mutex<Vec<String>>,
         fail: AtomicBool,
+    }
+
+    #[cfg(feature = "management-server")]
+    impl RecordingConfigPatchPersistence {
+        fn failing() -> Self {
+            Self {
+                writes: std::sync::Mutex::new(Vec::new()),
+                fail: AtomicBool::new(true),
+            }
+        }
     }
 
     #[cfg(feature = "management-server")]
@@ -653,100 +665,64 @@ mod portable_runtime {
         instance.peer_manager.clear_resources().await;
     }
 
-    #[cfg(feature = "dhcp-ipv4")]
-    #[tokio::test]
-    async fn runtime_update_preserves_dhcp_owned_ipv4() {
+    #[cfg(any(feature = "dhcp-ipv4", feature = "dhcp-ipv6"))]
+    async fn assert_runtime_update_preserves_dhcp_lease<T: Copy + Eq + std::fmt::Debug>(
+        enable_dhcp: impl Fn(&mut CoreInstanceConfig),
+        set_lease: impl Fn(&mut crate::config::RouteConfig, T),
+        get_lease: impl Fn(&crate::config::RouteConfig) -> Option<T>,
+        lease: T,
+    ) {
         let mut initial = test_config("dhcp-runtime-update");
-        initial.connectivity.runtime.dhcp_ipv4 = true;
+        enable_dhcp(&mut initial);
         let instance = build_instance(initial).unwrap();
-        let lease = "10.126.126.7/24".parse().unwrap();
-        instance.runtime_config.update_peer_with(|peer| {
-            peer.runtime.core.routes.ipv4 = Some(lease);
-        });
+        instance
+            .runtime_config
+            .update_peer_with(|peer| set_lease(&mut peer.runtime.core.routes, lease));
 
         let mut replacement = test_config("dhcp-runtime-update");
-        replacement.connectivity.runtime.dhcp_ipv4 = true;
+        enable_dhcp(&mut replacement);
         instance
-            .update_runtime_config(runtime_snapshot(&replacement))
+            .update_runtime_config(replacement.runtime_snapshot())
             .await
             .unwrap();
-
         assert_eq!(
-            instance
-                .runtime_config
-                .snapshot()
-                .peer
-                .runtime
-                .core
-                .routes
-                .ipv4,
+            get_lease(&instance.runtime_config.snapshot().peer.runtime.core.routes),
             Some(lease)
         );
 
         let static_replacement = test_config("dhcp-runtime-update");
         instance
-            .update_runtime_config(runtime_snapshot(&static_replacement))
+            .update_runtime_config(static_replacement.runtime_snapshot())
             .await
             .unwrap();
         assert_eq!(
-            instance
-                .runtime_config
-                .snapshot()
-                .peer
-                .runtime
-                .core
-                .routes
-                .ipv4,
+            get_lease(&instance.runtime_config.snapshot().peer.runtime.core.routes),
             None
         );
+    }
+
+    #[cfg(feature = "dhcp-ipv4")]
+    #[tokio::test]
+    async fn runtime_update_preserves_dhcp_owned_ipv4() {
+        assert_runtime_update_preserves_dhcp_lease(
+            |cfg| cfg.connectivity.runtime.dhcp_ipv4 = true,
+            |routes, lease| routes.ipv4 = Some(lease),
+            |routes| routes.ipv4,
+            "10.126.126.7/24".parse().unwrap(),
+        )
+        .await;
     }
 
     #[cfg(feature = "dhcp-ipv6")]
     #[tokio::test]
     async fn runtime_update_preserves_dhcp_owned_ipv6() {
-        let mut initial = test_config("dhcp-runtime-update");
-        initial.connectivity.runtime.dhcp_ipv6 = true;
-        let instance = build_instance(initial).unwrap();
-        let lease = "fd12::7/64".parse().unwrap();
-        instance.runtime_config.update_peer_with(|peer| {
-            peer.runtime.core.routes.ipv6 = Some(lease);
-        });
-
-        let mut replacement = test_config("dhcp-runtime-update");
-        replacement.connectivity.runtime.dhcp_ipv6 = true;
-        instance
-            .update_runtime_config(runtime_snapshot(&replacement))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            instance
-                .runtime_config
-                .snapshot()
-                .peer
-                .runtime
-                .core
-                .routes
-                .ipv6,
-            Some(lease)
-        );
-
-        let static_replacement = test_config("dhcp-runtime-update");
-        instance
-            .update_runtime_config(runtime_snapshot(&static_replacement))
-            .await
-            .unwrap();
-        assert_eq!(
-            instance
-                .runtime_config
-                .snapshot()
-                .peer
-                .runtime
-                .core
-                .routes
-                .ipv6,
-            None
-        );
+        assert_runtime_update_preserves_dhcp_lease(
+            |cfg| cfg.connectivity.runtime.dhcp_ipv6 = true,
+            |routes, lease| routes.ipv6 = Some(lease),
+            |routes| routes.ipv6,
+            "fd12::7/64".parse().unwrap(),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -809,19 +785,12 @@ mod portable_runtime {
     async fn manual_route_patch_preserves_empty_mode_without_restart() {
         use easytier_proto::api::config::{ConfigPatchAction, InstanceConfigPatch, RoutePatch};
 
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let config = TomlConfig::new_from_str(
+        let (instance, _rx) = start_toml_instance(
             "[network_identity]\nnetwork_name = 'manual-routes'\nnetwork_secret = 'secret'",
         )
-        .unwrap();
-        let instance =
-            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
-        instance.start().await.unwrap();
+        .await;
         let peer_id = instance.peer_id();
-        let persistence = RecordingConfigPatchPersistence {
-            writes: std::sync::Mutex::new(Vec::new()),
-            fail: AtomicBool::new(true),
-        };
+        let persistence = RecordingConfigPatchPersistence::failing();
         let route: cidr::Ipv4Cidr = "10.20.0.0/24".parse().unwrap();
         let add = RoutePatch {
             action: ConfigPatchAction::Add as i32,
@@ -898,14 +867,8 @@ mod portable_runtime {
             SocketType, Url, socket_addr,
         };
 
-        let (sink, _receiver) = tokio::sync::mpsc::channel(16);
-        let config = TomlConfig::new_from_str("dhcp = false\ndhcpv6 = false").unwrap();
-        let instance = CoreInstance::from_toml(config, adapters(None, Arc::new(sink))).unwrap();
-        instance.start().await.unwrap();
-        let persistence = RecordingConfigPatchPersistence {
-            writes: std::sync::Mutex::new(Vec::new()),
-            fail: AtomicBool::new(false),
-        };
+        let (instance, _rx) = start_toml_instance("dhcp = false\ndhcpv6 = false").await;
+        let persistence = RecordingConfigPatchPersistence::default();
         let action = ConfigPatchAction::Add as i32;
         let invalid_url = UrlPatch {
             action,
@@ -917,13 +880,21 @@ mod portable_runtime {
             address: None,
             network_length: 33,
         };
-        let valid_sock: ProtoSocketAddr = "127.0.0.1:8080"
-            .parse::<std::net::SocketAddr>()
-            .unwrap()
-            .into();
-        let out_of_range_port_sock = ProtoSocketAddr {
+        let valid_sock: ProtoSocketAddr = "127.0.0.1:8080".parse::<SocketAddr>().unwrap().into();
+        let bad_port_sock = ProtoSocketAddr {
             ip: Some(socket_addr::Ip::Ipv4(std::net::Ipv4Addr::LOCALHOST.into())),
             port: u32::from(u16::MAX) + 81,
+        };
+        let pf_patch = |bind_addr, dst_addr| InstanceConfigPatch {
+            port_forwards: vec![PortForwardPatch {
+                action,
+                cfg: Some(PortForwardConfigPb {
+                    bind_addr: Some(bind_addr),
+                    dst_addr: Some(dst_addr),
+                    socket_type: SocketType::Tcp as i32,
+                }),
+            }],
+            ..Default::default()
         };
         for patch in [
             InstanceConfigPatch {
@@ -967,28 +938,8 @@ mod portable_runtime {
                 }],
                 ..Default::default()
             },
-            InstanceConfigPatch {
-                port_forwards: vec![PortForwardPatch {
-                    action,
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(valid_sock),
-                        dst_addr: Some(out_of_range_port_sock),
-                        socket_type: SocketType::Tcp as i32,
-                    }),
-                }],
-                ..Default::default()
-            },
-            InstanceConfigPatch {
-                port_forwards: vec![PortForwardPatch {
-                    action,
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(out_of_range_port_sock),
-                        dst_addr: Some(valid_sock),
-                        socket_type: SocketType::Tcp as i32,
-                    }),
-                }],
-                ..Default::default()
-            },
+            pf_patch(valid_sock, bad_port_sock),
+            pf_patch(bad_port_sock, valid_sock),
         ] {
             assert!(
                 instance
@@ -1004,23 +955,17 @@ mod portable_runtime {
     #[cfg(feature = "management-server")]
     #[tokio::test]
     async fn config_patch_batches_pure_config_sections_into_single_persistence() {
+        #[cfg(feature = "proxy-packet")]
+        use easytier_proto::api::config::ProxyNetworkPatch;
         use easytier_proto::api::config::{
-            ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, ProxyNetworkPatch, RoutePatch,
-            UrlPatch,
+            ConfigPatchAction, ExitNodePatch, InstanceConfigPatch, RoutePatch, UrlPatch,
         };
 
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let config = TomlConfig::new_from_str(
+        let (instance, _rx) = start_toml_instance(
             "[network_identity]\nnetwork_name = 'patch-batch'\nnetwork_secret = 'secret'",
         )
-        .unwrap();
-        let instance =
-            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
-        instance.start().await.unwrap();
-        let persistence = RecordingConfigPatchPersistence {
-            writes: std::sync::Mutex::new(Vec::new()),
-            fail: AtomicBool::new(false),
-        };
+        .await;
+        let persistence = RecordingConfigPatchPersistence::default();
 
         // 1. 空补丁不触发持久化写入。
         instance
@@ -1042,7 +987,7 @@ mod portable_runtime {
             .unwrap();
         assert_eq!(persistence.writes.lock().unwrap().len(), 1);
 
-        // 3. 多段纯配置修改（routes + proxy_networks + exit_nodes + mapped_listeners + hostname + flags）合并为 1 次持久化写入。
+        // 3. 多段纯配置修改（routes + exit_nodes + mapped_listeners + hostname + flags，启用 proxy-packet 时含 proxy_networks）合并为 1 次持久化写入。
         instance
             .apply_config_patch(
                 InstanceConfigPatch {
@@ -1053,6 +998,7 @@ mod portable_runtime {
                         action: ConfigPatchAction::Add as i32,
                         cidr: Some("10.30.0.0/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
                     }],
+                    #[cfg(feature = "proxy-packet")]
                     proxy_networks: vec![ProxyNetworkPatch {
                         action: ConfigPatchAction::Add as i32,
                         cidr: Some("10.40.0.0/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
@@ -1100,8 +1046,7 @@ mod portable_runtime {
             manage::{ManagedCredentialConfig, ManagedCredentialSet},
         };
 
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let config = TomlConfig::new_from_str(
+        let (instance, _rx) = start_toml_instance(
             r#"
 [network_identity]
 network_name = "managed-network"
@@ -1111,10 +1056,7 @@ network_secret = "network-secret"
 source = "web"
 "#,
         )
-        .unwrap();
-        let instance =
-            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
-        instance.start().await.unwrap();
+        .await;
         let peer_id = instance.peer_id();
         let secret = BASE64_STANDARD.encode([7u8; 32]);
         let patch = InstanceConfigPatch {
@@ -1131,10 +1073,7 @@ source = "web"
             }),
             ..Default::default()
         };
-        let persistence = RecordingConfigPatchPersistence {
-            writes: std::sync::Mutex::new(Vec::new()),
-            fail: AtomicBool::new(true),
-        };
+        let persistence = RecordingConfigPatchPersistence::failing();
 
         let error = instance
             .apply_config_patch(patch.clone(), Some(&persistence))
@@ -1192,8 +1131,7 @@ source = "web"
     async fn ordinary_config_patch_is_durable_before_commit() {
         use easytier_proto::api::config::InstanceConfigPatch;
 
-        let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
-        let config = TomlConfig::new_from_str(
+        let (instance, _rx) = start_toml_instance(
             r#"
 instance_name = "durable-ordinary-patch"
 hostname = "before"
@@ -1206,10 +1144,7 @@ network_secret = "network-secret"
 source = "web"
 "#,
         )
-        .unwrap();
-        let instance =
-            CoreInstance::from_toml(config, adapters(None, Arc::new(packet_sink))).unwrap();
-        instance.start().await.unwrap();
+        .await;
         let patch = InstanceConfigPatch {
             hostname: Some("after".to_owned()),
             dns: Some(easytier_proto::core_config::DnsConfigRaw {
@@ -1218,10 +1153,7 @@ source = "web"
             }),
             ..Default::default()
         };
-        let persistence = RecordingConfigPatchPersistence {
-            writes: std::sync::Mutex::new(Vec::new()),
-            fail: AtomicBool::new(true),
-        };
+        let persistence = RecordingConfigPatchPersistence::failing();
 
         let error = instance
             .apply_config_patch(patch.clone(), Some(&persistence))
@@ -1292,10 +1224,7 @@ source = "web"
         )
         .unwrap();
         instance.set_state(CoreInstanceState::Running);
-        let persistence = RecordingConfigPatchPersistence {
-            writes: std::sync::Mutex::new(Vec::new()),
-            fail: AtomicBool::new(true),
-        };
+        let persistence = RecordingConfigPatchPersistence::failing();
 
         let error = instance
             .apply_config_patch(
@@ -2003,7 +1932,7 @@ virtual_ip = "10.82.0.2/24"
                 .avoid_relay_data
         );
 
-        let mut enabled = runtime_snapshot(&config);
+        let mut enabled = config.runtime_snapshot();
         Arc::make_mut(&mut enabled.peer).avoid_relay_data_preference = true;
         instance.update_runtime_config(enabled).await.unwrap();
         assert!(
@@ -2015,7 +1944,7 @@ virtual_ip = "10.82.0.2/24"
                 .avoid_relay_data
         );
 
-        let mut disabled = runtime_snapshot(&config);
+        let mut disabled = config.runtime_snapshot();
         Arc::make_mut(&mut disabled.peer).avoid_relay_data_preference = false;
         instance.update_runtime_config(disabled).await.unwrap();
         assert!(
@@ -2040,7 +1969,7 @@ virtual_ip = "10.82.0.2/24"
         instance.start().await.unwrap();
 
         let original = instance.diagnostics().node_snapshot().await;
-        let mut full = runtime_snapshot(&config);
+        let mut full = config.runtime_snapshot();
         full.services.dhcp_ipv4 = true;
         full.services.acl.tcp_whitelist = vec!["80".to_owned()];
         {
@@ -2124,7 +2053,7 @@ virtual_ip = "10.82.0.2/24"
         let instance = build_instance(config.clone()).unwrap();
         instance.start().await.unwrap();
 
-        let mut unrelated = runtime_snapshot(&config);
+        let mut unrelated = config.runtime_snapshot();
         Arc::make_mut(&mut unrelated.peer)
             .runtime
             .core
@@ -2134,7 +2063,7 @@ virtual_ip = "10.82.0.2/24"
         assert_eq!(instance.acl_reload_count.load(Ordering::Relaxed), 0);
         let before = instance.diagnostics().node_snapshot().await;
 
-        let mut rejected = runtime_snapshot(&config);
+        let mut rejected = config.runtime_snapshot();
         rejected.services.dhcp_ipv4 = true;
         rejected.services.acl.tcp_whitelist = vec!["invalid".to_owned()];
         Arc::make_mut(&mut rejected.peer).runtime.core.node.hostname = Some("rejected".to_owned());
@@ -2217,7 +2146,7 @@ virtual_ip = "10.82.0.2/24"
         disabled_config.peer.snapshot.runtime.core.routes.ipv4 =
             Some("10.144.0.1/24".parse().unwrap());
         let (disabled, _) = build(disabled_config.clone());
-        let mut updated = runtime_snapshot(&disabled_config);
+        let mut updated = disabled_config.runtime_snapshot();
         updated.services.gateway.socks5_bind = Some("127.0.0.1:1080".parse().unwrap());
         disabled.update_runtime_config(updated).await.unwrap();
         disabled.start().await.unwrap();
@@ -2720,7 +2649,7 @@ virtual_ip = "10.82.0.2/24"
         config.connectivity.runtime.proxy.forward_by_system = true;
         config.peer.snapshot.runtime.core.routes.proxy_networks =
             vec![proxy_network("192.0.2.0/24", Some("198.51.100.0/24"))];
-        let mut updated = runtime_snapshot(&config);
+        let mut updated = config.runtime_snapshot();
         let proxy = Arc::new(RecordingProxyService::default());
         let instance = build_with_engines(
             config,
@@ -2774,7 +2703,7 @@ virtual_ip = "10.82.0.2/24"
             Default::default()
         );
 
-        let mut updated = runtime_snapshot(&config);
+        let mut updated = config.runtime_snapshot();
         updated.services.acl.tcp_whitelist = vec!["invalid".to_owned()];
         let error = instance.update_runtime_config(updated).await.unwrap_err();
         assert!(error.to_string().contains("Invalid port number"));
@@ -2950,7 +2879,7 @@ virtual_ip = "10.82.0.2/24"
         async fn first_dynamic_proxy_network_starts_forwarding_and_reuses_resources() {
             let mut config = test_config("dynamic-packet-proxy");
             config.peer.snapshot.runtime.core.routes.ipv4 = Some("10.0.0.1/24".parse().unwrap());
-            let mut updated = runtime_snapshot(&config);
+            let mut updated = config.runtime_snapshot();
             let host = Arc::new(TestHost::default());
             let (packet_sink, mut packets) = tokio::sync::mpsc::channel(16);
             let (requests, mut destinations) = tokio::sync::mpsc::unbounded_channel();
@@ -3047,7 +2976,7 @@ virtual_ip = "10.82.0.2/24"
             for forward_by_system in [false, true] {
                 let mut config = test_config("dynamic-proxy-start-policy");
                 config.connectivity.runtime.proxy.forward_by_system = forward_by_system;
-                let mut updated = runtime_snapshot(&config);
+                let mut updated = config.runtime_snapshot();
                 let host = Arc::new(TestHost::default());
                 let (packet_sink, _packets) = tokio::sync::mpsc::channel(16);
                 let instance = CoreInstance::new(
@@ -3078,7 +3007,7 @@ virtual_ip = "10.82.0.2/24"
         #[tokio::test]
         async fn dynamic_proxy_start_reports_bind_failure_and_allows_retry() {
             let config = test_config("dynamic-proxy-start-failure");
-            let mut updated = runtime_snapshot(&config);
+            let mut updated = config.runtime_snapshot();
             let host = Arc::new(TestHost::default());
             *host.reject_tcp_bind.lock().unwrap() = Some("0.0.0.0:20000".parse().unwrap());
             let (packet_sink, _packets) = tokio::sync::mpsc::channel(16);
@@ -3119,7 +3048,7 @@ virtual_ip = "10.82.0.2/24"
         #[tokio::test]
         async fn cancelled_dynamic_proxy_start_allows_retry() {
             let config = test_config("dynamic-proxy-start-cancelled");
-            let mut updated = runtime_snapshot(&config);
+            let mut updated = config.runtime_snapshot();
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             let host = Arc::new(TestHost {
                 tcp_bind_gate: Some(gate.clone()),
@@ -3174,7 +3103,7 @@ virtual_ip = "10.82.0.2/24"
                 .unwrap();
             let host = Arc::new(TestHost::default());
             let config = test_config("dynamic-proxy-executor");
-            let mut updated = runtime_snapshot(&config);
+            let mut updated = config.runtime_snapshot();
             let instance = {
                 let _runtime = executor.enter();
                 let (packet_sink, _packets) = tokio::sync::mpsc::channel(16);
@@ -3210,7 +3139,7 @@ virtual_ip = "10.82.0.2/24"
     async fn runtime_core_accepts_explicit_dhcp_runtime_snapshot() {
         let config = test_config("explicit-dhcp");
         let instance = build_instance(config.clone()).unwrap();
-        let mut updated = runtime_snapshot(&config);
+        let mut updated = config.runtime_snapshot();
         updated.services.dhcp_ipv4 = true;
         instance.update_runtime_config(updated).await.unwrap();
         let error = instance.start().await.unwrap_err();
@@ -3223,7 +3152,7 @@ virtual_ip = "10.82.0.2/24"
     async fn runtime_core_accepts_explicit_public_ipv6_runtime_snapshot() {
         let config = test_config("explicit-public-ipv6");
         let instance = build_instance(config.clone()).unwrap();
-        let mut updated = runtime_snapshot(&config);
+        let mut updated = config.runtime_snapshot();
         updated.services.public_ipv6_provider.provider_enabled = true;
         updated.services.public_ipv6_provider.provider_supported = true;
         updated.services.public_ipv6_provider.configured_prefix =
@@ -3258,7 +3187,7 @@ virtual_ip = "10.82.0.2/24"
     async fn runtime_core_rejects_unavailable_gateway_updates() {
         let config = test_config("smoltcp-gateway-update-unavailable");
         let instance = build_instance(config.clone()).unwrap();
-        let mut updated = runtime_snapshot(&config);
+        let mut updated = config.runtime_snapshot();
         updated.services.gateway.socks5_bind = Some("127.0.0.1:1080".parse().unwrap());
 
         let error = instance.update_runtime_config(updated).await.unwrap_err();
@@ -3317,7 +3246,7 @@ virtual_ip = "10.82.0.2/24"
         config.connectivity.runtime.proxy.forward_by_system = true;
         config.peer.snapshot.runtime.core.routes.proxy_networks =
             vec![proxy_network("10.1.4.0/24", None)];
-        let mut updated = runtime_snapshot(&config);
+        let mut updated = config.runtime_snapshot();
         Arc::make_mut(&mut updated.peer).runtime.core.node.hostname =
             Some("updated-after-start".to_owned());
         let (proxy, start_gate) = RecordingProxyService::blocking();

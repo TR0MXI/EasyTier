@@ -1,8 +1,8 @@
 //! 为 UDP 打洞创建套接字并管理会话。
 
-use crate::connectivity::peer::ConnectorRpcRegistry;
+use crate::connectivity::{peer::ConnectorRpcRegistry, socket_url};
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Weak},
 };
 
@@ -32,9 +32,8 @@ use crate::{
 
 use super::{
     ProtocolUdpHolePunchTransportSink, UdpHolePunchConnector, UdpHolePunchPeerSource,
-    UdpHolePunchRuntime, UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr,
-    UdpSymPunchLock,
-    rpc::{PeerRpcUdpHolePunchSignaling, UdpHolePunchRpcEndpoint, UdpHolePunchRpcSource},
+    UdpHolePunchRpcSource, UdpHolePunchRuntime, UdpHolePunchServer, UdpPunchAcceptor,
+    UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr, UdpSymPunchLock,
 };
 
 async fn resolve_public_addr_with_policy<S>(
@@ -102,14 +101,10 @@ type HostUdpSocket<H> = <H as VirtualUdpSocketFactory>::Socket;
 type HostTcpSocket<H> = <H as VirtualTcpSocketFactory>::Socket;
 type CoreUdpSessionLayer<H> = UdpSessionLayer<HostUdpSocket<H>, H>;
 type CoreUdpHolePunchTransportSink<H, P> = ProtocolUdpHolePunchTransportSink<HostTcpSocket<H>, P>;
-type CoreUdpHolePunchConnector<H, P> = UdpHolePunchConnector<
-    P,
-    PeerRpcUdpHolePunchSignaling<P>,
-    CoreUdpHolePunchTransportSink<H, P>,
-    CoreUdpHolePunchRuntime<H, P>,
->;
-type CoreUdpHolePunchEndpoint<H, P> =
-    UdpHolePunchRpcEndpoint<CoreUdpHolePunchRuntime<H, P>, CoreUdpHolePunchTransportSink<H, P>>;
+type CoreUdpHolePunchConnector<H, P> =
+    UdpHolePunchConnector<P, P, CoreUdpHolePunchTransportSink<H, P>, CoreUdpHolePunchRuntime<H, P>>;
+type CoreUdpHolePunchServer<H, P> =
+    UdpHolePunchServer<CoreUdpHolePunchRuntime<H, P>, CoreUdpHolePunchTransportSink<H, P>>;
 
 pub(crate) struct CoreUdpHolePunchService<H, P>
 where
@@ -120,7 +115,7 @@ where
         + ConnectorRpcRegistry
         + 'static,
 {
-    server: Arc<CoreUdpHolePunchEndpoint<H, P>>,
+    server: Arc<CoreUdpHolePunchServer<H, P>>,
     client: CoreUdpHolePunchConnector<H, P>,
     peer_source: Arc<P>,
 }
@@ -161,7 +156,7 @@ where
         let sym_punch_lock = UdpSymPunchLock::default();
         let client = UdpHolePunchConnector::new(
             peer_source.clone(),
-            Arc::new(PeerRpcUdpHolePunchSignaling::new(peer_source.clone())),
+            peer_source.clone(),
             transport_sink.clone(),
             runtime.clone(),
             stun_info.clone(),
@@ -170,12 +165,12 @@ where
         );
 
         Self {
-            server: UdpHolePunchRpcEndpoint::new(
+            server: Arc::new(UdpHolePunchServer::new(
+                runtime,
                 stun_info,
                 transport_sink,
                 sym_punch_lock,
-                runtime,
-            ),
+            )),
             client,
             peer_source,
         }
@@ -344,7 +339,8 @@ where
         allow_port_mapping: bool,
     ) -> anyhow::Result<UdpResolvedPublicAddr> {
         let local_port = socket.local_addr()?.port();
-        let local_listener: url::Url = format!("udp://0.0.0.0:{local_port}").parse()?;
+        let local_listener =
+            socket_url("udp", SocketAddr::from((Ipv4Addr::UNSPECIFIED, local_port)));
         resolve_public_addr_with_policy(
             self.stun.as_ref(),
             self.platform.clone(),
@@ -457,7 +453,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        io,
         net::{Ipv6Addr, SocketAddrV6},
         sync::{
             Mutex,
@@ -465,32 +460,11 @@ mod tests {
         },
     };
 
-    use crate::{connectivity::stun::StunInfoProvider, proto::common::StunInfo};
+    use crate::{
+        connectivity::stun::StunInfoProvider, host::testkit::TestUdpSocket, proto::common::StunInfo,
+    };
 
     use super::*;
-
-    #[derive(Debug)]
-    struct MockSocket {
-        local_addr: SocketAddr,
-    }
-
-    impl VirtualUdpSocket for MockSocket {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok(self.local_addr)
-        }
-
-        fn prepare_session(&self) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
-            Ok(data.len())
-        }
-
-        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            std::future::pending().await
-        }
-    }
 
     struct MockStun {
         mapped_addr: SocketAddr,
@@ -534,10 +508,10 @@ mod tests {
     }
 
     #[async_trait]
-    impl StunSocketMapper<MockSocket> for MockStun {
+    impl StunSocketMapper<TestUdpSocket> for MockStun {
         async fn get_udp_port_mapping_with_socket(
             &self,
-            _socket: Arc<MockSocket>,
+            _socket: Arc<TestUdpSocket>,
         ) -> anyhow::Result<SocketAddr> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail {
@@ -642,10 +616,8 @@ mod tests {
         }
     }
 
-    fn socket() -> Arc<MockSocket> {
-        Arc::new(MockSocket {
-            local_addr: "0.0.0.0:30123".parse().unwrap(),
-        })
+    fn socket() -> Arc<TestUdpSocket> {
+        Arc::new(TestUdpSocket("0.0.0.0:30123".parse().unwrap()))
     }
 
     fn listener_url() -> url::Url {

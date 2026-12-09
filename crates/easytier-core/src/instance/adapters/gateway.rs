@@ -33,7 +33,6 @@ mod packet_proxy {
     }
 }
 
-use crate::foundation::time::Instant;
 use crate::gateway::{
     dhcp::{DhcpRouteSnapshot, DhcpRouteSource},
     magic_dns::{MagicDnsRouteSnapshot, MagicDnsRouteSource, magic_dns_route_snapshot},
@@ -63,15 +62,6 @@ impl DhcpRouteSource for PeerManagerCore {
 #[async_trait]
 impl MagicDnsRouteSource for PeerManagerCore {
     async fn snapshot(&self) -> MagicDnsRouteSnapshot {
-        let revision = self.get_route().get_peer_info_last_update_time().await;
-        magic_dns_route_snapshot(
-            revision,
-            self.list_route_snapshots().await,
-            self.dns_route_identity(),
-        )
-    }
-
-    async fn revision(&self) -> Instant {
-        self.get_route().get_peer_info_last_update_time().await
+        magic_dns_route_snapshot(self.list_route_snapshots().await, self.dns_route_identity())
     }
 }

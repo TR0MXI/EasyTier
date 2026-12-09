@@ -1,6 +1,9 @@
 //! 组网实例的端点发现、拨号与协议升级。
 
-use std::fmt::Debug;
+use std::{
+    fmt::Debug,
+    net::{Ipv6Addr, SocketAddr},
+};
 
 use url::Url;
 
@@ -39,3 +42,21 @@ impl LocalListenerUrls for NoLocalListeners {
 
 mod resolve;
 pub(crate) use resolve::resolve_url_addrs;
+
+pub(crate) fn is_public_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_unicast_link_local()
+        && !ip.is_unique_local()
+}
+
+pub(crate) fn socket_url(scheme: &str, addr: SocketAddr) -> Url {
+    let mut url =
+        Url::parse(&format!("{scheme}://0.0.0.0")).expect("static transport URL should be valid");
+    url.set_ip_host(addr.ip())
+        .expect("socket IP should be a valid URL host");
+    url.set_port(Some(addr.port()))
+        .expect("transport URL should accept a port");
+    url
+}

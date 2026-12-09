@@ -1,6 +1,6 @@
 //! 将文件和管理接口传入的 DNS 配置编译成经过校验的资源记录集。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use anyhow::{Context, bail, ensure};
 use easytier_proto::core_config::{DnsConfigRaw, DnsRecordRaw, DnsRecordType, DnsZoneConfigRaw};
@@ -65,7 +65,7 @@ pub fn compile_zone(input: &DnsZoneConfigRaw) -> anyhow::Result<DnsZone> {
     let origin = parse_origin(&input.origin).context("origin")?;
     let origin_name = Name::from(&origin);
     let mut records = BTreeMap::<RrKey, (u32, BTreeMap<Vec<u8>, Record>)>::new();
-    let mut owner_types = BTreeMap::<LowerName, BTreeSet<RecordType>>::new();
+    let mut owner_is_cname = BTreeMap::<LowerName, bool>::new();
     for (index, record_input) in input
         .records
         .iter()
@@ -81,13 +81,17 @@ pub fn compile_zone(input: &DnsZoneConfigRaw) -> anyhow::Result<DnsZone> {
         .map_err(|error| anyhow::anyhow!("{path}.{error:#}"))?;
         let owner = LowerName::new(record.name());
         let record_type = record.record_type();
-        let types = owner_types.entry(owner.clone()).or_default();
-        ensure!(
-            types.is_empty()
-                || (!types.contains(&RecordType::CNAME) && record_type != RecordType::CNAME),
-            "{path}.type: CNAME cannot coexist with another record at {owner}"
-        );
-        types.insert(record_type);
+        match owner_is_cname.entry(owner.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(record_type == RecordType::CNAME);
+            }
+            Entry::Occupied(existing) => {
+                ensure!(
+                    !*existing.get() && record_type != RecordType::CNAME,
+                    "{path}.type: CNAME cannot coexist with another record at {owner}"
+                );
+            }
+        }
         ensure!(
             record_type != RecordType::SOA || owner == origin,
             "{path}.name: SOA must be at the zone origin"
@@ -415,6 +419,16 @@ mod tests {
         }
     }
 
+    fn first_record(zone: &DnsZone) -> &Record {
+        zone.records
+            .values()
+            .next()
+            .unwrap()
+            .records_without_rrsigs()
+            .next()
+            .unwrap()
+    }
+
     #[test]
     fn supported_rdata_compiles_and_survives_wire_encoding() {
         use DnsRecordType::*;
@@ -450,14 +464,7 @@ mod tests {
             let zone = compile_zone(&zone(vec![input])).unwrap_or_else(|error| {
                 panic!("{kind:?}: {error:#}");
             });
-            let record = zone
-                .records
-                .values()
-                .next()
-                .unwrap()
-                .records_without_rrsigs()
-                .next()
-                .unwrap();
+            let record = first_record(&zone);
             let decoded = Record::from_bytes(&record.to_bytes().unwrap()).unwrap();
             assert_eq!(&decoded, record, "{kind:?}");
             assert_eq!(record.record_type(), (kind as u16).into());
@@ -496,14 +503,7 @@ mod tests {
         );
         let mut input = record(DnsRecordType::Txt, &value);
         let parsed = compile_zone(&zone(vec![input.clone()])).unwrap();
-        let record = parsed
-            .records
-            .values()
-            .next()
-            .unwrap()
-            .records_without_rrsigs()
-            .next()
-            .unwrap();
+        let record = first_record(&parsed);
         let decoded = Record::from_bytes(&record.to_bytes().unwrap()).unwrap();
         let RData::TXT(txt) = decoded.data() else {
             panic!("expected TXT")

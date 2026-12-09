@@ -41,9 +41,7 @@ impl SmolTcpStack {
             dev,
             NetConfig::new(
                 interface_config,
-                format!("{local_ip}/24")
-                    .parse()
-                    .expect("validated IPv4 /24 prefix"),
+                smoltcp::wire::IpCidr::new(local_ip.into(), 24),
                 vec![local_ip.into()],
                 Some(BufferSize {
                     tcp_rx_size: 1024 * 512,

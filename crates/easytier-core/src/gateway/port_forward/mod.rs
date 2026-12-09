@@ -12,7 +12,7 @@ use std::{
 
 use crate::foundation::time::Instant;
 use crossbeam_utils::atomic::AtomicCell;
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 use tokio::{
     select,
     sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore},
@@ -58,7 +58,7 @@ where
     H: VirtualUdpSocketFactory,
 {
     Host(Arc<H::Socket>),
-    DataPlane(Arc<DataPlaneUdpSocket>),
+    DataPlane(Box<DataPlaneUdpSocket>),
 }
 
 impl<H> PortForwardUdpFlow<H>
@@ -80,13 +80,22 @@ where
     }
 }
 
+struct UdpClientHandle<H>
+where
+    H: VirtualUdpSocketFactory,
+{
+    // 先释放套接字再归还槽位许可。
+    flow: PortForwardUdpFlow<H>,
+    _slot: OwnedSemaphorePermit,
+}
+
 struct UdpClientInfo<H>
 where
     H: VirtualUdpSocketFactory,
 {
-    flow: Arc<PortForwardUdpFlow<H>>,
+    handle: Arc<UdpClientHandle<H>>,
     last_active: AtomicCell<Instant>,
-    _slot: Arc<OwnedSemaphorePermit>,
+    response_task: AbortOnDropHandle<()>,
 }
 
 struct UdpClientReservation {
@@ -213,8 +222,7 @@ where
     events: Arc<dyn CoreEventSink>,
     tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
     listeners: parking_lot::Mutex<HashMap<(String, SocketAddr), PortForwardListener>>,
-    udp_clients: Arc<DashMap<UdpClientKey, Arc<UdpClientInfo<H>>>>,
-    udp_response_tasks: Arc<DashMap<UdpClientKey, AbortOnDropHandle<()>>>,
+    udp_clients: Arc<DashMap<UdpClientKey, UdpClientInfo<H>>>,
     udp_client_admission: Arc<Mutex<()>>,
     udp_client_slots: Arc<Semaphore>,
     consumer_lease: parking_lot::Mutex<Option<DataPlaneConsumerLease>>,
@@ -244,7 +252,6 @@ where
             tasks: Arc::new(parking_lot::Mutex::new(JoinSet::new())),
             listeners: parking_lot::Mutex::new(HashMap::new()),
             udp_clients: Arc::new(DashMap::new()),
-            udp_response_tasks: Arc::new(DashMap::new()),
             udp_client_admission: Arc::new(Mutex::new(())),
             udp_client_slots: Arc::new(Semaphore::new(MAX_ACTIVE_UDP_CLIENTS)),
             consumer_lease: parking_lot::Mutex::new(None),
@@ -315,6 +322,7 @@ where
         operation: OwnedMutexGuard<()>,
     ) -> anyhow::Result<PreparedPortForwards<H>> {
         let mut configs = HashMap::new();
+        let mut unique = Vec::with_capacity(cfgs.len());
         for cfg in cfgs {
             let mut cfg = cfg.clone();
             cfg.proto.make_ascii_lowercase();
@@ -325,14 +333,17 @@ where
                 );
             }
             let key = (cfg.proto.clone(), cfg.bind_addr);
-            if let Some(previous) = configs.insert(key, cfg.clone()) {
+            if let Some(previous) = configs.get(&key) {
                 anyhow::ensure!(
-                    previous == cfg,
+                    *previous == cfg,
                     "conflicting port-forward targets for {} {}",
                     cfg.proto,
                     cfg.bind_addr
                 );
+                continue;
             }
+            configs.insert(key, cfg.clone());
+            unique.push(cfg);
         }
         let consumer_lease = if !configs.is_empty() && self.consumer_lease.lock().is_none() {
             Some(self.data_plane.acquire_consumer_lease()?)
@@ -340,17 +351,9 @@ where
             None
         };
         let mut sockets = Vec::new();
-        for cfg in cfgs {
-            let mut cfg = cfg.clone();
-            cfg.proto.make_ascii_lowercase();
+        for cfg in unique {
             let key = (cfg.proto.clone(), cfg.bind_addr);
-            if self.listeners.lock().contains_key(&key)
-                || sockets
-                    .iter()
-                    .any(|(bound, _): &(PortForwardConfig, PortForwardSocket<H>)| {
-                        bound.proto == cfg.proto && bound.bind_addr == cfg.bind_addr
-                    })
-            {
+            if self.listeners.lock().contains_key(&key) {
                 continue;
             }
             let socket = if cfg.proto == "tcp" {
@@ -390,20 +393,21 @@ where
     }
 
     fn remove_udp_clients(&self, cfg: &PortForwardConfig, tasks: &mut Vec<AbortOnDropHandle<()>>) {
-        self.udp_clients
-            .retain(|key, _| key.bind_addr != cfg.bind_addr || key.dst_addr != cfg.dst_addr);
-        let keys = self
-            .udp_response_tasks
+        if cfg.proto != "udp" {
+            return;
+        }
+        let keys: Vec<_> = self
+            .udp_clients
             .iter()
             .filter(|entry| {
                 entry.key().bind_addr == cfg.bind_addr && entry.key().dst_addr == cfg.dst_addr
             })
             .map(|entry| *entry.key())
-            .collect::<Vec<_>>();
+            .collect();
         for key in keys {
-            if let Some((_, task)) = self.udp_response_tasks.remove(&key) {
-                task.abort();
-                tasks.push(task);
+            if let Some((_, client)) = self.udp_clients.remove(&key) {
+                client.response_task.abort();
+                tasks.push(client.response_task);
             }
         }
     }
@@ -498,7 +502,6 @@ where
         let host = self.host.clone();
         let socket_context = self.socket_context.clone();
         let udp_clients = self.udp_clients.clone();
-        let response_tasks = self.udp_response_tasks.clone();
         let client_admission = self.udp_client_admission.clone();
         let client_slots = self.udp_client_slots.clone();
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -531,107 +534,91 @@ where
                     bind_addr: cur_bind_addr,
                     dst_addr,
                 };
-                let flow = match udp_clients.get(&key) {
-                    Some(client) => client.clone(),
-                    None => {
-                        let flow = match adapter.open(dst_addr).await {
-                            Ok(flow) => flow,
-                            Err(error) => {
-                                tracing::error!(
-                                    ?error,
-                                    ?dst_addr,
-                                    "open UDP data-plane flow failed"
-                                );
-                                continue;
-                            }
-                        };
-                        let Some(reservation) = reserve_udp_client_slot(
-                            &cancel,
-                            &client_admission,
-                            &client_slots,
-                            &udp_clients,
-                            &response_tasks,
-                        )
-                        .await
-                        else {
-                            tracing::trace!(
-                                ?client_addr,
-                                "UDP port-forward client limit remains full"
-                            );
-                            continue;
-                        };
-                        let UdpClientReservation { slot, admission } = reservation;
-                        // 提交阶段用同一把锁替换目的地址并移除关联流。异步打开返回后仍须保证旧流不会重新发布。
-                        let current = task_config.lock();
-                        if current.bind_addr != cur_bind_addr
-                            || current.dst_addr != dst_addr
-                            || cancel.is_cancelled()
-                        {
+                let handle = if let Some(client) = udp_clients.get(&key) {
+                    client.last_active.store(Instant::now());
+                    client.handle.clone()
+                } else {
+                    let flow = match adapter.open(dst_addr).await {
+                        Ok(flow) => flow,
+                        Err(error) => {
+                            tracing::error!(?error, ?dst_addr, "open UDP data-plane flow failed");
                             continue;
                         }
-                        let slot = Arc::new(slot);
-                        let client = Arc::new(UdpClientInfo {
-                            flow: flow.clone(),
-                            last_active: AtomicCell::new(Instant::now()),
-                            _slot: slot.clone(),
-                        });
-                        udp_clients.insert(key, client.clone());
-
-                        let inbound = socket.clone();
-                        let response_flow = flow.clone();
-                        let response_client = client_addr;
-                        let response_slot = slot;
-                        let response_clients = Arc::downgrade(&udp_clients);
-                        let response_tasks_map = Arc::downgrade(&response_tasks);
-                        let response_config = task_config.clone();
-                        response_tasks.insert(
-                            key,
-                            AbortOnDropHandle::new(response_tracker.spawn(async move {
-                                let _slot = response_slot;
-                                let mut buf = vec![0u8; MAX_UDP_PAYLOAD_SIZE];
-                                loop {
-                                    match response_flow.recv_from(&mut buf).await {
-                                        Ok((len, remote)) => {
-                                            tracing::trace!(
-                                                ?remote,
-                                                ?response_client,
-                                                len,
-                                                "forwarding UDP data-plane response"
-                                            );
-                                            if let Err(error) =
-                                                inbound.send_to(&buf[..len], response_client).await
-                                            {
-                                                tracing::error!(?error, "send UDP response failed");
-                                                break;
-                                            }
-                                        }
-                                        Err(error) => {
-                                            tracing::error!(?error, "receive UDP response failed");
+                    };
+                    let Some(UdpClientReservation { slot, admission }) = reserve_udp_client_slot(
+                        &cancel,
+                        &client_admission,
+                        &client_slots,
+                        &udp_clients,
+                    )
+                    .await
+                    else {
+                        tracing::trace!(?client_addr, "UDP port-forward client limit remains full");
+                        continue;
+                    };
+                    // 提交阶段用同一把锁替换目的地址并移除关联流。异步打开返回后仍须保证旧流不会重新发布。
+                    let current = task_config.lock();
+                    if current.bind_addr != cur_bind_addr
+                        || current.dst_addr != dst_addr
+                        || cancel.is_cancelled()
+                    {
+                        continue;
+                    }
+                    let handle = Arc::new(UdpClientHandle { flow, _slot: slot });
+                    let inbound = socket.clone();
+                    let response_handle = handle.clone();
+                    let response_clients = Arc::downgrade(&udp_clients);
+                    // 先占用分片锁再派生响应任务，保证任务即使立即退出也不会在条目发布前尝试清理。
+                    let entry = udp_clients.entry(key);
+                    let response_task =
+                        AbortOnDropHandle::new(response_tracker.spawn(async move {
+                            let mut buf = vec![0u8; MAX_UDP_PAYLOAD_SIZE];
+                            loop {
+                                match response_handle.flow.recv_from(&mut buf).await {
+                                    Ok((len, remote)) => {
+                                        tracing::trace!(
+                                            ?remote,
+                                            ?client_addr,
+                                            len,
+                                            "forwarding UDP data-plane response"
+                                        );
+                                        if let Err(error) =
+                                            inbound.send_to(&buf[..len], client_addr).await
+                                        {
+                                            tracing::error!(?error, "send UDP response failed");
                                             break;
                                         }
                                     }
+                                    Err(error) => {
+                                        tracing::error!(?error, "receive UDP response failed");
+                                        break;
+                                    }
                                 }
-                                // 响应任务异常退出后在配置锁下同步清理对应的客户端记录与任务句柄；使用 Weak 避免与映射表形成强引用环。
-                                let _config_guard = response_config.lock();
-                                if let Some(response_clients) = response_clients.upgrade()
-                                    && response_clients
-                                        .remove_if(&key, |_, existing| {
-                                            Arc::ptr_eq(&existing.flow, &response_flow)
-                                        })
-                                        .is_some()
-                                    && let Some(response_tasks_map) = response_tasks_map.upgrade()
-                                {
-                                    response_tasks_map.remove(&key);
-                                }
-                            })),
-                        );
-                        drop(current);
-                        drop(admission);
-                        client
+                            }
+                            if let Some(clients) = response_clients.upgrade() {
+                                clients.remove_if(&key, |_, existing| {
+                                    Arc::ptr_eq(&existing.handle, &response_handle)
+                                });
+                            }
+                        }));
+                    let info = UdpClientInfo {
+                        handle: handle.clone(),
+                        last_active: AtomicCell::new(Instant::now()),
+                        response_task,
+                    };
+                    match entry {
+                        Entry::Vacant(vacant) => {
+                            vacant.insert(info);
+                        }
+                        Entry::Occupied(mut occupied) => {
+                            occupied.insert(info);
+                        }
                     }
+                    drop(current);
+                    drop(admission);
+                    handle
                 };
-                flow.last_active.store(Instant::now());
-                if let Err(error) = flow.flow.send_to(&buf[..len], dst_addr).await {
+                if let Err(error) = handle.flow.send_to(&buf[..len], dst_addr).await {
                     tracing::error!(?error, ?dst_addr, "send UDP data-plane packet failed");
                 }
             }
@@ -647,7 +634,6 @@ where
 
     fn start_udp_reaper(&self) {
         let udp_clients = self.udp_clients.clone();
-        let response_tasks = self.udp_response_tasks.clone();
         self.tasks.lock().spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(30)).await;
@@ -655,9 +641,7 @@ where
                 udp_clients.retain(|_, client| {
                     now.duration_since(client.last_active.load()).as_secs() < 600
                 });
-                response_tasks.retain(|key, _| udp_clients.contains_key(key));
                 udp_clients.shrink_to_fit();
-                response_tasks.shrink_to_fit();
             }
         });
     }
@@ -673,13 +657,12 @@ where
             listener.cancel.cancel();
             listener.task.abort();
         }
-        // 先停止发布再移除响应句柄；跟踪器也包括已被清理或逐出句柄的响应任务。
+        // 先停止发布再移除客户端记录及响应句柄；跟踪器也包括已被清理或逐出的响应任务。
         let mut trackers = Vec::new();
         for (_, listener) in listeners {
             let _ = listener.task.await;
             trackers.push(listener.udp_tasks);
         }
-        self.udp_response_tasks.clear();
         self.udp_clients.clear();
         for tracker in trackers {
             tracker.close();
@@ -766,8 +749,7 @@ async fn reserve_udp_client_slot<H>(
     cancel: &CancellationToken,
     admission: &Arc<Mutex<()>>,
     slots: &Arc<Semaphore>,
-    clients: &DashMap<UdpClientKey, Arc<UdpClientInfo<H>>>,
-    response_tasks: &DashMap<UdpClientKey, AbortOnDropHandle<()>>,
+    clients: &DashMap<UdpClientKey, UdpClientInfo<H>>,
 ) -> Option<UdpClientReservation>
 where
     H: VirtualUdpSocketFactory,
@@ -790,7 +772,6 @@ where
         let Some(evicted) = clients.remove(&oldest) else {
             continue;
         };
-        drop(response_tasks.remove(&oldest));
         drop(evicted);
         let slot = select! {
             biased;
@@ -814,22 +795,22 @@ impl<H> UdpFlowFactory<H>
 where
     H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory,
 {
-    async fn open(&self, dst_addr: SocketAddr) -> anyhow::Result<Arc<PortForwardUdpFlow<H>>> {
+    async fn open(&self, dst_addr: SocketAddr) -> anyhow::Result<PortForwardUdpFlow<H>> {
         if self.data_plane.is_local_virtual_ip(dst_addr.ip()) {
             let socket = self
                 .host
                 .bind_udp(
-                    UdpBindOptions::port_lease("0.0.0.0:0".parse().unwrap())
+                    UdpBindOptions::port_lease(SocketAddr::from(([0, 0, 0, 0], 0)))
                         .with_context(self.socket_context.clone()),
                 )
                 .await?;
-            Ok(Arc::new(PortForwardUdpFlow::Host(socket)))
+            Ok(PortForwardUdpFlow::Host(socket))
         } else {
             let socket = self
                 .data_plane
                 .data_plane_udp_bind(0, Duration::from_secs(10))
                 .await?;
-            Ok(Arc::new(PortForwardUdpFlow::DataPlane(Arc::new(socket))))
+            Ok(PortForwardUdpFlow::DataPlane(Box::new(socket)))
         }
     }
 }
@@ -969,69 +950,61 @@ mod tests {
         }
     }
 
-    fn udp_client(slots: &Arc<Semaphore>, last_active: Instant) -> Arc<UdpClientInfo<TestHost>> {
-        udp_client_with_slot(
-            Arc::new(slots.clone().try_acquire_owned().unwrap()),
-            last_active,
-        )
-    }
-
-    fn udp_client_with_slot(
-        slot: Arc<OwnedSemaphorePermit>,
+    fn udp_client_info(
+        slot: OwnedSemaphorePermit,
         last_active: Instant,
-    ) -> Arc<UdpClientInfo<TestHost>> {
-        let flow: Arc<PortForwardUdpFlow<TestHost>> = Arc::new(PortForwardUdpFlow::Host(Arc::new(
-            TestUdpSocket("127.0.0.1:20002".parse().unwrap()),
-        )));
-        Arc::new(UdpClientInfo {
-            flow,
-            last_active: AtomicCell::new(last_active),
+    ) -> (UdpClientInfo<TestHost>, Arc<UdpClientHandle<TestHost>>) {
+        let handle = Arc::new(UdpClientHandle {
+            flow: PortForwardUdpFlow::Host(Arc::new(TestUdpSocket(
+                "127.0.0.1:20002".parse().unwrap(),
+            ))),
             _slot: slot,
-        })
-    }
-
-    fn pending_response_task(slot: Arc<OwnedSemaphorePermit>) -> AbortOnDropHandle<()> {
-        AbortOnDropHandle::new(tokio::spawn(async move {
-            let _slot = slot;
+        });
+        let task_handle = handle.clone();
+        let response_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _keep = task_handle;
             std::future::pending().await
-        }))
+        }));
+        (
+            UdpClientInfo {
+                handle: handle.clone(),
+                last_active: AtomicCell::new(last_active),
+                response_task,
+            },
+            handle,
+        )
     }
 
     #[tokio::test]
     async fn udp_client_capacity_evicts_least_recently_active_flow() {
         let slots = Arc::new(Semaphore::new(2));
         let admission = Arc::new(Mutex::new(()));
-        let clients: DashMap<UdpClientKey, Arc<UdpClientInfo<TestHost>>> = DashMap::new();
-        let response_tasks: DashMap<UdpClientKey, AbortOnDropHandle<()>> = DashMap::new();
+        let clients: DashMap<UdpClientKey, UdpClientInfo<TestHost>> = DashMap::new();
         let oldest = udp_client_key(40001);
         let newest = udp_client_key(40002);
         let now = Instant::now();
-        let oldest_client = udp_client(&slots, now - Duration::from_secs(2));
-        let newest_client = udp_client(&slots, now - Duration::from_secs(1));
-        response_tasks.insert(oldest, pending_response_task(oldest_client._slot.clone()));
-        response_tasks.insert(newest, pending_response_task(newest_client._slot.clone()));
-        clients.insert(oldest, oldest_client);
-        clients.insert(newest, newest_client);
+        let (oldest_info, _) = udp_client_info(
+            slots.clone().try_acquire_owned().unwrap(),
+            now - Duration::from_secs(2),
+        );
+        let (newest_info, _) = udp_client_info(
+            slots.clone().try_acquire_owned().unwrap(),
+            now - Duration::from_secs(1),
+        );
+        clients.insert(oldest, oldest_info);
+        clients.insert(newest, newest_info);
         assert_eq!(slots.available_permits(), 0);
 
-        let replacement = reserve_udp_client_slot(
-            &CancellationToken::new(),
-            &admission,
-            &slots,
-            &clients,
-            &response_tasks,
-        )
-        .await
-        .unwrap();
+        let replacement =
+            reserve_udp_client_slot(&CancellationToken::new(), &admission, &slots, &clients)
+                .await
+                .unwrap();
 
         assert!(!clients.contains_key(&oldest));
-        assert!(!response_tasks.contains_key(&oldest));
         assert!(clients.contains_key(&newest));
-        assert!(response_tasks.contains_key(&newest));
         assert_eq!(slots.available_permits(), 0);
 
         drop(replacement);
-        response_tasks.clear();
         clients.clear();
         tokio::task::yield_now().await;
         assert_eq!(slots.available_permits(), 2);
@@ -1045,29 +1018,17 @@ mod tests {
     async fn udp_client_admission_covers_client_and_response_task_publication() {
         let slots = Arc::new(Semaphore::new(1));
         let admission = Arc::new(Mutex::new(()));
-        let clients: Arc<DashMap<UdpClientKey, Arc<UdpClientInfo<TestHost>>>> =
-            Arc::new(DashMap::new());
-        let response_tasks: Arc<DashMap<UdpClientKey, AbortOnDropHandle<()>>> =
-            Arc::new(DashMap::new());
+        let clients: Arc<DashMap<UdpClientKey, UdpClientInfo<TestHost>>> = Arc::new(DashMap::new());
         let oldest = udp_client_key(40001);
-        let oldest_client = udp_client(&slots, Instant::now());
-        response_tasks.insert(oldest, pending_response_task(oldest_client._slot.clone()));
-        clients.insert(oldest, oldest_client.clone());
+        let (oldest_info, oldest_inflight) =
+            udp_client_info(slots.clone().try_acquire_owned().unwrap(), Instant::now());
+        clients.insert(oldest, oldest_info);
 
         let reserve = || {
-            let admission = admission.clone();
-            let slots = slots.clone();
-            let clients = clients.clone();
-            let response_tasks = response_tasks.clone();
+            let (admission, slots, clients) = (admission.clone(), slots.clone(), clients.clone());
             tokio::spawn(async move {
-                reserve_udp_client_slot(
-                    &CancellationToken::new(),
-                    &admission,
-                    &slots,
-                    &clients,
-                    &response_tasks,
-                )
-                .await
+                reserve_udp_client_slot(&CancellationToken::new(), &admission, &slots, &clients)
+                    .await
             })
         };
         let first = reserve();
@@ -1086,48 +1047,38 @@ mod tests {
                 .is_err()
         );
 
-        drop(oldest_client);
-        let first_slot = tokio::time::timeout(Duration::from_secs(1), first)
+        drop(oldest_inflight);
+        let UdpClientReservation {
+            slot,
+            admission: admission_guard,
+        } = tokio::time::timeout(Duration::from_secs(1), first)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut second)
                 .await
                 .is_err()
         );
 
-        let UdpClientReservation {
-            slot,
-            admission: admission_guard,
-        } = first_slot;
         let replacement = udp_client_key(40002);
-        let replacement_slot = Arc::new(slot);
-        let replacement_client = udp_client_with_slot(replacement_slot.clone(), Instant::now());
-        clients.insert(replacement, replacement_client.clone());
-
+        let (replacement_info, replacement_inflight) = udp_client_info(slot, Instant::now());
+        clients.insert(replacement, replacement_info);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut second)
                 .await
                 .is_err()
         );
-        assert!(clients.contains_key(&replacement));
-
-        response_tasks.insert(replacement, pending_response_task(replacement_slot));
         drop(admission_guard);
+        drop(replacement_inflight);
 
-        // 释放测试持有的许可并等待逐出完成，客户端记录和响应任务是分别移除的。
-        drop(replacement_client);
         let second_slot = tokio::time::timeout(Duration::from_secs(1), second)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-
         assert!(!clients.contains_key(&replacement));
-        assert!(!response_tasks.contains_key(&replacement));
 
         drop(second_slot);
         tokio::task::yield_now().await;

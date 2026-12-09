@@ -610,6 +610,31 @@ mod tests {
             MIN_QUEUE_DELAY_US
         );
     }
+    fn test_pinger(
+        sink: MpscTunnelSender,
+        ctrl_sender: broadcast::Sender<(ZCPacket, Instant)>,
+        throughput_stats: Arc<Throughput>,
+        liveness: PeerConnLiveness,
+        max_interval: Duration,
+    ) -> PeerConnPinger {
+        PeerConnPinger {
+            my_peer_id: 1,
+            peer_id: 2,
+            sink,
+            ctrl_sender,
+            latency_stats: Arc::new(WindowLatency::new(15)),
+            link_quality: Arc::new(LinkQuality::new()),
+            loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            throughput_stats,
+            traffic: TestPeerConfig::default().build().traffic,
+            network_name: "test".to_owned(),
+            liveness,
+            max_interval,
+            fast_ping: Arc::default(),
+            data_active: Arc::default(),
+        }
+    }
+
     #[tokio::test]
     async fn pong_latency_includes_waiting_for_send_queue_capacity() {
         use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
@@ -634,22 +659,13 @@ mod tests {
         );
 
         let (ctrl_sender, mut receiver) = broadcast::channel(16);
-        let pinger = PeerConnPinger {
-            my_peer_id: 1,
-            peer_id: 2,
-            sink: sender,
-            ctrl_sender: ctrl_sender.clone(),
-            latency_stats: Arc::new(WindowLatency::new(15)),
-            link_quality: Arc::new(LinkQuality::new()),
-            loss_rate_stats: Arc::new(AtomicU32::new(0)),
-            throughput_stats: Arc::new(Throughput::new()),
-            traffic: TestPeerConfig::default().build().traffic,
-            network_name: "test".to_owned(),
-            liveness: PeerConnLiveness::new(),
-            max_interval: Duration::from_secs(1),
-            fast_ping: Arc::default(),
-            data_active: Arc::default(),
-        };
+        let pinger = test_pinger(
+            sender,
+            ctrl_sender.clone(),
+            Arc::new(Throughput::new()),
+            PeerConnLiveness::new(),
+            Duration::from_secs(1),
+        );
         let mut recent_probes = VecDeque::new();
         let probe = pinger.do_pingpong_once(&mut receiver, &mut recent_probes, 1, None, 0);
         tokio::pin!(probe);
@@ -733,28 +749,20 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(not(target_os = "wasi"), tokio::test(start_paused = true))]
+    #[cfg_attr(target_os = "wasi", tokio::test)]
     async fn ingress_traffic_does_not_mask_failed_round_trips() {
         let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
         let tunnel = MpscTunnel::new(local_tunnel, None);
         let (ctrl_sender, _) = broadcast::channel(16);
         let throughput = Arc::new(Throughput::new());
-        let mut pinger = PeerConnPinger {
-            my_peer_id: 1,
-            peer_id: 2,
-            sink: tunnel.get_sink(),
+        let mut pinger = test_pinger(
+            tunnel.get_sink(),
             ctrl_sender,
-            latency_stats: Arc::new(WindowLatency::new(15)),
-            link_quality: Arc::new(LinkQuality::new()),
-            loss_rate_stats: Arc::new(AtomicU32::new(0)),
-            throughput_stats: throughput.clone(),
-            traffic: TestPeerConfig::default().build().traffic,
-            network_name: "test".to_owned(),
-            liveness: PeerConnLiveness::new(),
-            max_interval: Duration::from_secs(32),
-            fast_ping: Arc::default(),
-            data_active: Arc::default(),
-        };
+            throughput.clone(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        );
 
         let ingress = tokio::spawn(async move {
             loop {
@@ -772,10 +780,7 @@ mod tests {
         );
     }
 
-    #[cfg_attr(
-        not(target_os = "wasi"),
-        tokio::test(flavor = "multi_thread", worker_threads = 2)
-    )]
+    #[cfg_attr(not(target_os = "wasi"), tokio::test(start_paused = true))]
     #[cfg_attr(target_os = "wasi", tokio::test)]
     async fn echoed_business_traffic_keeps_connection_alive_when_pongs_are_lost() {
         let local_liveness = PeerConnLiveness::new();
@@ -801,22 +806,13 @@ mod tests {
         });
 
         let (ctrl_sender, _) = broadcast::channel(16);
-        let mut pinger = PeerConnPinger {
-            my_peer_id: 1,
-            peer_id: 2,
-            sink: local_tunnel.get_sink(),
+        let mut pinger = test_pinger(
+            local_tunnel.get_sink(),
             ctrl_sender,
-            latency_stats: Arc::new(WindowLatency::new(15)),
-            link_quality: Arc::new(LinkQuality::new()),
-            loss_rate_stats: Arc::new(AtomicU32::new(0)),
-            throughput_stats: Arc::new(Throughput::new()),
-            traffic: TestPeerConfig::default().build().traffic,
-            network_name: "test".to_owned(),
-            liveness: local_liveness,
-            max_interval: Duration::from_secs(32),
-            fast_ping: Arc::default(),
-            data_active: Arc::default(),
-        };
+            Arc::new(Throughput::new()),
+            local_liveness,
+            Duration::from_secs(32),
+        );
 
         let result = timeout(Duration::from_secs(12), pinger.pingpong()).await;
         remote.abort();
@@ -852,22 +848,13 @@ mod tests {
             tokio::spawn(async move { while remote_stream.next().await.is_some() {} });
 
         let (ctrl_sender, mut receiver) = broadcast::channel(16);
-        let pinger = PeerConnPinger {
-            my_peer_id: 1,
-            peer_id: 2,
-            sink: local_tunnel.get_sink(),
-            ctrl_sender: ctrl_sender.clone(),
-            latency_stats: Arc::new(WindowLatency::new(15)),
-            link_quality: Arc::new(LinkQuality::new()),
-            loss_rate_stats: Arc::new(AtomicU32::new(0)),
-            throughput_stats: Arc::new(Throughput::new()),
-            traffic: TestPeerConfig::default().build().traffic,
-            network_name: "test".to_owned(),
-            liveness: PeerConnLiveness::new(),
-            max_interval: Duration::from_secs(32),
-            fast_ping: Arc::default(),
-            data_active: Arc::default(),
-        };
+        let pinger = test_pinger(
+            local_tunnel.get_sink(),
+            ctrl_sender.clone(),
+            Arc::new(Throughput::new()),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        );
 
         let mut recent_probes = VecDeque::with_capacity(RECENT_PROBE_RING_SIZE);
         let mut qde = QueueDelayEstimate::default();

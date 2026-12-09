@@ -51,7 +51,7 @@ use crate::{
         peer_rpc::PeerRpcManager,
         public_ipv6::{
             PublicIpv6PeerRouteInfo, PublicIpv6RouteControl, PublicIpv6Runtime, PublicIpv6Service,
-            PublicIpv6SyncTrigger,
+            PublicIpv6SyncTrigger, try_parse_proto_ipv6_inet,
         },
         util::shrink_dashmap,
     },
@@ -141,7 +141,6 @@ impl From<Version> for AtomicVersion {
 
 static UPDATE_PEER_INFO_PERIOD: Duration = Duration::from_secs(3600);
 static REMOVE_DEAD_PEER_INFO_AFTER: Duration = Duration::from_secs(3660);
-static FORCE_USE_CONN_LIST: AtomicBool = AtomicBool::new(false);
 
 // 不可达时间超过阈值后可移除节点记录。此时两个区域之间的旧会话已结束，各会话也已清除对该节点版本的确认；
 // 区域重连时，新会话会重新传播节点信息。
@@ -171,7 +170,7 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
 }
 
 /// 用当前上下文中的节点信息生成路由通告。
-pub fn new_updated_self_route_peer_info(
+fn new_updated_self_route_peer_info(
     my_peer_id: PeerId,
     peer_route_id: u64,
     context: &PeerSettings,
@@ -213,11 +212,9 @@ pub fn new_updated_self_route_peer_info(
             .unwrap_or(24),
 
         ipv6_addr: context.ipv6().map(|x| x.into()),
-        ipv6_public_addr_prefix: context.advertised_ipv6_public_addr_prefix().map(|prefix| {
-            Ipv6Inet::new(prefix.first_address(), prefix.network_length())
-                .unwrap()
-                .into()
-        }),
+        ipv6_public_addr_prefix: context
+            .advertised_ipv6_public_addr_prefix()
+            .map(|prefix| prefix.first().into()),
         ipv6_public_addr_lease: public_ipv6_addr_lease.map(Into::into),
 
         groups: context.peer_groups(my_peer_id),
@@ -241,26 +238,18 @@ type RouteConnBitmap = crate::proto::peer_rpc::RouteConnBitmap;
 type RouteConnPeerList = crate::proto::peer_rpc::RouteConnPeerList;
 type PeerConnInfo = crate::proto::peer_rpc::route_conn_peer_list::PeerConnInfo;
 
-/// 根据上次通告尝试更新新的节点路由信息。
-fn try_update_new_peer_info(old: &RoutePeerInfo, new: &mut RoutePeerInfo) -> bool {
-    let need_update_periodically = if let Ok(Ok(d)) =
-        SystemTime::try_from(old.last_update.unwrap_or_default()).map(|x| x.elapsed())
-    {
-        d > UPDATE_PEER_INFO_PERIOD
-    } else {
-        true
-    };
+/// 比较本机新旧路由通告（忽略版本号和更新时间）并检查是否需要定期续期。
+fn self_peer_info_needs_update(old: &RoutePeerInfo, new: &mut RoutePeerInfo) -> bool {
+    let need_update_periodically = SystemTime::try_from(old.last_update.unwrap_or_default())
+        .ok()
+        .and_then(|ts| ts.elapsed().ok())
+        .is_none_or(|d| d > UPDATE_PEER_INFO_PERIOD);
 
     // 比较内容时排除版本号和更新时间。
     new.version = old.version;
     new.last_update = old.last_update;
 
-    if *new != *old || need_update_periodically {
-        new.version += 1;
-        true
-    } else {
-        false
-    }
+    *new != *old || need_update_periodically
 }
 
 type Error = SyncRouteInfoError;

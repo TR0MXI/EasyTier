@@ -267,6 +267,37 @@ pub(crate) fn data_packet_payload_len(packet: &ZCPacket) -> Option<u64> {
 }
 
 #[derive(Clone)]
+pub(crate) struct ForwardTrafficCounters {
+    data: TrafficCounters,
+    control: TrafficCounters,
+}
+
+impl ForwardTrafficCounters {
+    pub(crate) fn new(stats: &StatsManager, labels: &LabelSet) -> Self {
+        Self {
+            data: TrafficCounters {
+                bytes: stats.get_counter(MetricName::TrafficBytesForwarded, labels.clone()),
+                packets: stats.get_counter(MetricName::TrafficPacketsForwarded, labels.clone()),
+            },
+            control: TrafficCounters {
+                bytes: stats.get_counter(MetricName::TrafficControlBytesForwarded, labels.clone()),
+                packets: stats
+                    .get_counter(MetricName::TrafficControlPacketsForwarded, labels.clone()),
+            },
+        }
+    }
+
+    pub(crate) fn record(&self, packet_type: u8, bytes: u64, packets: u64) {
+        let counters = match traffic_kind(packet_type) {
+            TrafficKind::Data => &self.data,
+            TrafficKind::Control => &self.control,
+        };
+        counters.bytes.add(bytes);
+        counters.packets.add(packets);
+    }
+}
+
+#[derive(Clone)]
 struct TrafficMetricGroup {
     data: Arc<LogicalTrafficMetrics>,
     control: Arc<LogicalTrafficMetrics>,
@@ -291,6 +322,58 @@ pub struct TrafficMetricRecorder {
 }
 
 impl TrafficMetricRecorder {
+    pub(crate) fn for_network<F, Fut>(
+        my_peer_id: PeerId,
+        stats_manager: Arc<StatsManager>,
+        network_name: String,
+        resolve_instance_id: F,
+    ) -> Self
+    where
+        F: Fn(PeerId) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<String>> + Send + 'static,
+    {
+        Self::new(
+            my_peer_id,
+            Arc::new(LogicalTrafficMetrics::new(
+                stats_manager.clone(),
+                network_name.clone(),
+                MetricName::TrafficBytesTx,
+                MetricName::TrafficPacketsTx,
+                MetricName::TrafficBytesTxByInstance,
+                MetricName::TrafficPacketsTxByInstance,
+                InstanceLabelKind::To,
+            )),
+            Arc::new(LogicalTrafficMetrics::new(
+                stats_manager.clone(),
+                network_name.clone(),
+                MetricName::TrafficControlBytesTx,
+                MetricName::TrafficControlPacketsTx,
+                MetricName::TrafficControlBytesTxByInstance,
+                MetricName::TrafficControlPacketsTxByInstance,
+                InstanceLabelKind::To,
+            )),
+            Arc::new(LogicalTrafficMetrics::new(
+                stats_manager.clone(),
+                network_name.clone(),
+                MetricName::TrafficBytesRx,
+                MetricName::TrafficPacketsRx,
+                MetricName::TrafficBytesRxByInstance,
+                MetricName::TrafficPacketsRxByInstance,
+                InstanceLabelKind::From,
+            )),
+            Arc::new(LogicalTrafficMetrics::new(
+                stats_manager,
+                network_name,
+                MetricName::TrafficControlBytesRx,
+                MetricName::TrafficControlPacketsRx,
+                MetricName::TrafficControlBytesRxByInstance,
+                MetricName::TrafficControlPacketsRxByInstance,
+                InstanceLabelKind::From,
+            )),
+            resolve_instance_id,
+        )
+    }
+
     pub fn new<F, Fut>(
         my_peer_id: PeerId,
         tx_data: Arc<LogicalTrafficMetrics>,

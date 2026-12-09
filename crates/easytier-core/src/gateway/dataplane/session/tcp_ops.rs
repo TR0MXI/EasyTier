@@ -107,18 +107,13 @@ where
     ) -> DataPlaneResult<DataPlaneOperationId> {
         Self::ensure_executor()?;
         let deadline = DataPlaneDeadline::from_optional_timeout(timeout);
-        let (listener, operation_id, cancel) = {
-            let mut state = self.lock_state();
-            let listener = Self::require_tcp_listener(&state, listener_id)?;
-            let (operation_id, cancel) = self.admit_locked(
-                &mut state,
-                DataPlaneOperationKind::TcpAccept,
-                Some(listener_id),
-                0,
-                true,
-            )?;
-            (listener, operation_id, cancel)
-        };
+        let (listener, operation_id, cancel) = self.admit_resource(
+            listener_id,
+            DataPlaneOperationKind::TcpAccept,
+            0,
+            true,
+            Self::require_tcp_listener,
+        )?;
         self.spawn_operation(operation_id, async move {
             let (stream, peer_addr) = Self::run_operation(cancel, deadline, async move {
                 listener.lock().await.accept().await
@@ -137,18 +132,13 @@ where
     ) -> DataPlaneResult<DataPlaneOperationId> {
         Self::ensure_executor()?;
         self.require_read_size(max_len)?;
-        let (stream, operation_id, cancel) = {
-            let mut state = self.lock_state();
-            let stream = Self::require_tcp(&state, stream_id)?;
-            let (operation_id, cancel) = self.admit_locked(
-                &mut state,
-                DataPlaneOperationKind::TcpRead,
-                Some(stream_id),
-                max_len,
-                false,
-            )?;
-            (stream, operation_id, cancel)
-        };
+        let (stream, operation_id, cancel) = self.admit_resource(
+            stream_id,
+            DataPlaneOperationKind::TcpRead,
+            max_len,
+            false,
+            Self::require_tcp,
+        )?;
         if max_len == 0 {
             self.complete_operation(
                 operation_id,
@@ -182,18 +172,13 @@ where
         data: Vec<u8>,
     ) -> DataPlaneResult<DataPlaneOperationId> {
         Self::ensure_executor()?;
-        let (stream, operation_id, cancel) = {
-            let mut state = self.lock_state();
-            let stream = Self::require_tcp(&state, stream_id)?;
-            let (operation_id, cancel) = self.admit_locked(
-                &mut state,
-                DataPlaneOperationKind::TcpWrite,
-                Some(stream_id),
-                0,
-                false,
-            )?;
-            (stream, operation_id, cancel)
-        };
+        let (stream, operation_id, cancel) = self.admit_resource(
+            stream_id,
+            DataPlaneOperationKind::TcpWrite,
+            0,
+            false,
+            Self::require_tcp,
+        )?;
         self.spawn_operation(operation_id, async move {
             let mut writer = stream
                 .write_deadline
@@ -214,18 +199,13 @@ where
         stream_id: DataPlaneResourceId,
     ) -> DataPlaneResult<DataPlaneOperationId> {
         Self::ensure_executor()?;
-        let (stream, operation_id, cancel) = {
-            let mut state = self.lock_state();
-            let stream = Self::require_tcp(&state, stream_id)?;
-            let (operation_id, cancel) = self.admit_locked(
-                &mut state,
-                DataPlaneOperationKind::TcpShutdownWrite,
-                Some(stream_id),
-                0,
-                false,
-            )?;
-            (stream, operation_id, cancel)
-        };
+        let (stream, operation_id, cancel) = self.admit_resource(
+            stream_id,
+            DataPlaneOperationKind::TcpShutdownWrite,
+            0,
+            false,
+            Self::require_tcp,
+        )?;
         self.spawn_operation(operation_id, async move {
             stream
                 .write_deadline

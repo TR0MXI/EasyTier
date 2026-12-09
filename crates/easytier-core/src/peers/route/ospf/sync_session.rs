@@ -106,6 +106,7 @@ pub(super) const INITIATOR_SESSION_LIVENESS_TIMEOUT: Duration = Duration::from_s
 // 与单个对端同步路由时使用的会话状态。
 #[derive(Debug)]
 pub(super) struct SyncRouteSession {
+    my_peer_id: PeerId,
     pub(super) dst_peer_id: PeerId,
     pub(super) dst_saved_peer_info_versions: DashMap<PeerId, VersionAndTouchTime>,
     pub(super) dst_saved_conn_info_version: DashMap<PeerId, VersionAndTouchTime>,
@@ -147,6 +148,7 @@ pub(super) struct SyncRouteSession {
 impl SyncRouteSession {
     pub(super) fn new(my_peer_id: PeerId, dst_peer_id: PeerId) -> Self {
         SyncRouteSession {
+            my_peer_id,
             dst_peer_id,
             dst_saved_peer_info_versions: DashMap::with_shard_amount(small_map_shard_amount()),
             dst_saved_conn_info_version: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -180,22 +182,34 @@ impl SyncRouteSession {
         }
     }
 
+    fn is_saved_version_up_to_date<K: Eq + std::hash::Hash>(
+        &self,
+        map: &DashMap<K, VersionAndTouchTime>,
+        key: &K,
+        owner_peer_id: PeerId,
+        version: Version,
+    ) -> bool {
+        if version == 0 || owner_peer_id == self.dst_peer_id {
+            // 版本为零或对端自身的记录不参与同步。
+            return true;
+        }
+        map.get(key).is_some_and(|v| {
+            v.touch();
+            v.get() >= version
+        })
+    }
+
     pub(super) fn check_saved_peer_info_update_to_date(
         &self,
         peer_id: PeerId,
         version: Version,
     ) -> bool {
-        if version == 0 || peer_id == self.dst_peer_id {
-            // 版本为零的节点信息不参与同步。
-            return true;
-        }
-        self.dst_saved_peer_info_versions
-            .get(&peer_id)
-            .map(|v| {
-                v.touch();
-                v.get() >= version
-            })
-            .unwrap_or(false)
+        self.is_saved_version_up_to_date(
+            &self.dst_saved_peer_info_versions,
+            &peer_id,
+            peer_id,
+            version,
+        )
     }
 
     pub(super) fn check_saved_conn_version_update_to_date(
@@ -203,17 +217,12 @@ impl SyncRouteSession {
         peer_id: PeerId,
         version: Version,
     ) -> bool {
-        if version == 0 || peer_id == self.dst_peer_id {
-            // 版本为零的连接位图不参与同步。
-            return true;
-        }
-        self.dst_saved_conn_info_version
-            .get(&peer_id)
-            .map(|v| {
-                v.touch();
-                v.get() >= version
-            })
-            .unwrap_or(false)
+        self.is_saved_version_up_to_date(
+            &self.dst_saved_conn_info_version,
+            &peer_id,
+            peer_id,
+            version,
+        )
     }
 
     pub(super) fn check_saved_foreign_network_version_update_to_date(
@@ -221,126 +230,88 @@ impl SyncRouteSession {
         foreign_network_key: &ForeignNetworkRouteInfoKey,
         version: Version,
     ) -> bool {
-        if version == 0 || foreign_network_key.peer_id == self.dst_peer_id {
-            // 版本为零的外部网络信息不参与同步。
-            return true;
-        }
-
-        self.dst_saved_foreign_network_versions
-            .get(foreign_network_key)
-            .map(|x| {
-                x.touch();
-                x.get() >= version
-            })
-            .unwrap_or(false)
+        self.is_saved_version_up_to_date(
+            &self.dst_saved_foreign_network_versions,
+            foreign_network_key,
+            foreign_network_key.peer_id,
+            version,
+        )
     }
 
-    pub(super) fn update_dst_saved_peer_info_version(
+    fn record_saved_version<K: Eq + std::hash::Hash>(
         &self,
-        infos: &[RoutePeerInfo],
-        dst_peer_id: PeerId,
+        map: &DashMap<K, VersionAndTouchTime>,
+        owner_peer_id: PeerId,
+        key: impl FnOnce() -> K,
+        version: Version,
+        skip_self: bool,
     ) {
-        for info in infos.iter() {
-            if info.peer_id == dst_peer_id {
-                // 不向目的节点回传其自身信息，无需为此记录版本。
-                continue;
-            }
-
-            self.dst_saved_peer_info_versions
-                .entry(info.peer_id)
-                .or_default()
-                .set_if_larger(info.version);
+        // 不记录对端自身；入站同步还须跳过本机记录，避免虚高版本号抑制后续合法本机同步。
+        if owner_peer_id == self.dst_peer_id || (skip_self && owner_peer_id == self.my_peer_id) {
+            return;
         }
+        map.entry(key()).or_default().set_if_larger(version);
     }
 
-    pub(super) fn update_dst_saved_received_peer_info_version(
-        &self,
-        infos: &[RoutePeerInfo],
-        dst_peer_id: PeerId,
-        my_peer_id: PeerId,
-    ) {
-        for info in infos.iter() {
-            // 入站同步跳过对端自身与本机记录：本机记录已在 update_peer_infos 中被忽略，
-            // 不得记录对端宣称的虚高本机版本号，否则会抑制后续合法本机更新的同步。
-            if info.peer_id == dst_peer_id || info.peer_id == my_peer_id {
-                continue;
-            }
-
-            self.dst_saved_peer_info_versions
-                .entry(info.peer_id)
-                .or_default()
-                .set_if_larger(info.version);
+    pub(super) fn record_peer_info_versions(&self, infos: &[RoutePeerInfo], skip_self: bool) {
+        for info in infos {
+            self.record_saved_version(
+                &self.dst_saved_peer_info_versions,
+                info.peer_id,
+                || info.peer_id,
+                info.version,
+                skip_self,
+            );
         }
     }
 
-    fn update_dst_saved_conn_bitmap_version(
-        &self,
-        conn_bitmap: &RouteConnBitmap,
-        dst_peer_id: PeerId,
-    ) {
-        for peer_id_version in conn_bitmap.peer_ids.iter() {
-            if peer_id_version.peer_id == dst_peer_id {
-                continue;
-            }
-
-            self.dst_saved_conn_info_version
-                .entry(peer_id_version.peer_id)
-                .or_default()
-                .set_if_larger(peer_id_version.version);
-        }
-    }
-
-    fn update_dst_saved_conn_peer_list_version(
-        &self,
-        conn_peer_list: &RouteConnPeerList,
-        dst_peer_id: PeerId,
-    ) {
-        for peer_conn_info in &conn_peer_list.peer_conn_infos {
-            let Some(peer_id_version) = peer_conn_info.peer_id else {
-                continue;
-            };
-            if peer_id_version.peer_id == dst_peer_id {
-                continue;
-            }
-
-            self.dst_saved_conn_info_version
-                .entry(peer_id_version.peer_id)
-                .or_default()
-                .set_if_larger(peer_id_version.version);
-        }
-    }
-
-    pub(super) fn update_dst_saved_conn_info_version(
-        &self,
-        conn_info: &ConnInfo,
-        dst_peer_id: PeerId,
-    ) {
+    pub(super) fn record_conn_info_versions(&self, conn_info: &ConnInfo, skip_self: bool) {
         match conn_info {
             ConnInfo::ConnBitmap(conn_bitmap) => {
-                self.update_dst_saved_conn_bitmap_version(conn_bitmap, dst_peer_id);
+                for peer_id_version in &conn_bitmap.peer_ids {
+                    self.record_saved_version(
+                        &self.dst_saved_conn_info_version,
+                        peer_id_version.peer_id,
+                        || peer_id_version.peer_id,
+                        peer_id_version.version,
+                        skip_self,
+                    );
+                }
             }
             ConnInfo::ConnPeerList(peer_list) => {
-                self.update_dst_saved_conn_peer_list_version(peer_list, dst_peer_id);
+                for peer_id_version in peer_list
+                    .peer_conn_infos
+                    .iter()
+                    .filter_map(|info| info.peer_id)
+                {
+                    self.record_saved_version(
+                        &self.dst_saved_conn_info_version,
+                        peer_id_version.peer_id,
+                        || peer_id_version.peer_id,
+                        peer_id_version.version,
+                        skip_self,
+                    );
+                }
             }
         }
     }
 
-    pub(super) fn update_dst_saved_foreign_network_version(
+    pub(super) fn record_foreign_network_versions(
         &self,
         foreign_network: &RouteForeignNetworkInfos,
-        dst_peer_id: PeerId,
+        skip_self: bool,
     ) {
         for item in &foreign_network.infos {
             let (Some(key), Some(value)) = (&item.key, &item.value) else {
                 continue;
             };
-            if key.peer_id == dst_peer_id {
-                continue;
-            }
-            self.dst_saved_foreign_network_versions
-                .entry(key.clone())
-                .or_default()
-                .set_if_larger(value.version);
+            self.record_saved_version(
+                &self.dst_saved_foreign_network_versions,
+                key.peer_id,
+                || key.clone(),
+                value.version,
+                skip_self,
+            );
         }
     }
 
@@ -451,18 +422,15 @@ impl SyncRouteSession {
         true
     }
 
+    fn prune_expired_versions<K: Eq + std::hash::Hash>(map: &DashMap<K, VersionAndTouchTime>) {
+        map.retain(|_, v| !v.is_expired());
+        map.shrink_to_fit();
+    }
+
     pub(super) fn clean_dst_saved_map(&self) {
-        self.dst_saved_peer_info_versions
-            .retain(|_, v| !v.is_expired());
-        self.dst_saved_peer_info_versions.shrink_to_fit();
-
-        self.dst_saved_conn_info_version
-            .retain(|_, v| !v.is_expired());
-        self.dst_saved_conn_info_version.shrink_to_fit();
-
-        self.dst_saved_foreign_network_versions
-            .retain(|_, v| !v.is_expired());
-        self.dst_saved_foreign_network_versions.shrink_to_fit();
+        Self::prune_expired_versions(&self.dst_saved_peer_info_versions);
+        Self::prune_expired_versions(&self.dst_saved_conn_info_version);
+        Self::prune_expired_versions(&self.dst_saved_foreign_network_versions);
     }
 
     pub(super) fn update_last_sync_succ_timestamp(

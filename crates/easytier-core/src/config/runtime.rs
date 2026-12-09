@@ -13,7 +13,7 @@ use super::{
 };
 
 /// 实例服务共享的运行配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CoreRuntimeConfig {
     /// 访问控制规则及白名单。
     pub acl: AclRuleConfig,
@@ -40,27 +40,6 @@ pub struct CoreRuntimeConfig {
     pub public_ipv6_auto: bool,
     /// 公网 IPv6 前缀提供方设置。
     pub public_ipv6_provider: PublicIpv6ProviderConfig,
-}
-
-impl Default for CoreRuntimeConfig {
-    fn default() -> Self {
-        Self {
-            acl: AclRuleConfig::default(),
-            dhcp_ipv4: false,
-            dhcp_ipv4_cidr: None,
-            dhcp_ipv6: false,
-            dhcp_ipv6_cidr: None,
-            gateway: GatewayRuntimeConfig::default(),
-            manual_routes: None,
-            proxy: ProxyRuntimeConfig::default(),
-            public_ipv6_auto: false,
-            public_ipv6_provider: PublicIpv6ProviderConfig {
-                provider_enabled: false,
-                configured_prefix: None,
-                provider_supported: false,
-            },
-        }
-    }
 }
 
 /// 同一版本的服务配置和节点配置快照。
@@ -137,8 +116,8 @@ impl CoreRuntimeConfigStore {
         config
     }
 
-    /// 在保留节点配置的同时修改服务配置。
-    pub fn update_services(&self, update: impl FnOnce(&mut CoreRuntimeConfig)) {
+    #[cfg(test)]
+    pub(crate) fn update_services(&self, update: impl FnOnce(&mut CoreRuntimeConfig)) {
         let _update = self.inner.update.lock();
         let mut config = self.inner.snapshot.load_full().as_ref().clone();
         update(&mut config.services);

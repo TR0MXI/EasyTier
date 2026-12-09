@@ -24,6 +24,42 @@ pub struct PortForwardConfig {
     pub proto: String,
 }
 
+#[cfg(feature = "web-client")]
+fn decode_port_forward_socket_addr(
+    addr: Option<easytier_proto::common::SocketAddr>,
+    field: &str,
+) -> anyhow::Result<SocketAddr> {
+    let addr = addr.ok_or_else(|| anyhow::anyhow!("port forward {field} is missing"))?;
+    let port = u16::try_from(addr.port)
+        .map_err(|_| anyhow::anyhow!("port forward {field} port out of range: {}", addr.port))?;
+    let ip = match addr
+        .ip
+        .ok_or_else(|| anyhow::anyhow!("port forward {field} has no IP address"))?
+    {
+        easytier_proto::common::socket_addr::Ip::Ipv4(ip) => std::net::IpAddr::V4(ip.into()),
+        easytier_proto::common::socket_addr::Ip::Ipv6(ip) => std::net::IpAddr::V6(ip.into()),
+    };
+    Ok(SocketAddr::new(ip, port))
+}
+
+impl PortForwardConfig {
+    #[cfg(feature = "web-client")]
+    pub(crate) fn try_from_pb(cfg: PortForwardConfigPb) -> anyhow::Result<Self> {
+        let bind_addr = decode_port_forward_socket_addr(cfg.bind_addr, "bind_addr")?;
+        let dst_addr = decode_port_forward_socket_addr(cfg.dst_addr, "dst_addr")?;
+        let proto = match SocketType::try_from(cfg.socket_type) {
+            Ok(SocketType::Tcp) => "tcp".to_owned(),
+            Ok(SocketType::Udp) => "udp".to_owned(),
+            _ => anyhow::bail!("invalid port forward socket_type: {}", cfg.socket_type),
+        };
+        Ok(Self {
+            bind_addr,
+            dst_addr,
+            proto,
+        })
+    }
+}
+
 impl From<PortForwardConfigPb> for PortForwardConfig {
     fn from(config: PortForwardConfigPb) -> Self {
         Self {

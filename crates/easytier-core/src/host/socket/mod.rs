@@ -99,25 +99,48 @@ impl WakerRegistry {
             waker.wake();
         }
     }
+}
 
-    fn wake_operations(&self, operations: &[HostOperationId]) {
-        if operations.is_empty() {
-            return;
-        }
-        let mut to_wake = Vec::with_capacity(operations.len());
-        {
-            let mut registered = self.wakers.lock();
-            for op in operations {
-                if let Some(waker) = registered.remove(op) {
-                    to_wake.push(waker);
-                }
+#[cfg(test)]
+macro_rules! impl_unsupported_host_tcp_io {
+    ($ty:ty) => {
+        impl crate::host::socket::HostTcpIo for $ty {
+            fn submit_read(
+                &self,
+                _handle: crate::host::socket::HostSocketHandle,
+                _operation: crate::host::socket::HostOperationId,
+                _capacity: usize,
+            ) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+
+            fn take_read(
+                &self,
+                _operation: crate::host::socket::HostOperationId,
+            ) -> std::task::Poll<std::io::Result<Vec<u8>>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::Unsupported.into()))
+            }
+
+            fn submit_write(
+                &self,
+                _handle: crate::host::socket::HostSocketHandle,
+                _operation: crate::host::socket::HostOperationId,
+                _source: &[u8],
+            ) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+
+            fn take_write(
+                &self,
+                _operation: crate::host::socket::HostOperationId,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::Unsupported.into()))
             }
         }
-        for waker in to_wake {
-            waker.wake();
-        }
-    }
+    };
 }
+#[cfg(test)]
+pub(in crate::host::socket) use impl_unsupported_host_tcp_io;
 
 pub(in crate::host) struct HostSocketRuntimeInner {
     pub(in crate::host) completion_epoch: AtomicU64,
@@ -175,15 +198,6 @@ impl HostSocketRuntime {
     pub fn notify_completions(&self) {
         self.inner.completion_epoch.fetch_add(1, Ordering::SeqCst);
         self.inner.wakers.wake_all();
-    }
-
-    /// 仅唤醒已完成的指定操作标识，避免在大量并发套接字下触发全量惊群唤醒。
-    pub fn notify_operations(&self, operations: &[HostOperationId]) {
-        if operations.is_empty() {
-            return;
-        }
-        self.inner.completion_epoch.fetch_add(1, Ordering::SeqCst);
-        self.inner.wakers.wake_operations(operations);
     }
 
     pub(in crate::host) fn next_operation(&self) -> HostOperationId {

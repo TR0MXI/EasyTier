@@ -26,7 +26,7 @@ pub trait ListenerConnectionCounter: Debug + Send + Sync {
 }
 
 #[derive(Debug)]
-struct EmptyConnectionCounter;
+pub(crate) struct EmptyConnectionCounter;
 
 impl ListenerConnectionCounter for EmptyConnectionCounter {
     fn get(&self) -> Option<u32> {

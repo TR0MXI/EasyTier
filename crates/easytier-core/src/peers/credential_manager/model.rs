@@ -170,7 +170,7 @@ impl CredentialEntry {
 
     pub(super) fn to_trusted_credential(&self) -> Option<TrustedCredentialPubkey> {
         Some(TrustedCredentialPubkey {
-            pubkey: decode_pubkey_b64(&self.pubkey)?,
+            pubkey: decode_pubkey_b64(&self.pubkey)?.to_vec(),
             groups: self.grant.groups.clone(),
             allow_relay: self.grant.allow_relay,
             expiry_unix: self.expiry_unix,
@@ -264,12 +264,8 @@ pub trait CredentialStorage: Send + Sync + 'static {
     fn store(&self, serialized_credentials: &str) -> anyhow::Result<()>;
 }
 
-pub(super) fn decode_pubkey_b64(s: &str) -> Option<Vec<u8>> {
-    let decoded = BASE64_STANDARD.decode(s).ok()?;
-    if decoded.len() != 32 {
-        return None;
-    }
-    Some(decoded)
+pub(super) fn decode_pubkey_b64(s: &str) -> Option<[u8; 32]> {
+    BASE64_STANDARD.decode(s).ok()?.try_into().ok()
 }
 
 pub(super) fn public_key_fingerprint(pubkey: &str) -> Option<String> {

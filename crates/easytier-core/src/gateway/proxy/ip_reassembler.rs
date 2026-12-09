@@ -373,8 +373,18 @@ mod tests {
         reassembler.remove_expired_packets();
         assert_eq!(1, reassembler.state.lock().packets.len());
 
-        std::thread::sleep(Duration::from_secs(2));
-        reassembler.remove_expired_packets();
+        let created_at = reassembler.state.lock().packets.front().unwrap().created_at;
+        let timeout = reassembler.timeout;
+        reassembler
+            .state
+            .lock()
+            .remove_expired(created_at + timeout, timeout);
+        assert_eq!(1, reassembler.state.lock().packets.len());
+
+        reassembler
+            .state
+            .lock()
+            .remove_expired(created_at + timeout + Duration::from_nanos(1), timeout);
         assert_eq!(0, reassembler.state.lock().packets.len());
     }
 

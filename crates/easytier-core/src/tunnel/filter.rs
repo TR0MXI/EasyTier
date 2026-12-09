@@ -130,19 +130,6 @@ impl TunnelFilter for EmptyFilter {
     fn filter_output(&self) {}
 }
 
-/// 将单个过滤器转换为过滤链的接口。
-pub trait ToTunnelChain {
-    /// 以当前过滤器创建过滤链。
-    fn to_chain(self) -> TunnelFilterChain<EmptyFilter, Self>
-    where
-        Self: Sized,
-    {
-        TunnelFilterChain::new(EmptyFilter, self)
-    }
-}
-
-impl<O, T: TunnelFilter<FilterOutput = O>> ToTunnelChain for T {}
-
 /// 在收发时应用过滤器的隧道。
 pub struct TunnelWithFilter<T, F> {
     inner: T,
@@ -238,53 +225,6 @@ where
     }
 }
 
-/// 保存收发包副本的记录器。
-pub struct PacketRecorderTunnelFilter {
-    /// 已接收的数据包集合。
-    pub received: Arc<parking_lot::Mutex<Vec<ZCPacket>>>,
-    /// 已发送的数据包集合。
-    pub sent: Arc<parking_lot::Mutex<Vec<ZCPacket>>>,
-}
-
-impl TunnelFilter for PacketRecorderTunnelFilter {
-    type FilterOutput = (Vec<ZCPacket>, Vec<ZCPacket>);
-
-    fn before_send(&self, data: SinkItem) -> Option<SinkItem> {
-        self.sent.lock().push(data.clone());
-        Some(data)
-    }
-
-    fn after_received(&self, data: StreamItem) -> Option<StreamItem> {
-        match data {
-            Ok(v) => {
-                self.received.lock().push(v.clone());
-                Some(Ok(v))
-            }
-            Err(e) => Some(Err(e)),
-        }
-    }
-
-    fn filter_output(&self) -> Self::FilterOutput {
-        (self.sent.lock().clone(), self.received.lock().clone())
-    }
-}
-
-impl Default for PacketRecorderTunnelFilter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PacketRecorderTunnelFilter {
-    /// 创建记录收发数据包的过滤器。
-    pub fn new() -> Self {
-        Self {
-            received: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            sent: Arc::new(parking_lot::Mutex::new(Vec::new())),
-        }
-    }
-}
-
 /// 统计隧道吞吐量的过滤器。
 pub struct StatsRecorderTunnelFilter {
     throughput: Arc<Throughput>,
@@ -325,11 +265,6 @@ impl StatsRecorderTunnelFilter {
         Self {
             throughput: Arc::new(Throughput::new()),
         }
-    }
-
-    /// 取得共享的吞吐统计。
-    pub fn get_throughput(&self) -> Arc<Throughput> {
-        self.throughput.clone()
     }
 }
 

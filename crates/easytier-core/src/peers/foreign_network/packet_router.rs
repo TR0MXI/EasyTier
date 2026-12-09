@@ -1,10 +1,7 @@
 use super::*;
 
 struct ForeignNetworkForwardCounters {
-    forward_data_bytes: CounterHandle,
-    forward_data_packets: CounterHandle,
-    forward_control_bytes: CounterHandle,
-    forward_control_packets: CounterHandle,
+    forward: ForwardTrafficCounters,
     rx_bytes: CounterHandle,
     rx_packets: CounterHandle,
 }
@@ -35,16 +32,7 @@ impl ForeignNetworkPacketRouter {
         let label_set =
             LabelSet::new().with_label_type(LabelType::NetworkName(network_name.clone()));
         let counters = ForeignNetworkForwardCounters {
-            forward_data_bytes: stats_mgr
-                .get_counter(MetricName::TrafficBytesForwarded, label_set.clone()),
-            forward_data_packets: stats_mgr
-                .get_counter(MetricName::TrafficPacketsForwarded, label_set.clone()),
-            forward_control_bytes: stats_mgr
-                .get_counter(MetricName::TrafficControlBytesForwarded, label_set.clone()),
-            forward_control_packets: stats_mgr.get_counter(
-                MetricName::TrafficControlPacketsForwarded,
-                label_set.clone(),
-            ),
+            forward: ForwardTrafficCounters::new(&stats_mgr, &label_set),
             rx_bytes: stats_mgr.get_counter(MetricName::TrafficBytesSelfRx, label_set.clone()),
             rx_packets: stats_mgr.get_counter(MetricName::TrafficPacketsRx, label_set),
         };
@@ -129,7 +117,6 @@ impl ForeignNetworkPacketRouter {
                     let item_from_peer_id = item_hdr.from_peer_id.get();
                     let item_to_peer_id = item_hdr.to_peer_id.get();
                     let item_packet_type = item_hdr.packet_type;
-                    let item_is_encrypted = item_hdr.is_encrypted();
                     if item_to_peer_id != my_node_id {
                         tracing::warn!(
                             ?item_from_peer_id,
@@ -154,33 +141,15 @@ impl ForeignNetworkPacketRouter {
                             .record_rx(item_from_peer_id, item_packet_type, buf_len as u64)
                             .await;
                     }
-                    if relay_peer_map.is_secure_mode_enabled() {
-                        if item_is_encrypted {
-                            match relay_peer_map.decrypt_if_needed(&mut zc_packet).await {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    tracing::error!("secure session not found");
-                                    continue;
-                                }
-                                Err(e) => {
-                                    tracing::error!(?e, "secure decrypt failed");
-                                    continue;
-                                }
-                            }
-                        } else if !is_unencrypted_foreign_local_delivery_allowed(
-                            true,
-                            ingress,
-                            item_from_peer_id,
-                            peer_map.has_live_peer(item_from_peer_id),
-                        ) {
-                            tracing::warn!(
-                                from_peer_id = item_from_peer_id,
-                                packet_type = item_packet_type,
-                                ?ingress,
-                                "dropping unencrypted relayed or spoofed packet in foreign network secure mode"
-                            );
-                            continue;
-                        }
+                    if !relay_peer_map
+                        .verify_and_decrypt_local(&mut zc_packet, |from| {
+                            !(ingress.requires_end_to_end_relay_decryption(true, from)
+                                || (matches!(ingress, PeerPacketIngress::ForeignParent { .. })
+                                    && peer_map.has_live_peer(from)))
+                        })
+                        .await
+                    {
+                        continue;
                     }
 
                     if item_packet_type == PacketType::TaRpc as u8
@@ -205,7 +174,7 @@ impl ForeignNetworkPacketRouter {
                     );
                 }
             } else {
-                if !advance_forward_counter(&mut zc_packet) {
+                if !crate::peers::advance_forward_counter(&mut zc_packet) {
                     continue;
                 }
                 if is_relay_data_packet_type(packet_type) {
@@ -228,60 +197,38 @@ impl ForeignNetworkPacketRouter {
                     }
                 }
 
-                match traffic_kind(packet_type) {
-                    TrafficKind::Data => {
-                        counters.forward_data_bytes.add(buf_len as u64);
-                        counters
-                            .forward_data_packets
-                            .add(zc_packet.batch_len() as u64);
-                    }
-                    TrafficKind::Control => {
-                        counters.forward_control_bytes.add(buf_len as u64);
-                        counters
-                            .forward_control_packets
-                            .add(zc_packet.batch_len() as u64);
-                    }
-                }
+                counters
+                    .forward
+                    .record(packet_type, buf_len as u64, zc_packet.batch_len() as u64);
 
                 let policy =
                     crate::peers::route::forwarded_next_hop_policy(zc_packet.peer_manager_header());
                 let gateway_peer_id = peer_map.get_gateway_peer_id(to_peer_id, policy.clone());
 
-                match gateway_peer_id {
+                let sent = match gateway_peer_id {
                     Some(peer_id) if peer_map.has_live_peer(peer_id) => {
                         if peer_id != to_peer_id && is_locally_originated {
-                            if let Err(e) =
-                                relay_peer_map.send_msg(zc_packet, to_peer_id, policy).await
-                            {
-                                tracing::error!(
-                                    ?e,
-                                    "send packet to foreign peer inside relay peer map failed"
-                                );
-                            } else if is_locally_originated {
-                                traffic_metrics
-                                    .record_tx_batch(
-                                        to_peer_id,
-                                        packet_type,
-                                        buf_len as u64,
-                                        packet_count,
-                                    )
-                                    .await;
+                            match relay_peer_map.send_msg(zc_packet, to_peer_id, policy).await {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    tracing::error!(
+                                        ?e,
+                                        "send packet to foreign peer inside relay peer map failed"
+                                    );
+                                    false
+                                }
                             }
-                        } else if let Err(e) = peer_map.send_msg_directly(zc_packet, peer_id).await
-                        {
-                            tracing::error!(
-                                ?e,
-                                "send packet to foreign peer inside peer map failed"
-                            );
-                        } else if is_locally_originated {
-                            traffic_metrics
-                                .record_tx_batch(
-                                    to_peer_id,
-                                    packet_type,
-                                    buf_len as u64,
-                                    packet_count,
-                                )
-                                .await;
+                        } else {
+                            match peer_map.send_msg_directly(zc_packet, peer_id).await {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    tracing::error!(
+                                        ?e,
+                                        "send packet to foreign peer inside peer map failed"
+                                    );
+                                    false
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -296,73 +243,29 @@ impl ForeignNetworkPacketRouter {
                             via_peer,
                             PacketType::ForeignNetworkPacket as u8,
                         );
-                        if let Err(e) = pm_sender.send(foreign_packet).await {
-                            tracing::error!("send packet to peer with pm failed: {:?}", e);
-                        } else if is_locally_originated {
-                            traffic_metrics
-                                .record_tx_batch(
-                                    to_peer_id,
-                                    packet_type,
-                                    buf_len as u64,
-                                    packet_count,
-                                )
-                                .await;
+                        match pm_sender.send(foreign_packet).await {
+                            Ok(()) => true,
+                            Err(e) => {
+                                tracing::error!("send packet to peer with pm failed: {:?}", e);
+                                false
+                            }
                         }
                     }
                 };
+                if sent && is_locally_originated {
+                    traffic_metrics
+                        .record_tx_batch(to_peer_id, packet_type, buf_len as u64, packet_count)
+                        .await;
+                }
             }
         }
     }
 }
 
-fn is_unencrypted_foreign_local_delivery_allowed(
-    secure_mode_enabled: bool,
-    ingress: PeerPacketIngress,
-    from_peer_id: PeerId,
-    sender_is_live_direct_peer: bool,
-) -> bool {
-    if ingress.requires_end_to_end_relay_decryption(secure_mode_enabled, from_peer_id) {
-        return false;
-    }
-    if secure_mode_enabled
-        && matches!(ingress, PeerPacketIngress::ForeignParent { .. })
-        && sender_is_live_direct_peer
-    {
-        return false;
-    }
-    true
-}
-
-fn advance_forward_counter(packet: &mut ZCPacket) -> bool {
-    let Some(hdr) = packet.mut_peer_manager_header() else {
-        return false;
-    };
-    if hdr.forward_counter > 7 {
-        tracing::warn!(?hdr, "foreign network forward counter exceed, drop packet");
-        return false;
-    }
-    if hdr.forward_counter > 2 && hdr.is_latency_first() {
-        tracing::trace!(
-            ?hdr,
-            "set_latency_first false in foreign network because too many hop"
-        );
-        hdr.set_latency_first(false);
-    }
-    hdr.forward_counter += 1;
-    let forward_counter = hdr.forward_counter;
-    let latency_first = hdr.is_latency_first();
-    packet.for_each_packet_mut(|item| {
-        if let Some(header) = item.mut_peer_manager_header() {
-            header.forward_counter = forward_counter;
-            header.set_latency_first(latency_first);
-        }
-    });
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peers::advance_forward_counter;
 
     #[test]
     fn advance_forward_counter_increments_and_drops_loops() {
@@ -389,21 +292,12 @@ mod tests {
 
     #[tokio::test]
     async fn secure_mode_router_drops_spoofed_rpc_and_preserves_direct_and_sibling_paths() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-        use easytier_proto::common::SecureModeConfig;
-
         use crate::config::{PeerConnId, PeerConnectionOrigin};
-        use crate::peers::test_support::TestPeerConfig;
+        use crate::peers::test_support::{TestPeerConfig, secure_mode_config};
 
-        let params: snow::params::NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
-        let kp = snow::Builder::new(params).generate_keypair().unwrap();
         let parent_context = Arc::new(
             TestPeerConfig::default()
-                .with_secure_mode(SecureModeConfig {
-                    enabled: true,
-                    local_private_key: Some(BASE64_STANDARD.encode(&kp.private)),
-                    local_public_key: Some(BASE64_STANDARD.encode(&kp.public)),
-                })
+                .with_secure_mode(secure_mode_config(1))
                 .build(),
         );
         let my_node_id = 100;
@@ -432,63 +326,23 @@ mod tests {
             conn_id: PeerConnId::nil(),
             origin: PeerConnectionOrigin::Listener,
         };
+        let sibling_ingress = PeerPacketIngress::ForeignParent { peer_id: Some(30) };
+        let unverified_parent = PeerPacketIngress::ForeignParent { peer_id: None };
 
-        // 1. 直连凭证节点 10 伪造邻居 20 的未加密 RpcReq：必须丢弃。
-        let mut spoofed_neighbor = ZCPacket::new_with_payload(b"spoofed-20");
-        spoofed_neighbor.fill_peer_manager_hdr(20, my_node_id, PacketType::RpcReq as u8);
-        packet_tx
-            .send_with_ingress(spoofed_neighbor, direct_ingress)
-            .await
-            .unwrap();
-
-        // 2. 直连节点 10 伪造本服务器 ID：必须丢弃。
-        let mut spoofed_self = ZCPacket::new_with_payload(b"spoofed-self");
-        spoofed_self.fill_peer_manager_hdr(my_node_id, my_node_id, PacketType::RpcReq as u8);
-        packet_tx
-            .send_with_ingress(spoofed_self, direct_ingress)
-            .await
-            .unwrap();
-
-        // 3. 同级公网服务器 30 经父网络送来伪造内层源 20 的未加密 RpcReq：必须丢弃。
-        let mut spoofed_parent = ZCPacket::new_with_payload(b"spoofed-via-parent");
-        spoofed_parent.fill_peer_manager_hdr(20, my_node_id, PacketType::RpcReq as u8);
-        packet_tx
-            .send_with_ingress(
-                spoofed_parent,
-                PeerPacketIngress::ForeignParent { peer_id: Some(30) },
-            )
-            .await
-            .unwrap();
-
-        // 3b. 父网络未认证来源（ForeignParent { peer_id: None }）送来未加密 RpcReq：必须丢弃。
-        let mut unverified_parent = ZCPacket::new_with_payload(b"unverified-parent");
-        unverified_parent.fill_peer_manager_hdr(30, my_node_id, PacketType::RpcReq as u8);
-        packet_tx
-            .send_with_ingress(
-                unverified_parent,
-                PeerPacketIngress::ForeignParent { peer_id: None },
-            )
-            .await
-            .unwrap();
-
-        // 4. 直连节点 10 发送自身的未加密 RpcReq（如直连或兼容旧节点）：必须放行。
-        let mut direct_own = ZCPacket::new_with_payload(b"direct-10");
-        direct_own.fill_peer_manager_hdr(10, my_node_id, PacketType::RpcReq as u8);
-        packet_tx
-            .send_with_ingress(direct_own, direct_ingress)
-            .await
-            .unwrap();
-
-        // 5. 同级公网服务器 30 发送自身的未加密 RpcReq：必须放行。
-        let mut sibling_own = ZCPacket::new_with_payload(b"sibling-30");
-        sibling_own.fill_peer_manager_hdr(30, my_node_id, PacketType::RpcReq as u8);
-        packet_tx
-            .send_with_ingress(
-                sibling_own,
-                PeerPacketIngress::ForeignParent { peer_id: Some(30) },
-            )
-            .await
-            .unwrap();
+        // 1) 直连伪造邻居 / 2) 直连伪造本节点 / 3) 同级父网络伪造邻居 / 3b) 未认证父网络：均须丢弃；
+        // 4) 直连节点自身 / 5) 已认证同级公网服务器自身：均须放行。
+        for (payload, from_peer_id, ingress) in [
+            (b"spoofed-20".as_slice(), 20, direct_ingress),
+            (b"spoofed-self".as_slice(), my_node_id, direct_ingress),
+            (b"spoofed-via-parent".as_slice(), 20, sibling_ingress),
+            (b"unverified-parent".as_slice(), 30, unverified_parent),
+            (b"direct-10".as_slice(), 10, direct_ingress),
+            (b"sibling-30".as_slice(), 30, sibling_ingress),
+        ] {
+            let mut pkt = ZCPacket::new_with_payload(payload);
+            pkt.fill_peer_manager_hdr(from_peer_id, my_node_id, PacketType::RpcReq as u8);
+            packet_tx.send_with_ingress(pkt, ingress).await.unwrap();
+        }
 
         drop(packet_tx);
         router_task.await.unwrap();

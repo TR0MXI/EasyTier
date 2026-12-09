@@ -51,18 +51,13 @@ where
     ) -> DataPlaneResult<DataPlaneOperationId> {
         Self::ensure_executor()?;
         self.require_read_size(max_len)?;
-        let (socket, operation_id, cancel) = {
-            let mut state = self.lock_state();
-            let socket = Self::require_udp(&state, socket_id)?;
-            let (operation_id, cancel) = self.admit_locked(
-                &mut state,
-                DataPlaneOperationKind::UdpReceive,
-                Some(socket_id),
-                max_len,
-                false,
-            )?;
-            (socket, operation_id, cancel)
-        };
+        let (socket, operation_id, cancel) = self.admit_resource(
+            socket_id,
+            DataPlaneOperationKind::UdpReceive,
+            max_len,
+            false,
+            Self::require_udp,
+        )?;
         self.spawn_operation(operation_id, async move {
             let (data, peer_addr, truncated) = socket
                 .read_deadline
@@ -88,18 +83,13 @@ where
         data: Vec<u8>,
     ) -> DataPlaneResult<DataPlaneOperationId> {
         Self::ensure_executor()?;
-        let (socket, operation_id, cancel) = {
-            let mut state = self.lock_state();
-            let socket = Self::require_udp(&state, socket_id)?;
-            let (operation_id, cancel) = self.admit_locked(
-                &mut state,
-                DataPlaneOperationKind::UdpSend,
-                Some(socket_id),
-                0,
-                false,
-            )?;
-            (socket, operation_id, cancel)
-        };
+        let (socket, operation_id, cancel) = self.admit_resource(
+            socket_id,
+            DataPlaneOperationKind::UdpSend,
+            0,
+            false,
+            Self::require_udp,
+        )?;
         self.spawn_operation(operation_id, async move {
             let len = socket
                 .write_deadline

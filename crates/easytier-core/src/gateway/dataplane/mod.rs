@@ -33,7 +33,7 @@ use crate::{
             traits::TcpProxyStream,
             wrapped_transport::{WrappedTransportKind, WrappedTransportProxyModule},
         },
-        smoltcp::{Net, UdpSocket},
+        smoltcp::Net,
     },
     packet::{PacketType, ZCPacket},
     peers::{
@@ -82,7 +82,6 @@ use self::{
 };
 
 pub(crate) use self::resource::DataPlaneConsumerLease;
-use self::tcp::DataPlaneTcpStreamRoute;
 pub use self::{
     error::{DataPlaneError, DataPlaneErrorKind},
     operation::{
@@ -138,25 +137,6 @@ impl DataPlaneTcpConnectOptions {
     }
 }
 
-pub(super) struct DataPlaneUdpIo(UdpSocket);
-
-impl DataPlaneUdpIo {
-    pub async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize, std::io::Error> {
-        self.0.send_to(buf, addr).await
-    }
-
-    pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), std::io::Error> {
-        self.0.recv_from(buf).await
-    }
-
-    pub async fn recv_from_limited(
-        &self,
-        max_len: usize,
-    ) -> Result<(Vec<u8>, SocketAddr, bool), std::io::Error> {
-        self.0.recv_from_limited(max_len).await
-    }
-}
-
 pub(super) enum FlowData {
     Tcp {
         _reservation: Arc<dyn Any + Send + Sync>,
@@ -165,9 +145,6 @@ pub(super) enum FlowData {
     DataPlaneRoute,
     Udp,
 }
-
-const TCP_ENTRY: FlowKind = FlowKind::Tcp;
-const TCP_LISTEN_ENTRY: FlowKind = FlowKind::TcpListen;
 
 type FlowSet = Arc<FlowTable<FlowData>>;
 pub(super) enum DataPlaneTcpIo {
@@ -278,7 +255,7 @@ where
             }
             return PeerPacketFilterResult::Pass(packet);
         }
-        let route = self.entries.route_peer_packet(&packet, true);
+        let route = self.entries.route_peer_packet(&packet);
         let (entry_key, tcp_flags) = match route {
             PeerPacketRoute::Pass => return PeerPacketFilterResult::Pass(packet),
             PeerPacketRoute::Unmatched { entry, tcp_flags } => {
@@ -347,14 +324,32 @@ where
         host: Arc<H>,
         socket_context: SocketContext,
     ) -> Arc<Self> {
-        let (packet_sender, packet_recv) = mpsc::channel(1024);
+        Self::new_inner(
+            runtime_config,
+            Arc::downgrade(&packet_io),
+            transport_proxy.map(Arc::downgrade),
+            host,
+            socket_context,
+            1024,
+        )
+    }
+
+    fn new_inner(
+        runtime_config: CoreRuntimeConfigStore,
+        packet_io: Weak<PeerPacketIo>,
+        transport_proxy: Option<Weak<WrappedTransportProxyModule>>,
+        host: Arc<H>,
+        socket_context: SocketContext,
+        channel_capacity: usize,
+    ) -> Arc<Self> {
+        let (packet_sender, packet_recv) = mpsc::channel(channel_capacity);
         Arc::new(Self {
             operation: Mutex::new(()),
             runtime_started: AtomicBool::new(false),
             runtime_guard: DataPlaneIoGuard::new(),
             runtime_config,
-            packet_io: Arc::downgrade(&packet_io),
-            transport_proxy: transport_proxy.map(Arc::downgrade),
+            packet_io,
+            transport_proxy,
             host,
             socket_context,
 
@@ -423,7 +418,7 @@ where
                         had_net,
                         data_plane_active,
                         removed_entries = cleared.removed,
-                        entry_count = cleared.count.current,
+                        entry_count = cleared.current,
                         entries_len = entries.len(),
                         "data plane waiting for consumers"
                     );
@@ -457,7 +452,7 @@ where
                         ?old_ipv4,
                         ?cur_ipv4,
                         removed_entries = cleared.removed,
-                        new_entry_count = cleared.count.current,
+                        new_entry_count = cleared.current,
                         new_entries_len = entries.len(),
                         "data plane reset flows complete"
                     );
@@ -576,7 +571,7 @@ where
             && self.entries.contains_key(&FlowKey {
                 src: dst_addr,
                 dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                kind: TCP_LISTEN_ENTRY,
+                kind: FlowKind::TcpListen,
             });
 
         let packet_io = self.packet_io.upgrade().ok_or_else(|| {
@@ -602,57 +597,31 @@ where
         let transport_proxy = check_wrapped
             .then(|| self.transport_proxy.as_ref().and_then(Weak::upgrade))
             .flatten();
-        let (quic_ready, quic_allowed) = if let Some(proxy) = &transport_proxy {
-            let ready = options
-                .deadline
-                .run(async {
-                    Ok::<_, DataPlaneError>(
-                        proxy.source_connect_ready(WrappedTransportKind::Quic).await,
-                    )
-                })
-                .await?;
-            let allowed = if ready {
-                options
-                    .deadline
-                    .run(async {
-                        Ok::<_, DataPlaneError>(
-                            packet_io.check_allow_quic_to_dst(&dst_addr.ip()).await,
-                        )
-                    })
-                    .await?
-            } else {
-                false
-            };
-            (ready, allowed)
-        } else {
-            (false, false)
+        let (quic_ready, quic_allowed) = match &transport_proxy {
+            Some(proxy) => {
+                Self::check_wrapped_transport(
+                    proxy,
+                    &packet_io,
+                    WrappedTransportKind::Quic,
+                    dst_addr.ip(),
+                    options.deadline,
+                )
+                .await?
+            }
+            None => (false, false),
         };
-        let (kcp_ready, kcp_allowed) = if let Some(proxy) = &transport_proxy
-            && !(quic_ready && quic_allowed)
-        {
-            let ready = options
-                .deadline
-                .run(async {
-                    Ok::<_, DataPlaneError>(
-                        proxy.source_connect_ready(WrappedTransportKind::Kcp).await,
-                    )
-                })
-                .await?;
-            let allowed = if ready {
-                options
-                    .deadline
-                    .run(async {
-                        Ok::<_, DataPlaneError>(
-                            packet_io.check_allow_kcp_to_dst(&dst_addr.ip()).await,
-                        )
-                    })
-                    .await?
-            } else {
-                false
-            };
-            (ready, allowed)
-        } else {
-            (false, false)
+        let (kcp_ready, kcp_allowed) = match &transport_proxy {
+            Some(proxy) if !(quic_ready && quic_allowed) => {
+                Self::check_wrapped_transport(
+                    proxy,
+                    &packet_io,
+                    WrappedTransportKind::Kcp,
+                    dst_addr.ip(),
+                    options.deadline,
+                )
+                .await?
+            }
+            _ => (false, false),
         };
 
         Ok(DataPlaneTcpRouteInput {
@@ -669,6 +638,35 @@ where
         })
     }
 
+    async fn check_wrapped_transport(
+        proxy: &WrappedTransportProxyModule,
+        packet_io: &PeerPacketIo,
+        kind: WrappedTransportKind,
+        dst_ip: IpAddr,
+        deadline: DataPlaneDeadline,
+    ) -> DataPlaneResult<(bool, bool)> {
+        let ready = deadline
+            .run(async { Ok::<_, DataPlaneError>(proxy.source_connect_ready(kind).await) })
+            .await?;
+        let allowed = if ready {
+            deadline
+                .run(async {
+                    Ok::<_, DataPlaneError>(match kind {
+                        WrappedTransportKind::Quic => {
+                            packet_io.check_allow_quic_to_dst(&dst_ip).await
+                        }
+                        WrappedTransportKind::Kcp => {
+                            packet_io.check_allow_kcp_to_dst(&dst_ip).await
+                        }
+                    })
+                })
+                .await?
+        } else {
+            false
+        };
+        Ok((ready, allowed))
+    }
+
     async fn connect_smoltcp_tcp(
         &self,
         dst_addr: SocketAddr,
@@ -676,7 +674,7 @@ where
         data_plane_ref: DataPlaneLease,
     ) -> DataPlaneResult<DataPlaneTcpStream> {
         let (ipv4_addr, smoltcp_net, generation) = self.wait_data_plane_net(deadline).await?;
-        let listen_options = TcpListenOptions::port_lease("0.0.0.0:0".parse().unwrap());
+        let listen_options = TcpListenOptions::port_lease(SocketAddr::from(([0, 0, 0, 0], 0)));
         let reservation = generation
             .while_open(
                 deadline.run(
@@ -695,12 +693,12 @@ where
             .map_err(DataPlaneError::from)?
             .port();
         let local_addr = SocketAddr::new(IpAddr::V4(ipv4_addr.address()), local_port);
-        let (flow, _) = FlowLease::register(
+        let flow = FlowLease::register(
             self.entries.clone(),
             FlowKey {
                 src: local_addr,
                 dst: dst_addr,
-                kind: TCP_ENTRY,
+                kind: FlowKind::Tcp,
             },
             FlowData::Tcp {
                 _reservation: reservation,
@@ -715,7 +713,7 @@ where
             DataPlaneTcpIo::Smoltcp(stream),
             local_addr,
             Some(data_plane_ref),
-            DataPlaneTcpStreamRoute::Outbound { _flow: flow },
+            Some(flow),
             generation,
         ))
     }
@@ -737,7 +735,7 @@ where
             DataPlaneTcpIo::External(Box::new(socket)),
             local_addr,
             None,
-            DataPlaneTcpStreamRoute::External,
+            None,
             self.runtime_guard.clone(),
         ))
     }
@@ -776,7 +774,7 @@ where
             DataPlaneTcpIo::External(stream),
             source_addr,
             None,
-            DataPlaneTcpStreamRoute::External,
+            None,
             self.runtime_guard.clone(),
         ))
     }
@@ -939,7 +937,7 @@ where
             FlowKey {
                 src: local_addr,
                 dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                kind: TCP_LISTEN_ENTRY,
+                kind: FlowKind::TcpListen,
             },
             FlowData::DataPlaneRoute,
         )
@@ -1018,10 +1016,9 @@ where
             .await?;
         generation.ensure_open()?;
         let local_addr = smol.local_addr().map_err(DataPlaneError::from)?;
-        let socket = Arc::new(DataPlaneUdpIo(smol));
 
         Ok(DataPlaneUdpSocket {
-            socket,
+            socket: smol,
             _bind_flow: bind_flow,
             local_addr,
             _data_plane_lease: data_plane_ref,

@@ -13,10 +13,7 @@ use crate::{
         tcp_proxy_engine::{TcpNatEntrySnapshot, TcpProxyMode, TcpProxyNicContext},
         tcp_proxy_service::TcpProxyService,
         traits::{ProxyRuntimeInfo, TcpProxyDestinationConnector, TcpProxyStream},
-        wrapped_tcp_proxy::{
-            WrappedTcpProxyNicContext, WrappedTcpProxyTransport,
-            try_process_wrapped_tcp_packet_from_nic,
-        },
+        wrapped_tcp_proxy::{WrappedTcpProxyNicContext, try_process_wrapped_tcp_packet_from_nic},
         wrapped_transport_destination::{
             WrappedTransportDestinationIngresses, WrappedTransportDestinationLifecycle,
             WrappedTransportDestinationModule,
@@ -191,45 +188,6 @@ where
         )
     }
 
-    async fn start_service(self: &Arc<Self>) -> Result<PipelineRegistrationGuard, anyhow::Error> {
-        let service = {
-            let mut active = self.service.lock();
-            if active.is_some() {
-                anyhow::bail!("wrapped transport source is already started");
-            }
-            let service = self.build_service();
-            active.replace(service.clone());
-            service
-        };
-        self.runtime.latch_smoltcp();
-        let guard = self
-            .packets
-            .register_nic_filter(Arc::new(WrappedTransportSourceFilter {
-                source: Arc::downgrade(self),
-            }));
-        service.register_peer_pipeline();
-        if let Err(error) = service.start(false).await {
-            guard.close();
-            self.stop_service().await;
-            return Err(anyhow::Error::new(error));
-        }
-        Ok(guard)
-    }
-
-    async fn stop_service(&self) {
-        let service = self.service.lock().take();
-        if let Some(service) = service {
-            service.stop_and_wait().await;
-        }
-    }
-
-    fn source_entry_snapshots(&self) -> Vec<TcpNatEntrySnapshot> {
-        self.service
-            .lock()
-            .as_ref()
-            .map_or_else(Vec::new, |service| service.engine().list_entries())
-    }
-
     async fn try_process_nic_packet(&self, packet: &mut ZCPacket) -> bool {
         let Some(service) = self.service.lock().clone() else {
             return false;
@@ -254,10 +212,7 @@ where
         try_process_wrapped_tcp_packet_from_nic(
             packet,
             WrappedTcpProxyNicContext {
-                transport: match transport {
-                    WrappedTransportKind::Kcp => WrappedTcpProxyTransport::Kcp,
-                    WrappedTransportKind::Quic => WrappedTcpProxyTransport::Quic,
-                },
+                transport,
                 my_peer_id: self.packets.my_peer_id(),
                 local_ipv4: snapshot.virtual_ipv4,
                 smoltcp_enabled: snapshot.smoltcp_enabled,
@@ -292,15 +247,42 @@ where
     H: DirectConnectorHost + TcpHolePunchHost,
 {
     async fn start(self: Arc<Self>) -> anyhow::Result<PipelineRegistrationGuard> {
-        self.start_service().await
+        let service = {
+            let mut active = self.service.lock();
+            if active.is_some() {
+                anyhow::bail!("wrapped transport source is already started");
+            }
+            let service = self.build_service();
+            active.replace(service.clone());
+            service
+        };
+        self.runtime.latch_smoltcp();
+        let guard = self
+            .packets
+            .register_nic_filter(Arc::new(WrappedTransportSourceFilter {
+                source: Arc::downgrade(&self),
+            }));
+        service.register_peer_pipeline();
+        if let Err(error) = service.start(false).await {
+            guard.close();
+            self.stop().await;
+            return Err(anyhow::Error::new(error));
+        }
+        Ok(guard)
     }
 
     async fn stop(&self) {
-        self.stop_service().await;
+        let service = self.service.lock().take();
+        if let Some(service) = service {
+            service.stop_and_wait().await;
+        }
     }
 
     fn entry_snapshots(&self) -> Vec<TcpNatEntrySnapshot> {
-        self.source_entry_snapshots()
+        self.service
+            .lock()
+            .as_ref()
+            .map_or_else(Vec::new, |service| service.engine().list_entries())
     }
 
     fn is_started(&self) -> bool {

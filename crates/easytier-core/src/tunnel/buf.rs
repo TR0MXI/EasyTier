@@ -25,12 +25,6 @@ impl<T: Buf> BufList<T> {
         }
     }
 
-    /// 从队首取出一段缓冲区。
-    #[inline(always)]
-    pub fn pop(&mut self) -> Option<T> {
-        self.bufs.pop_front()
-    }
-
     /// 返回集合中的缓冲区段数。
     #[inline(always)]
     pub fn len(&self) -> usize {

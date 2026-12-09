@@ -368,14 +368,7 @@ impl PeerConnFec {
         }
     }
 
-    /// 在单次加锁内执行接收端过期清理、发送策略评估与单向反馈帧提取，降低热路径互斥锁频次。
-    fn prepare_writer_tick(
-        &self,
-        now: Instant,
-        queue_pressure_permille: u16,
-    ) -> (TxPolicy, Option<ZCPacket>, Option<Instant>) {
-        let link = self.link_quality.snapshot(queue_pressure_permille);
-        let mut state = self.state.lock();
+    fn expire_locked(&self, state: &mut State, now: Instant) {
         if let Some(rx) = state.rx.as_mut() {
             rx.decoder.expire(now);
             while rx
@@ -389,32 +382,13 @@ impl PeerConnFec {
                 self.has_pending_rx.store(false, Ordering::Release);
             }
         }
-        if !matches!(state.phase, Phase::Active | Phase::Auto) {
-            return (TxPolicy::default(), None, state.rx_deadline());
-        }
-        let policy = state.adaptive.evaluate(now, link);
-        state.stats.active = state.adaptive.is_actively_encoding();
-        let feedback = if state.adaptive.supports_feedback() {
-            state
-                .rx
-                .as_mut()
-                .and_then(|rx| rx.loss_tracker.poll_feedback(now))
-                .map(wire::wrap_feedback)
-        } else {
-            None
-        };
-        let deadline = state.rx_deadline();
-        (policy, feedback, deadline)
     }
 
-    /// 评估发送策略并按需提取待发送的单向反馈帧。
-    fn evaluate_and_take_feedback(
-        &self,
+    fn evaluate_and_take_feedback_locked(
+        state: &mut State,
         now: Instant,
-        queue_pressure_permille: u16,
+        link: crate::peers::conn::selection::LinkQualitySnapshot,
     ) -> (TxPolicy, Option<ZCPacket>) {
-        let link = self.link_quality.snapshot(queue_pressure_permille);
-        let mut state = self.state.lock();
         if !matches!(state.phase, Phase::Active | Phase::Auto) {
             return (TxPolicy::default(), None);
         }
@@ -430,6 +404,31 @@ impl PeerConnFec {
             None
         };
         (policy, feedback)
+    }
+
+    /// 在单次加锁内执行接收端过期清理、发送策略评估与单向反馈帧提取，降低热路径互斥锁频次。
+    fn prepare_writer_tick(
+        &self,
+        now: Instant,
+        queue_pressure_permille: u16,
+    ) -> (TxPolicy, Option<ZCPacket>, Option<Instant>) {
+        let link = self.link_quality.snapshot(queue_pressure_permille);
+        let mut state = self.state.lock();
+        self.expire_locked(&mut state, now);
+        let (policy, feedback) = Self::evaluate_and_take_feedback_locked(&mut state, now, link);
+        let deadline = state.rx_deadline();
+        (policy, feedback, deadline)
+    }
+
+    /// 评估发送策略并按需提取待发送的单向反馈帧。
+    fn evaluate_and_take_feedback(
+        &self,
+        now: Instant,
+        queue_pressure_permille: u16,
+    ) -> (TxPolicy, Option<ZCPacket>) {
+        let link = self.link_quality.snapshot(queue_pressure_permille);
+        let mut state = self.state.lock();
+        Self::evaluate_and_take_feedback_locked(&mut state, now, link)
     }
 
     #[inline]
@@ -461,19 +460,7 @@ impl PeerConnFec {
 
     fn expire(&self, now: Instant) {
         let mut state = self.state.lock();
-        if let Some(rx) = state.rx.as_mut() {
-            rx.decoder.expire(now);
-            while rx
-                .early
-                .front()
-                .is_some_and(|(at, _)| *at + codec::RECOVERY_LIFETIME <= now)
-            {
-                rx.early.pop_front();
-            }
-            if rx.early.is_empty() && !rx.decoder.has_recovered() {
-                self.has_pending_rx.store(false, Ordering::Release);
-            }
-        }
+        self.expire_locked(&mut state, now);
     }
 
     #[cfg(test)]

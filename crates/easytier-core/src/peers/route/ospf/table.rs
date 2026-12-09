@@ -18,8 +18,6 @@ use std::{
 };
 
 use super::{Version, cidr_is_subset};
-#[cfg(test)]
-use crate::peers::route::NextHopPolicy;
 use crate::{
     config::PeerId,
     peers::route::{RouteCostCalculatorInterface, graph_algo::dijkstra_with_first_hop},
@@ -647,39 +645,64 @@ impl OspfRouteTable {
                 })
             };
 
-            let upsert_ip = |map: &mut HashMap<Ipv4Addr, PeerIdVersion, RapidRandomState>,
-                             addr: Ipv4Addr| {
+            fn upsert_addr<K: Eq + std::hash::Hash>(
+                map: &mut HashMap<K, PeerIdVersion, RapidRandomState>,
+                addr: K,
+                peer: PeerIdVersion,
+                is_better: impl FnOnce(&PeerIdVersion) -> bool,
+            ) {
                 map.entry(addr)
                     .and_modify(|v| {
-                        if is_new_peer_better(v) {
-                            *v = peer_id_and_version;
+                        if is_better(v) {
+                            *v = peer;
                         }
                     })
-                    .or_insert(peer_id_and_version);
-            };
-            let upsert_ipv6 = |map: &mut HashMap<Ipv6Addr, PeerIdVersion, RapidRandomState>,
-                               addr: Ipv6Addr| {
-                map.entry(addr)
-                    .and_modify(|v| {
-                        if is_new_peer_better(v) {
-                            *v = peer_id_and_version;
+                    .or_insert(peer);
+            }
+            fn upsert_cidr<P: prefix_trie::Prefix>(
+                map: &mut PrefixMap<P, PeerIdVersion>,
+                cidr: P,
+                peer: PeerIdVersion,
+                prefer_self: bool,
+                is_better: impl FnOnce(&PeerIdVersion) -> bool,
+            ) {
+                map.entry(cidr)
+                    .and_modify(|e| {
+                        // 本节点也拥有该网段时，优先保留本节点标识，以便检测转发环路。
+                        if prefer_self || is_better(e) {
+                            *e = peer;
                         }
                     })
-                    .or_insert(peer_id_and_version);
-            };
+                    .or_insert(peer);
+            }
 
             if let Some(ipv4_addr) = info.ipv4_addr {
-                upsert_ip(&mut ipv4_peer_id_map, ipv4_addr.into());
+                upsert_addr(
+                    &mut ipv4_peer_id_map,
+                    ipv4_addr.into(),
+                    peer_id_and_version,
+                    is_new_peer_better,
+                );
             }
             if let Some(ipv6_addr) = info.ipv6_addr.and_then(|x| x.address) {
-                upsert_ipv6(&mut ipv6_peer_id_map, ipv6_addr.into());
+                upsert_addr(
+                    &mut ipv6_peer_id_map,
+                    ipv6_addr.into(),
+                    peer_id_and_version,
+                    is_new_peer_better,
+                );
             }
             if let Some(ipv6_addr) = info
                 .ipv6_public_addr_lease
                 .as_ref()
                 .and_then(|addr| addr.address)
             {
-                upsert_ipv6(&mut ipv6_peer_id_map, ipv6_addr.into());
+                upsert_addr(
+                    &mut ipv6_peer_id_map,
+                    ipv6_addr.into(),
+                    peer_id_and_version,
+                    is_new_peer_better,
+                );
             }
 
             for cidr in &info.proxy_cidrs {
@@ -703,29 +726,20 @@ impl OspfRouteTable {
                     continue;
                 }
                 match cidr {
-                    IpCidr::V4(cidr) => {
-                        cidr_peer_id_map
-                            .entry(cidr)
-                            .and_modify(|e| {
-                                // 本节点也拥有该网段时，优先保留本节点标识，以便检测转发环路。
-                                if peer_id == my_peer_id || is_new_peer_better(e) {
-                                    *e = peer_id_and_version;
-                                }
-                            })
-                            .or_insert(peer_id_and_version);
-                    }
-
-                    IpCidr::V6(cidr) => {
-                        cidr_v6_peer_id_map
-                            .entry(cidr)
-                            .and_modify(|e| {
-                                // 本节点也拥有该网段时，优先保留本节点标识，以便检测转发环路。
-                                if peer_id == my_peer_id || is_new_peer_better(e) {
-                                    *e = peer_id_and_version;
-                                }
-                            })
-                            .or_insert(peer_id_and_version);
-                    }
+                    IpCidr::V4(cidr) => upsert_cidr(
+                        &mut cidr_peer_id_map,
+                        cidr,
+                        peer_id_and_version,
+                        peer_id == my_peer_id,
+                        is_new_peer_better,
+                    ),
+                    IpCidr::V6(cidr) => upsert_cidr(
+                        &mut cidr_v6_peer_id_map,
+                        cidr,
+                        peer_id_and_version,
+                        peer_id == my_peer_id,
+                        is_new_peer_better,
+                    ),
                 }
                 tracing::debug!(
                     "add cidr: {:?} to peer: {:?}, my peer id: {:?}",
@@ -841,46 +855,28 @@ impl OspfRouteTable {
     }
 
     #[cfg(test)]
-    pub fn build_from_snapshot<T: RouteCostCalculatorInterface>(
+    fn build_least_hop_for_bench<T: RouteCostCalculatorInterface>(
         &self,
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
-        policy: NextHopPolicy,
         cost_calc: &T,
     ) {
         let (lookup, graph_and_start, suppressed) =
             Self::prepare_snapshot_graph(my_peer_id, snapshot, cost_calc);
         let Some((graph, start_node)) = graph_and_start else {
-            self.publish_data(OspfRouteTableData {
-                suppressed_peer_ids: suppressed,
-                version: snapshot.version,
-                ..OspfRouteTableData::default()
-            });
             return;
         };
-
-        let next_hop_map = if matches!(policy, NextHopPolicy::LeastHop) {
-            Self::compute_next_hop_map_least_hop(&graph, start_node, snapshot.version)
-        } else {
-            let prev = self.data.load();
-            Self::compute_next_hop_map_least_cost(
-                &graph,
-                start_node,
-                snapshot.version,
-                Some(&prev.next_hop_map),
-            )
-        };
-
+        let next_hop_map =
+            Self::compute_next_hop_map_least_hop(&graph, start_node, snapshot.version);
         let avoid_direct_peers = Self::collect_avoid_direct_peers(&graph, start_node);
-        let full_data = Self::build_full_data(
+        self.publish_data(Self::build_full_data(
             my_peer_id,
             snapshot,
             &lookup,
             next_hop_map,
             suppressed,
             avoid_direct_peers,
-        );
-        self.publish_data(full_data);
+        ));
     }
 
     pub fn get_peer_id_for_proxy(&self, ip: &IpAddr) -> Option<PeerId> {
@@ -988,10 +984,9 @@ mod tests {
             version: 1,
         };
 
-        for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot, policy, &DefaultRouteCostCalculator);
-
+        let (hop_table, cost_table) = (OspfRouteTable::new(), OspfRouteTable::new());
+        hop_table.build_dual_from_snapshot(&cost_table, 1, &snapshot, &DefaultRouteCostCalculator);
+        for table in [&hop_table, &cost_table] {
             assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
             assert_eq!(table.get_next_hop(4).unwrap().next_hop_peer_id, 3);
             // 节点 5 只能经节点 2 到达，两次惩罚均与延迟无关。
@@ -1015,17 +1010,11 @@ mod tests {
             version: 1,
         };
 
-        let table = OspfRouteTable::new();
-        table.build_from_snapshot(
-            1,
-            &snapshot,
-            NextHopPolicy::LeastHop,
-            &DefaultRouteCostCalculator,
-        );
+        let (table, cost_table) = (OspfRouteTable::new(), OspfRouteTable::new());
+        table.build_dual_from_snapshot(&cost_table, 1, &snapshot, &DefaultRouteCostCalculator);
 
         let next_hop = table.get_next_hop(3).unwrap();
-        assert_eq!(next_hop.next_hop_peer_id, 2);
-        assert_eq!(next_hop.path_len, 2);
+        assert_eq!((next_hop.next_hop_peer_id, next_hop.path_len), (2, 2));
         assert_eq!(
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
@@ -1045,14 +1034,18 @@ mod tests {
             suppressed_peer_ids: BTreeSet::new(),
             version: 1,
         };
-        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot_with_relay, policy, &DefaultRouteCostCalculator);
-            assert!(table.should_avoid_direct(2));
-            assert!(!table.should_avoid_direct(3));
+        let (hop_table, cost_table) = (OspfRouteTable::new(), OspfRouteTable::new());
+        hop_table.build_dual_from_snapshot(
+            &cost_table,
+            1,
+            &snapshot_with_relay,
+            &DefaultRouteCostCalculator,
+        );
+        assert!(hop_table.should_avoid_direct(2));
+        assert!(!hop_table.should_avoid_direct(3));
+        for table in [&hop_table, &cost_table] {
             let next = table.get_next_hop(2).unwrap();
-            assert_eq!(next.next_hop_peer_id, 3);
-            assert_eq!(next.path_len, 2);
+            assert_eq!((next.next_hop_peer_id, next.path_len), (3, 2));
         }
 
         // 场景 2：无中继可用时，单向边仅降权而非删除，保持可达。
@@ -1062,12 +1055,16 @@ mod tests {
             suppressed_peer_ids: BTreeSet::new(),
             version: 1,
         };
-        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot_alone, policy, &DefaultRouteCostCalculator);
+        let (hop_table, cost_table) = (OspfRouteTable::new(), OspfRouteTable::new());
+        hop_table.build_dual_from_snapshot(
+            &cost_table,
+            1,
+            &snapshot_alone,
+            &DefaultRouteCostCalculator,
+        );
+        for table in [&hop_table, &cost_table] {
             let next = table.get_next_hop(2).unwrap();
-            assert_eq!(next.next_hop_peer_id, 2);
-            assert_eq!(next.path_len, 1);
+            assert_eq!((next.next_hop_peer_id, next.path_len), (2, 1));
         }
     }
 
@@ -1102,13 +1099,12 @@ mod tests {
             version: 1,
         };
 
-        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot, policy, &DefaultRouteCostCalculator);
-            assert!(!table.should_avoid_direct(2));
+        let (hop_table, cost_table) = (OspfRouteTable::new(), OspfRouteTable::new());
+        hop_table.build_dual_from_snapshot(&cost_table, 1, &snapshot, &DefaultRouteCostCalculator);
+        assert!(!hop_table.should_avoid_direct(2));
+        for table in [&hop_table, &cost_table] {
             let to_target = table.get_next_hop(4).unwrap();
-            assert_eq!(to_target.next_hop_peer_id, 2);
-            assert_eq!(to_target.path_len, 2);
+            assert_eq!((to_target.next_hop_peer_id, to_target.path_len), (2, 2));
         }
 
         // 若 relay 未覆盖 source（即非凭证中继投影，例如非凭证节点 3 中继），
@@ -1125,18 +1121,17 @@ mod tests {
             version: 1,
         };
 
-        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(
-                1,
-                &non_credential_relay_snapshot,
-                policy,
-                &DefaultRouteCostCalculator,
-            );
-            assert!(table.should_avoid_direct(2));
+        let (hop_table, cost_table) = (OspfRouteTable::new(), OspfRouteTable::new());
+        hop_table.build_dual_from_snapshot(
+            &cost_table,
+            1,
+            &non_credential_relay_snapshot,
+            &DefaultRouteCostCalculator,
+        );
+        assert!(hop_table.should_avoid_direct(2));
+        for table in [&hop_table, &cost_table] {
             let to_target = table.get_next_hop(4).unwrap();
-            assert_eq!(to_target.next_hop_peer_id, 3);
-            assert_eq!(to_target.path_len, 3);
+            assert_eq!((to_target.next_hop_peer_id, to_target.path_len), (3, 3));
         }
     }
 
@@ -1170,54 +1165,70 @@ mod tests {
             suppressed_peer_ids: BTreeSet::new(),
             version: 1,
         };
+        let mut next_snapshot = snapshot.clone();
+        next_snapshot.version = 2;
 
         // 健康高延迟直连（550ms，无退化）在 LeastHop 与带迟滞的 LeastCost（中继 500ms）下都保持直连。
-        let healthy_high_rtt_init = CustomCost {
-            direct_latency: 550,
-            relay_leg_latency: 300,
-            direct_degraded: false,
-        };
-        let healthy_high_rtt_relay_500 = CustomCost {
-            direct_latency: 550,
-            relay_leg_latency: 250,
-            direct_degraded: false,
-        };
-        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot, policy.clone(), &healthy_high_rtt_init);
-            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
+        let (hop_table, cost_table) = (OspfRouteTable::new(), OspfRouteTable::new());
+        hop_table.build_dual_from_snapshot(
+            &cost_table,
+            1,
+            &snapshot,
+            &CustomCost {
+                direct_latency: 550,
+                relay_leg_latency: 300,
+                direct_degraded: false,
+            },
+        );
+        assert_eq!(hop_table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
+        assert_eq!(cost_table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
 
-            let mut next_snapshot = snapshot.clone();
-            next_snapshot.version = 2;
-            table.build_from_snapshot(1, &next_snapshot, policy, &healthy_high_rtt_relay_500);
-            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
-        }
+        hop_table.build_dual_from_snapshot(
+            &cost_table,
+            1,
+            &next_snapshot,
+            &CustomCost {
+                direct_latency: 550,
+                relay_leg_latency: 250,
+                direct_degraded: false,
+            },
+        );
+        assert_eq!(hop_table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
+        assert_eq!(cost_table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
 
         // 先建立健康直连（10ms），随后直连退化（如高丢包/试用中）：即使直连历史延迟更低且存在迟滞，也应立即切中继 3。
-        let healthy_direct = CustomCost {
-            direct_latency: 10,
-            relay_leg_latency: 15,
-            direct_degraded: false,
-        };
-        let degraded_direct = CustomCost {
-            direct_latency: 10,
-            relay_leg_latency: 15,
-            direct_degraded: true,
-        };
-        for policy in [NextHopPolicy::LeastHop, NextHopPolicy::LeastCost] {
-            let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot, policy.clone(), &healthy_direct);
-            assert!(!table.should_avoid_direct(2));
-            assert_eq!(table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
+        let (hop_table, cost_table) = (OspfRouteTable::new(), OspfRouteTable::new());
+        hop_table.build_dual_from_snapshot(
+            &cost_table,
+            1,
+            &snapshot,
+            &CustomCost {
+                direct_latency: 10,
+                relay_leg_latency: 15,
+                direct_degraded: false,
+            },
+        );
+        assert!(!hop_table.should_avoid_direct(2));
+        assert_eq!(hop_table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
+        assert_eq!(cost_table.get_next_hop(2).unwrap().next_hop_peer_id, 2);
 
-            let mut next_snapshot = snapshot.clone();
-            next_snapshot.version = 2;
-            table.build_from_snapshot(1, &next_snapshot, policy, &degraded_direct);
-            assert!(table.should_avoid_direct(2));
+        hop_table.build_dual_from_snapshot(
+            &cost_table,
+            1,
+            &next_snapshot,
+            &CustomCost {
+                direct_latency: 10,
+                relay_leg_latency: 15,
+                direct_degraded: true,
+            },
+        );
+        assert!(hop_table.should_avoid_direct(2));
+        for table in [&hop_table, &cost_table] {
             let next = table.get_next_hop(2).unwrap();
-            assert_eq!(next.next_hop_peer_id, 3);
-            assert_eq!(next.path_len, 2);
-            assert_eq!(next.path_latency, 30);
+            assert_eq!(
+                (next.next_hop_peer_id, next.path_len, next.path_latency),
+                (3, 2, 30)
+            );
         }
     }
 
@@ -1258,12 +1269,7 @@ mod tests {
                     version,
                 };
                 version = version.wrapping_add(1);
-                table.build_from_snapshot(
-                    1,
-                    &snapshot,
-                    NextHopPolicy::LeastHop,
-                    &DefaultRouteCostCalculator,
-                );
+                table.build_least_hop_for_bench(1, &snapshot, &DefaultRouteCostCalculator);
             }
             if sample > 0 {
                 println!(

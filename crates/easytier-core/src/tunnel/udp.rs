@@ -5,12 +5,11 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::BytesMut;
 use futures::{Sink, Stream};
 use tokio::sync::watch;
 
 use crate::{
-    packet::{UDP_TUNNEL_HEADER_SIZE, UdpPacketType, ZCPacket, ZCPacketType},
+    packet::{UdpPacketType, ZCPacket},
     proto::common::TunnelInfo,
     socket::{
         ring::{RingSocketError, RingSocketReceiver, RingSocketSendError, RingSocketSender},
@@ -25,15 +24,13 @@ use crate::{
 fn zcpacket_from_udp_session_payload(payload: &[u8]) -> Result<ZCPacket, TunnelError> {
     let payload_len = u16::try_from(payload.len())
         .map_err(|_| TunnelError::ExceedMaxPacketSize(u16::MAX as usize, payload.len()))?;
-    let mut buf = BytesMut::new();
-    buf.resize(UDP_TUNNEL_HEADER_SIZE + payload.len(), 0);
-    buf[UDP_TUNNEL_HEADER_SIZE..].copy_from_slice(payload);
-
-    let mut packet = ZCPacket::new_from_buf(buf, ZCPacketType::UDP);
-    let header = packet.mut_udp_tunnel_header().unwrap();
-    header.msg_type = UdpPacketType::Data as u8;
-    header.len.set(payload_len);
-    Ok(packet)
+    Ok(crate::packet::new_udp_packet(
+        |header| {
+            header.msg_type = UdpPacketType::Data as u8;
+            header.len.set(payload_len);
+        },
+        payload,
+    ))
 }
 
 fn ring_socket_error_to_tunnel(error: RingSocketError) -> TunnelError {
@@ -274,13 +271,17 @@ mod tests {
     use parking_lot::Mutex as StdMutex;
     use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
+    use bytes::BytesMut;
     use futures::{SinkExt, StreamExt};
     use tokio::{
         sync::mpsc::{Receiver, channel},
         time::{sleep, timeout},
     };
 
-    use crate::socket::udp::{UdpSessionKind, VirtualUdpSocket};
+    use crate::{
+        packet::ZCPacketType,
+        socket::udp::{UdpSessionKind, VirtualUdpSocket},
+    };
 
     use super::*;
 
@@ -367,7 +368,10 @@ mod tests {
         .unwrap();
         let (mut stream, mut sink) = tunnel.split();
 
-        let err = sink.send(ZCPacket::new_nic_packet()).await.unwrap_err();
+        let err = sink
+            .send(ZCPacket::new_from_buf(BytesMut::new(), ZCPacketType::NIC))
+            .await
+            .unwrap_err();
         assert!(matches!(err, TunnelError::IOError(e) if e.kind() == io::ErrorKind::InvalidData));
 
         let outbound_packet = ZCPacket::new_with_payload(b"outbound");

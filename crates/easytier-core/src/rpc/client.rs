@@ -8,7 +8,7 @@ use std::{
 use atomic_shim::AtomicI64;
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use prost::Message;
 use tokio::{sync::oneshot, task::JoinSet};
 
@@ -27,8 +27,8 @@ use crate::{
         rpc_types::{__rt::RpcClientFactory, descriptor::ServiceDescriptor, handler::Handler},
     },
     rpc::packet::{
-        BuildRpcPacketArgs, PacketMerger, accepted_compression_algo, compress_packet,
-        decode_rpc_body, try_build_rpc_packet,
+        EncodeRpcPacketArgs, PacketMerger, decode_checked_rpc_packet, decode_rpc_body,
+        encode_rpc_packets, flatten_zc_batch_stream,
     },
     tunnel::{
         Tunnel, TunnelError, ZCPacketStream,
@@ -132,13 +132,6 @@ impl Client {
         client
     }
 
-    /// 创建带指定指标接收器的客户端。
-    pub fn new_with_metrics(metrics: ArcRpcMetrics) -> Self {
-        let mut client = Self::new();
-        client.metrics = Some(metrics);
-        client
-    }
-
     /// 取得向客户端交付传输包的入口。
     pub fn get_transport_sink(&self) -> MpscTunnelSender {
         self.transport.lock().get_sink()
@@ -176,14 +169,7 @@ impl Client {
             }
         });
 
-        let mut rx = self
-            .mpsc
-            .lock()
-            .get_stream()
-            .map_ok(|packet| {
-                futures::stream::iter(packet.into_batch().map(Ok::<_, crate::tunnel::TunnelError>))
-            })
-            .try_flatten();
+        let mut rx = flatten_zc_batch_stream(self.mpsc.lock().get_stream());
         let inflight_requests = self.inflight_requests.clone();
         tasks.spawn(async move {
             while let Some(packet) = rx.next().await {
@@ -194,38 +180,9 @@ impl Client {
                     }
                     Ok(packet) => packet,
                 };
-                let outer_header = packet
-                    .peer_manager_header()
-                    .map(|hdr| (hdr.from_peer_id.get(), hdr.to_peer_id.get()));
-                let packet = match RpcPacket::decode(packet.payload()) {
-                    Err(err) => {
-                        tracing::error!(?err, "Failed to decode packet");
-                        continue;
-                    }
-                    Ok(packet) => packet,
+                let Some((packet, _)) = decode_checked_rpc_packet(&packet, false) else {
+                    continue;
                 };
-
-                if let Some((outer_from, outer_to)) = outer_header
-                    && (packet.from_peer != outer_from || packet.to_peer != outer_to)
-                {
-                    tracing::warn!(
-                        outer_from,
-                        outer_to,
-                        rpc_from = packet.from_peer,
-                        rpc_to = packet.to_peer,
-                        transaction_id = packet.transaction_id,
-                        "dropping RPC response with mismatched outer peer header"
-                    );
-                    continue;
-                }
-
-                if packet.is_request {
-                    tracing::warn!(
-                        transaction_id = packet.transaction_id,
-                        "Received non-response packet"
-                    );
-                    continue;
-                }
 
                 let key = InflightRequestKey {
                     from_peer_id: packet.to_peer,
@@ -368,33 +325,15 @@ impl Client {
                     .get(&self.to_peer_id)
                     .map(|v| v.clone())
                     .unwrap_or_default();
-                let raw_req = rpc_req.encode_to_vec();
-                let (buf, c_algo) =
-                    match compress_packet(peer_info.compression_info.accepted_algo(), &raw_req)
-                        .await
-                    {
-                        Ok(res) => res,
-                        Err(err) => {
-                            tracing::warn!(
-                                ?err,
-                                "RPC request compression failed, sending uncompressed"
-                            );
-                            (raw_req, crate::proto::common::CompressionAlgoPb::None)
-                        }
-                    };
-
-                let packets = try_build_rpc_packet(BuildRpcPacketArgs {
+                let packets = encode_rpc_packets(EncodeRpcPacketArgs {
                     from_peer: self.from_peer_id,
                     to_peer: self.to_peer_id,
                     rpc_desc,
                     transaction_id,
                     is_req: true,
-                    content: &buf,
                     trace_id: ctrl.trace_id(),
-                    compression_info: RpcCompressionInfo {
-                        algo: c_algo.into(),
-                        accepted_algo: accepted_compression_algo().into(),
-                    },
+                    peer_accepted_algo: peer_info.compression_info.accepted_algo(),
+                    raw_body: rpc_req.encode_to_vec(),
                 })
                 .map_err(|error| Error::MalformatRpcPacket(error.to_string()))?;
                 let timeout_dur = std::time::Duration::from_millis(ctrl.timeout_ms() as u64);

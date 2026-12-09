@@ -2,13 +2,17 @@ use crate::host::dns::DnsQuery;
 use parking_lot::Mutex;
 use std::net::Ipv6Addr;
 
-use crate::socket::udp::UdpSessionProtocol;
+use crate::socket::udp::{UdpSessionMode, UdpSessionProtocol};
 
 use super::dialer::*;
 use super::retry::*;
 use super::*;
 use crate::{
-    connectivity::{peer::ManagedIpv6Lookup, resolve_url_addrs, transport::ConnectedTransport},
+    connectivity::{
+        peer::ManagedIpv6Lookup,
+        resolve_url_addrs,
+        transport::{ConnectedTransport, IpTransport},
+    },
     foundation::time::Instant,
     host::dns::DnsResolver,
     tunnel::TunnelError,
@@ -18,17 +22,28 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+fn insert_idle_connector(state: &ManualConnectorState, url: &Url) {
+    state
+        .entries
+        .lock()
+        .insert(url.clone(), ConnectorEntry::default());
+}
+
 fn reserve_pending_connector(state: &Arc<ManualConnectorState>, url: &Url) -> ReconnectReservation {
-    let _state_guard = state.state_lock.lock();
-    assert!(state.connectors.remove(url).is_some());
-    assert!(state.reconnecting.insert(url.clone()));
+    let mut entries = state.entries.lock();
+    let entry = entries
+        .get_mut(url)
+        .expect("connector must exist before reserving");
+    assert_eq!(entry.phase, ConnectorPhase::Idle);
+    entry.phase = ConnectorPhase::Reconnecting;
     ReconnectReservation::new(state.clone(), url.clone())
 }
 
 fn assert_connector_is_pending(state: &ManualConnectorState, url: &Url) {
-    assert!(state.connectors.contains(url));
-    assert!(!state.reconnecting.contains(url));
-    assert!(!state.removed.contains(url));
+    assert_eq!(
+        state.entries.lock().get(url).map(|entry| entry.phase),
+        Some(ConnectorPhase::Idle)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -103,12 +118,12 @@ async fn offline_connector_backs_off_independently_until_recovery() {
     let finish = |url: &Url, result| {
         ReconnectReservation::new(state.clone(), url.clone()).record_result(result, tick);
     };
-    state.connectors.insert(peer.clone());
+    insert_idle_connector(&state, &peer);
     assert_eq!(due(), BTreeSet::from([peer.clone()]));
     for seconds in [1u64, 2, 4, 8, 16, 32, 60, 60] {
         finish(&peer, Err(anyhow::anyhow!("offline")));
         if seconds == 8 {
-            state.connectors.insert(other.clone());
+            insert_idle_connector(&state, &other);
             assert_eq!(due(), BTreeSet::from([other.clone()]));
             finish(&other, Ok(()));
         }
@@ -176,13 +191,6 @@ async fn resolve_remote_addr_falls_back_to_ipv4_when_ipv6_route_unreachable() {
             })
         }
     }
-    struct NoManagedIpv6;
-    impl ManagedIpv6Lookup for NoManagedIpv6 {
-        async fn is_easytier_managed_ipv6(&self, _: &Ipv6Addr) -> bool {
-            false
-        }
-    }
-
     let dns = StaticDnsResolver {
         ips: vec![
             "2001:db8::1".parse().unwrap(),
@@ -191,7 +199,7 @@ async fn resolve_remote_addr_falls_back_to_ipv4_when_ipv6_route_unreachable() {
         queries: Mutex::new(Vec::new()),
     };
     let resolved = resolve_remote_addr(
-        &NoManagedIpv6,
+        &(),
         &Ipv4OnlyHost,
         &dns,
         &"tcp://dual.example:11010".parse().unwrap(),
@@ -323,31 +331,35 @@ fn manual_transport_maps_ip_protocols_to_their_socket_boundary() {
     let cases = [
         (
             "tcp://127.0.0.1:1",
-            ManualTransport::Tcp(TcpSocketPurpose::ManualConnect),
+            ManualTransport::Ip(IpTransport::Tcp(TcpSocketPurpose::ManualConnect)),
         ),
         (
             "ws://127.0.0.1:1",
-            ManualTransport::Tcp(TcpSocketPurpose::ManualConnect),
+            ManualTransport::Ip(IpTransport::Tcp(TcpSocketPurpose::ManualConnect)),
         ),
         (
             "wss://127.0.0.1:1",
-            ManualTransport::Tcp(TcpSocketPurpose::ManualConnect),
+            ManualTransport::Ip(IpTransport::Tcp(TcpSocketPurpose::ManualConnect)),
         ),
         (
             "faketcp://127.0.0.1:1",
-            ManualTransport::Tcp(TcpSocketPurpose::FakeTcp),
+            ManualTransport::Ip(IpTransport::Tcp(TcpSocketPurpose::FakeTcp)),
         ),
         (
             "udp://127.0.0.1:1",
-            ManualTransport::Udp(UdpSessionMode::EasyTierMux),
+            ManualTransport::Ip(IpTransport::Udp(UdpSessionMode::EasyTierMux)),
         ),
         (
             "wg://127.0.0.1:1",
-            ManualTransport::Udp(UdpSessionMode::Classified(UdpSessionProtocol::WireGuard)),
+            ManualTransport::Ip(IpTransport::Udp(UdpSessionMode::Classified(
+                UdpSessionProtocol::WireGuard,
+            ))),
         ),
         (
             "quic://127.0.0.1:1",
-            ManualTransport::Udp(UdpSessionMode::Classified(UdpSessionProtocol::Quic)),
+            ManualTransport::Ip(IpTransport::Udp(UdpSessionMode::Classified(
+                UdpSessionProtocol::Quic,
+            ))),
         ),
         ("ring://local", ManualTransport::ByteStream),
         ("unix:///tmp/easytier.sock", ManualTransport::ByteStream),
@@ -400,14 +412,6 @@ async fn manual_endpoint_resolution_rejects_cycles() {
     .unwrap_err();
 
     assert!(error.to_string().contains("cycle detected"));
-}
-
-#[test]
-fn external_byte_stream_does_not_require_address_records() {
-    assert_eq!(
-        super::ManualTransport::from_url(&"ring://local".parse().unwrap()).unwrap(),
-        super::ManualTransport::ByteStream
-    );
 }
 
 #[test]
@@ -537,28 +541,46 @@ fn interrupted_reconnects_return_to_the_pending_set_unless_removed() {
     let state = ManualConnectorState::default();
     let retained: Url = "tcp://127.0.0.1:11010".parse().unwrap();
     let deleted: Url = "udp://127.0.0.1:11010".parse().unwrap();
-    state.reconnecting.insert(retained.clone());
-    state.reconnecting.insert(deleted.clone());
-    state.removed.insert(deleted.clone());
+    {
+        let mut entries = state.entries.lock();
+        entries.insert(
+            retained.clone(),
+            ConnectorEntry {
+                phase: ConnectorPhase::Reconnecting,
+                retry: None,
+            },
+        );
+        entries.insert(
+            deleted.clone(),
+            ConnectorEntry {
+                phase: ConnectorPhase::RemovedWhileReconnecting,
+                retry: None,
+            },
+        );
+    }
 
     restore_interrupted_connectors(&state);
     restore_interrupted_connectors(&state);
 
-    assert!(state.connectors.contains(&retained));
-    assert!(!state.connectors.contains(&deleted));
-    assert!(state.reconnecting.is_empty());
-    assert!(state.removed.is_empty());
+    let entries = state.entries.lock();
+    assert_eq!(
+        entries.get(&retained).map(|entry| entry.phase),
+        Some(ConnectorPhase::Idle)
+    );
+    assert!(!entries.contains_key(&deleted));
 }
 
 #[test]
 fn reconnect_reservation_restores_connector_on_normal_drop() {
     let state = Arc::new(ManualConnectorState::default());
     let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-    state.connectors.insert(url.clone());
+    insert_idle_connector(&state, &url);
 
     let reservation = reserve_pending_connector(&state, &url);
-    assert!(!state.connectors.contains(&url));
-    assert!(state.reconnecting.contains(&url));
+    assert_eq!(
+        state.entries.lock().get(&url).map(|entry| entry.phase),
+        Some(ConnectorPhase::Reconnecting)
+    );
 
     drop(reservation);
 
@@ -569,7 +591,7 @@ fn reconnect_reservation_restores_connector_on_normal_drop() {
 async fn reconnect_reservation_restores_connector_after_attempt_panic() {
     let state = Arc::new(ManualConnectorState::default());
     let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-    state.connectors.insert(url.clone());
+    insert_idle_connector(&state, &url);
     let reservation = reserve_pending_connector(&state, &url);
 
     let task = tokio::spawn(async move {
@@ -588,7 +610,7 @@ async fn reconnect_reservation_restores_connector_after_attempt_panic() {
 async fn reconnect_reservation_restores_connector_after_attempt_abort() {
     let state = Arc::new(ManualConnectorState::default());
     let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-    state.connectors.insert(url.clone());
+    insert_idle_connector(&state, &url);
     let reservation = reserve_pending_connector(&state, &url);
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 
@@ -612,13 +634,11 @@ async fn reconnect_reservation_restores_connector_after_attempt_abort() {
 fn reconnect_reservation_does_not_restore_removed_connector() {
     let state = Arc::new(ManualConnectorState::default());
     let url: Url = "tcp://127.0.0.1:11010".parse().unwrap();
-    state.connectors.insert(url.clone());
+    insert_idle_connector(&state, &url);
     let reservation = reserve_pending_connector(&state, &url);
-    state.removed.insert(url.clone());
+    state.entries.lock().get_mut(&url).unwrap().phase = ConnectorPhase::RemovedWhileReconnecting;
 
     drop(reservation);
 
-    assert!(!state.connectors.contains(&url));
-    assert!(!state.reconnecting.contains(&url));
-    assert!(!state.removed.contains(&url));
+    assert!(!state.entries.lock().contains_key(&url));
 }

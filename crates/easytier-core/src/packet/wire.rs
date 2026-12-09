@@ -1,6 +1,6 @@
 //! 隧道帧、节点包及加密和压缩包尾的线格式。
 
-use super::{compressor, max};
+use super::max;
 use easytier_proto::common::CompressionAlgoPb;
 use zerocopy::byteorder::*;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
@@ -352,13 +352,6 @@ impl ForeignNetworkPacketHeader {
         std::str::from_utf8(header.get(offset..offset + len)?).ok()
     }
 
-    /// 从已验证的载荷中复制网络名称。处理入站数据应使用 [`Self::try_network_name`]。
-    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> String {
-        self.try_network_name(zc_packet_payload)
-            .expect("invalid foreign network name")
-            .to_owned()
-    }
-
     /// 读取外部网络目的节点标识。
     pub fn get_dst_peer_id(&self) -> u32 {
         self.dst_peer_id.get()
@@ -411,7 +404,7 @@ impl CompressorAlgo {
     pub fn is_available(self) -> bool {
         match self {
             Self::None => true,
-            Self::ZstdDefault => compressor::zstd_available(),
+            Self::ZstdDefault => cfg!(feature = "zstd"),
             Self::Lzo => cfg!(feature = "lzo"),
         }
     }

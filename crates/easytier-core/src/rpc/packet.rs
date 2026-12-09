@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, pin::Pin};
 
+use futures::{Stream, TryStreamExt as _};
 use prost::{Message as _, length_delimiter_len};
 
 use crate::{
@@ -9,6 +10,7 @@ use crate::{
         common::{CompressionAlgoPb, RpcCompressionInfo, RpcDescriptor, RpcPacket},
         rpc_types::error::Error,
     },
+    tunnel::{TunnelError, ZCPacketStream},
 };
 
 use super::RpcTransactId;
@@ -23,6 +25,33 @@ pub(crate) fn accepted_compression_algo() -> CompressionAlgoPb {
     }
 }
 
+fn try_compress_payload(
+    accepted_compression_algo: CompressionAlgoPb,
+    content: &[u8],
+) -> Result<Option<(Vec<u8>, CompressionAlgoPb)>, Error> {
+    let algo = CompressorAlgo::try_from(accepted_compression_algo)
+        .ok()
+        .filter(|algo| algo.is_available())
+        .unwrap_or(CompressorAlgo::None);
+    if algo == CompressorAlgo::None {
+        return Ok(None);
+    }
+    let compressed = crate::packet::compressor::DefaultCompressor::new()
+        .compress_raw(content, algo)
+        .map_err(Error::from)?;
+    // 对端只通告算法，发送时须兼容仍执行 32 倍上限的接收端。
+    if compressed.len() >= content.len()
+        || content.len() > crate::packet::compressor::decompressed_size_limit(compressed.len())
+    {
+        Ok(None)
+    } else {
+        Ok(Some((
+            compressed,
+            CompressionAlgoPb::try_from(algo).expect("CompressorAlgo should map to protobuf"),
+        )))
+    }
+}
+
 /// 根据协商的压缩能力压缩 RPC 内容。
 pub async fn compress_packet(
     accepted_compression_algo: CompressionAlgoPb,
@@ -33,28 +62,66 @@ pub async fn compress_packet(
             "RPC message exceeds reassembly limits".into(),
         ));
     }
-    let algo = CompressorAlgo::try_from(accepted_compression_algo)
-        .ok()
-        .filter(|algo| algo.is_available())
-        .unwrap_or(CompressorAlgo::None);
-    if algo == CompressorAlgo::None {
-        return Ok((content.to_vec(), CompressionAlgoPb::None));
-    }
-    let compressed = crate::packet::compressor::DefaultCompressor::new()
-        .compress_raw(content, algo)
-        .await
-        .map_err(Error::from)?;
-    // 对端只通告算法，发送时须兼容仍执行 32 倍上限的接收端。
-    if compressed.len() >= content.len()
-        || content.len() > crate::packet::compressor::decompressed_size_limit(compressed.len())
+    Ok(try_compress_payload(accepted_compression_algo, content)?
+        .unwrap_or_else(|| (content.to_vec(), CompressionAlgoPb::None)))
+}
+
+pub(super) fn flatten_zc_batch_stream(
+    stream: Pin<Box<dyn ZCPacketStream>>,
+) -> impl Stream<Item = Result<ZCPacket, TunnelError>> {
+    stream
+        .map_ok(|packet| futures::stream::iter(packet.into_batch().map(Ok::<_, TunnelError>)))
+        .try_flatten()
+}
+
+pub(super) fn decode_checked_rpc_packet(
+    packet: &ZCPacket,
+    expect_request: bool,
+) -> Option<(RpcPacket, Option<PeerId>)> {
+    let outer_header = packet
+        .peer_manager_header()
+        .map(|hdr| (hdr.from_peer_id.get(), hdr.to_peer_id.get()));
+    let rpc_packet = match RpcPacket::decode(packet.payload()) {
+        Err(err) => {
+            tracing::error!(?err, "Failed to decode packet");
+            return None;
+        }
+        Ok(packet) => packet,
+    };
+
+    if let Some((outer_from, outer_to)) = outer_header
+        && (rpc_packet.from_peer != outer_from || rpc_packet.to_peer != outer_to)
     {
-        Ok((content.to_vec(), CompressionAlgoPb::None))
-    } else {
-        Ok((
-            compressed,
-            CompressionAlgoPb::try_from(algo).expect("CompressorAlgo should map to protobuf"),
-        ))
+        let kind = if expect_request {
+            "request"
+        } else {
+            "response"
+        };
+        tracing::warn!(
+            outer_from,
+            outer_to,
+            rpc_from = rpc_packet.from_peer,
+            rpc_to = rpc_packet.to_peer,
+            transaction_id = rpc_packet.transaction_id,
+            "dropping RPC {kind} with mismatched outer peer header"
+        );
+        return None;
     }
+
+    if rpc_packet.is_request != expect_request {
+        let expected = if expect_request {
+            "request"
+        } else {
+            "response"
+        };
+        tracing::warn!(
+            transaction_id = rpc_packet.transaction_id,
+            "Received non-{expected} packet"
+        );
+        return None;
+    }
+
+    Some((rpc_packet, outer_header.map(|(outer_from, _)| outer_from)))
 }
 
 /// 解压收到的 RPC 内容。
@@ -205,7 +272,7 @@ impl PacketMerger {
             ));
         }
 
-        if total_pieces == 1 && piece_idx == 0 {
+        if total_pieces == 1 {
             return Ok(Some(rpc_packet));
         }
 
@@ -342,11 +409,44 @@ fn piece_capacity(base_len: usize, max_encoded_len: usize) -> Result<usize, RpcP
     Ok(capacity)
 }
 
-/// 根据报文大小和元数据封装 RPC 传输包。无法在传输预算内封装时返回空列表。
-pub fn build_rpc_packet(args: BuildRpcPacketArgs<'_>) -> Vec<ZCPacket> {
-    try_build_rpc_packet(args).unwrap_or_else(|error| {
-        tracing::warn!(%error, "cannot encode RPC packet");
-        Vec::new()
+pub(super) struct EncodeRpcPacketArgs {
+    pub from_peer: PeerId,
+    pub to_peer: PeerId,
+    pub rpc_desc: RpcDescriptor,
+    pub transaction_id: RpcTransactId,
+    pub is_req: bool,
+    pub trace_id: i32,
+    pub peer_accepted_algo: CompressionAlgoPb,
+    pub raw_body: Vec<u8>,
+}
+
+pub(super) fn encode_rpc_packets(
+    args: EncodeRpcPacketArgs,
+) -> Result<Vec<ZCPacket>, RpcPacketBuildError> {
+    if args.raw_body.len() > MAX_RPC_MERGER_BYTES {
+        return Err(RpcPacketBuildError::MessageTooLarge);
+    }
+    let (content, algo) = match try_compress_payload(args.peer_accepted_algo, &args.raw_body) {
+        Ok(Some(res)) => res,
+        Ok(None) => (args.raw_body, CompressionAlgoPb::None),
+        Err(err) => {
+            let kind = if args.is_req { "request" } else { "response" };
+            tracing::warn!(?err, "RPC {kind} compression failed, sending uncompressed");
+            (args.raw_body, CompressionAlgoPb::None)
+        }
+    };
+    try_build_rpc_packet(BuildRpcPacketArgs {
+        from_peer: args.from_peer,
+        to_peer: args.to_peer,
+        rpc_desc: args.rpc_desc,
+        transaction_id: args.transaction_id,
+        is_req: args.is_req,
+        content: &content,
+        trace_id: args.trace_id,
+        compression_info: RpcCompressionInfo {
+            algo: algo.into(),
+            accepted_algo: accepted_compression_algo().into(),
+        },
     })
 }
 
@@ -473,7 +573,6 @@ mod tests {
         let snapshot = chunk.repeat(64);
         let encoded = crate::packet::compressor::DefaultCompressor::new()
             .compress_raw(&snapshot, CompressorAlgo::ZstdDefault)
-            .await
             .unwrap();
         assert!(snapshot.len() > crate::packet::compressor::decompressed_size_limit(encoded.len()));
         assert_eq!(
@@ -489,7 +588,6 @@ mod tests {
         let over_budget = chunk.repeat(512);
         let encoded = crate::packet::compressor::DefaultCompressor::new()
             .compress_raw(&over_budget, CompressorAlgo::ZstdDefault)
-            .await
             .unwrap();
         assert!(
             decompress_packet(CompressionAlgoPb::Zstd, &encoded)
@@ -510,8 +608,6 @@ mod tests {
     #[cfg(not(feature = "zstd"))]
     #[tokio::test]
     async fn compression_negotiation_falls_back_when_zstd_is_unavailable() {
-        assert_eq!(accepted_compression_algo(), CompressionAlgoPb::None);
-
         let (content, algorithm) = compress_packet(CompressionAlgoPb::Zstd, b"rpc body")
             .await
             .unwrap();

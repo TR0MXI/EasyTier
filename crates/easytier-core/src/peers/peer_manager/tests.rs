@@ -436,13 +436,7 @@ fn portable_runtime_config(network_name: &str) -> PeerRuntimeConfig {
 }
 
 fn credential_secure_mode() -> crate::proto::common::SecureModeConfig {
-    let private = StaticSecret::from([7; 32]);
-    let public = PublicKey::from(&private);
-    crate::proto::common::SecureModeConfig {
-        enabled: true,
-        local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-        local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-    }
+    crate::peers::test_support::secure_mode_config(7)
 }
 
 fn build_portable_for_test(runtime: PeerRuntimeConfig) -> anyhow::Result<PeerManagerCore> {
@@ -1327,30 +1321,20 @@ fn resolved_remote_addr_from_url(addr: Option<&str>) -> Option<ProtoUrl> {
 }
 
 #[test]
-fn resolved_remote_addr_check_rejects_virtual_network_ip() {
-    let context: Arc<CorePeerContext> = {
+fn resolved_remote_addr_check_validates_virtual_external_and_loopback_sources() {
+    let context_with_ipv4 = |cidr: &str| {
         let mut config = crate::peers::test_support::TestPeerConfig::default();
-        config.0.runtime.core.routes.ipv4 = Some("10.144.0.0/16".parse().unwrap());
+        config.0.runtime.core.routes.ipv4 = Some(cidr.parse().unwrap());
         Arc::new(config.build())
     };
-    let resolved_remote_addr = resolved_remote_addr_from_url(Some("tcp://10.144.0.2:1234"));
-
+    let net_ctx = context_with_ipv4("10.144.0.0/16");
     let err = check_resolved_remote_addr_not_from_virtual_network(
-        &context.settings,
-        resolved_remote_addr,
+        &net_ctx.settings,
+        resolved_remote_addr_from_url(Some("tcp://10.144.0.2:1234")),
     );
-
     assert!(matches!(err, Err(Error::Other(_))));
-}
 
-#[test]
-fn resolved_remote_addr_check_allows_external_or_non_ip_sources() {
-    let context: Arc<CorePeerContext> = {
-        let mut config = crate::peers::test_support::TestPeerConfig::default();
-        config.0.runtime.core.routes.ipv4 = Some("10.144.0.0/16".parse().unwrap());
-        Arc::new(config.build())
-    };
-    for resolved_remote_addr_url in [
+    for addr in [
         Some("tcp://192.0.2.10:1234"),
         Some("tcp://example.test:1234"),
         Some("ring://peer"),
@@ -1359,29 +1343,22 @@ fn resolved_remote_addr_check_allows_external_or_non_ip_sources() {
     ] {
         assert!(
             check_resolved_remote_addr_not_from_virtual_network(
-                &context.settings,
-                resolved_remote_addr_from_url(resolved_remote_addr_url),
+                &net_ctx.settings,
+                resolved_remote_addr_from_url(addr),
             )
-            .is_ok()
+            .is_ok(),
+            "{addr:?}"
         );
     }
-}
 
-#[test]
-fn resolved_remote_addr_check_allows_loopback_inside_virtual_network() {
-    let context: Arc<CorePeerContext> = {
-        let mut config = crate::peers::test_support::TestPeerConfig::default();
-        config.0.runtime.core.routes.ipv4 = Some("0.0.0.0/0".parse().unwrap());
-        Arc::new(config.build())
-    };
-    let resolved_remote_addr = resolved_remote_addr_from_url(Some("tcp://127.0.0.1:1234"));
-
-    let ret = check_resolved_remote_addr_not_from_virtual_network(
-        &context.settings,
-        resolved_remote_addr,
+    let wildcard_ctx = context_with_ipv4("0.0.0.0/0");
+    assert!(
+        check_resolved_remote_addr_not_from_virtual_network(
+            &wildcard_ctx.settings,
+            resolved_remote_addr_from_url(Some("tcp://127.0.0.1:1234")),
+        )
+        .is_ok()
     );
-
-    assert!(ret.is_ok());
 }
 
 #[test]
@@ -1557,9 +1534,7 @@ async fn bench_nic_outbound() {
                     .send_msg_by_ip(packet.clone(), dst, false)
                     .await
                     .unwrap();
-                let received = crate::peers::recv_packet_from_chan(&mut queue)
-                    .await
-                    .unwrap();
+                let received = queue.recv().await.unwrap();
                 assert_eq!(received.payload(), &bytes);
             }
         })

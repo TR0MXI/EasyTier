@@ -9,7 +9,7 @@ mod tracked {
         task::{Context, Poll},
     };
 
-    pub use tokio::time::{Duration, Instant, MissedTickBehavior, error};
+    pub use tokio::time::{Duration, Instant, error};
 
     thread_local! {
         static CURRENT_DOMAIN: Cell<Option<u64>> = const { Cell::new(None) };
@@ -167,7 +167,6 @@ mod tracked {
         inner: Pin<Box<tokio::time::Sleep>>,
         period: Duration,
         next_deadline: Instant,
-        missed_tick_behavior: MissedTickBehavior,
         registration: Registration,
     }
 
@@ -177,50 +176,21 @@ mod tracked {
             self.registration.ensure();
             let tick = self.next_deadline;
             self.inner.as_mut().await;
-            let now = Instant::now();
-            self.next_deadline = if now > tick + Duration::from_millis(5) {
-                next_interval_deadline(self.missed_tick_behavior, tick, now, self.period)
-            } else {
-                tick + self.period
-            };
+            self.next_deadline = tick + self.period;
             self.inner.as_mut().reset(self.next_deadline);
             self.registration.reset(self.next_deadline);
             tick
         }
     }
 
-    pub(super) fn next_interval_deadline(
-        behavior: MissedTickBehavior,
-        tick: Instant,
-        now: Instant,
-        period: Duration,
-    ) -> Instant {
-        match behavior {
-            MissedTickBehavior::Burst => tick + period,
-            MissedTickBehavior::Delay => now + period,
-            MissedTickBehavior::Skip => {
-                now + period
-                    - Duration::from_nanos(
-                        ((now - tick).as_nanos() % period.as_nanos())
-                            .try_into()
-                            .expect("too much time has elapsed since the interval tick"),
-                    )
-            }
-        }
-    }
-
     /// 创建指定周期的定时器。
     pub fn interval(period: Duration) -> Interval {
-        interval_at(Instant::now(), period)
-    }
-
-    pub fn interval_at(start: Instant, period: Duration) -> Interval {
         assert!(period > Duration::ZERO, "`period` must be non-zero.");
+        let start = Instant::now();
         Interval {
             inner: Box::pin(tokio::time::sleep_until(start)),
             period,
             next_deadline: start,
-            missed_tick_behavior: MissedTickBehavior::Burst,
             registration: Registration::new(start),
         }
     }
@@ -230,13 +200,7 @@ mod tracked {
     where
         F: IntoFuture,
     {
-        timeout_at(Instant::now() + duration, future).await
-    }
-
-    pub async fn timeout_at<F>(deadline: Instant, future: F) -> Result<F::Output, error::Elapsed>
-    where
-        F: IntoFuture,
-    {
+        let deadline = Instant::now() + duration;
         let _registration = Registration::new(deadline);
         tokio::time::timeout_at(deadline, future).await
     }
@@ -257,7 +221,6 @@ pub use tracked::{clear_domain, enter_domain, next_deadline_millis};
 
 #[cfg(test)]
 mod tests {
-    use super::tracked::MissedTickBehavior;
     use super::*;
 
     #[tokio::test]
@@ -315,25 +278,5 @@ mod tests {
         clear_domain(11);
 
         assert_eq!(next_deadline_millis(11), None);
-    }
-
-    #[test]
-    fn computes_missed_interval_deadlines_like_tokio() {
-        let tick = Instant::now();
-        let now = tick + Duration::from_millis(250);
-        let period = Duration::from_millis(100);
-
-        assert_eq!(
-            tracked::next_interval_deadline(MissedTickBehavior::Burst, tick, now, period),
-            tick + period
-        );
-        assert_eq!(
-            tracked::next_interval_deadline(MissedTickBehavior::Delay, tick, now, period),
-            now + period
-        );
-        assert_eq!(
-            tracked::next_interval_deadline(MissedTickBehavior::Skip, tick, now, period),
-            tick + Duration::from_millis(300)
-        );
     }
 }

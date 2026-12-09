@@ -99,13 +99,16 @@ async fn both_easy_sym_hands_each_socket_and_queued_syn_to_its_listener() {
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let tid = 9;
         let response = server
-            .send_punch_packet_both_easy_sym(SendPunchPacketBothEasySym {
-                udp_socket_count: 2,
-                transaction_id: tid,
-                public_ip: Ipv4Addr::LOCALHOST,
-                dst_port_num: advertised.local_addr().unwrap().port().into(),
-                wait_time_ms: 8000,
-            })
+            .send_punch_packet_both_easy_sym(
+                Ipv4Addr::LOCALHOST,
+                SendPunchPacketBothEasySymRequest {
+                    udp_socket_count: 2,
+                    transaction_id: tid,
+                    public_ip: Some(Ipv4Addr::LOCALHOST.into()),
+                    dst_port_num: advertised.local_addr().unwrap().port().into(),
+                    wait_time_ms: 8000,
+                },
+            )
             .await
             .unwrap();
         assert!(!response.is_busy);

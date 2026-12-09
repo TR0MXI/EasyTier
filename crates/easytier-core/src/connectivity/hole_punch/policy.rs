@@ -1,4 +1,4 @@
-use crate::proto::common::PeerFeatureFlag;
+use crate::{config::P2pPolicyFlags, proto::common::PeerFeatureFlag};
 
 #[derive(Debug)]
 pub struct BackOff {
@@ -38,34 +38,24 @@ impl BackOff {
     }
 }
 
-pub fn should_try_p2p_with_peer(
+pub fn should_p2p_with_peer(
     feature_flag: Option<&PeerFeatureFlag>,
+    policy: P2pPolicyFlags,
     allow_public_server: bool,
-    local_disable_p2p: bool,
-    local_need_p2p: bool,
+    has_recent_traffic: bool,
 ) -> bool {
-    feature_flag
+    let base_allowed = feature_flag
         .map(|flag| {
             (allow_public_server || !flag.is_public_server)
-                && (!local_disable_p2p || flag.need_p2p)
-                && (!flag.disable_p2p || local_need_p2p)
+                && (!policy.disable_p2p || flag.need_p2p)
+                && (!flag.disable_p2p || policy.need_p2p)
         })
-        .unwrap_or(!local_disable_p2p)
-}
+        .unwrap_or(!policy.disable_p2p);
 
-pub fn should_background_p2p_with_peer(
-    feature_flag: Option<&PeerFeatureFlag>,
-    allow_public_server: bool,
-    lazy_p2p: bool,
-    local_disable_p2p: bool,
-    local_need_p2p: bool,
-) -> bool {
-    should_try_p2p_with_peer(
-        feature_flag,
-        allow_public_server,
-        local_disable_p2p,
-        local_need_p2p,
-    ) && (!lazy_p2p || feature_flag.map(|flag| flag.need_p2p).unwrap_or(false))
+    base_allowed
+        && (!policy.lazy_p2p
+            || has_recent_traffic
+            || feature_flag.is_some_and(|flag| flag.need_p2p))
 }
 
 #[cfg(test)]
@@ -98,79 +88,14 @@ mod tests {
     }
 
     #[test]
-    fn lazy_background_p2p_requires_need_p2p() {
-        let no_need_p2p = PeerFeatureFlag {
-            need_p2p: false,
-            ..Default::default()
-        };
+    fn p2p_policy_matrix_handles_lazy_public_server_and_disable_flags() {
+        let normal = PeerFeatureFlag::default();
         let need_p2p = PeerFeatureFlag {
             need_p2p: true,
             ..Default::default()
         };
-
-        assert!(should_background_p2p_with_peer(
-            Some(&no_need_p2p),
-            false,
-            false,
-            false,
-            false
-        ));
-        assert!(!should_background_p2p_with_peer(
-            Some(&no_need_p2p),
-            false,
-            true,
-            false,
-            false
-        ));
-        assert!(should_background_p2p_with_peer(
-            Some(&need_p2p),
-            false,
-            true,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn p2p_policy_respects_public_server_setting() {
         let public_server = PeerFeatureFlag {
             is_public_server: true,
-            ..Default::default()
-        };
-
-        assert!(!should_try_p2p_with_peer(
-            Some(&public_server),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&public_server),
-            true,
-            false,
-            false
-        ));
-        assert!(!should_background_p2p_with_peer(
-            Some(&public_server),
-            false,
-            false,
-            false,
-            false
-        ));
-        assert!(should_background_p2p_with_peer(
-            Some(&public_server),
-            true,
-            false,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn disable_p2p_only_allows_need_p2p_exceptions() {
-        let normal_peer = PeerFeatureFlag::default();
-        let need_peer = PeerFeatureFlag {
-            need_p2p: true,
             ..Default::default()
         };
         let disable_peer = PeerFeatureFlag {
@@ -182,50 +107,103 @@ mod tests {
             need_p2p: true,
             ..Default::default()
         };
+        let policy = |lazy_p2p, disable_p2p, need_p2p| P2pPolicyFlags {
+            lazy_p2p,
+            disable_p2p,
+            need_p2p,
+            ..Default::default()
+        };
 
-        assert!(should_try_p2p_with_peer(
-            Some(&normal_peer),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(None, false, false, false));
-        assert!(!should_try_p2p_with_peer(None, false, true, false));
-        assert!(!should_try_p2p_with_peer(
-            Some(&normal_peer),
-            false,
-            true,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&need_peer),
-            false,
-            true,
-            false
-        ));
-        assert!(!should_try_p2p_with_peer(
-            Some(&disable_peer),
-            false,
-            false,
-            false
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&disable_peer),
-            false,
-            false,
-            true
-        ));
-        assert!(should_try_p2p_with_peer(
-            Some(&disable_need_peer),
-            false,
-            true,
-            true
-        ));
-        assert!(!should_try_p2p_with_peer(
-            Some(&disable_need_peer),
-            false,
-            true,
-            false
-        ));
+        let cases = [
+            // (feature_flag, policy, allow_public_server, has_recent_traffic, expected)
+            (
+                Some(&normal),
+                policy(false, false, false),
+                false,
+                false,
+                true,
+            ),
+            (
+                Some(&normal),
+                policy(true, false, false),
+                false,
+                false,
+                false,
+            ),
+            (Some(&normal), policy(true, false, false), false, true, true),
+            (
+                Some(&need_p2p),
+                policy(true, false, false),
+                false,
+                false,
+                true,
+            ),
+            (
+                Some(&public_server),
+                policy(false, false, false),
+                false,
+                false,
+                false,
+            ),
+            (
+                Some(&public_server),
+                policy(false, false, false),
+                true,
+                false,
+                true,
+            ),
+            (None, policy(false, false, false), false, false, true),
+            (None, policy(false, true, false), false, false, false),
+            (
+                Some(&normal),
+                policy(false, true, false),
+                false,
+                false,
+                false,
+            ),
+            (
+                Some(&need_p2p),
+                policy(false, true, false),
+                false,
+                false,
+                true,
+            ),
+            (
+                Some(&disable_peer),
+                policy(false, false, false),
+                false,
+                false,
+                false,
+            ),
+            (
+                Some(&disable_peer),
+                policy(false, false, true),
+                false,
+                false,
+                true,
+            ),
+            (
+                Some(&disable_need_peer),
+                policy(false, true, true),
+                false,
+                false,
+                true,
+            ),
+            (
+                Some(&disable_need_peer),
+                policy(false, true, false),
+                false,
+                false,
+                false,
+            ),
+        ];
+
+        for (flag, pol, allow_public, recent_traffic, expected) in cases {
+            assert_eq!(
+                should_p2p_with_peer(flag, pol, allow_public, recent_traffic),
+                expected,
+                "flag={flag:?} pol={pol:?} allow_public={allow_public} recent_traffic={recent_traffic}"
+            );
+        }
     }
 }

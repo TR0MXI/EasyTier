@@ -8,10 +8,7 @@ use crate::{
     socket::SocketContext,
 };
 
-use super::{
-    codec::{ReplyError, Result, TargetAddr},
-    server::Socks5ServerRuntime,
-};
+use super::codec::{ReplyError, Result, TargetAddr};
 
 /// 通过宿主 DNS 能力解析 SOCKS5 目标域名。
 pub(crate) struct HostSocks5ServerRuntime {
@@ -27,7 +24,7 @@ impl HostSocks5ServerRuntime {
         }
     }
 
-    async fn resolve_target(&self, target: TargetAddr) -> Result<SocketAddr> {
+    pub(super) async fn resolve_target(&self, target: TargetAddr) -> Result<SocketAddr> {
         match target {
             TargetAddr::Ip(address) => Ok(address),
             TargetAddr::Domain(domain, port) => {
@@ -49,13 +46,6 @@ impl HostSocks5ServerRuntime {
                 Ok(address)
             }
         }
-    }
-}
-
-#[async_trait::async_trait]
-impl Socks5ServerRuntime for HostSocks5ServerRuntime {
-    async fn resolve_dns(&self, target_addr: TargetAddr) -> Result<TargetAddr> {
-        self.resolve_target(target_addr).await.map(TargetAddr::Ip)
     }
 }
 
@@ -86,17 +76,17 @@ mod tests {
 
         assert_eq!(
             runtime
-                .resolve_dns(TargetAddr::Domain("peer.example".into(), 443))
+                .resolve_target(TargetAddr::Domain("peer.example".into(), 443))
                 .await
                 .unwrap(),
-            TargetAddr::Ip("192.0.2.8:443".parse().unwrap())
+            "192.0.2.8:443".parse().unwrap()
         );
         assert_eq!(
             runtime
-                .resolve_dns(TargetAddr::Domain("ipv6-only.example".into(), 443))
+                .resolve_target(TargetAddr::Domain("ipv6-only.example".into(), 443))
                 .await
                 .unwrap(),
-            TargetAddr::Ip("[2001:db8::8]:443".parse().unwrap())
+            "[2001:db8::8]:443".parse().unwrap()
         );
     }
 }

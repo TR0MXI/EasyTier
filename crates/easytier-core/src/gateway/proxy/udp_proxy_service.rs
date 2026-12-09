@@ -14,7 +14,7 @@ use crate::peers::{PeerPacketFilter, PeerPacketFilterResult};
 
 use super::cidr_table::ProxyCidrTable;
 use super::traits::{UdpProxyResponseSink, UdpProxyRuntime};
-use super::udp_proxy_engine::{UdpNatEntryId, UdpProxyAction, UdpProxyEngine, UdpProxyPeerContext};
+use super::udp_proxy_engine::{UdpNatEntryId, UdpProxyAction, UdpProxyEngine};
 
 pub struct UdpProxyService<P: DatagramPeer, R: UdpProxyRuntime + 'static> {
     packets: Arc<P>,
@@ -59,54 +59,32 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyService<P, R> {
             }));
         self.pipeline_guard.lock().replace(guard);
 
-        if let Some(mut response_rx) = self.response_rx.lock().take() {
-            let service = Arc::downgrade(self);
-            self.tasks.lock().spawn(async move {
-                while let Some(mut packet) = response_rx.recv().await {
-                    let Some(service) = service.upgrade() else {
-                        break;
-                    };
-                    let latency_first = service.runtime.proxy_runtime_snapshot().latency_first;
-                    let Some(hdr) = packet.mut_peer_manager_header() else {
-                        continue;
-                    };
-                    hdr.set_latency_first(latency_first);
-                    let dst_peer_id = hdr.to_peer_id.into();
-                    tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response send");
-                    if let Err(err) = service
-                        .packets
-                        .send_msg_for_proxy(packet, dst_peer_id)
-                        .await
-                    {
-                        tracing::error!(?err, "send udp proxy response to peer failed");
-                    }
-                }
-            });
+        if let Some(response_rx) = self.response_rx.lock().take() {
+            self.tasks.lock().spawn(super::forward_proxy_responses(
+                response_rx,
+                Arc::downgrade(&self.packets),
+                Arc::downgrade(&self.runtime),
+                "udp",
+            ));
         }
 
         let service = Arc::downgrade(self);
         self.tasks.lock().spawn(async move {
-            loop {
-                crate::foundation::time::sleep(Duration::from_secs(15)).await;
-                let Some(service) = service.upgrade() else {
-                    break;
-                };
-                for entry_id in service.engine.remove_expired_entries() {
-                    service.runtime.close_udp_socket(entry_id);
-                }
-                service.engine.maintain_capacity();
-                service.runtime.maintain_socket_capacity();
-            }
-        });
-
-        let service = Arc::downgrade(self);
-        self.tasks.lock().spawn(async move {
+            let mut ticks: u8 = 0;
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(1)).await;
                 let Some(service) = service.upgrade() else {
                     break;
                 };
                 service.engine.remove_expired_fragments();
+                ticks = (ticks + 1) % 15;
+                if ticks == 0 {
+                    for entry_id in service.engine.remove_expired_entries() {
+                        service.runtime.close_udp_socket(entry_id);
+                    }
+                    service.engine.maintain_capacity();
+                    service.runtime.maintain_socket_capacity();
+                }
             }
         });
     }
@@ -125,15 +103,9 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyService<P, R> {
 
     async fn handle_peer_packet(self: Arc<Self>, packet: ZCPacket) -> Option<ZCPacket> {
         let snapshot = self.runtime.proxy_runtime_snapshot();
-        let action = self.engine.handle_peer_packet(
-            packet,
-            UdpProxyPeerContext {
-                virtual_ipv4: snapshot.virtual_ipv4,
-                enable_exit_node: snapshot.enable_exit_node,
-                no_tun: snapshot.no_tun,
-            },
-            self.runtime.as_ref(),
-        );
+        let action =
+            self.engine
+                .handle_peer_packet(packet, snapshot.peer_routing(), self.runtime.as_ref());
 
         let (entry_id, dst, payload) = match action {
             UdpProxyAction::Pass(packet) => return Some(packet),
@@ -189,50 +161,36 @@ impl<P: DatagramPeer, R: UdpProxyRuntime + 'static> UdpProxyResponseSink for Udp
             }
         };
 
-        // 多分片响应原子预留全部槽位，采用全入队或全丢弃，避免并发竞态导致残缺分片消耗 WAN 带宽。
-        let mut valid_packets = Vec::with_capacity(packets.len());
-        for packet in packets {
-            if packet.peer_manager_header().is_some() {
-                valid_packets.push(packet);
-            }
-        }
-        if valid_packets.is_empty() {
+        if packets.is_empty() {
             return;
         }
 
-        if valid_packets.len() > 1 {
-            let mut permits = Vec::with_capacity(valid_packets.len());
-            for _ in 0..valid_packets.len() {
-                match self.response_tx.try_reserve() {
-                    Ok(permit) => permits.push(permit),
-                    Err(_) => {
-                        tracing::debug!(
-                            ?entry_id,
-                            fragments = valid_packets.len(),
-                            reserved = permits.len(),
-                            "dropping fragmented udp proxy response on saturated channel"
-                        );
-                        return;
-                    }
-                }
-            }
-            for (permit, packet) in permits.into_iter().zip(valid_packets) {
-                if let Some(hdr) = packet.peer_manager_header() {
-                    let dst_peer_id: crate::config::PeerId = hdr.to_peer_id.into();
-                    tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response queued");
-                }
+        // 多分片响应原子预留全部槽位，采用全入队或全丢弃，避免并发竞态导致残缺分片消耗 WAN 带宽。
+        if packets.len() > 1 {
+            let Ok(permits) = self.response_tx.try_reserve_many(packets.len()) else {
+                tracing::debug!(
+                    ?entry_id,
+                    fragments = packets.len(),
+                    "dropping fragmented udp proxy response on saturated channel"
+                );
+                return;
+            };
+            for (permit, packet) in permits.zip(packets) {
+                let dst_peer_id: crate::config::PeerId = packet
+                    .peer_manager_header()
+                    .expect("header populated by udp proxy engine")
+                    .to_peer_id
+                    .into();
+                tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response queued");
                 permit.send(packet);
             }
             return;
         }
 
-        let packet = valid_packets
-            .into_iter()
-            .next()
-            .expect("single packet verified non-empty");
+        let packet = packets.into_iter().next().expect("non-empty packets");
         let dst_peer_id: crate::config::PeerId = packet
             .peer_manager_header()
-            .expect("header verified before queue")
+            .expect("header populated by udp proxy engine")
             .to_peer_id
             .into();
         tracing::trace!(?packet, ?dst_peer_id, "udp nat packet response queued");

@@ -6,8 +6,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
-#[cfg(test)]
-use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::foundation::time::{self, Instant};
@@ -44,8 +42,6 @@ pub struct TokenBucket {
     config: BucketConfig,
     #[cfg(any(test, feature = "test-utils"))]
     metered_bytes: AtomicU64,
-    #[cfg(test)]
-    stop_notifier: Notify,
     stopped: AtomicBool,
 }
 
@@ -97,8 +93,6 @@ impl TokenBucket {
             config,
             #[cfg(any(test, feature = "test-utils"))]
             metered_bytes: AtomicU64::new(0),
-            #[cfg(test)]
-            stop_notifier: Notify::new(),
             stopped: AtomicBool::new(false),
         })
     }
@@ -128,17 +122,17 @@ impl TokenBucket {
     /// 尝试扣除令牌；成功返回真，令牌不足返回假。超过桶容量的单包按整桶扣费，桶满时仍可通过。因此连续超大包的有效速率最高可达标称速率乘以包长与桶容量之比。
     #[inline]
     pub fn try_consume(&self, tokens: u64) -> bool {
-        self.try_consume_at(tokens, Instant::now()).is_ok()
+        self.try_consume_at(tokens, Instant::now())
     }
 
     #[inline]
-    fn try_consume_at(&self, tokens: u64, now: Instant) -> Result<(), u64> {
+    fn try_consume_at(&self, tokens: u64, now: Instant) -> bool {
         if self.stopped.load(Ordering::Acquire) {
-            return Ok(());
+            return true;
         }
         let tokens = tokens.min(self.config.capacity);
         if tokens == 0 {
-            return Ok(());
+            return true;
         }
         let cost = self.cost_ns(tokens);
         let offset_ns = self.offset_ns(now);
@@ -148,7 +142,7 @@ impl TokenBucket {
             let base = tat.max(offset_ns);
             let new_tat = base.saturating_add(cost);
             if new_tat > limit {
-                return Err(new_tat - limit);
+                return false;
             }
             match self.tat_ns.compare_exchange_weak(
                 tat,
@@ -159,7 +153,7 @@ impl TokenBucket {
                 Ok(_) => {
                     #[cfg(any(test, feature = "test-utils"))]
                     self.metered_bytes.fetch_add(tokens, Ordering::Relaxed);
-                    return Ok(());
+                    return true;
                 }
                 Err(current) => tat = current,
             }
@@ -182,44 +176,8 @@ impl TokenBucket {
         tokens.min(self.config.capacity)
     }
 
-    #[cfg(test)]
-    /// 等待令牌可用并扣费。
-    pub async fn consume(&self, tokens: u64) {
-        let mut remaining = tokens;
-        while remaining > 0 {
-            if self.stopped.load(Ordering::Acquire) {
-                return;
-            }
-            let chunk = remaining.min(self.config.capacity);
-            self.consume_chunk(chunk).await;
-            remaining -= chunk;
-        }
-    }
-
-    #[cfg(test)]
-    async fn consume_chunk(&self, tokens: u64) {
-        loop {
-            let stopped = self.stop_notifier.notified();
-            if self.stopped.load(Ordering::Acquire) {
-                return;
-            }
-
-            let sleep_dur = match self.try_consume_at(tokens, Instant::now()) {
-                Ok(()) => return,
-                Err(wait_ns) => Duration::from_nanos(wait_ns.max(1_000_000)),
-            };
-
-            tokio::select! {
-                _ = time::sleep(sleep_dur) => {}
-                _ = stopped => {}
-            }
-        }
-    }
-
-    async fn stop(&self) {
+    fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        #[cfg(test)]
-        self.stop_notifier.notify_waiters();
     }
 }
 
@@ -290,13 +248,8 @@ impl TokenBucketManager {
             retain_task.abort();
             let _ = retain_task.await;
         }
-        let buckets = self
-            .buckets
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect::<Vec<_>>();
-        for bucket in buckets {
-            bucket.stop().await;
+        for entry in self.buckets.iter() {
+            entry.value().stop();
         }
         self.buckets.clear();
     }
@@ -305,7 +258,7 @@ impl TokenBucketManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{Duration, sleep, timeout};
+    use tokio::time::{Duration, sleep};
 
     #[test]
     fn bucket_config_uses_one_second_default_capacity() {
@@ -338,8 +291,8 @@ mod tests {
         // 使用同一时刻执行两次扣减，避免任务调度期间补入新令牌。
         let now = bucket.origin;
 
-        assert!(bucket.try_consume_at(1000, now).is_ok());
-        assert!(bucket.try_consume_at(1, now).is_err());
+        assert!(bucket.try_consume_at(1000, now));
+        assert!(!bucket.try_consume_at(1, now));
     }
 
     /// 验证令牌扣除和余额不足时的行为。
@@ -353,34 +306,25 @@ mod tests {
             .metered_bytes
             .store(u64::MAX - 999, Ordering::Relaxed);
 
-        assert!(bucket.try_consume_at(1000, now).is_ok());
+        assert!(bucket.try_consume_at(1000, now));
         assert_eq!(bucket.metered_bytes(), 0);
 
         // 只剩 500 个令牌，不足以接纳第二个包。
-        assert!(bucket.try_consume_at(600, now).is_err());
+        assert!(!bucket.try_consume_at(600, now));
         assert_eq!(bucket.metered_bytes(), 0);
 
-        assert!(bucket.try_consume_at(500, now).is_ok());
+        assert!(bucket.try_consume_at(500, now));
         assert_eq!(bucket.metered_bytes(), 500);
     }
 
-    #[tokio::test]
-    async fn stop_releases_waiting_consumers() {
+    #[test]
+    fn stopped_bucket_allows_oversized_requests() {
         let bucket = TokenBucket::new(1, 1);
         assert!(bucket.try_consume(1));
-        let waiting = tokio::spawn({
-            let bucket = bucket.clone();
-            async move { bucket.consume(1).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished());
+        assert!(!bucket.try_consume(1));
 
-        bucket.stop().await;
+        bucket.stop();
 
-        tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .expect("stopped limiter should release consumers")
-            .unwrap();
         assert!(bucket.try_consume(u64::MAX));
     }
 
@@ -406,7 +350,7 @@ mod tests {
     fn test_refill_preserves_fractional_tokens() {
         let bucket = TokenBucket::new(100, 100);
         let start = bucket.origin;
-        assert!(bucket.try_consume_at(100, start).is_ok());
+        assert!(bucket.try_consume_at(100, start));
 
         for step in 1..=10 {
             let _ = bucket.try_consume_at(1, start + Duration::from_millis(step * 15));
@@ -415,15 +359,15 @@ mod tests {
         // 150ms 总计生成 15 个整数令牌，中间消耗 10 个后恰好剩 5 个，且无多余零头。
         let end = start + Duration::from_millis(150);
         assert_eq!(bucket.available_tokens_at(end), 5);
-        assert!(bucket.try_consume_at(5, end).is_ok());
-        assert!(bucket.try_consume_at(1, end).is_err());
+        assert!(bucket.try_consume_at(5, end));
+        assert!(!bucket.try_consume_at(1, end));
     }
 
     #[test]
     fn test_refill_preserves_submicrosecond_time() {
         let bucket = TokenBucket::new(100, 1_000_000);
         let start = bucket.origin;
-        assert!(bucket.try_consume_at(100, start).is_ok());
+        assert!(bucket.try_consume_at(100, start));
 
         for step in 1..=10 {
             let _ = bucket.try_consume_at(1, start + Duration::from_nanos(step * 1_500));
@@ -431,21 +375,21 @@ mod tests {
 
         let end = start + Duration::from_nanos(15_000);
         assert_eq!(bucket.available_tokens_at(end), 5);
-        assert!(bucket.try_consume_at(5, end).is_ok());
-        assert!(bucket.try_consume_at(1, end).is_err());
+        assert!(bucket.try_consume_at(5, end));
+        assert!(!bucket.try_consume_at(1, end));
     }
 
     #[test]
     fn test_refill_discards_excess_credit_at_capacity() {
         let bucket = TokenBucket::new(10, 10);
         let start = bucket.origin;
-        assert!(bucket.try_consume_at(10, start).is_ok());
+        assert!(bucket.try_consume_at(10, start));
 
         let refill_time = start + Duration::from_secs(2);
         assert_eq!(bucket.available_tokens_at(refill_time), 10);
-        assert!(bucket.try_consume_at(10, refill_time).is_ok());
+        assert!(bucket.try_consume_at(10, refill_time));
         assert_eq!(bucket.available_tokens_at(refill_time), 0);
-        assert!(bucket.try_consume_at(1, refill_time).is_err());
+        assert!(!bucket.try_consume_at(1, refill_time));
     }
 
     /// 验证桶容量边界。
@@ -517,38 +461,19 @@ mod tests {
         assert_eq!(bucket.config.fill_rate, 1);
     }
 
-    #[tokio::test]
-    async fn test_consume_oversized_packet_in_chunks() {
-        let bucket = TokenBucket::new(10, 1_000_000);
-        bucket.metered_bytes.store(u64::MAX - 9, Ordering::Relaxed);
-
-        timeout(Duration::from_millis(100), bucket.consume(25))
-            .await
-            .expect("oversized consume should be split into capacity-sized chunks");
-        assert_eq!(bucket.metered_bytes(), 15);
-    }
-
     /// 验证按经过时长补充令牌的精度。
     #[test]
     fn test_refill_precision() {
         let bucket = TokenBucket::new(10_000, 10_000);
         let start = bucket.origin;
-        assert!(bucket.try_consume_at(9_900, start).is_ok());
+        assert!(bucket.try_consume_at(9_900, start));
 
         let t1 = start + Duration::from_micros(1_234);
         assert_eq!(bucket.available_tokens_at(t1), 112);
-        assert!(bucket.try_consume_at(112, t1).is_ok());
+        assert!(bucket.try_consume_at(112, t1));
         // 剩余 0.34 个令牌，再经过 65.999us 不足 1 个，经过 66us 恰好凑满 1 个。
-        assert!(
-            bucket
-                .try_consume_at(1, t1 + Duration::from_nanos(65_999))
-                .is_err()
-        );
-        assert!(
-            bucket
-                .try_consume_at(1, t1 + Duration::from_micros(66))
-                .is_ok()
-        );
+        assert!(!bucket.try_consume_at(1, t1 + Duration::from_nanos(65_999)));
+        assert!(bucket.try_consume_at(1, t1 + Duration::from_micros(66)));
     }
 
     #[test]

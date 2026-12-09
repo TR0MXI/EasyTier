@@ -19,11 +19,7 @@ use crate::{
     foundation::time::Instant,
     host::{connector::ManualConnectorHost, dns::DnsResolver},
     proto::common::TunnelInfo,
-    socket::{
-        IpVersion, SocketContext,
-        tcp::{TcpBindOptions, VirtualTcpSocketFactory},
-        udp::UdpBindOptions,
-    },
+    socket::{IpVersion, SocketContext, tcp::VirtualTcpSocketFactory},
     tunnel::{SplitTunnel, Tunnel, TunnelError, ring::RingTunnelRegistry},
 };
 
@@ -111,29 +107,32 @@ where
             );
         }
 
-        let transport = ManualTransport::from_url(&endpoint.url)?;
-        let connected = if transport == ManualTransport::ByteStream {
-            ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
-        } else {
-            let remote_addr = resolve_url_addrs(
-                &endpoint.url,
-                manual_default_port(&endpoint.url),
-                self.options.socket_context(transport, ip_version),
-                self.dns.as_ref(),
-            )
-            .await?
-            .choose(&mut rand::rng())
-            .copied()
-            .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
-            connect_resolved(
-                self.host.clone(),
-                transport,
-                remote_addr,
-                Vec::new(),
-                self.options.tcp_bind.clone(),
-                self.options.udp_bind.clone(),
-            )
-            .await?
+        let connected = match ManualTransport::from_url(&endpoint.url)? {
+            ManualTransport::ByteStream => {
+                ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
+            }
+            ManualTransport::Ip(ip_transport) => {
+                let remote_addr = resolve_url_addrs(
+                    &endpoint.url,
+                    manual_default_port(&endpoint.url),
+                    self.options
+                        .socket_context(ManualTransport::Ip(ip_transport), ip_version),
+                    self.dns.as_ref(),
+                )
+                .await?
+                .choose(&mut rand::rng())
+                .copied()
+                .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
+                transport::connect_ip_transport(
+                    self.host.clone(),
+                    ip_transport,
+                    remote_addr,
+                    Vec::new(),
+                    self.options.tcp_bind.clone(),
+                    self.options.udp_bind.clone(),
+                )
+                .await?
+            }
         };
 
         let tunnel = self
@@ -167,34 +166,6 @@ impl Tunnel for ResolvedManualTunnel {
 pub(crate) struct ResolvedManualEndpoint {
     pub(crate) url: Url,
     pub(crate) tunnel_prefixes: Vec<String>,
-}
-
-pub(crate) async fn connect_resolved<H>(
-    host: Arc<H>,
-    transport: ManualTransport,
-    remote_addr: SocketAddr,
-    bind_addrs: Vec<SocketAddr>,
-    tcp_bind: TcpBindOptions,
-    udp_bind: UdpBindOptions,
-) -> anyhow::Result<ConnectedTransport<<H as VirtualTcpSocketFactory>::Socket>>
-where
-    H: ManualConnectorHost,
-{
-    match transport {
-        ManualTransport::Tcp(purpose) => {
-            transport::connect_tcp(host, remote_addr, bind_addrs, tcp_bind, purpose)
-                .await
-                .map(ConnectedTransport::Tcp)
-        }
-        ManualTransport::Udp(mode) => {
-            transport::connect_udp(host, remote_addr, bind_addrs, udp_bind, mode)
-                .await
-                .map(ConnectedTransport::Udp)
-        }
-        ManualTransport::ByteStream => {
-            anyhow::bail!("external byte streams do not use an IP transport address")
-        }
-    }
 }
 
 pub(crate) async fn resolve_remote_addrs<H>(

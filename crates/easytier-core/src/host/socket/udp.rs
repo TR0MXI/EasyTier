@@ -55,16 +55,6 @@ pub struct HostUdpSocket {
 }
 
 impl HostSocketRuntime {
-    /// 将宿主句柄包装为 UDP 套接字。
-    pub fn udp_socket(
-        &self,
-        io: Arc<dyn HostUdpIo>,
-        handle: HostSocketHandle,
-        local_addr: SocketAddr,
-    ) -> HostUdpSocket {
-        self.udp_socket_with_context(io, handle, local_addr, SocketContext::default())
-    }
-
     /// 使用指定网络上下文包装 UDP 句柄。
     pub fn udp_socket_with_context(
         &self,
@@ -349,8 +339,12 @@ mod tests {
 
     fn test_socket(io: Arc<TestHostUdpIo>) -> (HostSocketRuntime, HostUdpSocket) {
         let runtime = HostSocketRuntime::new();
-        let socket =
-            runtime.udp_socket(io, HostSocketHandle(9), "192.0.2.1:11013".parse().unwrap());
+        let socket = runtime.udp_socket_with_context(
+            io,
+            HostSocketHandle(9),
+            "192.0.2.1:11013".parse().unwrap(),
+            SocketContext::default(),
+        );
         (runtime, socket)
     }
 

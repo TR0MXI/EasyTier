@@ -5,6 +5,7 @@ mod ospf;
 pub(crate) use ospf::PeerRoute;
 mod route_peer_wire;
 
+#[cfg(feature = "proxy-cidr-monitor")]
 use crate::foundation::time::Instant;
 use cidr::Ipv4Cidr;
 use cidr::Ipv6Inet;
@@ -89,7 +90,6 @@ pub type RouteInterfaceBox = Box<dyn RouteInterface + Send + Sync>;
 #[auto_impl::auto_impl(Box , &mut)]
 pub trait RouteCostCalculatorInterface: Send + Sync {
     fn begin_update(&mut self) {}
-    fn end_update(&mut self) {}
 
     fn calculate_cost(&self, _src: PeerId, _dst: PeerId) -> i32 {
         1
@@ -144,8 +144,6 @@ pub trait Route {
 
     // TODO：重构路由管理时移除此接口。
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr>;
-
-    // TODO：重构路由管理时移除此接口。
 
     async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {
         BTreeSet::new()
@@ -207,6 +205,7 @@ pub trait Route {
 
     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
 
+    #[cfg(feature = "proxy-cidr-monitor")]
     async fn get_peer_info_last_update_time(&self) -> Instant;
 
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>>;
@@ -248,12 +247,9 @@ impl Route for DisabledRoute {
         panic!("mock route")
     }
 
-    // TODO：重构路由管理时移除此接口。
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr> {
         unimplemented!()
     }
-
-    // TODO：重构路由管理时移除此接口。
 
     async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {
         unimplemented!()
@@ -267,6 +263,7 @@ impl Route for DisabledRoute {
         panic!("mock route")
     }
 
+    #[cfg(feature = "proxy-cidr-monitor")]
     async fn get_peer_info_last_update_time(&self) -> Instant {
         panic!("mock route")
     }

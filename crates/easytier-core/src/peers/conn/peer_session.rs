@@ -657,8 +657,7 @@ mod tests {
         assert_eq!(created.next_sync_epoch(), 5);
     }
 
-    #[test]
-    fn peer_session_store_keeps_recent_session_without_external_refs() {
+    fn store_with_session() -> (PeerSessionStore, SessionKey) {
         let store = PeerSessionStore::new();
         let key = SessionKey::new("net".to_string(), 20);
         let session = Arc::new(PeerSession::new(
@@ -671,6 +670,12 @@ mod tests {
             None,
         ));
         store.insert_session(key.clone(), session);
+        (store, key)
+    }
+
+    #[test]
+    fn peer_session_store_keeps_recent_session_without_external_refs() {
+        let (store, key) = store_with_session();
 
         assert!(store.get(&key).is_some());
         store.evict_unused_sessions();
@@ -683,18 +688,7 @@ mod tests {
 
     #[test]
     fn peer_session_store_evicts_idle_session_without_external_refs() {
-        let store = PeerSessionStore::new();
-        let key = SessionKey::new("net".to_string(), 20);
-        let session = Arc::new(PeerSession::new(
-            20,
-            PeerSession::new_root_key(),
-            1,
-            0,
-            "aes-gcm".to_string(),
-            "aes-gcm".to_string(),
-            None,
-        ));
-        store.insert_session(key.clone(), session);
+        let (store, key) = store_with_session();
 
         store.evict_unused_sessions_idle(Duration::from_millis(0));
 
@@ -706,18 +700,7 @@ mod tests {
 
     #[test]
     fn peer_session_store_evicts_invalid_recent_session() {
-        let store = PeerSessionStore::new();
-        let key = SessionKey::new("net".to_string(), 20);
-        let session = Arc::new(PeerSession::new(
-            20,
-            PeerSession::new_root_key(),
-            1,
-            0,
-            "aes-gcm".to_string(),
-            "aes-gcm".to_string(),
-            None,
-        ));
-        store.insert_session(key.clone(), session);
+        let (store, key) = store_with_session();
 
         let session = store.get(&key).unwrap();
         session.invalidate();
@@ -733,18 +716,7 @@ mod tests {
     #[cfg(feature = "test-utils")]
     #[test]
     fn contains_valid_does_not_refresh_session_activity() {
-        let store = PeerSessionStore::new();
-        let key = SessionKey::new("net".to_string(), 20);
-        let session = Arc::new(PeerSession::new(
-            20,
-            PeerSession::new_root_key(),
-            1,
-            0,
-            "aes-gcm".to_string(),
-            "aes-gcm".to_string(),
-            None,
-        ));
-        store.insert_session(key.clone(), session);
+        let (store, key) = store_with_session();
         let last_used_ms = store.sessions.get(&key).unwrap().last_used_ms.load();
 
         assert!(store.contains_valid(&key));

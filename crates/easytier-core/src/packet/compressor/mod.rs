@@ -200,17 +200,15 @@ impl DefaultCompressor {
         let payload_offset = zc_packet.payload_offset();
         let compressed = match compress_algo {
             CompressorAlgo::ZstdDefault => {
-                let compressed_len = zstd::compress_to_scratch(zc_packet.payload(), compress_algo)?;
-                if compressed_len + COMPRESSOR_TAIL_SIZE + MIN_COMPRESS_SAVINGS_BYTES
-                    <= original_len
-                {
-                    zstd::with_scratch(|buf| {
-                        apply_compressed_payload(zc_packet, payload_offset, buf, &tail);
-                    });
-                    true
-                } else {
-                    false
-                }
+                zstd::compress_packet_to_scratch(zc_packet, compress_algo, |pkt, buf| {
+                    if buf.len() + COMPRESSOR_TAIL_SIZE + MIN_COMPRESS_SAVINGS_BYTES <= original_len
+                    {
+                        apply_compressed_payload(pkt, payload_offset, buf, &tail);
+                        true
+                    } else {
+                        false
+                    }
+                })?
             }
             CompressorAlgo::Lzo => {
                 let buf = lzo::compress(zc_packet.payload(), compress_algo)?;
@@ -257,9 +255,8 @@ impl DefaultCompressor {
         let payload_offset = zc_packet.payload_offset();
 
         if matches!(algo, CompressorAlgo::ZstdDefault) {
-            if !zstd::AVAILABLE {
-                return Err(super::CompressionUnavailableError(algo).into());
-            }
+            #[cfg(not(feature = "zstd"))]
+            return Err(super::CompressionUnavailableError(algo).into());
             #[cfg(feature = "zstd")]
             {
                 ensure_declared_decompressed_len(text_len, expected_len)?;
@@ -272,7 +269,6 @@ impl DefaultCompressor {
                 let actual_len = zstd::decompress_into_uninit(
                     &zc_packet.payload()[..text_len],
                     algo,
-                    expected_len,
                     &mut out.spare_capacity_mut()[..expected_len],
                 )?;
                 if actual_len != expected_len {
@@ -318,7 +314,7 @@ impl DefaultCompressor {
         Ok(())
     }
 
-    pub async fn compress_raw(
+    pub fn compress_raw(
         &self,
         data: &[u8],
         compress_algo: CompressorAlgo,
@@ -361,34 +357,18 @@ pub(crate) fn decompress_payload(
     }
 }
 
-pub(super) fn zstd_available() -> bool {
-    zstd::AVAILABLE
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
 
     #[cfg(any(feature = "zstd", feature = "lzo"))]
-    async fn test_compress_algo(compress_algo: CompressorAlgo) {
+    fn test_compress_algo(compress_algo: CompressorAlgo) {
         let text = vec![b'a'; 4096];
         let mut packet = ZCPacket::new_with_payload(&text);
         packet.fill_peer_manager_hdr(0, 0, 0);
 
         let compressor = DefaultCompressor {};
-
-        println!(
-            "Uncompressed packet: {:?}, len: {}",
-            packet,
-            packet.payload_len()
-        );
-
         compressor.compress(&mut packet, compress_algo).unwrap();
-        println!(
-            "Compressed packet: {:?}, len: {}",
-            packet,
-            packet.payload_len()
-        );
         assert!(packet.peer_manager_header().unwrap().is_compressed());
 
         DefaultCompressor::decompress_packet(&mut packet).unwrap();
@@ -397,7 +377,7 @@ pub mod tests {
     }
 
     #[cfg(any(feature = "zstd", feature = "lzo"))]
-    async fn test_short_text_compress_algo(compress_algo: CompressorAlgo) {
+    fn test_short_text_compress_algo(compress_algo: CompressorAlgo) {
         let text = b"1234";
         let mut packet = ZCPacket::new_with_payload(text);
         packet.fill_peer_manager_hdr(0, 0, 0);
@@ -414,15 +394,15 @@ pub mod tests {
     }
 
     #[cfg(feature = "zstd")]
-    #[tokio::test]
-    async fn test_zstd_compress() {
-        test_compress_algo(CompressorAlgo::ZstdDefault).await;
+    #[test]
+    fn test_zstd_compress() {
+        test_compress_algo(CompressorAlgo::ZstdDefault);
     }
 
     #[cfg(feature = "zstd")]
-    #[tokio::test]
-    async fn test_zstd_short_text_compress() {
-        test_short_text_compress_algo(CompressorAlgo::ZstdDefault).await;
+    #[test]
+    fn test_zstd_short_text_compress() {
+        test_short_text_compress_algo(CompressorAlgo::ZstdDefault);
     }
 
     #[cfg(feature = "zstd")]
@@ -511,13 +491,12 @@ pub mod tests {
     }
 
     #[cfg(feature = "zstd")]
-    #[tokio::test]
-    async fn zstd_decompress_raw_uses_frame_content_size_and_enforces_limit() {
+    #[test]
+    fn zstd_decompress_raw_uses_frame_content_size_and_enforces_limit() {
         let compressor = DefaultCompressor::new();
         let text = vec![b'a'; 64 * 1024];
         let compressed = compressor
             .compress_raw(&text, CompressorAlgo::ZstdDefault)
-            .await
             .unwrap();
         let restored =
             DefaultCompressor::decompress_raw(&compressed, CompressorAlgo::ZstdDefault, usize::MAX)
@@ -535,7 +514,6 @@ pub mod tests {
         let oversized = vec![b'a'; 64 * 1024 + 1];
         let oversized_compressed = compressor
             .compress_raw(&oversized, CompressorAlgo::ZstdDefault)
-            .await
             .unwrap();
         assert!(
             DefaultCompressor::decompress_raw(
@@ -548,8 +526,8 @@ pub mod tests {
     }
 
     #[cfg(feature = "zstd")]
-    #[tokio::test]
-    async fn zstd_packet_checks_declared_length_and_output_limit() {
+    #[test]
+    fn zstd_packet_checks_declared_length_and_output_limit() {
         let compressor = DefaultCompressor::new();
         for (size, declared_len, valid) in [
             (4096, 4095, false),
@@ -604,19 +582,17 @@ pub mod tests {
     }
 
     #[cfg(feature = "zstd")]
-    #[tokio::test]
-    async fn zstd_decompress_raw_supports_concatenated_multi_frame_input() {
+    #[test]
+    fn zstd_decompress_raw_supports_concatenated_multi_frame_input() {
         let compressor = DefaultCompressor::new();
         let part1 = vec![b'a'; 1024];
         let part2 = vec![b'b'; 2048];
         let mut combined = compressor
             .compress_raw(&part1, CompressorAlgo::ZstdDefault)
-            .await
             .unwrap();
         combined.extend_from_slice(
             &compressor
                 .compress_raw(&part2, CompressorAlgo::ZstdDefault)
-                .await
                 .unwrap(),
         );
 
@@ -629,23 +605,22 @@ pub mod tests {
     }
 
     #[cfg(feature = "lzo")]
-    #[tokio::test]
-    async fn test_lzo_compress() {
-        test_compress_algo(CompressorAlgo::Lzo).await;
+    #[test]
+    fn test_lzo_compress() {
+        test_compress_algo(CompressorAlgo::Lzo);
     }
 
     #[cfg(feature = "lzo")]
-    #[tokio::test]
-    async fn test_lzo_short_text_compress() {
-        test_short_text_compress_algo(CompressorAlgo::Lzo).await;
+    #[test]
+    fn test_lzo_short_text_compress() {
+        test_short_text_compress_algo(CompressorAlgo::Lzo);
     }
 
     #[cfg(not(feature = "zstd"))]
-    #[tokio::test]
-    async fn unavailable_zstd_returns_an_explicit_error() {
+    #[test]
+    fn unavailable_zstd_returns_an_explicit_error() {
         let error = DefaultCompressor::new()
             .compress_raw(b"payload", CompressorAlgo::ZstdDefault)
-            .await
             .unwrap_err();
 
         assert_eq!(
@@ -655,13 +630,11 @@ pub mod tests {
     }
 
     #[cfg(not(feature = "lzo"))]
-    #[tokio::test]
-    async fn unavailable_lzo_returns_an_explicit_error() {
+    #[test]
+    fn unavailable_lzo_returns_an_explicit_error() {
         let compressor = DefaultCompressor::new();
         for result in [
-            compressor
-                .compress_raw(b"payload", CompressorAlgo::Lzo)
-                .await,
+            compressor.compress_raw(b"payload", CompressorAlgo::Lzo),
             DefaultCompressor::decompress_raw(b"payload", CompressorAlgo::Lzo, usize::MAX),
         ] {
             assert_eq!(
@@ -672,15 +645,12 @@ pub mod tests {
     }
 
     #[cfg(feature = "lzo")]
-    #[tokio::test]
-    async fn test_lzo_decompress_output_limit() {
+    #[test]
+    fn test_lzo_decompress_output_limit() {
         let compressor = DefaultCompressor::new();
         for size in [64 * 1024, 64 * 1024 + 1] {
             let text = vec![b'a'; size];
-            let compressed = compressor
-                .compress_raw(&text, CompressorAlgo::Lzo)
-                .await
-                .unwrap();
+            let compressed = compressor.compress_raw(&text, CompressorAlgo::Lzo).unwrap();
             assert!(compressed.len() * 32 < 64 * 1024);
 
             let result =

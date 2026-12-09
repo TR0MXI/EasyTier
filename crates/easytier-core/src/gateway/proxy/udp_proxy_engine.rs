@@ -20,20 +20,20 @@ use crate::{
 };
 
 use super::{
-    cidr_table::ProxyCidrTable,
+    cidr_table::{ProxyCidrTable, ProxyPeerRoutingContext},
     ip_reassembler::{ComposeIpv4PacketArgs, IpReassembler, compose_ipv4_packet},
     map_capacity::MapCapacity,
-    traits::UdpProxyRuntime,
+    traits::UdpProxyPolicy,
 };
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone, Copy)]
 pub struct UdpNatKey {
-    pub src_socket: SocketAddr,
-    pub dst_socket: SocketAddr,
+    pub src_socket: SocketAddrV4,
+    pub dst_socket: SocketAddrV4,
 }
 
 impl UdpNatKey {
-    pub fn new(src_socket: SocketAddr, dst_socket: SocketAddr) -> Self {
+    pub fn new(src_socket: SocketAddrV4, dst_socket: SocketAddrV4) -> Self {
         Self {
             src_socket,
             dst_socket,
@@ -59,11 +59,10 @@ impl Default for UdpNatEntryId {
 #[derive(Debug)]
 pub struct UdpNatEntry {
     id: UdpNatEntryId,
+    key: UdpNatKey,
     src_peer_id: PeerId,
     my_peer_id: PeerId,
-    src_socket: SocketAddr,
     real_dst_ip: Ipv4Addr,
-    mapped_dst_ip: Ipv4Addr,
     virtual_ipv4: Ipv4Addr,
     last_active_ms: AtomicU64,
     stopped: AtomicBool,
@@ -71,24 +70,21 @@ pub struct UdpNatEntry {
 }
 
 impl UdpNatEntry {
-    #[allow(clippy::too_many_arguments)]
     fn new(
+        key: UdpNatKey,
         src_peer_id: PeerId,
         my_peer_id: PeerId,
-        src_socket: SocketAddr,
         real_dst_ip: Ipv4Addr,
-        mapped_dst_ip: Ipv4Addr,
         virtual_ipv4: Ipv4Addr,
         now_ms: u64,
         denied: bool,
     ) -> Self {
         Self {
             id: UdpNatEntryId::new(),
+            key,
             src_peer_id,
             my_peer_id,
-            src_socket,
             real_dst_ip,
-            mapped_dst_ip,
             virtual_ipv4,
             last_active_ms: AtomicU64::new(now_ms),
             stopped: AtomicBool::new(false),
@@ -126,13 +122,6 @@ impl UdpNatEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct UdpProxyPeerContext {
-    pub virtual_ipv4: Option<Ipv4Addr>,
-    pub enable_exit_node: bool,
-    pub no_tun: bool,
-}
-
 #[derive(Debug)]
 pub enum UdpProxyAction {
     ForwardToSocket {
@@ -148,7 +137,7 @@ pub enum UdpProxyAction {
 pub struct UdpProxyEngine {
     cidr_table: Arc<ProxyCidrTable>,
     nat_table: RapidDashMap<UdpNatKey, Arc<UdpNatEntry>>,
-    nat_ids: RapidDashMap<UdpNatEntryId, UdpNatKey>,
+    nat_ids: RapidDashMap<UdpNatEntryId, Arc<UdpNatEntry>>,
     nat_capacity: MapCapacity,
     nat_ids_capacity: MapCapacity,
     ip_reassembler: IpReassembler,
@@ -205,17 +194,14 @@ impl UdpProxyEngine {
     }
 
     #[cold]
-    #[allow(clippy::too_many_arguments)]
     fn create_nat_entry(
         &self,
         nat_key: UdpNatKey,
         from_peer_id: PeerId,
         to_peer_id: PeerId,
         real_dst_ip: Ipv4Addr,
-        origin_dst_ip: Ipv4Addr,
         virtual_ipv4: Ipv4Addr,
-        deny_dst: SocketAddr,
-        runtime: &impl UdpProxyRuntime,
+        policy: &impl UdpProxyPolicy,
     ) -> Option<Arc<UdpNatEntry>> {
         const MAX_UDP_NAT_ENTRIES: usize = 4096;
         match self.nat_table.entry(nat_key) {
@@ -228,18 +214,19 @@ impl UdpProxyEngine {
                     );
                     return None;
                 }
-                let denied = runtime.should_deny_udp_proxy(deny_dst);
+                let deny_dst =
+                    SocketAddr::V4(SocketAddrV4::new(real_dst_ip, nat_key.dst_socket.port()));
+                let denied = policy.should_deny_udp_proxy(deny_dst);
                 let nat_entry = Arc::new(UdpNatEntry::new(
+                    nat_key,
                     from_peer_id,
                     to_peer_id,
-                    nat_key.src_socket,
                     real_dst_ip,
-                    origin_dst_ip,
                     virtual_ipv4,
                     self.now_ms(),
                     denied,
                 ));
-                self.nat_ids.insert(nat_entry.id(), nat_key);
+                self.nat_ids.insert(nat_entry.id(), nat_entry.clone());
                 tracing::debug!(?nat_key, %real_dst_ip, "udp nat table entry created");
                 Some(entry.insert(nat_entry).clone())
             }
@@ -247,12 +234,10 @@ impl UdpProxyEngine {
     }
 
     pub fn remove_entry(&self, entry_id: UdpNatEntryId) {
-        if let Some((_, key)) = self.nat_ids.remove(&entry_id)
-            && let Some((_, entry)) = self
-                .nat_table
-                .remove_if(&key, |_, entry| entry.id() == entry_id)
-        {
+        if let Some((_, entry)) = self.nat_ids.remove(&entry_id) {
             entry.stop();
+            self.nat_table
+                .remove_if(&entry.key, |_, current| Arc::ptr_eq(current, &entry));
         }
     }
 
@@ -263,10 +248,10 @@ impl UdpProxyEngine {
     pub fn handle_peer_packet(
         &self,
         packet: ZCPacket,
-        ctx: UdpProxyPeerContext,
-        runtime: &impl UdpProxyRuntime,
+        ctx: ProxyPeerRoutingContext,
+        policy: &impl UdpProxyPolicy,
     ) -> UdpProxyAction {
-        if self.cidr_table.is_empty() && !ctx.enable_exit_node && !ctx.no_tun {
+        if !self.cidr_table.can_proxy(ctx) {
             return UdpProxyAction::Pass(packet);
         }
 
@@ -289,15 +274,13 @@ impl UdpProxyEngine {
         }
 
         let origin_dst_ip = ipv4.dst_addr();
-        let mut real_dst_ip = origin_dst_ip;
-        let no_tun_local_virtual_ip =
-            ctx.no_tun && Some(origin_dst_ip) == ctx.virtual_ipv4.as_ref().copied();
-        let allow_exit_node = ctx.enable_exit_node && is_exit_node;
-        if let Some(mapped_real_ip) = self.cidr_table.lookup_v4(origin_dst_ip) {
-            real_dst_ip = mapped_real_ip;
-        } else if !allow_exit_node && !no_tun_local_virtual_ip {
+        let Some(resolved) = self
+            .cidr_table
+            .resolve_peer_dst(origin_dst_ip, is_exit_node, ctx)
+        else {
             return UdpProxyAction::Pass(packet);
-        }
+        };
+        let real_dst_ip = resolved.real_dst;
 
         let reassembled = if IpReassembler::is_packet_fragmented(&ipv4) {
             let Some(buf) = self.ip_reassembler.add_fragment(&ipv4) else {
@@ -312,7 +295,7 @@ impl UdpProxyEngine {
             return UdpProxyAction::Pass(packet);
         };
 
-        let dst_socket = if runtime.is_ip_local_virtual_ip(&IpAddr::V4(real_dst_ip)) {
+        let dst_socket = if policy.is_ip_local_virtual_ip(&IpAddr::V4(real_dst_ip)) {
             SocketAddr::new(Ipv4Addr::LOCALHOST.into(), udp_packet.dst_port())
         } else {
             SocketAddr::new(real_dst_ip.into(), udp_packet.dst_port())
@@ -326,10 +309,9 @@ impl UdpProxyEngine {
         );
 
         let nat_key = UdpNatKey::new(
-            SocketAddr::new(ipv4.src_addr().into(), udp_packet.src_port()),
-            SocketAddr::new(origin_dst_ip.into(), udp_packet.dst_port()),
+            SocketAddrV4::new(ipv4.src_addr(), udp_packet.src_port()),
+            SocketAddrV4::new(origin_dst_ip, udp_packet.dst_port()),
         );
-        let deny_dst = SocketAddr::new(real_dst_ip.into(), udp_packet.dst_port());
         let (entry_id, is_denied) = if let Some(entry) = self.nat_table.get(&nat_key) {
             let entry = entry.value();
             if !entry.is_denied() {
@@ -342,10 +324,8 @@ impl UdpProxyEngine {
                 hdr.from_peer_id.get(),
                 hdr.to_peer_id.get(),
                 real_dst_ip,
-                origin_dst_ip,
                 virtual_ipv4,
-                deny_dst,
-                runtime,
+                policy,
             ) else {
                 return UdpProxyAction::Drop;
             };
@@ -387,35 +367,33 @@ impl UdpProxyEngine {
         payload: &[u8],
         ipv4_mtu: usize,
     ) -> anyhow::Result<Vec<ZCPacket>> {
-        let Some(key) = self.nat_ids.get(&entry_id).map(|entry| *entry.value()) else {
-            return Ok(Vec::new());
-        };
         let Some(entry) = self
-            .nat_table
-            .get(&key)
-            .filter(|entry| entry.id() == entry_id)
-            .map(|entry| entry.clone())
+            .nat_ids
+            .get(&entry_id)
+            .map(|entry| entry.value().clone())
         else {
             return Ok(Vec::new());
         };
+        if entry.is_stopped() {
+            return Ok(Vec::new());
+        }
         entry.mark_active(self.now_ms());
 
         let SocketAddr::V4(mut src_v4) = src_socket else {
             return Ok(Vec::new());
         };
-        let SocketAddr::V4(nat_src_v4) = entry.src_socket else {
-            return Ok(Vec::new());
-        };
+        let nat_src_v4 = entry.key.src_socket;
+        let mapped_dst_ip = *entry.key.dst_socket.ip();
 
-        let has_mapped_dst = entry.real_dst_ip != entry.mapped_dst_ip;
+        let has_mapped_dst = entry.real_dst_ip != mapped_dst_ip;
         let mut reply_src_ip = *src_v4.ip();
         if has_mapped_dst && reply_src_ip == entry.real_dst_ip {
-            reply_src_ip = entry.mapped_dst_ip;
+            reply_src_ip = mapped_dst_ip;
         } else if reply_src_ip.is_loopback() {
             reply_src_ip = entry.virtual_ipv4;
         }
         if has_mapped_dst && reply_src_ip == entry.real_dst_ip {
-            reply_src_ip = entry.mapped_dst_ip;
+            reply_src_ip = mapped_dst_ip;
         }
         src_v4.set_ip(reply_src_ip);
 
@@ -539,8 +517,12 @@ fn compose_udp_ipv4_response(
 mod tests {
     use super::*;
     use crate::gateway::proxy::{
+        build_test_udp_packet,
         cidr_table::{ProxyCidrRule, ProxyCidrSnapshot},
-        traits::{ProxyRuntimeError, ProxyRuntimeInfo, ProxyRuntimeSnapshot, UdpProxyResponseSink},
+        traits::{
+            ProxyRuntimeError, ProxyRuntimeInfo, ProxyRuntimeSnapshot, UdpProxyResponseSink,
+            UdpProxyRuntime,
+        },
     };
 
     #[derive(Default)]
@@ -561,8 +543,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
-    impl UdpProxyRuntime for TestRuntime {
+    impl UdpProxyPolicy for TestRuntime {
         fn should_deny_udp_proxy(&self, _dst_socket: SocketAddr) -> bool {
             false
         }
@@ -570,7 +551,10 @@ mod tests {
         fn udp_response_ipv4_mtu(&self) -> usize {
             1280
         }
+    }
 
+    #[async_trait::async_trait]
+    impl UdpProxyRuntime for TestRuntime {
         async fn send_udp_to_socket(
             &self,
             entry_id: UdpNatEntryId,
@@ -585,6 +569,16 @@ mod tests {
         fn close_udp_socket(&self, _entry_id: UdpNatEntryId) {}
 
         fn maintain_socket_capacity(&self) {}
+    }
+
+    fn test_engine(cidr: &str, mapped_cidr: Option<&str>) -> UdpProxyEngine {
+        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
+            rules: vec![ProxyCidrRule {
+                cidr: cidr.parse().unwrap(),
+                mapped_cidr: mapped_cidr.map(|c| c.parse().unwrap()),
+            }],
+        }));
+        UdpProxyEngine::new(table, Duration::from_secs(10))
     }
 
     #[tokio::test]
@@ -656,20 +650,11 @@ mod tests {
         };
         assert_eq!(original, packet.payload().as_ptr());
         // Prime a NAT mapping and send an actual response through the service's reply task.
-        let mut request = [0_u8; 29];
-        let mut ip = Ipv4Packet::new_unchecked(&mut request);
-        ip.set_version(4);
-        ip.set_header_len(20);
-        ip.set_total_len(29);
-        ip.set_next_header(IpProtocol::Udp);
-        ip.set_src_addr(Ipv4Addr::new(10, 0, 0, 2));
-        ip.set_dst_addr(Ipv4Addr::new(192, 0, 2, 1));
-        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
-        udp.set_len(9);
-        udp.set_src_port(8000);
-        udp.set_dst_port(9000);
-        let mut request = ZCPacket::new_with_payload(&request);
-        request.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        let request = build_test_udp_packet(
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 8000),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9000),
+            &[0],
+        );
         assert!(matches!(
             filter.try_process_packet_from_peer(request).await,
             crate::peers::PeerPacketFilterResult::Consumed
@@ -737,7 +722,7 @@ mod tests {
         let expected_ptr = zc.payload()[32..].as_ptr();
         let action = engine.handle_peer_packet(
             zc,
-            UdpProxyPeerContext {
+            ProxyPeerRoutingContext {
                 virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
                 enable_exit_node: false,
                 no_tun: false,
@@ -769,14 +754,8 @@ mod tests {
     #[test]
     #[ignore = "release performance baseline"]
     fn bench_udp_nat_forward() {
-        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
-            rules: vec![ProxyCidrRule {
-                cidr: "192.0.2.0/24".parse().unwrap(),
-                mapped_cidr: None,
-            }],
-        }));
-        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
-        let ctx = UdpProxyPeerContext {
+        let engine = test_engine("192.0.2.0/24", None);
+        let ctx = ProxyPeerRoutingContext {
             virtual_ipv4: Some(Ipv4Addr::LOCALHOST),
             enable_exit_node: false,
             no_tun: false,
@@ -820,14 +799,8 @@ mod tests {
     #[test]
     #[ignore = "release performance baseline"]
     fn bench_udp_nat_reply() {
-        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
-            rules: vec![ProxyCidrRule {
-                cidr: "192.0.2.0/24".parse().unwrap(),
-                mapped_cidr: None,
-            }],
-        }));
-        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
-        let ctx = UdpProxyPeerContext {
+        let engine = test_engine("192.0.2.0/24", None);
+        let ctx = ProxyPeerRoutingContext {
             virtual_ipv4: Some(Ipv4Addr::LOCALHOST),
             enable_exit_node: false,
             no_tun: false,
@@ -874,35 +847,20 @@ mod tests {
 
     #[test]
     fn rejects_exit_node_flagged_udp_when_exit_node_is_disabled() {
-        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
-            rules: vec![ProxyCidrRule {
-                cidr: "192.0.2.0/24".parse().unwrap(),
-                mapped_cidr: None,
-            }],
-        }));
-        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
+        let engine = test_engine("192.0.2.0/24", None);
         let runtime = TestRuntime::default();
 
-        let mut request = vec![0u8; 28 + 8];
-        let mut ip = Ipv4Packet::new_unchecked(&mut request);
-        ip.set_version(4);
-        ip.set_header_len(20);
-        ip.set_total_len(36);
-        ip.set_next_header(IpProtocol::Udp);
-        ip.set_src_addr(Ipv4Addr::new(10, 0, 0, 2));
-        ip.set_dst_addr(Ipv4Addr::new(198, 51, 100, 99));
-        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
-        udp.set_len(16);
-        udp.set_src_port(8000);
-        udp.set_dst_port(53);
-        let mut packet = ZCPacket::new_with_payload(&request);
-        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        let mut packet = build_test_udp_packet(
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 8000),
+            SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 99), 53),
+            &[0; 8],
+        );
         packet
             .mut_peer_manager_header()
             .unwrap()
             .set_exit_node(true);
 
-        let disabled_ctx = UdpProxyPeerContext {
+        let disabled_ctx = ProxyPeerRoutingContext {
             virtual_ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
             enable_exit_node: false,
             no_tun: true,
@@ -913,7 +871,7 @@ mod tests {
         ));
         assert!(engine.nat_table.is_empty());
 
-        let enabled_ctx = UdpProxyPeerContext {
+        let enabled_ctx = ProxyPeerRoutingContext {
             enable_exit_node: true,
             ..disabled_ctx
         };
@@ -925,52 +883,45 @@ mod tests {
 
     #[test]
     fn stale_entry_id_does_not_remove_or_match_replaced_nat_entry() {
-        let table = Arc::new(ProxyCidrTable::from_snapshot(ProxyCidrSnapshot {
-            rules: vec![ProxyCidrRule {
-                cidr: "192.0.2.0/24".parse().unwrap(),
-                mapped_cidr: None,
-            }],
-        }));
-        let engine = UdpProxyEngine::new(table, Duration::from_secs(10));
+        let engine = test_engine("192.0.2.0/24", None);
         let runtime = TestRuntime::default();
-        let ctx = UdpProxyPeerContext {
+        let ctx = ProxyPeerRoutingContext {
             virtual_ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
             enable_exit_node: false,
             no_tun: false,
         };
+        let packet = build_test_udp_packet(
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 8000),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9000),
+            b"ping",
+        );
 
-        let mut request = vec![0u8; 28 + 4];
-        let mut ip = Ipv4Packet::new_unchecked(&mut request);
-        ip.set_version(4);
-        ip.set_header_len(20);
-        ip.set_total_len(32);
-        ip.set_next_header(IpProtocol::Udp);
-        ip.set_src_addr(Ipv4Addr::new(10, 0, 0, 2));
-        ip.set_dst_addr(Ipv4Addr::new(192, 0, 2, 1));
-        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
-        udp.set_len(12);
-        udp.set_src_port(8000);
-        udp.set_dst_port(9000);
-        let mut packet = ZCPacket::new_with_payload(&request);
-        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        let UdpProxyAction::ForwardToSocket {
+            entry_id: old_id, ..
+        } = engine.handle_peer_packet(packet.clone(), ctx, &runtime)
+        else {
+            panic!("expected initial UDP forward");
+        };
+        engine.remove_entry(old_id);
 
         let UdpProxyAction::ForwardToSocket {
             entry_id: new_id, ..
         } = engine.handle_peer_packet(packet, ctx, &runtime)
         else {
-            panic!("expected UDP forward");
+            panic!("expected replacement UDP forward");
         };
-        let key = *engine.nat_ids.get(&new_id).unwrap();
-        let stale_id = UdpNatEntryId::new();
-        engine.nat_ids.insert(stale_id, key);
+        assert_ne!(old_id, new_id);
+        let key = engine.nat_ids.get(&new_id).unwrap().key;
 
-        let replies = engine
-            .handle_socket_response(stale_id, "192.0.2.1:9000".parse().unwrap(), b"old", 1280)
-            .unwrap();
-        assert!(replies.is_empty());
+        let remote: SocketAddr = "192.0.2.1:9000".parse().unwrap();
+        assert!(
+            engine
+                .handle_socket_response(old_id, remote, b"old", 1280)
+                .unwrap()
+                .is_empty()
+        );
+        engine.remove_entry(old_id);
 
-        engine.remove_entry(stale_id);
-        assert!(engine.nat_ids.get(&stale_id).is_none());
         assert!(engine.nat_ids.get(&new_id).is_some());
         let active = engine
             .nat_table
@@ -978,5 +929,9 @@ mod tests {
             .expect("replacement entry must stay");
         assert_eq!(active.id(), new_id);
         assert!(!active.is_stopped());
+        let replies = engine
+            .handle_socket_response(new_id, remote, b"new", 1280)
+            .unwrap();
+        assert_eq!(replies.len(), 1);
     }
 }

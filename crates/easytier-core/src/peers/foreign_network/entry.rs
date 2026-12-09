@@ -152,44 +152,10 @@ impl ForeignNetworkEntry {
             peer_context.clone(),
             my_peer_id,
         ));
-        let traffic_metrics = Arc::new(TrafficMetricRecorder::new(
+        let traffic_metrics = Arc::new(TrafficMetricRecorder::for_network(
             my_peer_id,
-            Arc::new(crate::peers::traffic_metrics::LogicalTrafficMetrics::new(
-                stats_mgr.clone(),
-                network_name.clone(),
-                MetricName::TrafficBytesTx,
-                MetricName::TrafficPacketsTx,
-                MetricName::TrafficBytesTxByInstance,
-                MetricName::TrafficPacketsTxByInstance,
-                crate::peers::traffic_metrics::InstanceLabelKind::To,
-            )),
-            Arc::new(crate::peers::traffic_metrics::LogicalTrafficMetrics::new(
-                stats_mgr.clone(),
-                network_name.clone(),
-                MetricName::TrafficControlBytesTx,
-                MetricName::TrafficControlPacketsTx,
-                MetricName::TrafficControlBytesTxByInstance,
-                MetricName::TrafficControlPacketsTxByInstance,
-                crate::peers::traffic_metrics::InstanceLabelKind::To,
-            )),
-            Arc::new(crate::peers::traffic_metrics::LogicalTrafficMetrics::new(
-                stats_mgr.clone(),
-                network_name.clone(),
-                MetricName::TrafficBytesRx,
-                MetricName::TrafficPacketsRx,
-                MetricName::TrafficBytesRxByInstance,
-                MetricName::TrafficPacketsRxByInstance,
-                crate::peers::traffic_metrics::InstanceLabelKind::From,
-            )),
-            Arc::new(crate::peers::traffic_metrics::LogicalTrafficMetrics::new(
-                stats_mgr.clone(),
-                network_name.clone(),
-                MetricName::TrafficControlBytesRx,
-                MetricName::TrafficControlPacketsRx,
-                MetricName::TrafficControlBytesRxByInstance,
-                MetricName::TrafficControlPacketsRxByInstance,
-                crate::peers::traffic_metrics::InstanceLabelKind::From,
-            )),
+            stats_mgr.clone(),
+            network_name.clone(),
             {
                 let peer_map = Arc::downgrade(&peer_map);
                 move |peer_id| {

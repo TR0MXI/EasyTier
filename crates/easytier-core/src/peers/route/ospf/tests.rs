@@ -2,21 +2,11 @@ use super::*;
 use super::{session_manager::ReceivedPeerInfos, sync_session::INITIATOR_SESSION_LIVENESS_TIMEOUT};
 use crate::packet::ZCPacket;
 use crate::peers::peer_rpc::PeerRpcManagerTransport;
+use crate::peers::public_ipv6::DisabledPublicIpv6Runtime;
 use crate::peers::route::RouteInterface;
 use crate::peers::test_support::TestPeerConfig;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
-
-impl PeerRouteServiceImpl {
-    pub(crate) async fn list_peers_from_interface<T: FromIterator<PeerId>>(&self) -> T {
-        self.interface_peer_snapshot()
-            .await
-            .peers
-            .iter()
-            .copied()
-            .collect()
-    }
-}
 
 impl PeerRoute {
     pub(crate) fn task_count(&self) -> usize {
@@ -36,6 +26,35 @@ struct CountingInterface {
     peer_identity_types: Arc<Mutex<HashMap<PeerId, Option<PeerIdentityType>>>>,
     list_peers_calls: Arc<AtomicU32>,
     get_peer_identity_type_calls: Arc<AtomicU32>,
+}
+
+struct CountingHandle {
+    peers: Arc<Mutex<Vec<PeerId>>>,
+    identities: Arc<Mutex<HashMap<PeerId, Option<PeerIdentityType>>>>,
+    list_calls: Arc<AtomicU32>,
+    identity_calls: Arc<AtomicU32>,
+}
+
+fn install_counting_interface(
+    service_impl: &PeerRouteServiceImpl,
+    peers: Vec<PeerId>,
+    identities: impl IntoIterator<Item = (PeerId, Option<PeerIdentityType>)>,
+) -> CountingHandle {
+    let handle = CountingHandle {
+        peers: Arc::new(Mutex::new(peers)),
+        identities: Arc::new(Mutex::new(identities.into_iter().collect())),
+        list_calls: Arc::new(AtomicU32::new(0)),
+        identity_calls: Arc::new(AtomicU32::new(0)),
+    };
+    service_impl
+        .interface
+        .store(Some(Arc::new(Box::new(CountingInterface {
+            peers: handle.peers.clone(),
+            peer_identity_types: handle.identities.clone(),
+            list_peers_calls: handle.list_calls.clone(),
+            get_peer_identity_type_calls: handle.identity_calls.clone(),
+        }))));
+    handle
 }
 
 struct PeriodicRequeryInterface {
@@ -76,38 +95,6 @@ impl PeerRpcManagerTransport for TestPeerRpcTransport {
     async fn recv(&self) -> anyhow::Result<ZCPacket> {
         std::future::pending().await
     }
-}
-
-struct TestPublicIpv6Runtime;
-
-#[async_trait::async_trait]
-impl PublicIpv6Runtime for TestPublicIpv6Runtime {
-    fn ipv6_public_addr_auto(&self) -> bool {
-        false
-    }
-
-    fn ipv6_public_addr_provider(&self) -> bool {
-        false
-    }
-
-    fn instance_id(&self) -> uuid::Uuid {
-        uuid::Uuid::nil()
-    }
-
-    fn network_name(&self) -> String {
-        "default".to_owned()
-    }
-
-    async fn collect_reserved_public_ipv6_addrs(
-        &self,
-        _prefix: cidr::Ipv6Cidr,
-    ) -> HashSet<Ipv6Addr> {
-        HashSet::new()
-    }
-
-    fn public_ipv6_lease_changed(&self, _old: Option<Ipv6Inet>, _new: Option<Ipv6Inet>) {}
-
-    fn public_ipv6_routes_changed(&self, _added: Vec<Ipv6Inet>, _removed: Vec<Ipv6Inet>) {}
 }
 
 #[async_trait::async_trait]
@@ -240,102 +227,124 @@ fn install_conn_row(
     );
 }
 
-async fn test_route_with_admin_peer(
-    context: Arc<CorePeerContext>,
-) -> (Arc<PeerRoute>, Arc<PeerRpcManager>) {
+fn test_route(context: Arc<CorePeerContext>) -> (Arc<PeerRoute>, Arc<PeerRpcManager>) {
     let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
     let route = PeerRoute::new(
         1,
         context,
-        Arc::new(TestPublicIpv6Runtime),
+        Arc::new(DisabledPublicIpv6Runtime::new(
+            uuid::Uuid::nil(),
+            "default".to_owned(),
+        )),
         peer_rpc.clone(),
     );
-    route
-        .service_impl
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers: Arc::new(Mutex::new(vec![2])),
-            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-                2,
-                Some(PeerIdentityType::Admin),
-            )]))),
-            list_peers_calls: Arc::new(AtomicU32::new(0)),
-            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-        }))));
     (route, peer_rpc)
+}
+
+fn test_route_with_admin_peer(
+    context: Arc<CorePeerContext>,
+) -> (Arc<PeerRoute>, Arc<PeerRpcManager>, CountingHandle) {
+    let (route, peer_rpc) = test_route(context);
+    let handle = install_counting_interface(
+        &route.service_impl,
+        vec![2],
+        [(2, Some(PeerIdentityType::Admin))],
+    );
+    (route, peer_rpc, handle)
+}
+
+fn received_peer_infos(decoded: Vec<RoutePeerInfo>) -> Option<ReceivedPeerInfos> {
+    let raw = decoded.iter().map(raw_route_peer_info).collect();
+    Some(ReceivedPeerInfos { decoded, raw })
+}
+
+fn local_peer_info(
+    peer_id: PeerId,
+    peer_route_id: u64,
+    version: Version,
+    hostname: &str,
+) -> RoutePeerInfo {
+    RoutePeerInfo {
+        peer_id,
+        peer_route_id,
+        version,
+        hostname: Some(hostname.to_owned()),
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
 async fn interface_peer_cache_refreshes_only_when_marked_dirty() {
     let service_impl = test_service_impl(1);
-    let peers = Arc::new(Mutex::new(vec![2, 3]));
-    let peer_identity_types = Arc::new(Mutex::new(HashMap::new()));
-    let list_peers_calls = Arc::new(AtomicU32::new(0));
-    let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
-    service_impl
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers: peers.clone(),
-            peer_identity_types,
-            list_peers_calls: list_peers_calls.clone(),
-            get_peer_identity_type_calls,
-        }))));
+    let handle = install_counting_interface(
+        &service_impl,
+        vec![2, 3],
+        [
+            (2, Some(PeerIdentityType::Credential)),
+            (3, Some(PeerIdentityType::Admin)),
+            (4, Some(PeerIdentityType::Admin)),
+        ],
+    );
 
-    let first: BTreeSet<_> = service_impl.list_peers_from_interface().await;
-    let second: BTreeSet<_> = service_impl.list_peers_from_interface().await;
+    let first = service_impl.interface_peer_snapshot().await;
+    let second = service_impl.interface_peer_snapshot().await;
+    assert_eq!(first.peers, BTreeSet::from([2, 3]));
+    assert_eq!(second.peers, BTreeSet::from([2, 3]));
+    assert_eq!(first.identity_types[&2], Some(PeerIdentityType::Credential));
+    assert_eq!(
+        second.identity_types[&2],
+        Some(PeerIdentityType::Credential)
+    );
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.identity_calls.load(Ordering::Relaxed), 2);
 
-    assert_eq!(first, BTreeSet::from([2, 3]));
-    assert_eq!(second, BTreeSet::from([2, 3]));
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
-
-    *peers.lock() = vec![2, 4];
+    *handle.peers.lock() = vec![2, 4];
     service_impl.handle_peer_context_event(&PeerContextEvent::PeerConnAdded);
+    let third = service_impl.interface_peer_snapshot().await;
+    let fourth = service_impl.interface_peer_snapshot().await;
+    assert_eq!(third.peers, BTreeSet::from([2, 4]));
+    assert_eq!(third.identity_types[&4], Some(PeerIdentityType::Admin));
+    assert_eq!(fourth.identity_types[&4], Some(PeerIdentityType::Admin));
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(handle.identity_calls.load(Ordering::Relaxed), 4);
 
-    let third: BTreeSet<_> = service_impl.list_peers_from_interface().await;
-    assert_eq!(third, BTreeSet::from([2, 4]));
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
+    *handle.peers.lock() = vec![2];
+    service_impl.handle_peer_context_event(&PeerContextEvent::PeerConnRemoved);
+    let fifth = service_impl.interface_peer_snapshot().await;
+    assert_eq!(fifth.peers, BTreeSet::from([2]));
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(handle.identity_calls.load(Ordering::Relaxed), 5);
 }
 
 #[tokio::test]
 async fn update_my_conn_info_skips_interface_scan_when_topology_is_unchanged() {
     let service_impl = test_service_impl(1);
-    let peers = Arc::new(Mutex::new(vec![2, 3]));
-    let peer_identity_types = Arc::new(Mutex::new(HashMap::new()));
-    let list_peers_calls = Arc::new(AtomicU32::new(0));
-    let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
-    service_impl
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers: peers.clone(),
-            peer_identity_types,
-            list_peers_calls: list_peers_calls.clone(),
-            get_peer_identity_type_calls: get_peer_identity_type_calls.clone(),
-        }))));
+    let handle = install_counting_interface(&service_impl, vec![2, 3], []);
 
     assert!(service_impl.update_my_conn_info().await);
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.identity_calls.load(Ordering::Relaxed), 2);
 
     assert!(!service_impl.update_my_conn_info().await);
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.identity_calls.load(Ordering::Relaxed), 2);
 
-    *peers.lock() = vec![2, 4];
+    *handle.peers.lock() = vec![2, 4];
     service_impl.handle_peer_context_event(&PeerContextEvent::PeerConnRemoved);
 
     assert!(service_impl.update_my_conn_info().await);
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(handle.identity_calls.load(Ordering::Relaxed), 4);
 
     assert!(!service_impl.update_my_conn_info().await);
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(handle.identity_calls.load(Ordering::Relaxed), 4);
 }
 
 #[tokio::test]
 async fn shutdown_withdrawal_preserves_local_physical_routes() {
-    let (route, _peer_rpc) =
-        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
+    let (route, _peer_rpc, _handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
 
     assert!(route.service_impl.update_my_infos().await);
     assert_eq!(
@@ -389,17 +398,7 @@ async fn shutdown_withdrawal_preserves_local_physical_routes() {
 #[tokio::test]
 async fn empty_self_conn_info_round_trips_through_list_and_bitmap() {
     let source = test_service_impl(1);
-    source
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers: Arc::new(Mutex::new(vec![2])),
-            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-                2,
-                Some(PeerIdentityType::Admin),
-            )]))),
-            list_peers_calls: Arc::new(AtomicU32::new(0)),
-            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-        }))));
+    install_counting_interface(&source, vec![2], [(2, Some(PeerIdentityType::Admin))]);
     assert!(source.update_my_infos().await);
     source
         .self_conn_info_withdrawn
@@ -423,7 +422,7 @@ async fn empty_self_conn_info_round_trips_through_list_and_bitmap() {
     install_conn_row(&list_receiver, 1, [2]);
     list_receiver
         .synced_route_info
-        .update_conn_info_with_list(&peer_list);
+        .update_conn_info_with_list(2, &peer_list);
     assert!(
         list_receiver
             .synced_route_info
@@ -444,7 +443,7 @@ async fn empty_self_conn_info_round_trips_through_list_and_bitmap() {
     install_conn_row(&bitmap_receiver, 1, [2]);
     bitmap_receiver
         .synced_route_info
-        .update_conn_info_with_bitmap(&bitmap);
+        .update_conn_info_with_bitmap(2, &bitmap);
     assert!(
         bitmap_receiver
             .synced_route_info
@@ -477,25 +476,20 @@ async fn periodic_requery_without_peer_change_keeps_route_version_stable() {
 async fn enabling_peer_relay_refreshes_authenticated_interface_metadata() {
     let context = Arc::new(TestPeerConfig::default().build());
     let service_impl = PeerRouteServiceImpl::new(1, context.clone());
-    let peer_identity_types = Arc::new(Mutex::new(HashMap::from([
-        (2, Some(PeerIdentityType::Credential)),
-        (3, Some(PeerIdentityType::Credential)),
-    ])));
-    let list_peers_calls = Arc::new(AtomicU32::new(0));
-    service_impl
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers: Arc::new(Mutex::new(vec![2, 3])),
-            peer_identity_types,
-            list_peers_calls: list_peers_calls.clone(),
-            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-        }))));
+    let handle = install_counting_interface(
+        &service_impl,
+        vec![2, 3],
+        [
+            (2, Some(PeerIdentityType::Credential)),
+            (3, Some(PeerIdentityType::Credential)),
+        ],
+    );
     install_peer_info(&service_impl, 2, vec![2; 32], false);
     install_credential_grant(&service_impl, vec![2; 32], true);
     install_conn_row(&service_impl, 2, [3]);
 
     assert!(service_impl.update_my_conn_info().await);
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
         service_impl
             .synced_route_info
@@ -509,7 +503,7 @@ async fn enabling_peer_relay_refreshes_authenticated_interface_metadata() {
         .update_peer_with(|snapshot| snapshot.flags.prefer_peer_relay = true);
 
     assert!(service_impl.update_my_conn_info().await);
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(handle.list_calls.load(Ordering::Relaxed), 2);
     assert_eq!(
         service_impl
             .synced_route_info
@@ -519,63 +513,11 @@ async fn enabling_peer_relay_refreshes_authenticated_interface_metadata() {
 }
 
 #[tokio::test]
-async fn get_peer_identity_type_reuses_snapshot_until_topology_changes() {
-    let service_impl = test_service_impl(1);
-    let peers = Arc::new(Mutex::new(vec![2, 3]));
-    let peer_identity_types = Arc::new(Mutex::new(HashMap::from([
-        (2, Some(PeerIdentityType::Credential)),
-        (3, Some(PeerIdentityType::Admin)),
-        (4, Some(PeerIdentityType::Admin)),
-    ])));
-    let list_peers_calls = Arc::new(AtomicU32::new(0));
-    let get_peer_identity_type_calls = Arc::new(AtomicU32::new(0));
-    service_impl
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers: peers.clone(),
-            peer_identity_types: peer_identity_types.clone(),
-            list_peers_calls: list_peers_calls.clone(),
-            get_peer_identity_type_calls: get_peer_identity_type_calls.clone(),
-        }))));
-
-    assert_eq!(
-        service_impl.interface_peer_snapshot().await.identity_types[&2],
-        Some(PeerIdentityType::Credential)
-    );
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 2);
-
-    assert_eq!(
-        service_impl.interface_peer_snapshot().await.identity_types[&2],
-        Some(PeerIdentityType::Credential)
-    );
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 2);
-
-    *peers.lock() = vec![2, 4];
-    service_impl.handle_peer_context_event(&PeerContextEvent::PeerConnRemoved);
-
-    assert_eq!(
-        service_impl.interface_peer_snapshot().await.identity_types[&4],
-        Some(PeerIdentityType::Admin)
-    );
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 4);
-
-    assert_eq!(
-        service_impl.interface_peer_snapshot().await.identity_types[&4],
-        Some(PeerIdentityType::Admin)
-    );
-    assert_eq!(list_peers_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(get_peer_identity_type_calls.load(Ordering::Relaxed), 4);
-}
-
-#[tokio::test]
 async fn missing_peer_resync_recovers_expired_multihop_route() {
     for use_bitmap in [false, true] {
         // 拓扑为 B(1) — C(2) — A(3) — D(4)，只有 B 上保存的 A 的旧信息过期。
-        let (receiver, _peer_rpc) =
-            test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
+        let (receiver, _peer_rpc, _handle) =
+            test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
         let service = &receiver.service_impl;
         service.update_my_infos().await;
         service.get_or_create_session(2);
@@ -629,8 +571,8 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
             .values()
             .cloned()
             .collect();
-        session.update_dst_saved_peer_info_version(&infos, 1);
-        session.update_dst_saved_conn_info_version(&sender.build_conn_bitmap().into(), 1);
+        session.record_peer_info_versions(&infos, false);
+        session.record_conn_info_versions(&sender.build_conn_bitmap().into(), false);
         let cursor = SystemTime::now();
         session.update_last_sync_succ_timestamp(cursor);
         assert!(sender.build_route_info(&session).is_none());
@@ -690,17 +632,7 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
         // 连接记录也丢失时，仅补齐节点信息不足以恢复路由。
         let response = receiver
             .session_mgr
-            .do_sync_route_info(
-                2,
-                10,
-                true,
-                Some(ReceivedPeerInfos {
-                    decoded: infos.clone(),
-                    raw: infos.iter().map(raw_route_peer_info).collect(),
-                }),
-                None,
-                None,
-            )
+            .do_sync_route_info(2, 10, true, received_peer_infos(infos.clone()), None, None)
             .await
             .unwrap();
         assert!(response.missing_peer_ids.is_empty());
@@ -708,7 +640,7 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
             response.missing_conn_peer_ids,
             if use_bitmap { vec![] } else { vec![3] }
         );
-        session.update_dst_saved_peer_info_version(&infos, 1);
+        session.record_peer_info_versions(&infos, false);
         sender.request_missing_peer_infos(&session, &response);
         assert!(sender.build_route_info(&session).is_none());
         if !use_bitmap {
@@ -729,9 +661,9 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
             1
         );
 
-        session.update_dst_saved_peer_info_version(&infos, 1);
+        session.record_peer_info_versions(&infos, false);
         if let Some(conn_info) = &conn_info {
-            session.update_dst_saved_conn_info_version(conn_info, 1);
+            session.record_conn_info_versions(conn_info, false);
         }
         sender.request_missing_peer_infos(&session, &response);
         assert!(sender.build_route_info(&session).is_none());
@@ -742,26 +674,8 @@ async fn missing_peer_resync_recovers_expired_multihop_route() {
 
 #[tokio::test]
 async fn initiator_sync_creates_session_and_marks_contact() {
-    let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
-    let route = PeerRoute::new(
-        1,
-        Arc::new(TestPeerConfig::default().build()),
-        Arc::new(TestPublicIpv6Runtime),
-        peer_rpc,
-    );
-    let peers = Arc::new(Mutex::new(vec![2]));
-    route
-        .service_impl
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers,
-            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-                2,
-                Some(PeerIdentityType::Admin),
-            )]))),
-            list_peers_calls: Arc::new(AtomicU32::new(0)),
-            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-        }))));
+    let (route, _peer_rpc, _handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
 
     route
         .session_mgr
@@ -786,26 +700,8 @@ async fn initiator_sync_creates_session_and_marks_contact() {
 
 #[tokio::test]
 async fn stale_non_initiator_sync_does_not_create_session() {
-    let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
-    let route = PeerRoute::new(
-        1,
-        Arc::new(TestPeerConfig::default().build()),
-        Arc::new(TestPublicIpv6Runtime),
-        peer_rpc,
-    );
-    let peers = Arc::new(Mutex::new(vec![2]));
-    route
-        .service_impl
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers,
-            peer_identity_types: Arc::new(Mutex::new(HashMap::from([(
-                2,
-                Some(PeerIdentityType::Admin),
-            )]))),
-            list_peers_calls: Arc::new(AtomicU32::new(0)),
-            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
-        }))));
+    let (route, _peer_rpc, _handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
 
     let result = route
         .session_mgr
@@ -819,8 +715,8 @@ async fn stale_non_initiator_sync_does_not_create_session() {
 
 #[tokio::test]
 async fn stale_non_initiator_sync_preserves_newer_session_generation() {
-    let (route, _peer_rpc) =
-        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
+    let (route, _peer_rpc, _handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
     let session = route.service_impl.get_or_create_session(2);
 
     route
@@ -842,10 +738,7 @@ async fn stale_non_initiator_sync_preserves_newer_session_generation() {
             2,
             11,
             false,
-            Some(ReceivedPeerInfos {
-                decoded: vec![stale_peer_info.clone()],
-                raw: vec![raw_route_peer_info(&stale_peer_info)],
-            }),
+            received_peer_infos(vec![stale_peer_info]),
             None,
             None,
         )
@@ -873,7 +766,7 @@ async fn stale_peer_info_does_not_restore_removed_acl_group() {
     let context = Arc::new(
         TestPeerConfig::new(CoreNetworkIdentity::new_credential("default".to_owned())).build(),
     );
-    let (route, _peer_rpc) = test_route_with_admin_peer(context).await;
+    let (route, _peer_rpc, _handle) = test_route_with_admin_peer(context);
     route.service_impl.get_or_create_session(2);
 
     let peer_info = |version, groups| RoutePeerInfo {
@@ -883,13 +776,6 @@ async fn stale_peer_info_does_not_restore_removed_acl_group() {
         groups,
         ..Default::default()
     };
-    let sync_peer_info = |info: RoutePeerInfo| {
-        let raw = raw_route_peer_info(&info);
-        Some(ReceivedPeerInfos {
-            decoded: vec![info],
-            raw: vec![raw],
-        })
-    };
 
     let v1 = peer_info(
         1,
@@ -898,27 +784,37 @@ async fn stale_peer_info_does_not_restore_removed_acl_group() {
             group_proof: Vec::new(),
         }],
     );
-    let peer_infos = sync_peer_info(v1.clone());
     route
         .session_mgr
-        .do_sync_route_info(2, 22, true, peer_infos, None, None)
+        .do_sync_route_info(
+            2,
+            22,
+            true,
+            received_peer_infos(vec![v1.clone()]),
+            None,
+            None,
+        )
         .await
         .expect("v1 peer info should be accepted");
     assert_eq!(route.service_impl.get_peer_groups(3).as_ref(), &["legacy"]);
 
-    let v2 = peer_info(2, Vec::new());
-    let peer_infos = sync_peer_info(v2);
     route
         .session_mgr
-        .do_sync_route_info(2, 22, true, peer_infos, None, None)
+        .do_sync_route_info(
+            2,
+            22,
+            true,
+            received_peer_infos(vec![peer_info(2, Vec::new())]),
+            None,
+            None,
+        )
         .await
         .expect("v2 peer info should be accepted");
     assert!(route.service_impl.get_peer_groups(3).is_empty());
 
-    let peer_infos = sync_peer_info(v1);
     route
         .session_mgr
-        .do_sync_route_info(2, 22, true, peer_infos, None, None)
+        .do_sync_route_info(2, 22, true, received_peer_infos(vec![v1]), None, None)
         .await
         .expect("stale peer info should be ignored");
 
@@ -940,13 +836,7 @@ async fn stale_peer_info_does_not_restore_removed_acl_group() {
 
 #[tokio::test]
 async fn stop_waits_for_in_flight_route_sync_before_draining_sessions() {
-    let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
-    let route = PeerRoute::new(
-        1,
-        Arc::new(TestPeerConfig::default().build()),
-        Arc::new(TestPublicIpv6Runtime),
-        peer_rpc,
-    );
+    let (route, _peer_rpc) = test_route(Arc::new(TestPeerConfig::default().build()));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     route
@@ -1003,8 +893,8 @@ async fn stop_waits_for_in_flight_route_sync_before_draining_sessions() {
 
 #[tokio::test]
 async fn route_sync_rejects_unknown_non_adjacent_peer_without_admin_fallback() {
-    let (route, _peer_rpc) =
-        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
+    let (route, _peer_rpc, _handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
     let forged_peer_info = RoutePeerInfo {
         peer_id: 99,
         version: 1,
@@ -1016,10 +906,7 @@ async fn route_sync_rejects_unknown_non_adjacent_peer_without_admin_fallback() {
             99,
             1,
             true,
-            Some(ReceivedPeerInfos {
-                decoded: vec![forged_peer_info.clone()],
-                raw: vec![raw_route_peer_info(&forged_peer_info)],
-            }),
+            received_peer_infos(vec![forged_peer_info]),
             None,
             None,
         )
@@ -1040,22 +927,8 @@ async fn route_sync_rejects_unknown_non_adjacent_peer_without_admin_fallback() {
 
 #[tokio::test]
 async fn route_sync_rechecks_adjacency_after_topology_snapshot() {
-    let (route, _rpc) =
-        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
-    let peers = Arc::new(Mutex::new(vec![2]));
-    let identities = Arc::new(Mutex::new(HashMap::from([(
-        2,
-        Some(PeerIdentityType::Admin),
-    )])));
-    route
-        .service_impl
-        .interface
-        .store(Some(Arc::new(Box::new(CountingInterface {
-            peers: peers.clone(),
-            peer_identity_types: identities.clone(),
-            list_peers_calls: Default::default(),
-            get_peer_identity_type_calls: Default::default(),
-        }))));
+    let (route, _rpc, handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
     assert!(
         route
             .service_impl
@@ -1064,8 +937,8 @@ async fn route_sync_rechecks_adjacency_after_topology_snapshot() {
             .peers
             .contains(&2)
     );
-    peers.lock().clear();
-    identities.lock().clear();
+    handle.peers.lock().clear();
+    handle.identities.lock().clear();
     let result = route
         .session_mgr
         .do_sync_route_info(2, 1, true, None, None, None)
@@ -1077,39 +950,43 @@ async fn route_sync_rechecks_adjacency_after_topology_snapshot() {
 
 #[tokio::test]
 async fn route_sync_rpc_rejects_mismatched_authenticated_sender_peer_id() {
-    let (route, _peer_rpc) =
-        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
+    use prost::Message as _;
+
+    let (route, _peer_rpc, _handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
     let server = crate::rpc::server::Server::new();
     let svc = crate::proto::peer_rpc::OspfRouteRpcServer::new(route.session_mgr.clone());
     let svc_desc = crate::proto::rpc_types::handler::Handler::service_descriptor(&svc);
-    let desc = crate::proto::rpc_types::descriptor::ServiceDescriptor::name(&svc_desc).to_owned();
-    let proto_name =
-        crate::proto::rpc_types::descriptor::ServiceDescriptor::proto_name(&svc_desc).to_owned();
+    let rpc_desc = crate::proto::common::RpcDescriptor {
+        domain_name: "default".to_owned(),
+        proto_name: crate::proto::rpc_types::descriptor::ServiceDescriptor::proto_name(&svc_desc)
+            .to_owned(),
+        service_name: crate::proto::rpc_types::descriptor::ServiceDescriptor::name(&svc_desc)
+            .to_owned(),
+        method_index: 1,
+    };
     server.registry().register(svc, "default");
     server.run();
-    let req = SyncRouteInfoRequest {
-        my_peer_id: 2,
-        my_session_id: 1,
-        is_initiator: true,
-        ..Default::default()
-    };
-    let rpc_req = crate::proto::common::RpcRequest {
-        request: prost::Message::encode_to_vec(&req),
+
+    let content = crate::proto::common::RpcRequest {
+        request: SyncRouteInfoRequest {
+            my_peer_id: 2,
+            my_session_id: 1,
+            is_initiator: true,
+            ..Default::default()
+        }
+        .encode_to_vec(),
         timeout_ms: 1000,
         ..Default::default()
-    };
+    }
+    .encode_to_vec();
     let pkt = crate::rpc::packet::try_build_rpc_packet(crate::rpc::packet::BuildRpcPacketArgs {
         from_peer: 77,
         to_peer: 1,
-        rpc_desc: crate::proto::common::RpcDescriptor {
-            domain_name: "default".to_owned(),
-            proto_name,
-            service_name: desc,
-            method_index: 1,
-        },
+        rpc_desc,
         transaction_id: 10,
         is_req: true,
-        content: &prost::Message::encode_to_vec(&rpc_req),
+        content: &content,
         trace_id: 0,
         compression_info: crate::proto::common::RpcCompressionInfo {
             algo: crate::proto::common::CompressionAlgoPb::None as i32,
@@ -1121,32 +998,123 @@ async fn route_sync_rpc_rejects_mismatched_authenticated_sender_peer_id() {
     .unwrap();
 
     let mut stream = server.get_transport_stream();
-    server.get_transport_sink().send(pkt).await.unwrap();
-    let resp_pkt = crate::foundation::time::timeout(
-        Duration::from_secs(2),
-        futures::StreamExt::next(&mut stream),
-    )
-    .await
-    .expect("expected RPC response")
-    .expect("stream closed")
-    .expect("stream error");
-    let rpc_pkt = prost::Message::decode(resp_pkt.payload()).expect("valid RpcPacket");
-    let rpc_pkt: crate::proto::common::RpcPacket = rpc_pkt;
-    let rpc_resp: crate::proto::common::RpcResponse =
-        prost::Message::decode(rpc_pkt.body.as_slice()).expect("valid RpcResponse");
-    let err = rpc_resp
-        .error
-        .expect("spoofed request.my_peer_id must return an RPC error");
-    assert!(
-        matches!(
-            err.error_kind,
-            Some(crate::proto::error::error::ErrorKind::MalformatRpcPacket(_))
-        ),
-        "expected MalformatRpcPacket, got {err:?}"
-    );
+    let (_, rpc_resp) =
+        crate::rpc::server::dispatch_rpc_packet_for_test(&server, &mut stream, pkt).await;
+    assert!(matches!(
+        rpc_resp.error.and_then(|e| e.error_kind),
+        Some(crate::proto::error::error::ErrorKind::MalformatRpcPacket(_))
+    ));
     assert!(route.service_impl.get_session(2).is_none());
 
     server.stop().await;
+    route.stop().await;
+}
+
+#[tokio::test]
+async fn route_sync_rpc_validates_ipv4_and_ipv6_inets_and_snapshot_skips_malformed_ipv6() {
+    use prost::Message as _;
+
+    let (route, _peer_rpc, _handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
+    let invoke = |info: RoutePeerInfo| {
+        let mgr = route.session_mgr.clone();
+        async move {
+            let req = SyncRouteInfoRequest {
+                my_peer_id: 2,
+                my_session_id: 1,
+                is_initiator: true,
+                peer_infos: Some(RoutePeerInfos { items: vec![info] }),
+                ..Default::default()
+            };
+            let mut ctrl = BaseController::default();
+            ctrl.set_raw_input(req.encode_to_vec().into());
+            mgr.sync_route_info(ctrl, req).await
+        }
+    };
+
+    let bad_v6_len = crate::proto::common::Ipv6Inet {
+        address: Some("2001:db8::1".parse::<Ipv6Addr>().unwrap().into()),
+        network_length: 129,
+    };
+    let bad_v6_missing = crate::proto::common::Ipv6Inet {
+        address: None,
+        network_length: 64,
+    };
+    let bad_cases = [
+        RoutePeerInfo {
+            peer_id: 2,
+            version: 1,
+            ipv4_addr: Some("10.0.0.2".parse::<std::net::Ipv4Addr>().unwrap().into()),
+            network_length: 33,
+            ..Default::default()
+        },
+        RoutePeerInfo {
+            peer_id: 2,
+            version: 1,
+            ipv6_addr: Some(bad_v6_len),
+            ..Default::default()
+        },
+        RoutePeerInfo {
+            peer_id: 2,
+            version: 1,
+            ipv6_public_addr_prefix: Some(bad_v6_missing),
+            ..Default::default()
+        },
+        RoutePeerInfo {
+            peer_id: 2,
+            version: 1,
+            ipv6_public_addr_lease: Some(bad_v6_len),
+            ..Default::default()
+        },
+    ];
+    for info in bad_cases {
+        let err = invoke(info)
+            .await
+            .expect_err("malformed IPv4/IPv6 inet must be rejected at OSPF RPC ingress");
+        assert!(matches!(
+            err,
+            rpc_types::error::Error::MalformatRpcPacket(_)
+        ));
+    }
+
+    // 旧版 network_length == 0（默认 /24）必须保持兼容放行。
+    let legacy_v4 = RoutePeerInfo {
+        peer_id: 2,
+        version: 1,
+        ipv4_addr: Some("10.0.0.2".parse::<std::net::Ipv4Addr>().unwrap().into()),
+        network_length: 0,
+        ..Default::default()
+    };
+    assert!(invoke(legacy_v4).await.unwrap().error.is_none());
+
+    // 即使路由表已有畸形 IPv6 字段，PublicIpv6RouteControl 快照也不应 panic。
+    route
+        .service_impl
+        .synced_route_info
+        .peer_infos
+        .write()
+        .insert(
+            2,
+            RoutePeerInfo {
+                peer_id: 2,
+                version: 2,
+                ipv6_public_addr_prefix: Some(bad_v6_len),
+                ipv6_public_addr_lease: Some(bad_v6_missing),
+                ..Default::default()
+            },
+        );
+    route
+        .service_impl
+        .update_route_table_and_cached_local_conn_bitmap();
+    let handle = peer_route::OspfPublicIpv6RouteHandle {
+        service_impl: Arc::downgrade(&route.service_impl),
+    };
+    let snap = handle
+        .peer_route_snapshot()
+        .into_iter()
+        .find(|p| p.peer_id == 2)
+        .unwrap();
+    assert_eq!((snap.prefix, snap.lease), (None, None));
     route.stop().await;
 }
 
@@ -1167,7 +1135,7 @@ fn truncated_route_conn_bitmap_is_rejected_without_panicking() {
         ],
         bitmap: Vec::new(),
     };
-    assert!(!synced.update_conn_info_with_bitmap(&malformed));
+    assert!(!synced.update_conn_info_with_bitmap(1, &malformed));
     assert!(synced.peer_infos.read().is_empty());
     assert!(synced.conn_map.read().is_empty());
 }
@@ -1176,22 +1144,12 @@ fn truncated_route_conn_bitmap_is_rejected_without_panicking() {
 fn conflicting_local_peer_info_rejects_batch_with_legacy_safe_error() {
     let service = test_service_impl(1);
     let synced = &service.synced_route_info;
-    let local_info = RoutePeerInfo {
-        peer_id: 1,
-        peer_route_id: 111,
-        version: 1,
-        hostname: Some("local".to_owned()),
-        ..Default::default()
-    };
-    synced.peer_infos.write().insert(1, local_info.clone());
+    synced
+        .peer_infos
+        .write()
+        .insert(1, local_peer_info(1, 111, 1, "local"));
 
-    let conflicting = RoutePeerInfo {
-        peer_id: 1,
-        peer_route_id: 222,
-        version: u32::MAX,
-        hostname: Some("spoofed".to_owned()),
-        ..Default::default()
-    };
+    let conflicting = local_peer_info(1, 222, u32::MAX, "spoofed");
     let earlier = RoutePeerInfo {
         peer_id: 3,
         version: 1,
@@ -1223,13 +1181,7 @@ fn conflicting_local_peer_info_rejects_batch_with_legacy_safe_error() {
         Some("local")
     );
 
-    let same_route_id_forged = RoutePeerInfo {
-        peer_id: 1,
-        peer_route_id: 111,
-        version: u32::MAX,
-        hostname: Some("forged-same-route-id".to_owned()),
-        ..Default::default()
-    };
+    let same_route_id_forged = local_peer_info(1, 111, u32::MAX, "forged-same-route-id");
     synced
         .update_peer_infos(
             1,
@@ -1252,36 +1204,65 @@ fn conflicting_local_peer_info_rejects_batch_with_legacy_safe_error() {
 }
 
 #[tokio::test]
-async fn inbound_inflated_local_peer_version_does_not_suppress_legitimate_local_updates() {
-    let (route, _rpc) =
-        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build())).await;
-    let my_peer_id = route.service_impl.my_peer_id;
-    let my_route_id = route.service_impl.my_peer_route_id;
+async fn inbound_inflated_local_state_does_not_clobber_or_suppress_local_updates() {
+    let (route, _rpc, _handle) =
+        test_route_with_admin_peer(Arc::new(TestPeerConfig::default().build()));
+    let service = &route.service_impl;
+    let synced = &service.synced_route_info;
+    let my_peer_id = service.my_peer_id;
+    let my_route_id = service.my_peer_route_id;
     let neighbor_id = 2;
 
-    route
-        .service_impl
-        .synced_route_info
-        .peer_infos
-        .write()
-        .insert(
-            my_peer_id,
-            RoutePeerInfo {
-                peer_id: my_peer_id,
-                peer_route_id: my_route_id,
-                version: 1,
-                hostname: Some("local-v1".to_owned()),
-                ..Default::default()
-            },
-        );
-
-    // 邻居回传同 peer_route_id 但版本号虚高（u32::MAX）的本机记录。
-    let inflated_local = RoutePeerInfo {
+    synced.peer_infos.write().insert(
+        my_peer_id,
+        local_peer_info(my_peer_id, my_route_id, 1, "local-v1"),
+    );
+    assert!(synced.update_my_conn_info(my_peer_id, BTreeSet::from([neighbor_id])));
+    let fn_key = ForeignNetworkRouteInfoKey {
         peer_id: my_peer_id,
-        peer_route_id: my_route_id,
-        version: u32::MAX,
-        hostname: Some("inflated".to_owned()),
-        ..Default::default()
+        network_name: "ext".to_owned(),
+    };
+    synced.foreign_network.insert(
+        fn_key.clone(),
+        ForeignNetworkRouteInfoEntry {
+            version: 1,
+            foreign_peer_ids: vec![50],
+            ..Default::default()
+        },
+    );
+
+    // 邻居回传同 peer_route_id 但版本号虚高（u32::MAX）的本机节点信息、连接位图（含邻居行指向本机）及外部网络记录。
+    let inflated_local = local_peer_info(my_peer_id, my_route_id, u32::MAX, "inflated");
+    // 3x3 位图：行0=peer1(空), 行1=peer2(连到peer1和peer3 -> bit 3,5), 行2=peer3(空)
+    let mut bitmap = vec![0u8; 2];
+    bitmap[0] |= (1 << 3) | (1 << 5);
+    let conn_bitmap: ConnInfo = RouteConnBitmap {
+        peer_ids: vec![
+            PeerIdVersion {
+                peer_id: my_peer_id,
+                version: u32::MAX,
+            },
+            PeerIdVersion {
+                peer_id: neighbor_id,
+                version: 1,
+            },
+            PeerIdVersion {
+                peer_id: 3,
+                version: 1,
+            },
+        ],
+        bitmap,
+    }
+    .into();
+    let inflated_foreign = RouteForeignNetworkInfos {
+        infos: vec![route_foreign_network_infos::Info {
+            key: Some(fn_key.clone()),
+            value: Some(ForeignNetworkRouteInfoEntry {
+                version: u32::MAX,
+                foreign_peer_ids: vec![99],
+                ..Default::default()
+            }),
+        }],
     };
     route
         .session_mgr
@@ -1289,55 +1270,103 @@ async fn inbound_inflated_local_peer_version_does_not_suppress_legitimate_local_
             neighbor_id,
             1,
             true,
-            Some(ReceivedPeerInfos {
-                decoded: vec![inflated_local.clone()],
-                raw: vec![raw_route_peer_info(&inflated_local)],
-            }),
-            None,
-            None,
+            received_peer_infos(vec![inflated_local]),
+            Some(conn_bitmap),
+            Some(inflated_foreign),
         )
         .await
-        .expect("same peer_route_id record should be ignored without error");
+        .expect("inbound self echo should be ignored without error");
 
-    let session = route
-        .service_impl
-        .get_session(neighbor_id)
-        .expect("session created");
-    assert!(
-        !session.check_saved_peer_info_update_to_date(my_peer_id, 2),
-        "rejected local peer record must not record an inflated acknowledged version"
-    );
-
-    // 本机合法升级到 version=2 后，构造对端路由更新时仍应包含本机记录。
+    // 入站 ConnPeerList 中伪造的本机行也不得覆盖本机连接或插入幽灵占位节点。
+    let spoofed_list: ConnInfo = RouteConnPeerList {
+        peer_conn_infos: vec![PeerConnInfo {
+            peer_id: Some(PeerIdVersion {
+                peer_id: my_peer_id,
+                version: u32::MAX,
+            }),
+            connected_peer_ids: vec![99],
+        }],
+    }
+    .into();
     route
-        .service_impl
+        .session_mgr
+        .do_sync_route_info(neighbor_id, 1, true, None, Some(spoofed_list), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        synced.get_connected_peers::<BTreeSet<_>>(my_peer_id),
+        Some(BTreeSet::from([neighbor_id]))
+    );
+    assert_eq!(
+        synced.get_connected_peers::<BTreeSet<_>>(neighbor_id),
+        Some(BTreeSet::from([my_peer_id, 3]))
+    );
+    assert!(!synced.peer_infos.read().contains_key(&99));
+    assert_eq!(synced.foreign_network.get(&fn_key).unwrap().version, 1);
+
+    let session = service.get_session(neighbor_id).expect("session created");
+    assert!(!session.check_saved_peer_info_update_to_date(my_peer_id, 2));
+    assert!(!session.check_saved_conn_version_update_to_date(my_peer_id, 2));
+    assert!(!session.check_saved_foreign_network_version_update_to_date(&fn_key, 2));
+
+    // 本机合法升级后不会溢出，且仍会向邻居同步。
+    synced.peer_infos.write().insert(
+        my_peer_id,
+        local_peer_info(my_peer_id, my_route_id, 2, "local-v2"),
+    );
+    assert!(synced.update_my_conn_info(my_peer_id, BTreeSet::from([neighbor_id, 3])));
+    service.update_route_table_and_cached_local_conn_bitmap();
+
+    let outbound_infos = service.build_route_info(&session).unwrap();
+    assert!(
+        outbound_infos
+            .iter()
+            .any(|info| info.peer_id == my_peer_id && info.version == 2)
+    );
+    let outbound_conn = service.build_conn_peer_list(&session, &mut 0).unwrap();
+    assert!(outbound_conn.peer_conn_infos.iter().any(|row| {
+        row.peer_id
+            .is_some_and(|id| id.peer_id == my_peer_id && id.version == 2)
+    }));
+
+    route.stop().await;
+}
+
+#[tokio::test]
+async fn local_group_memberships_survive_inbound_self_echo_and_acl_refresh() {
+    let context = Arc::new(TestPeerConfig::default().build());
+    context
+        .settings
+        .runtime_config_store()
+        .update_peer_with(|peer| {
+            peer.acl_group_declarations.clear();
+            peer.peer_group_memberships = vec![PeerGroupIdentity {
+                group_name: "local-only".to_owned(),
+                group_secret: "local-secret".to_owned(),
+            }];
+        });
+    let (route, _rpc, _handle) = test_route_with_admin_peer(context);
+    let service = &route.service_impl;
+    assert!(service.update_my_infos().await);
+    assert_eq!(service.get_peer_groups(1).as_ref(), &["local-only"]);
+
+    let self_echo = service
         .synced_route_info
         .peer_infos
-        .write()
-        .insert(
-            my_peer_id,
-            RoutePeerInfo {
-                peer_id: my_peer_id,
-                peer_route_id: my_route_id,
-                version: 2,
-                hostname: Some("local-v2".to_owned()),
-                ..Default::default()
-            },
-        );
+        .read()
+        .get(&1)
+        .unwrap()
+        .clone();
     route
-        .service_impl
-        .update_route_table_and_cached_local_conn_bitmap();
-    let outbound = route
-        .service_impl
-        .build_route_info(&session)
-        .expect("outbound route info must include legitimate local v2 update");
-    assert!(
-        outbound
-            .iter()
-            .any(|info| info.peer_id == my_peer_id && info.version == 2),
-        "legitimate local update was suppressed by inbound inflated version"
-    );
+        .session_mgr
+        .do_sync_route_info(2, 1, true, received_peer_infos(vec![self_echo]), None, None)
+        .await
+        .unwrap();
+    assert_eq!(service.get_peer_groups(1).as_ref(), &["local-only"]);
 
+    service.refresh_acl_groups().await;
+    assert_eq!(service.get_peer_groups(1).as_ref(), &["local-only"]);
     route.stop().await;
 }
 

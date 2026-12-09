@@ -6,7 +6,7 @@ mod symmetric;
 mod tests;
 
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,14 +17,21 @@ use std::{
 use rand::seq::SliceRandom as _;
 use tokio::sync::{RwLock, RwLockReadGuard};
 
-use crate::connectivity::stun::StunInfoProvider;
-
-use super::{
-    SelectPunchListener, SelectPunchListenerResponse, SendPunchPacketBothEasySym,
-    SendPunchPacketBothEasySymResponse, SendPunchPacketCone, SendPunchPacketEasySym,
-    SendPunchPacketHardSym, SendPunchPacketHardSymResponse, UdpHolePunchInbound,
-    UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchTransportSink, UdpSymPunchLock,
+use crate::{
+    connectivity::stun::StunInfoProvider,
+    proto::{
+        common::Void,
+        peer_rpc::{
+            SelectPunchListenerRequest, SelectPunchListenerResponse,
+            SendPunchPacketBothEasySymRequest, SendPunchPacketBothEasySymResponse,
+            SendPunchPacketConeRequest, SendPunchPacketEasySymRequest,
+            SendPunchPacketHardSymRequest, SendPunchPacketHardSymResponse, UdpHolePunchRpc,
+        },
+        rpc_types::{self, controller::BaseController},
+    },
 };
+
+use super::{UdpHolePunchRuntime, UdpHolePunchTransportSink, UdpSymPunchLock};
 
 pub use both_easy_sym::UdpBothEasySymPunchServer;
 pub use common::UdpHolePunchServerCommon;
@@ -33,13 +40,6 @@ pub use cone::send_cone_hole_punch_packets;
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
 // 先选候选，再准备本地套接字并运行 STUN。与监听器共用选择有效期，让被放弃的准备自然过期。
 const PREPARED_CONE_PUNCH_TIMEOUT: Duration = Duration::from_secs(30);
-
-pub struct SelectedUdpPunchListener<S> {
-    /// 选择监听器时保留该值产生的副作用；后续拨号使用 `mapped_addr`。
-    #[allow(dead_code)]
-    pub socket: Arc<S>,
-    pub mapped_addr: SocketAddr,
-}
 
 pub struct UdpHolePunchServer<R, T>
 where
@@ -118,117 +118,124 @@ where
         self.common.stop().await;
     }
 
-    async fn admit(&self) -> Result<RwLockReadGuard<'_, ()>, UdpHolePunchSignalError> {
+    async fn admit(&self) -> rpc_types::error::Result<RwLockReadGuard<'_, ()>> {
         if self.stopping.load(Ordering::Acquire) {
-            return Err(UdpHolePunchSignalError::Transport(
-                "udp hole punch server is stopping".into(),
-            ));
+            return Err(anyhow::anyhow!("udp hole punch server is stopping").into());
         }
         let guard = self.admission.read().await;
         if self.stopping.load(Ordering::Acquire) {
-            return Err(UdpHolePunchSignalError::Transport(
-                "udp hole punch server is stopping".into(),
-            ));
+            return Err(anyhow::anyhow!("udp hole punch server is stopping").into());
         }
         Ok(guard)
     }
 
-    fn busy_signal_error() -> UdpHolePunchSignalError {
-        UdpHolePunchSignalError::RemoteRejected("sym punch lock is busy".into())
-    }
-
-    fn anyhow_to_signal_error(error: anyhow::Error) -> UdpHolePunchSignalError {
-        UdpHolePunchSignalError::RemoteRejected(error.to_string())
+    fn try_lock_sym_punch(&self) -> rpc_types::error::Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.sym_punch_lock
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("sym punch lock is busy").into())
     }
 }
 
 #[async_trait::async_trait]
-impl<R, T> UdpHolePunchInbound for UdpHolePunchServer<R, T>
+impl<R, T> UdpHolePunchRpc for UdpHolePunchServer<R, T>
 where
     R: UdpHolePunchRuntime,
     T: UdpHolePunchTransportSink + 'static,
 {
+    type Controller = BaseController;
+
     async fn select_punch_listener(
         &self,
-        request: SelectPunchListener,
-    ) -> Result<SelectPunchListenerResponse, UdpHolePunchSignalError> {
+        _controller: BaseController,
+        input: SelectPunchListenerRequest,
+    ) -> rpc_types::error::Result<SelectPunchListenerResponse> {
         let _admission = self.admit().await?;
-        let selected = self
+        let mapped_addr = self
             .common
-            .select_listener(request.force_new, request.prefer_port_mapping)
+            .select_listener(input.force_new, input.prefer_port_mapping)
             .await
-            .ok_or_else(|| {
-                UdpHolePunchSignalError::RemoteRejected("no listener available".into())
-            })?;
+            .ok_or_else(|| anyhow::anyhow!("no listener available"))?;
 
-        if let Some(transaction_id) = request.transaction_id {
+        if let Some(transaction_id) = input.transaction_id {
             self.common
-                .prepare_hole_punch(&selected.mapped_addr, transaction_id)
-                .await
-                .map_err(Self::anyhow_to_signal_error)?;
+                .prepare_hole_punch(&mapped_addr, transaction_id)
+                .await?;
         }
 
         Ok(SelectPunchListenerResponse {
-            listener_mapped_addr: selected.mapped_addr,
-            transaction_id: request.transaction_id,
+            listener_mapped_addr: Some(mapped_addr.into()),
+            transaction_id: input.transaction_id,
         })
     }
 
     async fn send_punch_packet_cone(
         &self,
-        request: SendPunchPacketCone,
-    ) -> Result<(), UdpHolePunchSignalError> {
+        _controller: BaseController,
+        input: SendPunchPacketConeRequest,
+    ) -> rpc_types::error::Result<Void> {
+        let listener_mapped_addr =
+            SocketAddr::from(input.listener_mapped_addr.ok_or_else(|| {
+                anyhow::anyhow!("send_punch_packet_for_cone request missing listener_mapped_addr")
+            })?);
+        let dest_addr = SocketAddr::from(input.dest_addr.ok_or_else(|| {
+            anyhow::anyhow!("send_punch_packet_for_cone request missing dest_addr")
+        })?);
         let _admission = self.admit().await?;
         let (listener, observer) = self
             .common
-            .observe_hole_punch(&request.listener_mapped_addr, request.transaction_id)
-            .await
-            .map_err(Self::anyhow_to_signal_error)?;
-        send_cone_hole_punch_packets(listener, &request, observer)
-            .await
-            .map_err(Self::anyhow_to_signal_error)
+            .observe_hole_punch(&listener_mapped_addr, input.transaction_id)
+            .await?;
+        send_cone_hole_punch_packets(listener, dest_addr, &input, observer).await?;
+        Ok(Void::default())
     }
 
     async fn send_punch_packet_hard_sym(
         &self,
-        request: SendPunchPacketHardSym,
-    ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
+        _controller: BaseController,
+        input: SendPunchPacketHardSymRequest,
+    ) -> rpc_types::error::Result<SendPunchPacketHardSymResponse> {
+        let listener_mapped_addr =
+            SocketAddr::from(input.listener_mapped_addr.ok_or_else(|| {
+                anyhow::anyhow!("try_punch_symmetric request missing listener_addr")
+            })?);
         let _admission = self.admit().await?;
-        let _locked = self
-            .sym_punch_lock
-            .try_lock()
-            .map_err(|_| Self::busy_signal_error())?;
-        self.send_punch_packet_hard_sym_inner(request)
-            .await
-            .map_err(Self::anyhow_to_signal_error)
+        let _locked = self.try_lock_sym_punch()?;
+        Ok(self
+            .send_punch_packet_hard_sym_inner(listener_mapped_addr, input)
+            .await?)
     }
 
     async fn send_punch_packet_easy_sym(
         &self,
-        request: SendPunchPacketEasySym,
-    ) -> Result<(), UdpHolePunchSignalError> {
+        _controller: BaseController,
+        input: SendPunchPacketEasySymRequest,
+    ) -> rpc_types::error::Result<Void> {
+        let listener_mapped_addr =
+            SocketAddr::from(input.listener_mapped_addr.ok_or_else(|| {
+                anyhow::anyhow!("send_punch_packet_easy_sym request missing listener_addr")
+            })?);
         let _admission = self.admit().await?;
-        let _locked = self
-            .sym_punch_lock
-            .try_lock()
-            .map_err(|_| Self::busy_signal_error())?;
-        self.send_punch_packet_easy_sym_inner(request)
-            .await
-            .map_err(Self::anyhow_to_signal_error)
+        let _locked = self.try_lock_sym_punch()?;
+        self.send_punch_packet_easy_sym_inner(listener_mapped_addr, input)
+            .await?;
+        Ok(Void::default())
     }
 
     async fn send_punch_packet_both_easy_sym(
         &self,
-        request: SendPunchPacketBothEasySym,
-    ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError> {
+        _controller: BaseController,
+        input: SendPunchPacketBothEasySymRequest,
+    ) -> rpc_types::error::Result<SendPunchPacketBothEasySymResponse> {
+        let public_ip = Ipv4Addr::from(
+            input
+                .public_ip
+                .ok_or_else(|| anyhow::anyhow!("public_ip is required"))?,
+        );
         let _admission = self.admit().await?;
-        let _locked = self
-            .sym_punch_lock
-            .try_lock()
-            .map_err(|_| Self::busy_signal_error())?;
-        self.both_easy_sym_server
-            .send_punch_packet_both_easy_sym(request)
-            .await
-            .map_err(Self::anyhow_to_signal_error)
+        let _locked = self.try_lock_sym_punch()?;
+        Ok(self
+            .both_easy_sym_server
+            .send_punch_packet_both_easy_sym(public_ip, input)
+            .await?)
     }
 }

@@ -7,6 +7,7 @@ use crate::tunnel::Tunnel;
 pub(crate) mod policy;
 /// UDP 网关端口映射的建立、续约与释放。
 pub mod port_mapping;
+#[cfg(feature = "tcp-hole-punch")]
 pub(crate) mod tcp;
 pub(crate) mod udp;
 

@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
 
 use url::Url;
 
@@ -32,7 +35,7 @@ pub(super) async fn bind_public_ipv6<H: ManualConnectorHost>(
         .bind_udp(
             UdpBindOptions::direct_connect()
                 .with_context(context)
-                .with_local_addr(Some("[::]:0".parse().unwrap())),
+                .with_local_addr(Some(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))),
         )
         .await?;
     Ok((socket, remote_addr))

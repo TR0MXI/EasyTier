@@ -8,10 +8,7 @@ use futures::{SinkExt as _, StreamExt};
 use tokio::task::JoinSet;
 
 use crate::{
-    foundation::{
-        stats::{ArcRpcMetrics, RpcMetricsProvider},
-        time::timeout,
-    },
+    foundation::{stats::RpcMetricsProvider, time::timeout},
     packet::PacketType,
     proto::rpc_types::error::Error,
     tunnel::{Tunnel, ring::create_ring_tunnel_pair},
@@ -39,19 +36,21 @@ impl Default for BidirectRpcManager {
 }
 
 impl BidirectRpcManager {
-    /// 使用默认选项创建双向 RPC 管理器。
-    pub fn new() -> Self {
+    fn from_parts(rpc_client: Client, rpc_server: Server) -> Self {
         Self {
-            rpc_client: Client::new(),
-            rpc_server: Server::new(),
-
+            rpc_client,
+            rpc_server,
             rx_timeout: None,
             error: Arc::new(Mutex::new(None)),
             tunnel: Mutex::new(None),
             running: Arc::new(AtomicBool::new(false)),
-
             tasks: Mutex::new(None),
         }
+    }
+
+    /// 使用默认选项创建双向 RPC 管理器。
+    pub fn new() -> Self {
+        Self::from_parts(Client::new(), Server::new())
     }
 
     /// 使用实例统计管理器记录双向 RPC 指标。
@@ -59,38 +58,13 @@ impl BidirectRpcManager {
     where
         T: Clone + RpcMetricsProvider,
     {
-        Self {
-            rpc_client: Client::new_with_stats_manager(stats_manager.clone()),
-            rpc_server: Server::new_with_registry_and_stats_manager(
+        Self::from_parts(
+            Client::new_with_stats_manager(stats_manager.clone()),
+            Server::new_with_registry_and_stats_manager(
                 Arc::new(ServiceRegistry::new()),
                 stats_manager,
             ),
-
-            rx_timeout: None,
-            error: Arc::new(Mutex::new(None)),
-            tunnel: Mutex::new(None),
-            running: Arc::new(AtomicBool::new(false)),
-
-            tasks: Mutex::new(None),
-        }
-    }
-
-    /// 使用指定的指标接收器创建管理器。
-    pub fn new_with_metrics(metrics: ArcRpcMetrics) -> Self {
-        Self {
-            rpc_client: Client::new_with_metrics(metrics.clone()),
-            rpc_server: Server::new_with_registry_and_metrics(
-                Arc::new(ServiceRegistry::new()),
-                metrics,
-            ),
-
-            rx_timeout: None,
-            error: Arc::new(Mutex::new(None)),
-            tunnel: Mutex::new(None),
-            running: Arc::new(AtomicBool::new(false)),
-
-            tasks: Mutex::new(None),
-        }
+        )
     }
 
     /// 设置接收 RPC 数据的超时。
@@ -224,22 +198,19 @@ impl BidirectRpcManager {
                     tracing::error!("peer manager header not found");
                     continue;
                 };
-                if peer_manager_header.packet_type == PacketType::RpcReq as u8 {
-                    if let Err(e) = server_tx.send(o).await {
-                        tracing::error!(error = ?e, "send rpc request to server failed");
-                        e_clone.lock().replace(Error::from(e));
-                        r_clone.store(false, Ordering::Relaxed);
-                        break;
-                    }
-                    continue;
+                let (target, label) = if peer_manager_header.packet_type == PacketType::RpcReq as u8
+                {
+                    (&server_tx, "send rpc request to server failed")
                 } else if peer_manager_header.packet_type == PacketType::RpcResp as u8 {
-                    if let Err(e) = client_tx.send(o).await {
-                        tracing::error!(error = ?e, "send rpc response to client failed");
-                        e_clone.lock().replace(Error::from(e));
-                        r_clone.store(false, Ordering::Relaxed);
-                        break;
-                    }
+                    (&client_tx, "send rpc response to client failed")
+                } else {
                     continue;
+                };
+                if let Err(e) = target.send(o).await {
+                    tracing::error!(error = ?e, "{label}");
+                    e_clone.lock().replace(Error::from(e));
+                    r_clone.store(false, Ordering::Relaxed);
+                    break;
                 }
             }
         });

@@ -1,11 +1,8 @@
-use std::{fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{fmt::Debug, future::Future, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
-use tokio::{
-    sync::{Mutex, mpsc},
-    task::JoinSet,
-};
+use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -168,35 +165,10 @@ pub struct ListenerManager<Accepted, H: ?Sized> {
     events: Arc<dyn CoreEventSink>,
     registry: Arc<RunningListenerRegistry>,
     options: ListenerManagerOptions,
-    operation: Mutex<()>,
+    started: Mutex<bool>,
     cancel: CancellationToken,
     tasks: Mutex<JoinSet<()>>,
-    handler_tasks: Arc<Mutex<JoinSet<()>>>,
-    accepted_tasks: AcceptedTaskSpawner,
-    accepted_task_rx: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<AcceptedTask>>>,
-}
-
-type AcceptedTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-
-#[derive(Clone)]
-struct AcceptedTaskSpawner {
-    tx: mpsc::UnboundedSender<AcceptedTask>,
-}
-
-impl AcceptedTaskSpawner {
-    fn new() -> (Self, mpsc::UnboundedReceiver<AcceptedTask>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx }, rx)
-    }
-
-    fn spawn<F>(&self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        if self.tx.send(Box::pin(future)).is_err() {
-            tracing::warn!("accepted socket handler task runner stopped");
-        }
-    }
+    handler_tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
 }
 
 impl<Accepted, H> ListenerManager<Accepted, H>
@@ -229,19 +201,16 @@ where
         registry: Arc<RunningListenerRegistry>,
         options: ListenerManagerOptions,
     ) -> Self {
-        let (accepted_tasks, accepted_task_rx) = AcceptedTaskSpawner::new();
         Self {
             factories: Vec::new(),
             handler,
             events,
             registry,
             options,
-            operation: Mutex::new(()),
+            started: Mutex::new(false),
             cancel: CancellationToken::new(),
             tasks: Mutex::new(JoinSet::new()),
-            handler_tasks: Arc::new(Mutex::new(JoinSet::new())),
-            accepted_tasks,
-            accepted_task_rx: parking_lot::Mutex::new(Some(accepted_task_rx)),
+            handler_tasks: Arc::new(parking_lot::Mutex::new(JoinSet::new())),
         }
     }
 
@@ -260,15 +229,14 @@ where
 
     /// 启动监听任务。
     pub async fn run(&self) -> anyhow::Result<()> {
-        let _operation = self.operation.lock().await;
+        let mut started = self.started.lock().await;
         if self.cancel.is_cancelled() {
             anyhow::bail!("listener manager is stopped");
         }
-        let accepted_task_rx = self
-            .accepted_task_rx
-            .lock()
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("listener manager is one-shot and already ran"))?;
+        if *started {
+            anyhow::bail!("listener manager is one-shot and already ran");
+        }
+        *started = true;
         let mut initial_listeners = Vec::with_capacity(self.factories.len());
         for factory in &self.factories {
             initial_listeners.push(if factory.must_succeed {
@@ -298,8 +266,7 @@ where
             .collect::<Vec<_>>();
 
         let mut tasks = self.tasks.lock().await;
-        tasks.spawn(run_accepted_task_runner(
-            accepted_task_rx,
+        tasks.spawn(reap_accepted_handler_tasks(
             self.handler_tasks.clone(),
             self.cancel.clone(),
         ));
@@ -312,7 +279,7 @@ where
                 self.events.clone(),
                 self.registry.clone(),
                 self.options.clone(),
-                self.accepted_tasks.clone(),
+                self.handler_tasks.clone(),
                 initial_listener,
             );
             tasks.spawn(async move {
@@ -329,15 +296,22 @@ where
     /// 停止监听并回收任务。
     pub async fn stop(&self) {
         self.cancel.cancel();
-        let _operation = self.operation.lock().await;
+        let _started = self.started.lock().await;
         let mut tasks = self.tasks.lock().await;
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         drop(tasks);
 
-        let mut handler_tasks = self.handler_tasks.lock().await;
-        handler_tasks.abort_all();
-        while handler_tasks.join_next().await.is_some() {}
+        self.handler_tasks.lock().abort_all();
+        while let Some(task) =
+            std::future::poll_fn(|cx| self.handler_tasks.lock().poll_join_next(cx)).await
+        {
+            if let Err(error) = task
+                && !error.is_cancelled()
+            {
+                tracing::error!(?error, "accepted socket handler task failed");
+            }
+        }
     }
 }
 
@@ -370,7 +344,7 @@ async fn run_listener<Accepted, H>(
     events: Arc<dyn CoreEventSink>,
     registry: Arc<RunningListenerRegistry>,
     options: ListenerManagerOptions,
-    accepted_tasks: AcceptedTaskSpawner,
+    handler_tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
     mut initial_listener: Option<RegisteredListener<Accepted>>,
 ) where
     Accepted: Send + 'static,
@@ -443,7 +417,7 @@ async fn run_listener<Accepted, H>(
             });
             let handler = handler.clone();
             let events = events.clone();
-            accepted_tasks.spawn(async move {
+            handler_tasks.lock().spawn(async move {
                 if let Err(error) = handler.handle_accepted_socket(accepted).await {
                     events.emit(CoreEvent::ListenerAcceptedSocketHandleFailed {
                         url: listener_url,
@@ -462,42 +436,22 @@ async fn run_listener<Accepted, H>(
     }
 }
 
-async fn run_accepted_task_runner(
-    mut accepted_task_rx: mpsc::UnboundedReceiver<AcceptedTask>,
-    handler_tasks: Arc<Mutex<JoinSet<()>>>,
+async fn reap_accepted_handler_tasks(
+    handler_tasks: Arc<parking_lot::Mutex<JoinSet<()>>>,
     cancel: CancellationToken,
 ) {
-    // 若优先接受了新连接，仍须保留原定的任务清理时间。
     let mut reap_interval = crate::foundation::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
-            maybe_task = accepted_task_rx.recv() => {
-                match maybe_task {
-                    Some(task) => {
-                        handler_tasks.lock().await.spawn(task);
-                    }
-                    None => break,
-                }
-            }
             _ = reap_interval.tick() => {
-                let mut handler_tasks = handler_tasks.lock().await;
-                while let Some(task) = handler_tasks.try_join_next() {
+                let mut tasks = handler_tasks.lock();
+                while let Some(task) = tasks.try_join_next() {
                     if let Err(error) = task {
                         tracing::error!(?error, "accepted socket handler task failed");
                     }
                 }
             }
-        }
-    }
-
-    let mut handler_tasks = handler_tasks.lock().await;
-    if cancel.is_cancelled() {
-        handler_tasks.abort_all();
-    }
-    while let Some(task) = handler_tasks.join_next().await {
-        if let Err(error) = task {
-            tracing::error!(?error, "accepted socket handler task failed");
         }
     }
 }
@@ -563,23 +517,39 @@ mod tests {
     use super::*;
 
     #[derive(Debug)]
-    struct MockListener {
+    struct MockListener<T = usize> {
         url: Url,
         listen_results: Arc<Mutex<VecDeque<anyhow::Result<()>>>>,
-        accepts: Arc<Mutex<VecDeque<anyhow::Result<usize>>>>,
+        accepts: Arc<Mutex<VecDeque<anyhow::Result<T>>>>,
         listen_count: Arc<AtomicUsize>,
         drop_count: Arc<AtomicUsize>,
     }
 
-    impl Drop for MockListener {
+    impl<T> MockListener<T> {
+        fn new(
+            url: &str,
+            listen_results: Arc<Mutex<VecDeque<anyhow::Result<()>>>>,
+            accepts: Arc<Mutex<VecDeque<anyhow::Result<T>>>>,
+        ) -> Self {
+            Self {
+                url: url.parse().unwrap(),
+                listen_results,
+                accepts,
+                listen_count: Arc::new(AtomicUsize::new(0)),
+                drop_count: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl<T> Drop for MockListener<T> {
         fn drop(&mut self) {
             self.drop_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[async_trait]
-    impl SocketListener for MockListener {
-        type Accepted = usize;
+    impl<T: Debug + Send + 'static> SocketListener for MockListener<T> {
+        type Accepted = T;
 
         async fn listen(&mut self) -> anyhow::Result<()> {
             self.listen_count.fetch_add(1, Ordering::Relaxed);
@@ -596,6 +566,13 @@ mod tests {
 
         fn local_url(&self) -> Url {
             self.url.clone()
+        }
+    }
+
+    fn fast_manager_options() -> ListenerManagerOptions {
+        ListenerManagerOptions {
+            accept_retry_delay: Duration::from_millis(1),
+            listen_retry_delay: Duration::from_millis(1),
         }
     }
 
@@ -678,10 +655,7 @@ mod tests {
         let mut manager = ListenerManager::new_with_options(
             handler.clone(),
             events.clone(),
-            ListenerManagerOptions {
-                accept_retry_delay: Duration::from_millis(1),
-                listen_retry_delay: Duration::from_millis(1),
-            },
+            fast_manager_options(),
         );
 
         let listener_accepts = accepts.clone();
@@ -729,10 +703,7 @@ mod tests {
         let mut manager = ListenerManager::new_with_options(
             handler.clone(),
             events.clone(),
-            ListenerManagerOptions {
-                accept_retry_delay: Duration::from_millis(1),
-                listen_retry_delay: Duration::from_millis(1),
-            },
+            fast_manager_options(),
         );
 
         let listener_results = listen_results.clone();
@@ -775,10 +746,7 @@ mod tests {
         let mut manager = ListenerManager::new_with_options(
             handler.clone(),
             events.clone(),
-            ListenerManagerOptions {
-                accept_retry_delay: Duration::from_millis(1),
-                listen_retry_delay: Duration::from_millis(1),
-            },
+            fast_manager_options(),
         );
 
         let first_accepts_clone = first_accepts.clone();
@@ -837,10 +805,7 @@ mod tests {
                 }
             }),
             Arc::new(Events::default()),
-            ListenerManagerOptions {
-                accept_retry_delay: Duration::from_millis(1),
-                listen_retry_delay: Duration::from_millis(1),
-            },
+            fast_manager_options(),
         );
 
         manager.add_listener(
@@ -874,34 +839,6 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct DropSignalListener {
-        url: Url,
-        listen_results: Arc<Mutex<VecDeque<anyhow::Result<()>>>>,
-        accepts: Arc<Mutex<VecDeque<anyhow::Result<DropSignal>>>>,
-    }
-
-    #[async_trait]
-    impl SocketListener for DropSignalListener {
-        type Accepted = DropSignal;
-
-        async fn listen(&mut self) -> anyhow::Result<()> {
-            self.listen_results.lock().pop_front().unwrap_or(Ok(()))
-        }
-
-        async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
-            let next_accept = self.accepts.lock().pop_front();
-            match next_accept {
-                Some(ret) => ret,
-                None => std::future::pending().await,
-            }
-        }
-
-        fn local_url(&self) -> Url {
-            self.url.clone()
-        }
-    }
-
-    #[derive(Debug)]
     struct PendingHandler;
 
     #[async_trait]
@@ -915,11 +852,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn continuous_accepts_do_not_prevent_completed_handler_reaping() {
-        let (spawner, rx) = AcceptedTaskSpawner::new();
-        let handler_tasks = Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
+        let handler_tasks = Arc::new(Mutex::new(JoinSet::new()));
         let cancel = CancellationToken::new();
-        let runner = tokio::spawn(run_accepted_task_runner(
-            rx,
+        let reaper = tokio::spawn(reap_accepted_handler_tasks(
             handler_tasks.clone(),
             cancel.clone(),
         ));
@@ -927,7 +862,7 @@ mod tests {
         // 接入间隔短于一秒的清理周期。先等待任务完成，再检查仍保留的条目。
         for _ in 0..100 {
             let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
-            spawner.spawn(async move {
+            handler_tasks.lock().spawn(async move {
                 completed_tx.send(()).unwrap();
             });
             completed_rx.await.unwrap();
@@ -935,15 +870,18 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        let retained = handler_tasks.lock().await.len();
+        let retained = handler_tasks.lock().len();
         cancel.cancel();
-        runner.await.unwrap();
+        reaper.await.unwrap();
+        let mut remaining = std::mem::take(&mut *handler_tasks.lock());
+        remaining.abort_all();
+        while remaining.join_next().await.is_some() {}
 
         assert!(
             retained <= 10,
             "continuous accepts retained {retained} completed handlers"
         );
-        assert!(handler_tasks.lock().await.is_empty());
+        assert!(handler_tasks.lock().is_empty());
     }
 
     #[tokio::test]
@@ -952,10 +890,7 @@ mod tests {
         let mut manager = ListenerManager::new_with_options(
             Arc::new(PendingHandler),
             Arc::new(Events::default()),
-            ListenerManagerOptions {
-                accept_retry_delay: Duration::from_millis(1),
-                listen_retry_delay: Duration::from_millis(1),
-            },
+            fast_manager_options(),
         );
         let accepts = Arc::new(Mutex::new(VecDeque::from([Ok::<_, anyhow::Error>(
             DropSignal(Some(drop_tx)),
@@ -963,11 +898,11 @@ mod tests {
         let listener_accepts = accepts.clone();
         manager.add_listener(
             move || {
-                Box::new(DropSignalListener {
-                    url: "mock://drop".parse().unwrap(),
-                    listen_results: Arc::new(Mutex::new(VecDeque::from([Ok(())]))),
-                    accepts: listener_accepts.clone(),
-                })
+                Box::new(MockListener::new(
+                    "mock://drop",
+                    Arc::new(Mutex::new(VecDeque::from([Ok(())]))),
+                    listener_accepts.clone(),
+                ))
             },
             true,
         );
@@ -981,6 +916,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(manager.run().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_stop_retains_in_flight_handler_tasks_for_retry() {
+        let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let manager = ListenerManager::new_with_options(
+            Arc::new(PendingHandler),
+            Arc::new(Events::default()),
+            fast_manager_options(),
+        );
+        {
+            let started = started.clone();
+            manager.handler_tasks.lock().spawn(async move {
+                let _guard = DropSignal(Some(drop_tx));
+                started.notify_one();
+                std::future::pending::<()>().await;
+            });
+        }
+        started.notified().await;
+
+        {
+            let mut first_stop = std::pin::pin!(manager.stop());
+            let poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(first_stop.as_mut().poll(cx)))
+                    .await;
+            assert!(poll.is_pending());
+        }
+        assert_eq!(manager.handler_tasks.lock().len(), 1);
+        assert!(matches!(
+            drop_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        manager.stop().await;
+        assert!(drop_rx.try_recv().is_ok());
+        assert!(manager.handler_tasks.lock().is_empty());
     }
 
     #[tokio::test]
@@ -1014,7 +986,7 @@ mod tests {
         assert!(manager.tasks.lock().await.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn listen_recovery_keeps_in_flight_handler_tasks_until_manager_drop() {
         let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
         let listen_results = Arc::new(Mutex::new(
@@ -1030,20 +1002,17 @@ mod tests {
         let mut manager = ListenerManager::new_with_options(
             Arc::new(PendingHandler),
             events.clone(),
-            ListenerManagerOptions {
-                accept_retry_delay: Duration::from_millis(1),
-                listen_retry_delay: Duration::from_millis(1),
-            },
+            fast_manager_options(),
         );
         let listener_results = listen_results.clone();
         let listener_accepts = accepts.clone();
         manager.add_listener(
             move || {
-                Box::new(DropSignalListener {
-                    url: "mock://retrying".parse().unwrap(),
-                    listen_results: listener_results.clone(),
-                    accepts: listener_accepts.clone(),
-                })
+                Box::new(MockListener::new(
+                    "mock://retrying",
+                    listener_results.clone(),
+                    listener_accepts.clone(),
+                ))
             },
             true,
         );

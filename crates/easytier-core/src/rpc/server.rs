@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use prost::Message;
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -21,10 +21,9 @@ use crate::{
         task::reap_joinset_background,
     },
     proto::{
-        common::{self, RpcCompressionInfo, RpcPacket, RpcRequest, RpcResponse, TunnelInfo},
+        common::{self, RpcPacket, RpcRequest, RpcResponse, TunnelInfo},
         rpc_types::error::Result,
     },
-    rpc::packet::BuildRpcPacketArgs,
     tunnel::{
         Tunnel, ZCPacketStream,
         mpsc::{MpscTunnel, MpscTunnelSender},
@@ -36,8 +35,8 @@ use super::{
     Transport,
     dispatch::dispatch_request,
     packet::{
-        FastPathPacket, PacketMerger, accepted_compression_algo, compress_packet, decode_rpc_body,
-        try_build_rpc_packet,
+        EncodeRpcPacketArgs, FastPathPacket, PacketMerger, decode_checked_rpc_packet,
+        decode_rpc_body, encode_rpc_packets, flatten_zc_batch_stream,
     },
     service_registry::ServiceRegistry,
 };
@@ -109,16 +108,6 @@ impl Server {
         server
     }
 
-    /// 关联服务注册表和自定义指标接收器。
-    pub fn new_with_registry_and_metrics(
-        registry: Arc<ServiceRegistry>,
-        metrics: ArcRpcMetrics,
-    ) -> Self {
-        let mut server = Self::new_with_registry(registry);
-        server.metrics = Some(metrics);
-        server
-    }
-
     /// 取得服务方法注册表。
     pub fn registry(&self) -> &ServiceRegistry {
         &self.registry
@@ -159,14 +148,7 @@ impl Server {
         let stopped = self.stopped.clone();
         self.tasks.lock().spawn(async move {
             let mut mpsc = mpsc;
-            let mut rx = mpsc
-                .get_stream()
-                .map_ok(|packet| {
-                    futures::stream::iter(
-                        packet.into_batch().map(Ok::<_, crate::tunnel::TunnelError>),
-                    )
-                })
-                .try_flatten();
+            let mut rx = flatten_zc_batch_stream(mpsc.get_stream());
 
             while let Some(packet) = rx.next().await {
                 let packet = match packet {
@@ -176,39 +158,11 @@ impl Server {
                     }
                     Ok(packet) => packet,
                 };
-                let outer_header = packet
-                    .peer_manager_header()
-                    .map(|hdr| (hdr.from_peer_id.get(), hdr.to_peer_id.get()));
-                let packet = match common::RpcPacket::decode(packet.payload()) {
-                    Err(err) => {
-                        tracing::error!(?err, "Failed to decode packet");
-                        continue;
-                    }
-                    Ok(packet) => packet,
+                let Some((packet, authenticated_from_peer)) =
+                    decode_checked_rpc_packet(&packet, true)
+                else {
+                    continue;
                 };
-
-                if let Some((outer_from, outer_to)) = outer_header
-                    && (packet.from_peer != outer_from || packet.to_peer != outer_to)
-                {
-                    tracing::warn!(
-                        outer_from,
-                        outer_to,
-                        rpc_from = packet.from_peer,
-                        rpc_to = packet.to_peer,
-                        transaction_id = packet.transaction_id,
-                        "dropping RPC request with mismatched outer peer header"
-                    );
-                    continue;
-                }
-                let authenticated_from_peer = outer_header.map(|(outer_from, _)| outer_from);
-
-                if !packet.is_request {
-                    tracing::warn!(
-                        transaction_id = packet.transaction_id,
-                        "Received non-request packet"
-                    );
-                    continue;
-                }
 
                 let merged_packet = match PacketMerger::try_fast_path(packet) {
                     FastPathPacket::Ready(single_packet) => Ok(Some(single_packet)),
@@ -430,35 +384,15 @@ impl Server {
         };
         resp_msg.runtime_us = now.elapsed().as_micros() as u64;
 
-        let raw_resp = resp_msg.encode_to_vec();
-        let (compressed_resp, algo) = match compress_packet(
-            compression_info.unwrap_or_default().accepted_algo(),
-            &raw_resp,
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "RPC response compression failed, sending uncompressed"
-                );
-                (raw_resp, common::CompressionAlgoPb::None)
-            }
-        };
-
-        let packets = match try_build_rpc_packet(BuildRpcPacketArgs {
+        let packets = match encode_rpc_packets(EncodeRpcPacketArgs {
             from_peer: to_peer,
             to_peer: from_peer,
             rpc_desc: desc,
             transaction_id,
             is_req: false,
-            content: &compressed_resp,
             trace_id,
-            compression_info: RpcCompressionInfo {
-                algo: algo.into(),
-                accepted_algo: accepted_compression_algo().into(),
-            },
+            peer_accepted_algo: compression_info.unwrap_or_default().accepted_algo(),
+            raw_body: resp_msg.encode_to_vec(),
         }) {
             Ok(packets) => packets,
             Err(error) => {
@@ -508,16 +442,42 @@ mod test_utils {
 }
 
 #[cfg(test)]
+pub(crate) async fn dispatch_rpc_packet_for_test(
+    server: &Server,
+    responses: &mut (
+             impl futures::Stream<
+        Item = std::result::Result<crate::packet::ZCPacket, crate::tunnel::TunnelError>,
+    > + Unpin
+         ),
+    packet: crate::packet::ZCPacket,
+) -> (RpcPacket, RpcResponse) {
+    server.get_transport_sink().send(packet).await.unwrap();
+    let resp_pkt =
+        crate::foundation::time::timeout(std::time::Duration::from_secs(2), responses.next())
+            .await
+            .expect("expected RPC response")
+            .expect("stream closed")
+            .expect("stream error");
+    let rpc_packet = RpcPacket::decode(resp_pkt.payload()).unwrap();
+    let rpc_resp = RpcResponse::decode(rpc_packet.body.as_slice()).unwrap();
+    (rpc_packet, rpc_resp)
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
-    use crate::proto::{
-        peer_rpc::{
-            GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, PeerCenterRpc, PeerCenterRpcServer,
-            ReportPeersRequest, ReportPeersResponse,
+    use crate::{
+        proto::{
+            common::RpcCompressionInfo,
+            peer_rpc::{
+                GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, PeerCenterRpc,
+                PeerCenterRpcServer, ReportPeersRequest, ReportPeersResponse,
+            },
+            rpc_types::{self, controller::BaseController, descriptor::ServiceDescriptor},
         },
-        rpc_types::{self, controller::BaseController, descriptor::ServiceDescriptor},
+        rpc::packet::{BuildRpcPacketArgs, try_build_rpc_packet},
     };
 
     #[derive(Clone)]
@@ -618,15 +578,7 @@ mod tests {
         .unwrap()
         .pop()
         .unwrap();
-        sink.send(valid).await.unwrap();
-
-        let resp_pkt =
-            crate::foundation::time::timeout(std::time::Duration::from_secs(2), stream.next())
-                .await
-                .expect("expected RPC response")
-                .expect("stream closed")
-                .expect("stream error");
-        let resp = RpcPacket::decode(resp_pkt.payload()).unwrap();
+        let (resp, _) = dispatch_rpc_packet_for_test(&server, &mut stream, valid).await;
         assert_eq!(resp.transaction_id, 2);
         assert_eq!(captured.load(Ordering::Acquire), 22);
 

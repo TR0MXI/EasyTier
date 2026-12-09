@@ -9,27 +9,30 @@ use url::Url;
 use crate::foundation::time::Instant;
 use async_trait::async_trait;
 
+#[cfg(feature = "tcp-hole-punch")]
+use crate::proto::{
+    common::NatType,
+    peer_rpc::{TcpHolePunchRpc, TcpHolePunchRpcClientFactory},
+};
 use crate::{
     config::{P2pPolicyFlags, PeerConnId, PeerConnectionOrigin, PeerId},
     foundation::task::ExternalTaskSignal,
     peers::peer_manager::PeerManagerCore,
     proto::{
-        common::NatType,
         peer_rpc::{
-            DirectConnectorRpc, DirectConnectorRpcClientFactory, TcpHolePunchRpc,
-            TcpHolePunchRpcClientFactory, UdpHolePunchRpc, UdpHolePunchRpcClientFactory,
+            DirectConnectorRpc, DirectConnectorRpcClientFactory, UdpHolePunchRpc,
+            UdpHolePunchRpcClientFactory,
         },
         rpc_types::{controller::BaseController, handler::Handler},
     },
     tunnel::Tunnel,
 };
 
-use crate::connectivity::hole_punch::policy::{
-    should_background_p2p_with_peer, should_try_p2p_with_peer,
-};
+use crate::connectivity::hole_punch::policy::should_p2p_with_peer;
+#[cfg(feature = "tcp-hole-punch")]
+use crate::connectivity::hole_punch::tcp::{TcpHolePunchPeerSource, TcpPunchCandidate};
 use crate::connectivity::hole_punch::{
     HolePunchTunnelSink,
-    tcp::{TcpHolePunchPeerSource, TcpPunchCandidate},
     udp::{UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate},
 };
 use crate::connectivity::peer::{
@@ -86,10 +89,6 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
 }
 
 impl UdpHolePunchRpcSource for PeerManagerCore {
-    fn local_peer_id(&self) -> PeerId {
-        PeerManagerCore::my_peer_id(self)
-    }
-
     fn rpc_stub(
         &self,
         dst_peer_id: PeerId,
@@ -129,6 +128,7 @@ impl HolePunchTunnelSink for PeerManagerCore {
     }
 }
 
+#[cfg(feature = "tcp-hole-punch")]
 #[async_trait]
 impl TcpHolePunchPeerSource for PeerManagerCore {
     fn local_peer_id(&self) -> PeerId {
@@ -240,22 +240,14 @@ impl DirectConnectorPeer for PeerManagerCore {
             .await
             .into_iter()
             .filter(|route| {
-                let static_allowed = should_background_p2p_with_peer(
-                    route.feature_flag.as_ref(),
-                    allow_public_server,
-                    policy.lazy_p2p,
-                    policy.disable_p2p,
-                    policy.need_p2p,
-                );
-                let dynamic_allowed = should_try_p2p_with_peer(
-                    route.feature_flag.as_ref(),
-                    allow_public_server,
-                    policy.disable_p2p,
-                    policy.need_p2p,
-                ) && self.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
-                    && (static_allowed || dynamic_allowed)
                     && !self.has_directly_connected_conn(route.peer_id)
+                    && should_p2p_with_peer(
+                        route.feature_flag.as_ref(),
+                        policy,
+                        allow_public_server,
+                        self.has_recent_traffic(route.peer_id, now),
+                    )
             })
             .map(|route| route.peer_id)
             .collect()

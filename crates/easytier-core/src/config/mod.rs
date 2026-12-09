@@ -9,7 +9,6 @@ mod encryption;
 pub mod gateway;
 mod identity;
 pub mod peers;
-mod protobuf;
 pub mod runtime;
 pub mod toml;
 
@@ -43,12 +42,12 @@ pub(crate) fn default_stun_servers(servers: &[&str]) -> Vec<String> {
     servers.iter().map(ToString::to_string).collect()
 }
 
-use std::{collections::BTreeSet, net::IpAddr};
+use std::collections::BTreeSet;
 
 use anyhow::Context as _;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use cidr::{IpInet, Ipv4Cidr, Ipv4Inet, Ipv6Inet};
-use easytier_proto::{common as common_pb, core_config as pb};
+use easytier_proto::common as common_pb;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -64,6 +63,7 @@ pub(crate) enum PeerConnectionOrigin {
     Manual,
     Direct,
     Listener,
+    #[cfg(any(feature = "tcp-hole-punch", test))]
     TcpHolePunch,
     UdpHolePunch,
     Attached,
@@ -217,8 +217,6 @@ pub struct ForeignNetworkConfig {
 }
 
 /// 决定直连、中继、路由和加密的策略。
-#[optionize::optionized]
-#[optionize(object = pb::PeerPolicyConfig)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPolicyConfig {
     /// 允许建立点对点连接。
@@ -271,23 +269,6 @@ pub struct TrafficConfig {
     pub instance_recv_bps_limit: Option<u64>,
     /// 外部网络中继流量的速率上限。
     pub foreign_relay_bps_limit: Option<u64>,
-}
-
-/// 基础组网配置的校验错误。
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ConfigError {
-    /// 缺少必需的配置项。
-    #[error("missing required field: {0}")]
-    MissingField(&'static str),
-    /// IPv4 地址或前缀长度无效。
-    #[error("invalid IPv4 prefix: {0}/{1}")]
-    InvalidIpv4Prefix(IpAddr, u32),
-    /// IPv6 地址或前缀长度无效。
-    #[error("invalid IPv6 prefix: {0}/{1}")]
-    InvalidIpv6Prefix(IpAddr, u32),
-    /// MTU 超出支持范围。
-    #[error("invalid MTU: {0}")]
-    InvalidMtu(u32),
 }
 
 #[cfg(test)]

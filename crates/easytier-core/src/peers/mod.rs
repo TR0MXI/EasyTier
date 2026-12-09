@@ -31,7 +31,6 @@ pub(crate) mod relay_peer_map;
 pub(crate) mod route;
 pub(crate) mod traffic_metrics;
 mod util;
-pub(crate) mod whitelist;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -342,14 +341,29 @@ pub(crate) async fn recv_packet_envelope_from_chan(
     }
 }
 
-/// 等待并取出下一个节点包。
-#[cfg(test)]
-pub(crate) async fn recv_packet_from_chan(
-    packet_recv_chan_receiver: &mut PacketRecvChanReceiver,
-) -> Result<ZCPacket, anyhow::Error> {
-    recv_packet_envelope_from_chan(packet_recv_chan_receiver)
-        .await
-        .map(|envelope| envelope.packet)
+/// 推进转发跳数计数并在超限时丢弃报文，同时将更新后的跳数与延迟优先标志同步到批次内所有包。
+pub(crate) fn advance_forward_counter(packet: &mut ZCPacket) -> bool {
+    let Some(hdr) = packet.mut_peer_manager_header() else {
+        return false;
+    };
+    if hdr.forward_counter > 7 {
+        tracing::warn!(?hdr, "forward counter exceed, drop packet");
+        return false;
+    }
+    if hdr.forward_counter > 2 && hdr.is_latency_first() {
+        tracing::trace!(?hdr, "set_latency_first false because too many hop");
+        hdr.set_latency_first(false);
+    }
+    hdr.forward_counter += 1;
+    let forward_counter = hdr.forward_counter;
+    let latency_first = hdr.is_latency_first();
+    packet.for_each_packet_mut(|item| {
+        if let Some(header) = item.mut_peer_manager_header() {
+            header.forward_counter = forward_counter;
+            header.set_latency_first(latency_first);
+        }
+    });
+    true
 }
 
 /// 需要继续转发的数据包将交给下一个节点过滤器。
@@ -457,11 +471,11 @@ mod chan_tests {
         tx.send(make_pkt(PacketType::Data, b"d2")).await.unwrap();
         drop(tx);
 
-        let p1 = recv_packet_from_chan(&mut rx).await.unwrap();
-        let p2 = recv_packet_from_chan(&mut rx).await.unwrap();
+        let p1 = rx.recv().await.unwrap();
+        let p2 = rx.recv().await.unwrap();
         assert_eq!(p1.payload(), b"d1");
         assert_eq!(p2.payload(), b"d2");
-        assert!(recv_packet_from_chan(&mut rx).await.is_err());
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]
@@ -476,7 +490,7 @@ mod chan_tests {
 
         let mut saw_data_at = None;
         for idx in 0..33 {
-            let pkt = recv_packet_from_chan(&mut rx).await.unwrap();
+            let pkt = rx.recv().await.unwrap();
             if pkt.payload() == b"data-item" {
                 saw_data_at = Some(idx);
                 break;

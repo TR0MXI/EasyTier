@@ -32,40 +32,35 @@ struct PeerCenterServerState {
     digest: Digest,
 }
 
-#[derive(Debug, Default)]
-struct PeerCenterServerData {
-    state: RwLock<PeerCenterServerState>,
-}
-
 #[derive(Clone, Debug)]
 pub struct PeerCenterServer {
-    data: Arc<PeerCenterServerData>,
+    state: Arc<RwLock<PeerCenterServerState>>,
     _tasks: Arc<JoinSet<()>>,
 }
 
 impl PeerCenterServer {
     pub fn new() -> Self {
-        let data = Arc::new(PeerCenterServerData::default());
-        let weak_data = Arc::downgrade(&data);
+        let state = Arc::new(RwLock::new(PeerCenterServerState::default()));
+        let weak_state = Arc::downgrade(&state);
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             loop {
                 crate::foundation::time::sleep(std::time::Duration::from_secs(10)).await;
-                let Some(data) = weak_data.upgrade() else {
+                let Some(state) = weak_state.upgrade() else {
                     break;
                 };
-                PeerCenterServer::clean_outdated_peer_data(&data).await;
+                PeerCenterServer::clean_outdated_peer_data(&state);
             }
         });
 
         PeerCenterServer {
-            data,
+            state,
             _tasks: Arc::new(tasks),
         }
     }
 
-    async fn clean_outdated_peer_data(data: &PeerCenterServerData) {
-        let mut state = data.state.write();
+    fn clean_outdated_peer_data(state: &RwLock<PeerCenterServerState>) {
+        let mut state = state.write();
         let previous_len = state.peer_infos.len();
         state
             .peer_infos
@@ -101,20 +96,12 @@ impl PeerCenterRpc for PeerCenterServer {
         req: ReportPeersRequest,
     ) -> Result<ReportPeersResponse, rpc_types::error::Error> {
         let my_peer_id = req.my_peer_id;
-        if let Some(authenticated_peer) = crate::rpc::dispatch::current_rpc_from_peer_id()
-            && authenticated_peer != my_peer_id
-        {
-            return Err(rpc_types::error::Error::MalformatRpcPacket(format!(
-                "report_peers my_peer_id {} does not match authenticated sender {}",
-                my_peer_id, authenticated_peer
-            )));
-        }
+        crate::rpc::dispatch::verify_rpc_sender_peer_id(my_peer_id, "report_peers my_peer_id")?;
         let peers = req.peer_infos.unwrap_or_default();
 
         tracing::debug!("receive report_peers");
 
-        let data = &self.data;
-        let mut state = data.state.write();
+        let mut state = self.state.write();
         let now = crate::foundation::time::Instant::now();
         if let Some(existing) = state.peer_infos.get_mut(&my_peer_id)
             && existing.peer_info == peers
@@ -142,7 +129,7 @@ impl PeerCenterRpc for PeerCenterServer {
     ) -> Result<GetGlobalPeerMapResponse, rpc_types::error::Error> {
         let digest = req.digest;
 
-        let state = self.data.state.read();
+        let state = self.state.read();
         if digest == state.digest && digest != 0 {
             return Ok(GetGlobalPeerMapResponse::default());
         }
@@ -165,34 +152,43 @@ mod tests {
     use super::*;
     use crate::proto::peer_rpc::DirectConnectedPeerInfo;
 
-    #[tokio::test]
-    async fn server_clones_share_instance_data() {
-        let server = PeerCenterServer::new();
-        let server_clone = server.clone();
-
+    async fn report_peer(server: &PeerCenterServer, my_peer_id: PeerId, direct: &[(PeerId, i32)]) {
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
-
+        for &(dst, latency_ms) in direct {
+            peers
+                .direct_peers
+                .insert(dst, DirectConnectedPeerInfo { latency_ms });
+        }
         server
             .report_peers(
                 BaseController::default(),
                 ReportPeersRequest {
-                    my_peer_id: 99,
+                    my_peer_id,
                     peer_infos: Some(peers),
                 },
             )
             .await
             .unwrap();
+    }
 
-        let resp = server_clone
+    async fn fetch_map(server: &PeerCenterServer, digest: Digest) -> GetGlobalPeerMapResponse {
+        server
             .get_global_peer_map(
                 BaseController::default(),
-                GetGlobalPeerMapRequest { digest: 0 },
+                GetGlobalPeerMapRequest { digest },
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_clones_share_instance_data() {
+        let server = PeerCenterServer::new();
+        let server_clone = server.clone();
+
+        report_peer(&server, 99, &[(100, 3)]).await;
+
+        let resp = fetch_map(&server_clone, 0).await;
         assert_eq!(1, resp.global_peer_map.len());
         assert!(resp.global_peer_map[&99].direct_peers.contains_key(&100));
     }
@@ -202,85 +198,20 @@ mod tests {
         let server_a = PeerCenterServer::new();
         let server_b = PeerCenterServer::new();
 
-        let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(101, DirectConnectedPeerInfo { latency_ms: 5 });
+        report_peer(&server_a, 100, &[(101, 5)]).await;
 
-        server_a
-            .report_peers(
-                BaseController::default(),
-                ReportPeersRequest {
-                    my_peer_id: 100,
-                    peer_infos: Some(peers),
-                },
-            )
-            .await
-            .unwrap();
-
-        let resp_a = server_a
-            .get_global_peer_map(
-                BaseController::default(),
-                GetGlobalPeerMapRequest { digest: 0 },
-            )
-            .await
-            .unwrap();
-        assert_eq!(1, resp_a.global_peer_map.len());
-
-        let resp_b = server_b
-            .get_global_peer_map(
-                BaseController::default(),
-                GetGlobalPeerMapRequest { digest: 0 },
-            )
-            .await
-            .unwrap();
-        assert!(resp_b.global_peer_map.is_empty());
+        assert_eq!(1, fetch_map(&server_a, 0).await.global_peer_map.len());
+        assert!(fetch_map(&server_b, 0).await.global_peer_map.is_empty());
     }
 
     #[tokio::test]
     async fn peer_report_replaces_removed_neighbors() {
         let server = PeerCenterServer::new();
-        let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
-        server
-            .report_peers(
-                BaseController::default(),
-                ReportPeersRequest {
-                    my_peer_id: 99,
-                    peer_infos: Some(peers),
-                },
-            )
-            .await
-            .unwrap();
-        let initial = server
-            .get_global_peer_map(
-                BaseController::default(),
-                GetGlobalPeerMapRequest { digest: 0 },
-            )
-            .await
-            .unwrap();
+        report_peer(&server, 99, &[(100, 3)]).await;
+        let initial = fetch_map(&server, 0).await;
 
-        server
-            .report_peers(
-                BaseController::default(),
-                ReportPeersRequest {
-                    my_peer_id: 99,
-                    peer_infos: Some(PeerInfoForGlobalMap::default()),
-                },
-            )
-            .await
-            .unwrap();
-        let updated = server
-            .get_global_peer_map(
-                BaseController::default(),
-                GetGlobalPeerMapRequest {
-                    digest: initial.digest.unwrap(),
-                },
-            )
-            .await
-            .unwrap();
+        report_peer(&server, 99, &[]).await;
+        let updated = fetch_map(&server, initial.digest.unwrap()).await;
 
         assert!(
             updated.digest.is_some(),
@@ -297,51 +228,11 @@ mod tests {
     #[tokio::test]
     async fn peer_latency_change_invalidates_digest() {
         let server = PeerCenterServer::new();
-        let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
-        server
-            .report_peers(
-                BaseController::default(),
-                ReportPeersRequest {
-                    my_peer_id: 99,
-                    peer_infos: Some(peers),
-                },
-            )
-            .await
-            .unwrap();
-        let initial = server
-            .get_global_peer_map(
-                BaseController::default(),
-                GetGlobalPeerMapRequest { digest: 0 },
-            )
-            .await
-            .unwrap();
+        report_peer(&server, 99, &[(100, 3)]).await;
+        let initial = fetch_map(&server, 0).await;
 
-        let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 30 });
-        server
-            .report_peers(
-                BaseController::default(),
-                ReportPeersRequest {
-                    my_peer_id: 99,
-                    peer_infos: Some(peers),
-                },
-            )
-            .await
-            .unwrap();
-        let updated = server
-            .get_global_peer_map(
-                BaseController::default(),
-                GetGlobalPeerMapRequest {
-                    digest: initial.digest.unwrap(),
-                },
-            )
-            .await
-            .unwrap();
+        report_peer(&server, 99, &[(100, 30)]).await;
+        let updated = fetch_map(&server, initial.digest.unwrap()).await;
 
         assert_eq!(
             updated.global_peer_map[&99].direct_peers[&100].latency_ms,
@@ -352,43 +243,19 @@ mod tests {
     #[tokio::test]
     async fn expired_peer_report_invalidates_digest() {
         let server = PeerCenterServer::new();
-        let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        report_peer(&server, 99, &[(100, 3)]).await;
+        let initial = fetch_map(&server, 0).await;
         server
-            .report_peers(
-                BaseController::default(),
-                ReportPeersRequest {
-                    my_peer_id: 99,
-                    peer_infos: Some(peers),
-                },
-            )
-            .await
-            .unwrap();
-        let initial = server
-            .get_global_peer_map(
-                BaseController::default(),
-                GetGlobalPeerMapRequest { digest: 0 },
-            )
-            .await
-            .unwrap();
-        {
-            let mut state = server.data.state.write();
-            state.peer_infos.get_mut(&99).unwrap().update_time =
-                crate::foundation::time::Instant::now() - std::time::Duration::from_secs(181);
-        }
+            .state
+            .write()
+            .peer_infos
+            .get_mut(&99)
+            .unwrap()
+            .update_time =
+            crate::foundation::time::Instant::now() - std::time::Duration::from_secs(181);
 
-        PeerCenterServer::clean_outdated_peer_data(&server.data).await;
-        let updated = server
-            .get_global_peer_map(
-                BaseController::default(),
-                GetGlobalPeerMapRequest {
-                    digest: initial.digest.unwrap(),
-                },
-            )
-            .await
-            .unwrap();
+        PeerCenterServer::clean_outdated_peer_data(&server.state);
+        let updated = fetch_map(&server, initial.digest.unwrap()).await;
 
         assert!(
             updated.digest.is_some(),
@@ -399,7 +266,6 @@ mod tests {
 
     #[tokio::test]
     async fn report_peers_rejects_mismatched_authenticated_sender_over_rpc_server() {
-        use futures::StreamExt as _;
         use prost::Message as _;
 
         let center = PeerCenterServer::new();
@@ -417,7 +283,7 @@ mod tests {
         rpc_server.registry().register(svc, "net");
         rpc_server.run();
 
-        let rpc_req = crate::proto::common::RpcRequest {
+        let content = crate::proto::common::RpcRequest {
             request: ReportPeersRequest {
                 my_peer_id: 99,
                 peer_infos: Some(PeerInfoForGlobalMap::default()),
@@ -425,7 +291,8 @@ mod tests {
             .encode_to_vec(),
             timeout_ms: 1000,
             ..Default::default()
-        };
+        }
+        .encode_to_vec();
         let mut stream = rpc_server.get_transport_stream();
         for from_peer in [42, 0] {
             let pkt =
@@ -435,7 +302,7 @@ mod tests {
                     rpc_desc: rpc_desc.clone(),
                     transaction_id: 7,
                     is_req: true,
-                    content: &rpc_req.encode_to_vec(),
+                    content: &content,
                     trace_id: 0,
                     compression_info: crate::proto::common::RpcCompressionInfo {
                         algo: crate::proto::common::CompressionAlgoPb::None as i32,
@@ -446,16 +313,9 @@ mod tests {
                 .pop()
                 .unwrap();
 
-            rpc_server.get_transport_sink().send(pkt).await.unwrap();
-            let resp_pkt =
-                crate::foundation::time::timeout(std::time::Duration::from_secs(2), stream.next())
-                    .await
-                    .expect("expected RPC response")
-                    .expect("stream closed")
-                    .expect("stream error");
-            let rpc_pkt = crate::proto::common::RpcPacket::decode(resp_pkt.payload()).unwrap();
-            let rpc_resp =
-                crate::proto::common::RpcResponse::decode(rpc_pkt.body.as_slice()).unwrap();
+            let (_, rpc_resp) =
+                crate::rpc::server::dispatch_rpc_packet_for_test(&rpc_server, &mut stream, pkt)
+                    .await;
             let err = rpc_resp
                 .error
                 .expect("spoofed report_peers my_peer_id must be rejected");
@@ -466,7 +326,7 @@ mod tests {
                 ),
                 "expected MalformatRpcPacket, got {err:?}"
             );
-            assert!(center.data.state.read().peer_infos.is_empty());
+            assert!(center.state.read().peer_infos.is_empty());
         }
         rpc_server.stop().await;
     }

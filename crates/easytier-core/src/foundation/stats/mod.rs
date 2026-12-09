@@ -20,10 +20,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::foundation::time::interval;
 
 pub use metrics::{Label, LabelSet, LabelType, MetricName};
-pub use rpc::{
-    ArcRpcMetrics, RpcMetricLabels, RpcMetricStatus, RpcMetrics, RpcMetricsProvider,
-    StatsRpcMetrics,
-};
+pub use rpc::{ArcRpcMetrics, RpcMetricLabels, RpcMetricStatus, RpcMetrics, RpcMetricsProvider};
 
 const METRIC_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const METRIC_RETENTION_EPOCHS: u32 = 3;
@@ -237,11 +234,6 @@ impl StatsManager {
         });
 
         metrics
-    }
-
-    /// 移除所有指标。
-    pub fn clear(&self) {
-        self.counters.clear();
     }
 
     /// 按 Prometheus 文本格式导出指标。

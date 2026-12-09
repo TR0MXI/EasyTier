@@ -448,9 +448,12 @@ impl SyncedRouteInfo {
         self.version.inc();
     }
 
-    fn fill_empty_peer_info(&self, peer_ids: &BTreeSet<PeerId>) {
+    fn fill_empty_peer_info(&self, peer_ids: &BTreeSet<PeerId>, skip_peer_id: Option<PeerId>) {
         let mut need_inc_version = false;
         for peer_id in peer_ids {
+            if Some(*peer_id) == skip_peer_id {
+                continue;
+            }
             let guard = self.peer_infos.upgradable_read();
             if !guard.contains_key(peer_id) {
                 let mut peer_info =
@@ -549,9 +552,13 @@ impl SyncedRouteInfo {
 
     fn update_conn_info_one_peer(
         &self,
+        my_peer_id: PeerId,
         peer_id_version: &PeerIdVersion,
         connected_peers: BTreeSet<PeerId>,
     ) -> bool {
+        if peer_id_version.peer_id == my_peer_id {
+            return false;
+        }
         let mut guard = self.conn_map.write();
         if guard
             .get_mut(&peer_id_version.peer_id)
@@ -571,7 +578,11 @@ impl SyncedRouteInfo {
         false
     }
 
-    pub(super) fn update_conn_info_with_bitmap(&self, conn_bitmap: &RouteConnBitmap) -> bool {
+    pub(super) fn update_conn_info_with_bitmap(
+        &self,
+        my_peer_id: PeerId,
+        conn_bitmap: &RouteConnBitmap,
+    ) -> bool {
         let peer_count = conn_bitmap.peer_ids.len();
         let Some(total_bits) = peer_count.checked_mul(peer_count) else {
             tracing::warn!(
@@ -591,14 +602,19 @@ impl SyncedRouteInfo {
             return false;
         }
 
-        self.fill_empty_peer_info(&conn_bitmap.peer_ids.iter().map(|x| x.peer_id).collect());
+        let bitmap_peer_ids: BTreeSet<PeerId> =
+            conn_bitmap.peer_ids.iter().map(|x| x.peer_id).collect();
+        self.fill_empty_peer_info(&bitmap_peer_ids, Some(my_peer_id));
 
         let mut need_inc_version = false;
 
         for (peer_idx, peer_id_version) in conn_bitmap.peer_ids.iter().enumerate() {
-            let connceted_peers = conn_bitmap.get_connected_peers(peer_idx);
-            self.fill_empty_peer_info(&connceted_peers);
-            need_inc_version |= self.update_conn_info_one_peer(peer_id_version, connceted_peers);
+            if peer_id_version.peer_id == my_peer_id {
+                continue;
+            }
+            let connected_peers = conn_bitmap.get_connected_peers(peer_idx);
+            need_inc_version |=
+                self.update_conn_info_one_peer(my_peer_id, peer_id_version, connected_peers);
         }
         if need_inc_version {
             self.version.inc();
@@ -606,29 +622,39 @@ impl SyncedRouteInfo {
         true
     }
 
-    pub(super) fn update_conn_info_with_list(&self, conn_peer_list: &RouteConnPeerList) {
+    pub(super) fn update_conn_info_with_list(
+        &self,
+        my_peer_id: PeerId,
+        conn_peer_list: &RouteConnPeerList,
+    ) {
         let mut need_inc_version = false;
 
         for peer_conn_info in &conn_peer_list.peer_conn_infos {
             let Some(peer_id_version) = peer_conn_info.peer_id else {
                 continue;
             };
+            if peer_id_version.peer_id == my_peer_id {
+                continue;
+            }
             let connected_peers: BTreeSet<PeerId> =
                 peer_conn_info.connected_peer_ids.iter().copied().collect();
 
-            self.fill_empty_peer_info(&connected_peers);
-            need_inc_version |= self.update_conn_info_one_peer(&peer_id_version, connected_peers);
+            self.fill_empty_peer_info(&connected_peers, Some(my_peer_id));
+            need_inc_version |=
+                self.update_conn_info_one_peer(my_peer_id, &peer_id_version, connected_peers);
         }
         if need_inc_version {
             self.version.inc();
         }
     }
 
-    pub(super) fn update_conn_info(&self, conn_info: &ConnInfo) -> bool {
+    pub(super) fn update_conn_info(&self, my_peer_id: PeerId, conn_info: &ConnInfo) -> bool {
         match conn_info {
-            ConnInfo::ConnBitmap(conn_bitmap) => self.update_conn_info_with_bitmap(conn_bitmap),
+            ConnInfo::ConnBitmap(conn_bitmap) => {
+                self.update_conn_info_with_bitmap(my_peer_id, conn_bitmap)
+            }
             ConnInfo::ConnPeerList(conn_peer_list) => {
-                self.update_conn_info_with_list(conn_peer_list);
+                self.update_conn_info_with_list(my_peer_id, conn_peer_list);
                 true
             }
         }
@@ -636,6 +662,7 @@ impl SyncedRouteInfo {
 
     pub(super) fn update_foreign_network(
         &self,
+        my_peer_id: PeerId,
         foreign_network: &RouteForeignNetworkInfos,
     ) -> bool {
         let mut changed = false;
@@ -643,6 +670,9 @@ impl SyncedRouteInfo {
             let (Some(key), Some(value)) = (&item.key, &item.value) else {
                 continue;
             };
+            if key.peer_id == my_peer_id {
+                continue;
+            }
             if self
                 .foreign_network
                 .get(key)
@@ -686,30 +716,24 @@ impl SyncedRouteInfo {
         );
         let mut guard = self.peer_infos.upgradable_read();
         let old = guard.get(&my_peer_id);
-        let new_version = old.map(|x| x.version).unwrap_or(0) + 1;
-        let need_insert_new = if let Some(old) = old {
-            try_update_new_peer_info(old, &mut new)
-        } else {
-            true
-        };
+        let need_insert_new = old.is_none_or(|old| self_peer_info_needs_update(old, &mut new));
 
         if need_insert_new {
-            let acl_groups = if old.map(|x| x.groups != new.groups).unwrap_or(true) {
-                Some(new.groups.clone())
-            } else {
-                None
-            };
+            let new_version = old.map_or(0, |x| x.version).saturating_add(1);
+            let groups_changed = old.is_none_or(|x| x.groups != new.groups);
 
             guard.with_upgraded(|peer_infos| {
                 new.last_update = Some(Timestamp::now());
                 new.version = new_version;
                 peer_infos.insert(my_peer_id, new)
             });
-            drop(guard);
 
-            if let Some(acl_groups) = acl_groups {
-                self.update_my_group_trusts(my_peer_id, &acl_groups);
+            // 保持 peer_infos 读锁直至写完派生组缓存（遵循 peer_infos -> group_trust_update_lock 锁序），
+            // 防止并发刷新写入较新组信息后被旧值回写覆盖。
+            if groups_changed && let Some(info) = guard.get(&my_peer_id) {
+                self.update_my_group_trusts(my_peer_id, &info.groups);
             }
+            drop(guard);
 
             self.version.inc();
             true
@@ -723,13 +747,15 @@ impl SyncedRouteInfo {
         my_peer_id: PeerId,
         connected_peers: BTreeSet<PeerId>,
     ) -> bool {
-        self.fill_empty_peer_info(&connected_peers);
+        self.fill_empty_peer_info(&connected_peers, Some(my_peer_id));
 
         let guard = self.conn_map.upgradable_read();
         let my_conn_info = guard.get(&my_peer_id);
-        let new_version = my_conn_info.map(|x| x.version.get()).unwrap_or(0) + 1;
 
         if my_conn_info.is_none_or(|old| old.connected_peers != connected_peers) {
+            let new_version = my_conn_info
+                .map_or(0, |x| x.version.get())
+                .saturating_add(1);
             let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
             guard.insert(
                 my_peer_id,
@@ -821,9 +847,17 @@ impl SyncedRouteInfo {
         crate::foundation::time::wall_now()
     }
 
-    fn verify_and_update_group_trusts(
+    fn peer_groups_map(groups: &[PeerGroupInfo]) -> HashMap<String, Vec<u8>> {
+        groups
+            .iter()
+            .map(|g| (g.group_name.clone(), g.group_proof.clone()))
+            .collect()
+    }
+
+    fn verify_and_update_group_trusts<'a>(
         &self,
-        peer_infos: &[RoutePeerInfo],
+        my_peer_id: Option<PeerId>,
+        peer_infos: impl IntoIterator<Item = (PeerId, &'a RoutePeerInfo)>,
         local_group_declarations: &[PeerGroupIdentity],
         trust_admin_groups_without_proof: bool,
     ) {
@@ -837,14 +871,14 @@ impl SyncedRouteInfo {
             let mut trusted_groups_for_peer: HashMap<String, Vec<u8>> = HashMap::new();
 
             for group_proof in &info.groups {
-                let name = &group_proof.group_name;
-                let proof_bytes = group_proof.group_proof.clone();
-
                 if let Some(&local_secret) =
                     local_group_declarations.get(group_proof.group_name.as_str())
                 {
                     if group_proof.verify(local_secret, info.peer_id) {
-                        trusted_groups_for_peer.insert(name.clone(), proof_bytes);
+                        trusted_groups_for_peer.insert(
+                            group_proof.group_name.clone(),
+                            group_proof.group_proof.clone(),
+                        );
                     } else {
                         tracing::warn!(
                             peer_id = info.peer_id,
@@ -866,37 +900,19 @@ impl SyncedRouteInfo {
             trusted_groups_for_peer
         };
 
-        for info in peer_infos {
-            match self.group_trust_map.entry(info.peer_id) {
-                dashmap::mapref::entry::Entry::Occupied(mut entry) => {
-                    let trusted_groups_for_peer = verify_groups(info);
-
-                    if trusted_groups_for_peer.is_empty() {
-                        entry.remove();
-                        self.group_trust_map_cache.remove(&info.peer_id);
-                    } else {
-                        let group_names = trusted_groups_for_peer.keys().cloned().collect();
-                        self.group_trust_map_cache
-                            .insert(info.peer_id, Arc::new(group_names));
-                        *entry.get_mut() = trusted_groups_for_peer;
-                    }
-                }
-                dashmap::mapref::entry::Entry::Vacant(entry) => {
-                    let trusted_groups_for_peer = verify_groups(info);
-
-                    if !trusted_groups_for_peer.is_empty() {
-                        let group_names = trusted_groups_for_peer.keys().cloned().collect();
-                        self.group_trust_map_cache
-                            .insert(info.peer_id, Arc::new(group_names));
-                        entry.insert(trusted_groups_for_peer);
-                    }
-                }
-            }
+        for (peer_id, info) in peer_infos {
+            let trusted_groups = if Some(peer_id) == my_peer_id {
+                Self::peer_groups_map(&info.groups)
+            } else {
+                verify_groups(info)
+            };
+            self.set_peer_groups_locked(peer_id, trusted_groups);
         }
     }
 
     pub(super) fn verify_and_update_current_group_trusts(
         &self,
+        my_peer_id: PeerId,
         received_peer_infos: &[RoutePeerInfo],
         local_group_declarations: &[PeerGroupIdentity],
         trust_admin_groups_without_proof: bool,
@@ -904,33 +920,36 @@ impl SyncedRouteInfo {
         let peer_ids: HashSet<_> = received_peer_infos
             .iter()
             .map(|info| info.peer_id)
+            .filter(|&peer_id| peer_id != my_peer_id)
             .collect();
+        if peer_ids.is_empty() {
+            return;
+        }
         let peer_infos_guard = self.peer_infos.read();
-        let current_peer_infos: Vec<_> = peer_ids
-            .iter()
-            .filter_map(|peer_id| peer_infos_guard.get(peer_id).cloned())
-            .collect();
+        // 在更新派生的 ACL 缓存前持续锁住节点信息，防止另一次同步写入的新版本被旧缓存覆盖。
         self.verify_and_update_group_trusts(
-            &current_peer_infos,
+            None,
+            peer_ids
+                .iter()
+                .filter_map(|&peer_id| peer_infos_guard.get(&peer_id).map(|info| (peer_id, info))),
             local_group_declarations,
             trust_admin_groups_without_proof,
         );
-        // 在更新派生的 ACL 缓存前持续锁住节点信息，防止另一次同步写入的新版本被旧缓存覆盖。
         drop(peer_infos_guard);
     }
 
     pub(super) fn verify_and_update_all_current_group_trusts(
         &self,
+        my_peer_id: PeerId,
         local_group_declarations: &[PeerGroupIdentity],
         trust_admin_groups_without_proof: bool,
     ) {
         let peer_infos_guard = self.peer_infos.read();
-        let current_peer_infos: Vec<_> = peer_infos_guard
-            .iter()
-            .map(|(_, info)| info.clone())
-            .collect();
         self.verify_and_update_group_trusts(
-            &current_peer_infos,
+            Some(my_peer_id),
+            peer_infos_guard
+                .iter()
+                .map(|(&peer_id, info)| (peer_id, info)),
             local_group_declarations,
             trust_admin_groups_without_proof,
         );
@@ -939,13 +958,7 @@ impl SyncedRouteInfo {
 
     fn update_my_group_trusts(&self, my_peer_id: PeerId, groups: &[PeerGroupInfo]) {
         let _group_trust_lock = self.group_trust_update_lock.lock();
-        let mut my_group_map = HashMap::new();
-
-        for group in groups.iter() {
-            my_group_map.insert(group.group_name.clone(), group.group_proof.clone());
-        }
-
-        self.set_peer_groups_locked(my_peer_id, my_group_map);
+        self.set_peer_groups_locked(my_peer_id, Self::peer_groups_map(groups));
     }
 
     /// 从持有网络密钥的管理节点收集受信凭证公钥并验证凭证节点，返回应移除的节点标识和更新本地信任状态所需的公钥元数据。

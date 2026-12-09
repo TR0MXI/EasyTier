@@ -13,11 +13,12 @@ pub async fn network_instance_running_info<H>(
 where
     H: CoreInstanceHost,
 {
+    let state = instance.state();
     let running = !matches!(
-        instance.state(),
+        state,
         CoreInstanceState::Created | CoreInstanceState::Stopped
     );
-    if !instance.is_ready() {
+    if state != CoreInstanceState::Running {
         return Ok(NetworkInstanceRunningInfo {
             running,
             error_msg: instance.latest_error(),

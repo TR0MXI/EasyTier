@@ -1,4 +1,3 @@
-#![cfg_attr(not(feature = "tcp-hole-punch"), allow(dead_code))]
 use crate::host::connector::TcpHolePunchHost;
 
 use crate::connectivity::peer::ConnectorRpcRegistry;
@@ -24,9 +23,10 @@ use crate::{
     connectivity::{
         hole_punch::{
             HolePunchTunnelSink,
-            policy::{BackOff, should_background_p2p_with_peer, should_try_p2p_with_peer},
+            policy::{BackOff, should_p2p_with_peer},
         },
         protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
+        socket_url,
         stun::StunInfoProvider,
         transport::ConnectedTransport,
     },
@@ -50,7 +50,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TcpHolePunchAdmission {
+enum TcpHolePunchAdmission {
     Client,
     Server,
 }
@@ -84,45 +84,28 @@ pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum TcpHolePunchTransportError {
+enum TcpHolePunchTransportError {
     #[error("TCP hole-punch protocol upgrade failed")]
     Upgrade(#[source] anyhow::Error),
     #[error("TCP hole-punch tunnel admission failed")]
     Admission(#[source] anyhow::Error),
 }
 
-#[async_trait]
-pub trait TcpHolePunchTransportSink: Send + Sync + 'static {
-    type ConnectedSocket;
-    type AcceptedSocket;
-
-    async fn add_connected_transport(
-        &self,
-        socket: Self::ConnectedSocket,
-        requested_url: url::Url,
-        admission: TcpHolePunchAdmission,
-    ) -> Result<(), TcpHolePunchTransportError>;
-
-    async fn add_accepted_transport(
-        &self,
-        socket: Self::AcceptedSocket,
-        local_url: url::Url,
-    ) -> Result<(), TcpHolePunchTransportError>;
-}
-
-pub struct ProtocolTcpHolePunchTransportSink<ConnectedSocket, AcceptedSocket, T> {
+struct TcpHolePunchTransportSink<ConnectedSocket, AcceptedSocket> {
     client_protocol: Arc<dyn ClientProtocolUpgrader<ConnectedSocket>>,
     server_protocol: Arc<dyn ServerProtocolUpgrader<AcceptedSocket>>,
-    tunnel_sink: Arc<T>,
+    tunnel_sink: Arc<dyn HolePunchTunnelSink>,
 }
 
-impl<ConnectedSocket, AcceptedSocket, T>
-    ProtocolTcpHolePunchTransportSink<ConnectedSocket, AcceptedSocket, T>
+impl<ConnectedSocket, AcceptedSocket> TcpHolePunchTransportSink<ConnectedSocket, AcceptedSocket>
+where
+    ConnectedSocket: Send + 'static,
+    AcceptedSocket: Send + 'static,
 {
-    pub fn new(
+    fn new(
         client_protocol: Arc<dyn ClientProtocolUpgrader<ConnectedSocket>>,
         server_protocol: Arc<dyn ServerProtocolUpgrader<AcceptedSocket>>,
-        tunnel_sink: Arc<T>,
+        tunnel_sink: Arc<dyn HolePunchTunnelSink>,
     ) -> Self {
         Self {
             client_protocol,
@@ -130,18 +113,6 @@ impl<ConnectedSocket, AcceptedSocket, T>
             tunnel_sink,
         }
     }
-}
-
-#[async_trait]
-impl<ConnectedSocket, AcceptedSocket, T> TcpHolePunchTransportSink
-    for ProtocolTcpHolePunchTransportSink<ConnectedSocket, AcceptedSocket, T>
-where
-    ConnectedSocket: Send + 'static,
-    AcceptedSocket: Send + 'static,
-    T: HolePunchTunnelSink,
-{
-    type ConnectedSocket = ConnectedSocket;
-    type AcceptedSocket = AcceptedSocket;
 
     async fn add_connected_transport(
         &self,
@@ -194,11 +165,8 @@ where
 type ConnectedTcpSocket<H> = <H as VirtualTcpSocketFactory>::Socket;
 type AcceptedTcpSocket<H> =
     <<H as VirtualTcpListenerFactory>::Listener as VirtualTcpListener>::Socket;
-
-pub(super) type TcpHolePunchTransportSinkFor<H> = dyn TcpHolePunchTransportSink<
-        ConnectedSocket = ConnectedTcpSocket<H>,
-        AcceptedSocket = AcceptedTcpSocket<H>,
-    >;
+type HostTcpHolePunchSink<H> =
+    TcpHolePunchTransportSink<ConnectedTcpSocket<H>, AcceptedTcpSocket<H>>;
 
 fn bind_addr_for_port(port: u16, is_v6: bool) -> SocketAddr {
     if is_v6 {
@@ -208,11 +176,7 @@ fn bind_addr_for_port(port: u16, is_v6: bool) -> SocketAddr {
     }
 }
 
-pub async fn select_local_port<H>(
-    host: &H,
-    context: SocketContext,
-    is_v6: bool,
-) -> anyhow::Result<u16>
+async fn select_local_port<H>(host: &H, context: SocketContext, is_v6: bool) -> anyhow::Result<u16>
 where
     H: VirtualTcpListenerFactory,
 {
@@ -234,13 +198,10 @@ where
 }
 
 // TCP 支持同时打开连接，双方均可从映射端口拨号。
-pub async fn try_connect_to_remote<H, AcceptedSocket>(
+async fn try_connect_to_remote<H, AcceptedSocket>(
     host: Arc<H>,
     transport_sink: Arc<
-        dyn TcpHolePunchTransportSink<
-                ConnectedSocket = <H as VirtualTcpSocketFactory>::Socket,
-                AcceptedSocket = AcceptedSocket,
-            >,
+        TcpHolePunchTransportSink<<H as VirtualTcpSocketFactory>::Socket, AcceptedSocket>,
     >,
     remote_mapped_addr: SocketAddr,
     local_port: u16,
@@ -250,7 +211,7 @@ pub async fn try_connect_to_remote<H, AcceptedSocket>(
 ) -> anyhow::Result<()>
 where
     H: VirtualTcpSocketFactory,
-    AcceptedSocket: 'static,
+    AcceptedSocket: Send + 'static,
 {
     tracing::info!(
         ?remote_mapped_addr,
@@ -264,9 +225,7 @@ where
     } else {
         IpVersion::V4
     });
-    let requested_url: url::Url = format!("tcp://{remote_mapped_addr}")
-        .parse()
-        .expect("socket addr forms a valid tcp URL");
+    let requested_url = socket_url("tcp", remote_mapped_addr);
 
     let start = crate::foundation::time::Instant::now();
     let mut attempts = 0_u32;
@@ -352,23 +311,22 @@ where
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("tcp hole punch server connect loop timeout")))
 }
 
-pub async fn accept_connections<L, ConnectedSocket>(
+async fn accept_connections<L, ConnectedSocket>(
     listener: Arc<L>,
-    transport_sink: Arc<
-        dyn TcpHolePunchTransportSink<ConnectedSocket = ConnectedSocket, AcceptedSocket = L::Socket>,
-    >,
+    transport_sink: Arc<TcpHolePunchTransportSink<ConnectedSocket, L::Socket>>,
     dst_peer_id: PeerId,
 ) -> anyhow::Result<()>
 where
     L: VirtualTcpListener,
-    ConnectedSocket: 'static,
+    ConnectedSocket: Send + 'static,
 {
     loop {
         match listener.accept().await {
             Ok((socket, _)) => {
-                let local_url = format!("tcp://0.0.0.0:{}", listener.local_addr()?.port())
-                    .parse()
-                    .expect("local port forms a valid tcp URL");
+                let local_url = socket_url(
+                    "tcp",
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, listener.local_addr()?.port())),
+                );
                 if let Err(error) = transport_sink
                     .add_accepted_transport(socket, local_url)
                     .await
@@ -444,7 +402,7 @@ where
     host: Arc<H>,
     stun: Arc<dyn StunInfoProvider>,
     socket_context: SocketContext,
-    transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+    transport_sink: Arc<HostTcpHolePunchSink<H>>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
@@ -458,7 +416,7 @@ where
         host: Arc<H>,
         stun: Arc<dyn StunInfoProvider>,
         socket_context: SocketContext,
-        transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+        transport_sink: Arc<HostTcpHolePunchSink<H>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
@@ -592,7 +550,7 @@ where
     stun: Arc<dyn StunInfoProvider>,
     socket_context: SocketContext,
     peer_source: Arc<P>,
-    transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+    transport_sink: Arc<HostTcpHolePunchSink<H>>,
     blacklist: ExpiringSet<PeerId>,
 }
 
@@ -620,6 +578,32 @@ where
         }
 
         Ok(())
+    }
+
+    async fn connect_simultaneous(
+        &self,
+        dst_peer_id: PeerId,
+        remote_mapped_addr: SocketAddr,
+        local_port: u16,
+    ) -> anyhow::Result<()> {
+        try_connect_to_remote(
+            self.host.clone(),
+            self.transport_sink.clone(),
+            remote_mapped_addr,
+            local_port,
+            self.socket_context.clone(),
+            TcpHolePunchAdmission::Server,
+            1,
+        )
+        .await
+        .inspect(|()| {
+            tracing::info!(
+                dst_peer_id,
+                local_port,
+                ?remote_mapped_addr,
+                "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
+            );
+        })
     }
 
     #[tracing::instrument(skip(self), fields(dst_peer_id), err)]
@@ -670,109 +654,51 @@ where
             "tcp hole punch initiator rpc returned"
         );
 
-        let bind_addr =
-            std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), local_port);
+        let bind_addr = bind_addr_for_port(local_port, false);
         // 在发送打洞 SYN 前预绑 fallback listener，与主动同时打开并发等待对端入站。
-        let prebound_listener = self
+        if let Ok(listener) = self
             .host
             .bind_tcp(fallback_listener_options(
                 self.socket_context.clone(),
                 bind_addr,
             ))
             .await
-            .ok();
-
-        let connect_fut = try_connect_to_remote(
-            self.host.clone(),
-            self.transport_sink.clone(),
-            remote_mapped_addr,
-            local_port,
-            self.socket_context.clone(),
-            TcpHolePunchAdmission::Server,
-            1,
-        );
-
-        if let Some(listener) = prebound_listener {
+        {
             tracing::info!(
                 dst_peer_id,
                 local_port,
                 local_addr = ?listener.local_addr()?,
                 "tcp hole punch initiator prebound fallback listener"
             );
-            let retry_without_prebound = {
-                let accept_fut =
-                    accept_connections(listener, self.transport_sink.clone(), dst_peer_id);
-                tokio::pin!(accept_fut);
-                enum PreboundOutcome {
-                    Done,
-                    WaitAccept,
-                    RetryWithoutPrebound,
-                }
-                let outcome = tokio::select! {
-                    res = connect_fut => match res {
-                        Ok(()) => {
-                            tracing::info!(
-                                dst_peer_id,
-                                local_port,
-                                ?remote_mapped_addr,
-                                "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
-                            );
-                            PreboundOutcome::Done
-                        }
-                        Err(err) if is_addr_in_use(&err) => {
-                            tracing::debug!(
-                                dst_peer_id,
-                                local_port,
-                                ?err,
-                                "prebound listener blocked simultaneous connect with AddrInUse; retrying after release"
-                            );
-                            PreboundOutcome::RetryWithoutPrebound
-                        }
-                        Err(_) => PreboundOutcome::WaitAccept,
-                    },
-                    res = &mut accept_fut => {
-                        res?;
-                        PreboundOutcome::Done
+            let accept_fut = accept_connections(listener, self.transport_sink.clone(), dst_peer_id);
+            tokio::pin!(accept_fut);
+            tokio::select! {
+                res = self.connect_simultaneous(dst_peer_id, remote_mapped_addr, local_port) => match res {
+                    Ok(()) => return Ok(()),
+                    Err(err) if is_addr_in_use(&err) => {
+                        // 跳出作用域释放预绑 listener，再重试无 listener 的同时打开连接。
+                        tracing::debug!(
+                            dst_peer_id,
+                            local_port,
+                            ?err,
+                            "prebound listener blocked simultaneous connect with AddrInUse; retrying after release"
+                        );
                     }
-                };
-                match outcome {
-                    PreboundOutcome::Done => return Ok(()),
-                    PreboundOutcome::WaitAccept => {
+                    Err(_) => {
                         crate::foundation::time::timeout(Duration::from_secs(10), accept_fut)
                             .await??;
                         return Ok(());
                     }
-                    PreboundOutcome::RetryWithoutPrebound => true,
-                }
-            };
-            if retry_without_prebound
-                && try_connect_to_remote(
-                    self.host.clone(),
-                    self.transport_sink.clone(),
-                    remote_mapped_addr,
-                    local_port,
-                    self.socket_context.clone(),
-                    TcpHolePunchAdmission::Server,
-                    1,
-                )
-                .await
-                .is_ok()
-            {
-                tracing::info!(
-                    dst_peer_id,
-                    local_port,
-                    ?remote_mapped_addr,
-                    "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
-                );
-                return Ok(());
+                },
+                res = &mut accept_fut => return res,
             }
-        } else if connect_fut.await.is_ok() {
-            tracing::info!(
-                dst_peer_id,
-                local_port,
-                ?remote_mapped_addr,
-                "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
-            );
+        }
+
+        if self
+            .connect_simultaneous(dst_peer_id, remote_mapped_addr, local_port)
+            .await
+            .is_ok()
+        {
             return Ok(());
         }
 
@@ -826,20 +752,12 @@ where
         let local_peer_id = self.peer_source.local_peer_id();
         let mut peers_to_connect = Vec::new();
         for candidate in self.peer_source.candidates().await {
-            let static_allowed = should_background_p2p_with_peer(
+            if !should_p2p_with_peer(
                 candidate.feature_flag.as_ref(),
+                policy,
                 false,
-                policy.lazy_p2p,
-                policy.disable_p2p,
-                policy.need_p2p,
-            );
-            let dynamic_allowed = should_try_p2p_with_peer(
-                candidate.feature_flag.as_ref(),
-                false,
-                policy.disable_p2p,
-                policy.need_p2p,
-            ) && candidate.has_recent_traffic;
-            if !static_allowed && !dynamic_allowed {
+                candidate.has_recent_traffic,
+            ) {
                 continue;
             }
 
@@ -880,23 +798,8 @@ where
     }
 }
 
-struct TcpHolePunchPeerTaskLauncher<H, P>(Arc<TcpHolePunchConnectorData<H, P>>)
-where
-    H: TcpHolePunchHost,
-    P: TcpHolePunchPeerSource;
-
-impl<H, P> Clone for TcpHolePunchPeerTaskLauncher<H, P>
-where
-    H: TcpHolePunchHost,
-    P: TcpHolePunchPeerSource,
-{
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
 #[async_trait]
-impl<H, P> PeerTaskLauncher for TcpHolePunchPeerTaskLauncher<H, P>
+impl<H, P> PeerTaskLauncher for Arc<TcpHolePunchConnectorData<H, P>>
 where
     H: TcpHolePunchHost,
     P: TcpHolePunchPeerSource,
@@ -905,14 +808,14 @@ where
     type TaskRet = ();
 
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
-        self.0.collect_peers_need_task().await
+        TcpHolePunchConnectorData::collect_peers_need_task(self).await
     }
 
     async fn launch_task(
         &self,
         dst_peer_id: PeerId,
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-        let data = self.0.clone();
+        let data = self.clone();
         tokio::spawn(async move { data.punch_as_initiator(dst_peer_id).await })
     }
 
@@ -927,7 +830,7 @@ where
     P: TcpHolePunchPeerSource + HolePunchTunnelSink + ConnectorRpcRegistry,
 {
     server: Arc<TcpHolePunchServer<H>>,
-    client: PeerTaskManager<TcpHolePunchPeerTaskLauncher<H, P>>,
+    client: PeerTaskManager<Arc<TcpHolePunchConnectorData<H, P>>>,
     peer_source: Arc<P>,
 }
 
@@ -944,12 +847,11 @@ where
         client_protocol: Arc<dyn ClientProtocolUpgrader<ConnectedTcpSocket<H>>>,
         server_protocol: Arc<dyn ServerProtocolUpgrader<AcceptedTcpSocket<H>>>,
     ) -> Self {
-        let transport_sink: Arc<TcpHolePunchTransportSinkFor<H>> =
-            Arc::new(ProtocolTcpHolePunchTransportSink::new(
-                client_protocol,
-                server_protocol,
-                peer_source.clone(),
-            ));
+        let transport_sink = Arc::new(TcpHolePunchTransportSink::new(
+            client_protocol,
+            server_protocol,
+            peer_source.clone(),
+        ));
         let data = Arc::new(TcpHolePunchConnectorData {
             host: host.clone(),
             stun: stun.clone(),
@@ -961,7 +863,7 @@ where
         Self {
             server: TcpHolePunchServer::new(host, stun, socket_context, transport_sink),
             client: PeerTaskManager::new_with_external_signal(
-                TcpHolePunchPeerTaskLauncher(data),
+                data,
                 Some(peer_source.p2p_demand_notify()),
             ),
             peer_source,
@@ -1097,7 +999,7 @@ mod tests {
     async fn protocol_sink_upgrades_before_tcp_hole_punch_admission() {
         let protocols = Arc::new(MockProtocols::default());
         let tunnel_sink = Arc::new(MockTunnelSink::default());
-        let sink = ProtocolTcpHolePunchTransportSink::new(
+        let sink = TcpHolePunchTransportSink::new(
             protocols.clone(),
             protocols.clone(),
             tunnel_sink.clone(),

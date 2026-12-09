@@ -14,11 +14,10 @@ use super::{
     super::{
         MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS, ReusableUdpPunchListener, UdpHolePunchRuntime,
         UdpHolePunchTransportSink, UdpPunchListener, can_reuse_port_mapping_listener,
-        can_reuse_public_listener, select_reusable_port_mapping_listener_idx,
-        select_reusable_public_listener_idx, should_create_public_listener,
+        can_reuse_public_listener, select_reusable_listener_idx, should_create_public_listener,
         should_retry_public_listener_selection,
     },
-    PREPARED_CONE_PUNCH_TIMEOUT, SelectedUdpPunchListener,
+    PREPARED_CONE_PUNCH_TIMEOUT,
 };
 
 const PORT_MAPPING_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
@@ -67,18 +66,11 @@ where
     }
 
     fn effective_prefer_port_mapping(&self, prefer_port_mapping: bool) -> bool {
-        if !prefer_port_mapping {
-            return false;
-        }
-        let Some(until) = self.port_mapping_unavailable_until.load() else {
-            return true;
-        };
-        if Instant::now() >= until {
-            self.port_mapping_unavailable_until.store(None);
-            true
-        } else {
-            false
-        }
+        prefer_port_mapping
+            && self
+                .port_mapping_unavailable_until
+                .load()
+                .is_none_or(|until| Instant::now() >= until)
     }
 
     pub async fn start(&self) {
@@ -131,14 +123,6 @@ where
         drain_retiring_listeners(self.retiring.as_ref()).await;
     }
 
-    pub async fn add_listener(&self, listener: UdpPunchListener<R::Socket>) {
-        let mut listeners = self.listeners.lock().await;
-        listeners.push(Arc::new(UdpPunchListenerRecord::new(
-            listener,
-            self.transport_sink.clone(),
-        )));
-    }
-
     pub(super) async fn track_pending_listener(
         &self,
         listener: UdpPunchListener<R::Socket>,
@@ -183,12 +167,7 @@ where
 
     pub async fn find_listener(&self, addr: &SocketAddr) -> Option<Arc<R::Socket>> {
         let listeners = self.listeners.lock().await;
-
-        let listener = listeners
-            .iter()
-            .find(|listener| listener.mapped_addr == *addr && listener.running.load())?;
-
-        Some(listener.get_socket())
+        Some(find_running_listener(&listeners, addr)?.get_socket())
     }
 
     pub(super) async fn prepare_hole_punch(
@@ -197,9 +176,7 @@ where
         transaction_id: u32,
     ) -> anyhow::Result<()> {
         let listeners = self.listeners.lock().await;
-        let listener = listeners
-            .iter()
-            .find(|listener| listener.mapped_addr == *addr && listener.running.load())
+        let listener = find_running_listener(&listeners, addr)
             .ok_or_else(|| anyhow::anyhow!("failed to find hole-punch listener"))?;
         listener
             .hole_punch_observers
@@ -213,9 +190,7 @@ where
         transaction_id: u32,
     ) -> anyhow::Result<(Arc<R::Socket>, crate::socket::udp::UdpHolePunchObserver)> {
         let listeners = self.listeners.lock().await;
-        let listener = listeners
-            .iter()
-            .find(|listener| listener.mapped_addr == *addr && listener.running.load())
+        let listener = find_running_listener(&listeners, addr)
             .ok_or_else(|| anyhow::anyhow!("send_punch_packet_for_cone failed to find listener"))?;
         let observer = listener.hole_punch_observers.observe(transaction_id)?;
         Ok((listener.get_socket(), observer))
@@ -225,29 +200,24 @@ where
         &self,
         force_new_listener: bool,
         prefer_port_mapping: bool,
-    ) -> Option<SelectedUdpPunchListener<R::Socket>> {
+    ) -> Option<SocketAddr> {
         let mut force_new_listener = force_new_listener;
         let mut attempted_create = false;
 
         loop {
             let effective_prefer_port_mapping =
                 self.effective_prefer_port_mapping(prefer_port_mapping);
-            let (listener_count, has_reusable_listener, has_port_mapping_listener) = {
+            let should_create = {
                 let listeners = self.listeners.lock().await;
                 let states = listener_reuse_states(listeners.as_slice());
-                (
+                should_create_public_listener(
                     states.len(),
                     states.iter().any(can_reuse_public_listener),
                     states.iter().any(can_reuse_port_mapping_listener),
+                    force_new_listener,
+                    effective_prefer_port_mapping,
                 )
             };
-            let should_create = should_create_public_listener(
-                listener_count,
-                has_reusable_listener,
-                has_port_mapping_listener,
-                force_new_listener,
-                effective_prefer_port_mapping,
-            );
 
             let mut created_listener = false;
             if should_create && !attempted_create {
@@ -280,7 +250,9 @@ where
                                 self.port_mapping_unavailable_until
                                     .store(Some(Instant::now() + PORT_MAPPING_RETRY_COOLDOWN));
                             }
-                            self.add_listener(listener).await;
+                            self.listeners.lock().await.push(Arc::new(
+                                UdpPunchListenerRecord::new(listener, self.transport_sink.clone()),
+                            ));
                             created_listener = true;
                         }
                         Err(err) => {
@@ -290,13 +262,13 @@ where
                 }
             }
 
-            let mut listeners = self.listeners.lock().await;
+            let listeners = self.listeners.lock().await;
             let listener_count = listeners.len();
             let states = listener_reuse_states(listeners.as_slice());
             let effective_prefer_port_mapping =
                 self.effective_prefer_port_mapping(prefer_port_mapping);
             let listener_idx = if effective_prefer_port_mapping {
-                select_reusable_port_mapping_listener_idx(&states)
+                select_reusable_listener_idx(&states, true)
                     .or_else(|| {
                         if created_listener && states.last().is_some_and(can_reuse_public_listener)
                         {
@@ -305,11 +277,11 @@ where
                             None
                         }
                     })
-                    .or_else(|| select_reusable_public_listener_idx(&states))
+                    .or_else(|| select_reusable_listener_idx(&states, false))
             } else if created_listener {
                 listeners.len().checked_sub(1)
             } else {
-                select_reusable_public_listener_idx(&states)
+                select_reusable_listener_idx(&states, false)
             };
 
             let Some(listener_idx) = listener_idx else {
@@ -325,7 +297,7 @@ where
                         force_new_listener,
                         listener_count,
                         effective_prefer_port_mapping,
-                        has_port_mapping_listener,
+                        states.iter().any(can_reuse_port_mapping_listener),
                     )
                 {
                     force_new_listener = true;
@@ -334,7 +306,7 @@ where
                 return None;
             };
 
-            let listener = &mut listeners[listener_idx];
+            let listener = &listeners[listener_idx];
             if !can_reuse_public_listener(&listener.reuse_state()) {
                 tracing::warn!(
                     ?force_new_listener,
@@ -346,12 +318,19 @@ where
                 return None;
             }
 
-            return Some(SelectedUdpPunchListener {
-                socket: listener.get_socket(),
-                mapped_addr: listener.mapped_addr,
-            });
+            listener.touch_selected();
+            return Some(listener.mapped_addr);
         }
     }
+}
+
+fn find_running_listener<'a, S>(
+    listeners: &'a [Arc<UdpPunchListenerRecord<S>>],
+    addr: &SocketAddr,
+) -> Option<&'a Arc<UdpPunchListenerRecord<S>>> {
+    listeners
+        .iter()
+        .find(|listener| listener.mapped_addr == *addr && listener.running.load())
 }
 
 pub(super) struct UdpPunchListenerRecord<S> {
@@ -365,7 +344,6 @@ pub(super) struct UdpPunchListenerRecord<S> {
     _port_mapping_lease: Option<Box<dyn UdpPortMappingLease>>,
     conn_counter: Arc<dyn ListenerConnectionCounter>,
 
-    _listen_time: Instant,
     last_select_time: AtomicCell<Instant>,
     last_active_time: Arc<AtomicCell<Instant>>,
 }
@@ -441,14 +419,17 @@ where
             _port_mapping_lease: port_mapping_lease,
             conn_counter,
 
-            _listen_time: Instant::now(),
             last_select_time: AtomicCell::new(Instant::now()),
             last_active_time,
         }
     }
 
-    fn get_socket(&self) -> Arc<S> {
+    fn touch_selected(&self) {
         self.last_select_time.store(Instant::now());
+    }
+
+    fn get_socket(&self) -> Arc<S> {
+        self.touch_selected();
         self.socket.clone()
     }
 

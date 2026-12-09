@@ -314,7 +314,7 @@ impl TrustedKeyMapManager {
             return false;
         };
 
-        let Some(metadata) = trusted_keys.get(&pubkey.to_vec()) else {
+        let Some(metadata) = trusted_keys.get(pubkey) else {
             return false;
         };
 
@@ -626,72 +626,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn explicit_traffic_limits_preserve_zero_and_override_flags() {
-        let mut runtime = PeerRuntimeSnapshot::default().runtime;
-        runtime.core.traffic.instance_recv_bps_limit = Some(0);
-        runtime.core.traffic.foreign_relay_bps_limit = Some(2048);
-        let mut flags = Flags::default();
-        flags.instance_recv_bps_limit = 1024;
-        flags.foreign_relay_bps_limit = 4096;
+    fn traffic_limits_resolve_explicit_legacy_and_default_cases() {
+        let cases = [
+            (
+                "explicit zero and override",
+                Some(0),
+                Some(2048),
+                1024,
+                4096,
+                PeerTrafficLimits {
+                    instance_recv_bps: Some(0),
+                    foreign_relay_bps: Some(2048),
+                },
+            ),
+            (
+                "legacy ignores unlimited sentinel",
+                None,
+                None,
+                1024,
+                u64::MAX,
+                PeerTrafficLimits {
+                    instance_recv_bps: Some(1024),
+                    foreign_relay_bps: None,
+                },
+            ),
+            (
+                "explicit unlimited overrides legacy",
+                Some(u64::MAX),
+                Some(u64::MAX),
+                1024,
+                2048,
+                PeerTrafficLimits::default(),
+            ),
+            (
+                "portable defaults to unlimited",
+                None,
+                None,
+                0,
+                0,
+                PeerTrafficLimits::default(),
+            ),
+        ];
 
-        let snapshot = PeerRuntimeSnapshot::new(runtime, flags);
+        for (label, explicit_recv, explicit_relay, flag_recv, flag_relay, expected) in cases {
+            let mut runtime = PeerRuntimeSnapshot::default().runtime;
+            runtime.core.traffic.instance_recv_bps_limit = explicit_recv;
+            runtime.core.traffic.foreign_relay_bps_limit = explicit_relay;
+            let mut flags = Flags::default();
+            if flag_recv != 0 {
+                flags.instance_recv_bps_limit = flag_recv;
+            }
+            if flag_relay != 0 {
+                flags.foreign_relay_bps_limit = flag_relay;
+            }
 
-        assert_eq!(
-            PeerTrafficLimits::from_snapshot(&snapshot).instance_recv_bps,
-            Some(0)
-        );
-        assert_eq!(
-            PeerTrafficLimits::from_snapshot(&snapshot).foreign_relay_bps,
-            Some(2048)
-        );
-    }
-
-    #[test]
-    fn legacy_traffic_limits_ignore_unlimited_sentinels() {
-        let runtime = PeerRuntimeSnapshot::default().runtime;
-        let mut flags = Flags::default();
-        flags.instance_recv_bps_limit = 1024;
-        flags.foreign_relay_bps_limit = u64::MAX;
-
-        let snapshot = PeerRuntimeSnapshot::new(runtime, flags);
-
-        assert_eq!(
-            PeerTrafficLimits::from_snapshot(&snapshot).instance_recv_bps,
-            Some(1024)
-        );
-        assert_eq!(
-            PeerTrafficLimits::from_snapshot(&snapshot).foreign_relay_bps,
-            None
-        );
-    }
-
-    #[test]
-    fn explicit_unlimited_limits_override_legacy_values() {
-        let mut runtime = PeerRuntimeSnapshot::default().runtime;
-        runtime.core.traffic.instance_recv_bps_limit = Some(u64::MAX);
-        runtime.core.traffic.foreign_relay_bps_limit = Some(u64::MAX);
-        let mut flags = Flags::default();
-        flags.instance_recv_bps_limit = 1024;
-        flags.foreign_relay_bps_limit = 2048;
-
-        let snapshot = PeerRuntimeSnapshot::new(runtime, flags);
-
-        assert_eq!(
-            PeerTrafficLimits::from_snapshot(&snapshot),
-            PeerTrafficLimits::default()
-        );
-    }
-
-    #[test]
-    fn portable_traffic_limits_default_to_unlimited() {
-        let runtime = PeerRuntimeSnapshot::default().runtime;
-
-        let snapshot = PeerRuntimeSnapshot::new(runtime, Flags::default());
-
-        assert_eq!(
-            PeerTrafficLimits::from_snapshot(&snapshot),
-            PeerTrafficLimits::default()
-        );
+            let snapshot = PeerRuntimeSnapshot::new(runtime, flags);
+            assert_eq!(
+                PeerTrafficLimits::from_snapshot(&snapshot),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     fn submitted_config(snapshot: PeerRuntimeSnapshot) -> CoreRuntimeConfigStore {

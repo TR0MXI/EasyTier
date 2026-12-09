@@ -1,11 +1,10 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     net::SocketAddr,
     sync::{Arc, Weak},
     time::Duration,
 };
 
-use dashmap::DashSet;
 use parking_lot::Mutex;
 use rand::RngExt as _;
 use tokio::task::JoinSet;
@@ -13,7 +12,10 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::{
-    connectivity::{peer::ManualConnectorPeer, transport::ConnectedTransport},
+    connectivity::{
+        peer::ManualConnectorPeer,
+        transport::{self, ConnectedTransport, IpTransport},
+    },
     events::{CoreEvent, CoreEventSink},
     foundation::time::{self, Instant},
     host::connector::ManualConnectorHost,
@@ -26,8 +28,8 @@ use super::{
     MAX_MANUAL_ENDPOINT_HOPS, MAX_RECONNECT_DELAY, ManualConnectorManager, ManualEndpointResolver,
     ManualTransport, ManualTunnelConnector,
     dialer::{
-        ResolvedManualEndpoint, ResolvedManualTunnel, collect_bind_addrs, connect_resolved,
-        convert_idn_to_ascii, interleave_happy_eyeballs, resolve_remote_addrs, with_timeout_budget,
+        ResolvedManualEndpoint, ResolvedManualTunnel, collect_bind_addrs, convert_idn_to_ascii,
+        interleave_happy_eyeballs, resolve_remote_addrs, with_timeout_budget,
     },
     is_manual_endpoint_scheme, manual_default_port, validate_manual_url,
 };
@@ -61,13 +63,23 @@ impl RetryBackoff {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ConnectorPhase {
+    #[default]
+    Idle,
+    Reconnecting,
+    RemovedWhileReconnecting,
+}
+
+#[derive(Default)]
+pub(super) struct ConnectorEntry {
+    pub(super) phase: ConnectorPhase,
+    pub(super) retry: Option<RetryBackoff>,
+}
+
 #[derive(Default)]
 pub(super) struct ManualConnectorState {
-    pub(super) connectors: DashSet<Url>,
-    pub(super) reconnecting: DashSet<Url>,
-    pub(super) removed: DashSet<Url>,
-    // 这把锁同时保护重试计划和集合间的状态迁移。
-    pub(super) state_lock: Mutex<BTreeMap<Url, RetryBackoff>>,
+    pub(super) entries: Mutex<BTreeMap<Url, ConnectorEntry>>,
 }
 
 pub(super) struct ManualConnectorData<H, P>
@@ -96,21 +108,22 @@ impl ReconnectReservation {
     }
 
     pub(super) fn record_result(&self, result: anyhow::Result<()>, interval: Duration) {
-        let mut retries = self.state.state_lock.lock();
-        if self.state.removed.contains(&self.url) {
+        let mut entries = self.state.entries.lock();
+        let Some(entry) = entries.get_mut(&self.url) else {
+            return;
+        };
+        if entry.phase != ConnectorPhase::Reconnecting {
             return;
         }
         match result {
             Ok(()) => {
-                retries.remove(&self.url);
+                entry.retry = None;
             }
             Err(error) => {
-                let previous = retries.get(&self.url);
-                if previous.is_none() {
+                if entry.retry.is_none() {
                     tracing::warn!(target: "CORE::INSTANCE::CONNECTION", url = %self.url, error = %format_args!("{error:#}"), "manual connection failed; retrying");
                 }
-                let next = RetryBackoff::after_failure(previous, interval);
-                retries.insert(self.url.clone(), next);
+                entry.retry = Some(RetryBackoff::after_failure(entry.retry.as_ref(), interval));
             }
         }
     }
@@ -118,8 +131,7 @@ impl ReconnectReservation {
 
 impl Drop for ReconnectReservation {
     fn drop(&mut self) {
-        let _state_guard = self.state.state_lock.lock();
-        if finish_reconnect_attempt(&self.state, &self.url) {
+        if finish_reconnect_attempt(&mut self.state.entries.lock(), &self.url) {
             tracing::warn!(url = %self.url, "manual connector removed after reconnect");
         }
     }
@@ -163,60 +175,59 @@ where
         reconnect_tasks.abort_all();
         while reconnect_tasks.join_next().await.is_some() {}
 
-        let _state_guard = data.state.state_lock.lock();
         restore_interrupted_connectors(&data.state);
     }
 }
 
-fn finish_reconnect_attempt(state: &ManualConnectorState, url: &Url) -> bool {
-    if state.reconnecting.remove(url).is_none() {
-        return false;
+fn finish_reconnect_attempt(entries: &mut BTreeMap<Url, ConnectorEntry>, url: &Url) -> bool {
+    match entries.entry(url.clone()) {
+        Entry::Occupied(mut entry) => match entry.get().phase {
+            ConnectorPhase::Reconnecting => {
+                entry.get_mut().phase = ConnectorPhase::Idle;
+                false
+            }
+            ConnectorPhase::RemovedWhileReconnecting => {
+                entry.remove();
+                true
+            }
+            ConnectorPhase::Idle => false,
+        },
+        Entry::Vacant(_) => false,
     }
-    if state.removed.remove(url).is_some() {
-        return true;
-    }
-    state.connectors.insert(url.clone());
-    false
 }
 
 pub(super) fn restore_interrupted_connectors(state: &ManualConnectorState) {
-    let interrupted = state
-        .reconnecting
-        .iter()
-        .map(|entry| entry.key().clone())
-        .collect::<Vec<_>>();
-    for url in interrupted {
-        finish_reconnect_attempt(state, &url);
-    }
+    state.entries.lock().retain(|_, entry| match entry.phase {
+        ConnectorPhase::Idle => true,
+        ConnectorPhase::Reconnecting => {
+            entry.phase = ConnectorPhase::Idle;
+            true
+        }
+        ConnectorPhase::RemovedWhileReconnecting => false,
+    });
 }
 
 pub(super) fn take_dead_connectors_for_reconnect(
     state: &ManualConnectorState,
     is_alive: impl Fn(&Url) -> bool,
 ) -> BTreeSet<Url> {
-    let mut retries = state.state_lock.lock();
+    let mut entries = state.entries.lock();
     let now = time::Instant::now();
-    let dead_connectors = state
-        .connectors
-        .iter()
-        .filter_map(|entry| {
-            let url = entry.key();
-            if is_alive(url) {
-                retries.remove(url);
-                None
-            } else {
-                retries
-                    .get(url)
-                    .is_none_or(|retry| now >= retry.retry_at)
-                    .then(|| url.clone())
-            }
-        })
-        .collect::<BTreeSet<_>>();
-    for url in &dead_connectors {
-        let removed = state.connectors.remove(url);
-        debug_assert!(removed.is_some());
-        let inserted = state.reconnecting.insert(url.clone());
-        debug_assert!(inserted);
+    let mut dead_connectors = BTreeSet::new();
+    for (url, entry) in entries.iter_mut() {
+        if entry.phase != ConnectorPhase::Idle {
+            continue;
+        }
+        if is_alive(url) {
+            entry.retry = None;
+        } else if entry
+            .retry
+            .as_ref()
+            .is_none_or(|retry| now >= retry.retry_at)
+        {
+            entry.phase = ConnectorPhase::Reconnecting;
+            dead_connectors.insert(url.clone());
+        }
     }
     dead_connectors
 }
@@ -281,6 +292,17 @@ pub(super) fn connect_ring_tunnel(
     Ok(registry.connect(remote_id)?.into_tunnel())
 }
 
+#[derive(Clone, Copy)]
+enum DialTarget {
+    Ring,
+    ExternalTunnel,
+    ByteStream,
+    Ip {
+        transport: IpTransport,
+        remote_addr: SocketAddr,
+    },
+}
+
 async fn reconnect<H, P>(data: Arc<ManualConnectorData<H, P>>, url: Url) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
@@ -304,19 +326,38 @@ where
         .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error))?,
     );
     let remaining = connect_timeout.saturating_sub(discovery_start.elapsed());
-    let uses_external_tunnel = dialer.host.supports_external_tunnel(endpoint.url.scheme());
-    if endpoint.url.scheme() == "ring" || uses_external_tunnel {
-        return reconnect_target(&data, &url, &endpoint, None, remaining)
+    let ip_transport = if endpoint.url.scheme() == "ring" {
+        return reconnect_target(&data, &url, &endpoint, DialTarget::Ring, remaining)
             .await
             .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error));
-    }
-
-    let transport = ManualTransport::from_url(&endpoint.url)?;
-    if transport == ManualTransport::ByteStream {
-        return reconnect_target(&data, &url, &endpoint, None, remaining)
-            .await
-            .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error));
-    }
+    } else if dialer.host.supports_external_tunnel(endpoint.url.scheme()) {
+        return reconnect_target(
+            &data,
+            &url,
+            &endpoint,
+            DialTarget::ExternalTunnel,
+            remaining,
+        )
+        .await
+        .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error));
+    } else {
+        if !dialer.protocol.supports_scheme(endpoint.url.scheme()) {
+            let error = anyhow::anyhow!(
+                "unsupported client protocol upgrader: {}",
+                endpoint.url.scheme()
+            );
+            emit_connect_error(&data, &url, IpVersion::Both, &error);
+            return Err(error);
+        }
+        match ManualTransport::from_url(&endpoint.url)? {
+            ManualTransport::ByteStream => {
+                return reconnect_target(&data, &url, &endpoint, DialTarget::ByteStream, remaining)
+                    .await
+                    .inspect_err(|error| emit_connect_error(&data, &url, IpVersion::Both, error));
+            }
+            ManualTransport::Ip(transport) => transport,
+        }
+    };
 
     let peer = data
         .peer
@@ -333,7 +374,9 @@ where
             dialer.dns.as_ref(),
             &endpoint.url,
             manual_default_port(&endpoint.url),
-            dialer.options.socket_context(transport, IpVersion::Both),
+            dialer
+                .options
+                .socket_context(ManualTransport::Ip(ip_transport), IpVersion::Both),
         ),
     )
     .await
@@ -341,19 +384,22 @@ where
     drop(peer);
 
     let candidates = interleave_happy_eyeballs(resolved_addrs, MAX_HAPPY_EYEBALLS_CANDIDATES);
-    if candidates.is_empty() {
-        let error = anyhow::anyhow!("cannot get IP from URL");
-        emit_connect_error(&data, &url, IpVersion::Both, &error);
-        return Err(error);
-    }
-
     let dial_remaining = remaining.saturating_sub(resolve_start.elapsed());
     if candidates.len() == 1 {
-        let addr = candidates[0];
-        let ip_version = addr_ip_version(addr);
-        return reconnect_target(&data, &url, &endpoint, Some(addr), dial_remaining)
-            .await
-            .inspect_err(|error| emit_connect_error(&data, &url, ip_version, error));
+        let remote_addr = candidates[0];
+        let ip_version = addr_ip_version(remote_addr);
+        return reconnect_target(
+            &data,
+            &url,
+            &endpoint,
+            DialTarget::Ip {
+                transport: ip_transport,
+                remote_addr,
+            },
+            dial_remaining,
+        )
+        .await
+        .inspect_err(|error| emit_connect_error(&data, &url, ip_version, error));
     }
 
     // RFC 8305 Happy Eyeballs：共享总截止时间交错并发拨号，首个成功即取消其余候选。
@@ -362,18 +408,21 @@ where
         candidates,
         HAPPY_EYEBALLS_STAGGER,
         None,
-        |addr| {
+        |remote_addr| {
             let task_data = data.clone();
             let task_url = url.clone();
             let task_endpoint = endpoint.clone();
-            let ip_version = addr_ip_version(addr);
+            let ip_version = addr_ip_version(remote_addr);
             let candidate_budget = dial_deadline.saturating_duration_since(Instant::now());
             async move {
                 reconnect_target(
                     &task_data,
                     &task_url,
                     &task_endpoint,
-                    Some(addr),
+                    DialTarget::Ip {
+                        transport: ip_transport,
+                        remote_addr,
+                    },
                     candidate_budget,
                 )
                 .await
@@ -402,7 +451,7 @@ async fn reconnect_target<H, P>(
     data: &ManualConnectorData<H, P>,
     requested_url: &Url,
     endpoint: &ResolvedManualEndpoint,
-    remote_addr: Option<SocketAddr>,
+    target: DialTarget,
     connect_timeout: Duration,
 ) -> anyhow::Result<()>
 where
@@ -411,46 +460,32 @@ where
 {
     let started_at = Instant::now();
     let dialer = &data.dialer;
-    let uses_external_tunnel = dialer.host.supports_external_tunnel(endpoint.url.scheme());
-    if endpoint.url.scheme() != "ring"
-        && !uses_external_tunnel
-        && !dialer.protocol.supports_scheme(endpoint.url.scheme())
-    {
-        anyhow::bail!(
-            "unsupported client protocol upgrader: {}",
-            endpoint.url.scheme()
-        );
-    }
-    let transport = (endpoint.url.scheme() != "ring" && !uses_external_tunnel)
-        .then(|| ManualTransport::from_url(&endpoint.url))
-        .transpose()?;
-    let resolved = match (transport, remote_addr) {
-        (Some(transport), Some(remote_addr)) if transport != ManualTransport::ByteStream => {
-            let bind_addrs = if dialer.options.bind_device
-                && dialer.options.allow_interface_bind
-                && transport.supports_interface_bind()
-            {
-                let peer = data.peer.upgrade().ok_or_else(|| {
-                    anyhow::anyhow!("peer manager is gone, cannot resolve connector")
-                })?;
-                with_timeout_budget(
-                    "resolve",
-                    started_at,
-                    connect_timeout,
-                    collect_bind_addrs(
-                        peer.as_ref(),
-                        dialer.host.as_ref(),
-                        transport.is_udp(),
-                        remote_addr,
-                    ),
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-            Some((remote_addr, bind_addrs))
+    let bind_addrs = match target {
+        DialTarget::Ip {
+            transport,
+            remote_addr,
+        } if dialer.options.bind_device
+            && dialer.options.allow_interface_bind
+            && transport.supports_interface_bind() =>
+        {
+            let peer = data
+                .peer
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("peer manager is gone, cannot resolve connector"))?;
+            with_timeout_budget(
+                "resolve",
+                started_at,
+                connect_timeout,
+                collect_bind_addrs(
+                    peer.as_ref(),
+                    dialer.host.as_ref(),
+                    transport.is_udp(),
+                    remote_addr,
+                ),
+            )
+            .await?
         }
-        _ => None,
+        _ => Vec::new(),
     };
     data.events.emit(CoreEvent::ManualConnecting {
         url: requested_url.clone(),
@@ -458,23 +493,28 @@ where
 
     let mut interface_connect_pending = false;
     let tunnel = with_timeout_budget("connect", started_at, connect_timeout, async {
-        if endpoint.url.scheme() == "ring" {
-            return connect_ring_tunnel(&dialer.ring_registry, &endpoint.url);
-        }
-        if uses_external_tunnel {
-            return dialer
-                .host
-                .connect_external_tunnel(&endpoint.url)
-                .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("host did not provide external tunnel for {}", endpoint.url)
-                });
-        }
-        let transport = transport.expect("non-Ring endpoint should have a transport");
-        let connected = match resolved {
-            Some((remote_addr, bind_addrs)) => {
+        let connected = match target {
+            DialTarget::Ring => {
+                return connect_ring_tunnel(&dialer.ring_registry, &endpoint.url);
+            }
+            DialTarget::ExternalTunnel => {
+                return dialer
+                    .host
+                    .connect_external_tunnel(&endpoint.url)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("host did not provide external tunnel for {}", endpoint.url)
+                    });
+            }
+            DialTarget::ByteStream => ConnectedTransport::ByteStream(
+                dialer.host.connect_byte_stream(&endpoint.url).await?,
+            ),
+            DialTarget::Ip {
+                transport,
+                remote_addr,
+            } => {
                 interface_connect_pending = !bind_addrs.is_empty();
-                let result = connect_resolved(
+                let result = transport::connect_ip_transport(
                     dialer.host.clone(),
                     transport,
                     remote_addr,
@@ -486,9 +526,6 @@ where
                 interface_connect_pending = false;
                 result?
             }
-            None => ConnectedTransport::ByteStream(
-                dialer.host.connect_byte_stream(&endpoint.url).await?,
-            ),
         };
         dialer
             .protocol

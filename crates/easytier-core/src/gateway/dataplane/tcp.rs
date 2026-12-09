@@ -12,22 +12,15 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::gateway::smoltcp::TcpListener;
 
 use super::{
-    DataPlaneIoGuard, DataPlaneLease, DataPlaneTcpIo, FlowData, FlowKey, FlowLease, FlowSet,
-    TCP_ENTRY,
+    DataPlaneIoGuard, DataPlaneLease, DataPlaneTcpIo, FlowData, FlowKey, FlowKind, FlowLease,
+    FlowSet,
 };
-
-/// 记录已建立的 TCP 流持有的入站流注册。
-pub(super) enum DataPlaneTcpStreamRoute {
-    Outbound { _flow: FlowLease<FlowData> },
-    Accepted { _flow: FlowLease<FlowData> },
-    External,
-}
 
 /// 由数据面接口创建的 TCP 流。
 pub struct DataPlaneTcpStream {
     stream: Option<DataPlaneTcpIo>,
     pub(super) local_addr: SocketAddr,
-    pub(super) _route: DataPlaneTcpStreamRoute,
+    pub(super) _route: Option<FlowLease<FlowData>>,
     pub(super) _data_plane_lease: Option<DataPlaneLease>,
     generation: DataPlaneIoGuard,
     read_closed: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -49,7 +42,7 @@ impl DataPlaneTcpStream {
         stream: DataPlaneTcpIo,
         local_addr: SocketAddr,
         data_plane_lease: Option<DataPlaneLease>,
-        route: DataPlaneTcpStreamRoute,
+        route: Option<FlowLease<FlowData>>,
         generation: DataPlaneIoGuard,
     ) -> Self {
         Self {
@@ -76,7 +69,7 @@ impl Drop for DataPlaneTcpStream {
                 return;
             }
             // 应用虽已结束，TCP 仍需保留流和网络栈来重传 FIN 并接收对端的 FIN。
-            let route = std::mem::replace(&mut self._route, DataPlaneTcpStreamRoute::External);
+            let route = self._route.take();
             let lease = self._data_plane_lease.take();
             stream.close((route, lease));
         }
@@ -106,12 +99,12 @@ impl DataPlaneTcpListener {
             .ensure_open()
             .map_err(|error| error.into_io_error())?;
         let local_addr = stream.local_addr()?;
-        let (flow, _) = FlowLease::register(
+        let flow = FlowLease::register(
             self.flows.clone(),
             FlowKey {
                 src: local_addr,
                 dst: peer_addr,
-                kind: TCP_ENTRY,
+                kind: FlowKind::Tcp,
             },
             FlowData::DataPlaneRoute,
         );
@@ -119,7 +112,7 @@ impl DataPlaneTcpListener {
             DataPlaneTcpIo::Smoltcp(stream),
             local_addr,
             Some(self.data_plane_lease.clone()),
-            DataPlaneTcpStreamRoute::Accepted { _flow: flow },
+            Some(flow),
             generation,
         );
         Ok((accepted, peer_addr))

@@ -37,40 +37,31 @@ impl AcceptedTunnelHandler for PeerAcceptedTunnelHandler {
         let tunnel_info = tunnel
             .info()
             .ok_or_else(|| anyhow::anyhow!("accepted tunnel has no tunnel info"))?;
-        let local_url = tunnel_info
-            .local_addr
-            .clone()
-            .unwrap_or_default()
-            .to_string();
-        let remote_url = tunnel_info
-            .remote_addr
-            .clone()
-            .unwrap_or_default()
-            .to_string();
+        let local_url = tunnel_info.local_addr.unwrap_or_default().to_string();
+        let remote_url = tunnel_info.remote_addr.unwrap_or_default().to_string();
         self.events.emit(CoreEvent::TunnelAccepted {
             local_url: local_url.clone(),
             remote_url: remote_url.clone(),
         });
         tracing::info!(ret = ?tunnel, "conn accepted");
 
-        let Some(peer_manager) = self.peer_manager.upgrade() else {
-            let error = "peer manager is gone, cannot handle tunnel".to_owned();
-            self.events.emit(CoreEvent::TunnelAdmissionFailed {
-                local_url,
-                remote_url,
-                error: error.clone(),
-            });
-            tracing::error!(error = %error, "handle conn error");
-            return Err(anyhow::anyhow!(error));
+        let result: anyhow::Result<()> = match self.peer_manager.upgrade() {
+            Some(peer_manager) => peer_manager
+                .add_tunnel_as_server(tunnel)
+                .await
+                .map_err(anyhow::Error::from),
+            None => Err(anyhow::anyhow!(
+                "peer manager is gone, cannot handle tunnel"
+            )),
         };
-        if let Err(error) = peer_manager.add_tunnel_as_server(tunnel).await {
+        if let Err(error) = result {
             self.events.emit(CoreEvent::TunnelAdmissionFailed {
                 local_url,
                 remote_url,
                 error: error.to_string(),
             });
             tracing::error!(?error, "handle conn error");
-            return Err(error.into());
+            return Err(error);
         }
         Ok(())
     }

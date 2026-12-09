@@ -655,9 +655,6 @@ impl TomlConfig {
         mapped_cidr: Option<cidr::Ipv4Cidr>,
     ) -> Result<(), anyhow::Error> {
         let mut locked_config = self.config.lock();
-        if locked_config.proxy_network.is_none() {
-            locked_config.proxy_network = Some(vec![]);
-        }
         if let Some(mapped_cidr) = mapped_cidr.as_ref()
             && cidr.network_length() != mapped_cidr.network_length()
         {
@@ -1246,48 +1243,6 @@ expiry_unix = 2000000000
         let configured = TomlConfig::new_from_str("hostname = \"node\\u0007-name\"").unwrap();
         assert_eq!(configured.get_hostname(), "node-name");
     }
-
-    #[test]
-    fn credential_mode_does_not_synthesize_a_network_secret() {
-        let config = TomlConfig::new_from_str(
-            r#"
-[network_identity]
-network_name = "credential-network"
-
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-
-        let identity = config.get_network_identity();
-        assert_eq!(identity.network_name, "credential-network");
-        assert_eq!(identity.network_secret, None);
-    }
-
-    #[cfg(feature = "config-write")]
-    #[test]
-    fn user_source_is_implicit_while_web_source_round_trips() {
-        let user = TomlConfig::new_from_str(
-            r#"
-[source]
-source = "user"
-"#,
-        )
-        .unwrap();
-        assert_eq!(user.get_network_config_source(), ConfigSource::User);
-        assert!(!user.dump().contains("[source]"));
-
-        let web = TomlConfig::new_from_str(
-            r#"
-[source]
-source = "web"
-"#,
-        )
-        .unwrap();
-        assert_eq!(web.get_network_config_source(), ConfigSource::Web);
-        assert!(web.dump().contains("source = \"web\""));
-    }
 }
 
 #[cfg(test)]
@@ -1543,30 +1498,41 @@ tcp_stun_servers = []
     fn test_network_config_source_toml_roundtrip() {
         let config = TomlConfigLoader::default();
         assert_eq!(config.get_network_config_source(), ConfigSource::User);
+        config.set_network_config_source(Some(ConfigSource::User));
+        let user_dumped = config.dump();
+        assert!(!user_dumped.contains("[source]"));
+        assert_eq!(
+            TomlConfigLoader::new_from_str(&user_dumped)
+                .unwrap()
+                .get_network_config_source(),
+            ConfigSource::User
+        );
+
+        let explicit_user =
+            TomlConfigLoader::new_from_str("[source]\nsource = \"user\"\n").unwrap();
+        assert_eq!(
+            explicit_user.get_network_config_source(),
+            ConfigSource::User
+        );
+        assert!(!explicit_user.dump().contains("[source]"));
 
         config.set_network_config_source(Some(ConfigSource::Web));
         let dumped = config.dump();
-
         assert!(dumped.contains("[source]"));
         assert!(dumped.contains("source = \"web\""));
-
-        let loaded = TomlConfigLoader::new_from_str(&dumped).unwrap();
-        assert_eq!(loaded.get_network_config_source(), ConfigSource::Web);
+        assert_eq!(
+            TomlConfigLoader::new_from_str(&dumped)
+                .unwrap()
+                .get_network_config_source(),
+            ConfigSource::Web
+        );
     }
 
-    #[cfg(feature = "config-write")]
     #[test]
     fn test_toml_credential_mode_omits_network_secret() {
         for network_secret in ["", r#"network_secret = """#] {
             let config = TomlConfigLoader::new_from_str(&format!(
-                r#"
-[network_identity]
-network_name = "credential-network"
-{network_secret}
-
-[secure_mode]
-enabled = true
-"#
+                "[network_identity]\nnetwork_name = \"credential-network\"\n{network_secret}\n\n[secure_mode]\nenabled = true\n"
             ))
             .unwrap();
 
@@ -1574,19 +1540,14 @@ enabled = true
             assert_eq!(identity.network_name, "credential-network");
             assert_eq!(identity.network_secret, None);
             assert_eq!(identity.network_secret_digest, None);
+            #[cfg(feature = "config-write")]
             assert!(!config.dump().contains("network_secret"));
         }
     }
 
     #[test]
     fn test_toml_secure_mode_without_network_identity_uses_default_secret() {
-        let config = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
+        let config = TomlConfigLoader::new_from_str("[secure_mode]\nenabled = true\n").unwrap();
 
         let identity = config.get_network_identity();
         assert_eq!(identity.network_name, "default");
@@ -1595,63 +1556,52 @@ enabled = true
     }
 
     #[test]
-    fn test_toml_secure_mode_generates_keypair_when_keys_missing() {
-        let config = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-
-        let secure_mode = config.get_secure_mode().unwrap();
-        let private_key = secure_mode.private_key().unwrap();
-        let public_key = secure_mode.public_key().unwrap();
+    fn test_toml_secure_mode_keypair_normalization_and_disabled() {
+        // Missing keys: generates matching keypair and survives dump/reload.
+        let generated = TomlConfigLoader::new_from_str("[secure_mode]\nenabled = true\n").unwrap();
+        let secure_mode = generated.get_secure_mode().unwrap();
         assert_eq!(
-            x25519_dalek::PublicKey::from(&private_key).as_bytes(),
-            public_key.as_bytes()
+            x25519_dalek::PublicKey::from(&secure_mode.private_key().unwrap()).as_bytes(),
+            secure_mode.public_key().unwrap().as_bytes()
         );
-    }
+        #[cfg(feature = "config-write")]
+        assert_eq!(
+            TomlConfigLoader::new_from_str(&generated.dump())
+                .unwrap()
+                .get_secure_mode()
+                .unwrap(),
+            secure_mode
+        );
 
-    #[test]
-    fn test_toml_secure_mode_derives_public_key_from_private_key() {
+        // Supplied private key: derives matching public key.
         let private = x25519_dalek::StaticSecret::random();
-        let config = TomlConfigLoader::new_from_str(&format!(
-            r#"
-[secure_mode]
-enabled = true
-local_private_key = "{}"
-"#,
+        let derived = TomlConfigLoader::new_from_str(&format!(
+            "[secure_mode]\nenabled = true\nlocal_private_key = \"{}\"\n",
             BASE64_STANDARD.encode(private.as_bytes())
         ))
+        .unwrap()
+        .get_secure_mode()
         .unwrap();
-
-        let secure_mode = config.get_secure_mode().unwrap();
-        let private_key = secure_mode.private_key().unwrap();
-        assert_eq!(private_key.as_bytes(), private.as_bytes());
         assert_eq!(
-            secure_mode.public_key().unwrap().as_bytes(),
+            derived.private_key().unwrap().as_bytes(),
+            private.as_bytes()
+        );
+        assert_eq!(
+            derived.public_key().unwrap().as_bytes(),
             x25519_dalek::PublicKey::from(&private).as_bytes()
         );
-    }
 
-    #[test]
-    fn test_toml_secure_mode_rejects_mismatched_keypair() {
-        let private = x25519_dalek::StaticSecret::random();
+        // Mismatched public/private keypair is rejected with context.
         let other_public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random());
-        let error = TomlConfigLoader::new_from_str(&format!(
-            r#"
-[secure_mode]
-enabled = true
-local_private_key = "{}"
-local_public_key = "{}"
-"#,
-            BASE64_STANDARD.encode(private.as_bytes()),
-            BASE64_STANDARD.encode(other_public.as_bytes())
-        ))
-        .unwrap_err();
-        let error = format!("{error:#}");
-
+        let error = format!(
+            "{:#}",
+            TomlConfigLoader::new_from_str(&format!(
+                "[secure_mode]\nenabled = true\nlocal_private_key = \"{}\"\nlocal_public_key = \"{}\"\n",
+                BASE64_STANDARD.encode(private.as_bytes()),
+                BASE64_STANDARD.encode(other_public.as_bytes())
+            ))
+            .unwrap_err()
+        );
         assert!(
             error.contains("failed to normalize [secure_mode] config"),
             "{error}"
@@ -1660,42 +1610,15 @@ local_public_key = "{}"
             error.contains("does not match generated public key"),
             "{error}"
         );
-    }
 
-    #[test]
-    fn test_toml_secure_mode_disabled_keeps_keys_unset() {
-        let config = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = false
-"#,
-        )
-        .unwrap();
-
-        let secure_mode = config.get_secure_mode().unwrap();
-        assert!(!secure_mode.enabled);
-        assert_eq!(secure_mode.local_private_key, None);
-        assert_eq!(secure_mode.local_public_key, None);
-    }
-
-    #[cfg(feature = "config-write")]
-    #[test]
-    fn test_toml_secure_mode_keypair_survives_roundtrip() {
-        let config = TomlConfigLoader::new_from_str(
-            r#"
-[secure_mode]
-enabled = true
-"#,
-        )
-        .unwrap();
-
-        let dumped = config.dump();
-        let restored = TomlConfigLoader::new_from_str(&dumped).unwrap();
-
-        assert_eq!(
-            config.get_secure_mode().unwrap(),
-            restored.get_secure_mode().unwrap()
-        );
+        // Disabled secure_mode leaves both keys unset.
+        let disabled = TomlConfigLoader::new_from_str("[secure_mode]\nenabled = false\n")
+            .unwrap()
+            .get_secure_mode()
+            .unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.local_private_key, None);
+        assert_eq!(disabled.local_public_key, None);
     }
 
     #[test]
@@ -1765,32 +1688,6 @@ members = ["admin"]
 
     #[cfg(feature = "config-write")]
     #[test]
-    fn test_network_config_source_user_is_implicit() {
-        let config = TomlConfigLoader::default();
-        config.set_network_config_source(Some(ConfigSource::User));
-        let dumped = config.dump();
-
-        assert!(!dumped.contains("[source]"));
-
-        let loaded = TomlConfigLoader::new_from_str(&dumped).unwrap();
-        assert_eq!(loaded.get_network_config_source(), ConfigSource::User);
-
-        let explicit_user = TomlConfigLoader::new_from_str(
-            r#"
-[source]
-source = "user"
-"#,
-        )
-        .unwrap();
-        assert_eq!(
-            explicit_user.get_network_config_source(),
-            ConfigSource::User
-        );
-        assert!(!explicit_user.dump().contains("[source]"));
-    }
-
-    #[cfg(feature = "config-write")]
-    #[test]
     fn test_ipv6_public_addr_config_roundtrip() {
         let config = TomlConfigLoader::default();
         let prefix: cidr::Ipv6Cidr = "2001:db8:100::/64".parse().unwrap();
@@ -1811,11 +1708,10 @@ source = "user"
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "config-write"))]
 mod full_example_tests {
     use super::*;
 
-    #[cfg(feature = "config-write")]
     #[test]
     fn full_example_test() {
         let config_str = r#"
@@ -1856,17 +1752,8 @@ bind_addr = "0.0.0.0:11011"
 dst_addr = "192.168.94.33:11011"
 proto = "tcp"
 "#;
-        let ret = TomlConfigLoader::new_from_str(config_str);
-        if let Err(e) = &ret {
-            println!("{}", e);
-        } else {
-            println!("{:?}", ret.as_ref().unwrap());
-        }
-        assert!(ret.is_ok());
-
-        let ret = ret.unwrap();
+        let ret = TomlConfigLoader::new_from_str(config_str).unwrap();
         assert_eq!("10.144.144.10/24", ret.get_ipv4().unwrap().to_string());
-
         assert_eq!(
             vec!["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"],
             ret.get_listener_uris()
@@ -1874,7 +1761,6 @@ proto = "tcp"
                 .map(|u| u.to_string())
                 .collect::<Vec<String>>()
         );
-
         assert_eq!(
             vec![PortForwardConfig {
                 bind_addr: "0.0.0.0:11011".parse().unwrap(),
@@ -1883,7 +1769,7 @@ proto = "tcp"
             }],
             ret.get_port_forwards()
         );
-        println!("{}", ret.dump());
+        assert!(!ret.dump().is_empty());
     }
 }
 

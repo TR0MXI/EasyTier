@@ -77,11 +77,7 @@ fn classify_peer_ipv4_payload(payload: &[u8]) -> ClassifiedPeerPacket {
                 return ClassifiedPeerPacket::Unsupported;
             };
             ClassifiedPeerPacket::Udp {
-                entry: FlowKey {
-                    dst: SocketAddr::new(ipv4.src_addr().into(), udp.src_port()),
-                    src: SocketAddr::new(ipv4.dst_addr().into(), udp.dst_port()),
-                    kind: FlowKind::Udp,
-                },
+                entry: FlowKey::udp_bind(SocketAddr::new(ipv4.dst_addr().into(), udp.dst_port())),
             }
         }
         _ => ClassifiedPeerPacket::Unsupported,
@@ -138,23 +134,15 @@ pub(super) fn tcp_flags<T: AsRef<[u8]>>(tcp: &TcpPacket<T>) -> u8 {
         | (u8::from(tcp.cwr()) << 7)
 }
 impl<V> FlowTable<V> {
-    pub fn route_peer_packet(
-        &self,
-        packet: &ZCPacket,
-        allow_tcp_listen_fallback: bool,
-    ) -> PeerPacketRoute {
+    pub fn route_peer_packet(&self, packet: &ZCPacket) -> PeerPacketRoute {
         if !is_data_plane_packet(packet) {
             return PeerPacketRoute::Pass;
         }
 
-        self.route_peer_ipv4_payload(packet.payload(), allow_tcp_listen_fallback)
+        self.route_peer_ipv4_payload(packet.payload())
     }
 
-    pub fn route_peer_ipv4_payload(
-        &self,
-        payload: &[u8],
-        allow_tcp_listen_fallback: bool,
-    ) -> PeerPacketRoute {
+    pub fn route_peer_ipv4_payload(&self, payload: &[u8]) -> PeerPacketRoute {
         match classify_peer_ipv4_payload(payload) {
             ClassifiedPeerPacket::Tcp {
                 entry,
@@ -166,27 +154,19 @@ impl<V> FlowTable<V> {
                         entry,
                         tcp_flags: Some(flags),
                     }
-                } else if allow_tcp_listen_fallback {
-                    if self.contains_key(&listen_entry) {
-                        PeerPacketRoute::Deliver {
-                            entry: listen_entry,
-                            tcp_flags: Some(flags),
-                        }
-                    } else {
-                        PeerPacketRoute::Unmatched {
-                            entry: listen_entry,
-                            tcp_flags: Some(flags),
-                        }
+                } else if self.contains_key(&listen_entry) {
+                    PeerPacketRoute::Deliver {
+                        entry: listen_entry,
+                        tcp_flags: Some(flags),
                     }
                 } else {
                     PeerPacketRoute::Unmatched {
-                        entry,
+                        entry: listen_entry,
                         tcp_flags: Some(flags),
                     }
                 }
             }
             ClassifiedPeerPacket::Udp { entry } => {
-                let entry = FlowKey::udp_bind(entry.src);
                 if self.contains_key(&entry) {
                     PeerPacketRoute::Deliver {
                         entry,
@@ -266,11 +246,7 @@ mod tests {
         assert_eq!(
             classify_peer_ipv4_payload(&packet),
             ClassifiedPeerPacket::Udp {
-                entry: FlowKey {
-                    src: "10.2.2.3:4321".parse().unwrap(),
-                    dst: "10.1.1.2:1234".parse().unwrap(),
-                    kind: FlowKind::Udp,
-                }
+                entry: FlowKey::udp_bind("10.2.2.3:4321".parse().unwrap()),
             }
         );
 
@@ -333,16 +309,16 @@ mod tests {
         let table = FlowTable::default();
 
         assert_eq!(
-            table.route_peer_ipv4_payload(&packet, false),
+            table.route_peer_ipv4_payload(&packet),
             PeerPacketRoute::Unmatched {
-                entry: exact.clone(),
+                entry: listen.clone(),
                 tcp_flags: Some(TCP_SYN),
             }
         );
 
         table.insert(listen.clone(), ());
         assert_eq!(
-            table.route_peer_ipv4_payload(&packet, true),
+            table.route_peer_ipv4_payload(&packet),
             PeerPacketRoute::Deliver {
                 entry: listen,
                 tcp_flags: Some(TCP_SYN),
@@ -351,7 +327,7 @@ mod tests {
 
         table.insert(exact.clone(), ());
         assert_eq!(
-            table.route_peer_ipv4_payload(&packet, true),
+            table.route_peer_ipv4_payload(&packet),
             PeerPacketRoute::Deliver {
                 entry: exact,
                 tcp_flags: Some(TCP_SYN),
@@ -369,7 +345,7 @@ mod tests {
         let table = FlowTable::default();
         let entry = FlowKey::udp_bind("10.2.2.3:4321".parse().unwrap());
         assert_eq!(
-            table.route_peer_ipv4_payload(&packet, false),
+            table.route_peer_ipv4_payload(&packet),
             PeerPacketRoute::Unmatched {
                 entry: entry.clone(),
                 tcp_flags: None
@@ -377,7 +353,7 @@ mod tests {
         );
         table.insert(entry.clone(), ());
         assert_eq!(
-            table.route_peer_ipv4_payload(&packet, false),
+            table.route_peer_ipv4_payload(&packet),
             PeerPacketRoute::Deliver {
                 entry,
                 tcp_flags: None
@@ -388,7 +364,7 @@ mod tests {
             ipv4.set_frag_offset(8);
             ipv4.set_more_frags(more_frags);
             assert_eq!(
-                table.route_peer_ipv4_payload(&packet, false),
+                table.route_peer_ipv4_payload(&packet),
                 PeerPacketRoute::FragmentedUdp {
                     destination: Ipv4Addr::new(10, 2, 2, 3),
                 }
@@ -398,7 +374,7 @@ mod tests {
             let mut short = ipv4_packet(IpProtocol::Udp, len);
             Ipv4Packet::new_unchecked(&mut short).set_more_frags(true);
             assert_eq!(
-                table.route_peer_ipv4_payload(&short, false),
+                table.route_peer_ipv4_payload(&short),
                 PeerPacketRoute::FragmentedUdp {
                     destination: Ipv4Addr::new(10, 2, 2, 3)
                 }
@@ -428,7 +404,7 @@ mod tests {
             let mut packet = ZCPacket::new_with_payload(&payload);
             packet.fill_peer_manager_hdr(7, 7, packet_type as u8);
             assert_eq!(
-                table.route_peer_packet(&packet, false),
+                table.route_peer_packet(&packet),
                 PeerPacketRoute::Deliver {
                     entry: entry.clone(),
                     tcp_flags: Some(0),
@@ -442,15 +418,12 @@ mod tests {
         let mut non_loopback = ZCPacket::new_with_payload(&ipv4_packet(IpProtocol::Tcp, 20));
         non_loopback.fill_peer_manager_hdr(7, 8, PacketType::DataWithKcpSrcModified as u8);
         assert_eq!(
-            table.route_peer_packet(&non_loopback, false),
+            table.route_peer_packet(&non_loopback),
             PeerPacketRoute::Pass
         );
 
         let mut malformed = ZCPacket::new_with_payload(&[0u8; 8]);
         malformed.fill_peer_manager_hdr(7, 7, PacketType::DataWithQuicSrcModified as u8);
-        assert_eq!(
-            table.route_peer_packet(&malformed, false),
-            PeerPacketRoute::Pass
-        );
+        assert_eq!(table.route_peer_packet(&malformed), PeerPacketRoute::Pass);
     }
 }

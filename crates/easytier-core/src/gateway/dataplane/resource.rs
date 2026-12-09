@@ -135,6 +135,18 @@ impl DataPlaneIoGuard {
         }
     }
 
+    pub(super) async fn while_open_io<T>(
+        &self,
+        future: impl Future<Output = std::io::Result<T>>,
+    ) -> std::io::Result<T> {
+        self.ensure_open().map_err(DataPlaneError::into_io_error)?;
+        tokio::select! {
+            biased;
+            _ = self.closed() => Err(self.closed_io_error()),
+            result = future => result,
+        }
+    }
+
     pub(super) fn closed_future(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let closed = self.closed.clone();
         Box::pin(async move {

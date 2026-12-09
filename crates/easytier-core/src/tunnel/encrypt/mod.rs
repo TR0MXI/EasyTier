@@ -25,8 +25,6 @@ mod ring;
 pub mod xor;
 
 /// 隧道载荷加解密与算法校验错误。
-// 禁用的后端与 AEAD 后端共用错误接口。
-#[allow(dead_code)]
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     /// 数据包载荷长度不足以包含所需首部或认证尾。
@@ -197,7 +195,6 @@ pub fn derive_key_128(secret: &str) -> [u8; 16] {
     key[0..8].copy_from_slice(&hasher.finish().to_be_bytes());
     hasher.write(&key[0..8]);
     key[8..16].copy_from_slice(&hasher.finish().to_be_bytes());
-    hasher.write(&key);
     key
 }
 
@@ -307,102 +304,56 @@ fn is_aead_algorithm(algorithm: EncryptionAlgorithm) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AeadBackend {
+fn create_software_aead(
+    algorithm: EncryptionAlgorithm,
+    key_128: [u8; 16],
+    key_256: [u8; 32],
+) -> Arc<dyn Encryptor> {
     #[cfg(feature = "ring-crypto")]
-    Ring,
+    {
+        match algorithm {
+            EncryptionAlgorithm::AesGcm => Arc::new(ring::RingCipher::new_aes128_gcm(key_128)),
+            EncryptionAlgorithm::Aes256Gcm => Arc::new(ring::RingCipher::new_aes256_gcm(key_256)),
+            EncryptionAlgorithm::ChaCha20 => Arc::new(ring::RingCipher::new_chacha20(key_256)),
+            EncryptionAlgorithm::Xor => unreachable!("caller handles XOR"),
+        }
+    }
+
     #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
-    OpenSsl,
-    #[cfg(all(
-        not(feature = "ring-crypto"),
-        not(feature = "openssl-crypto"),
-        any(feature = "aes-gcm", feature = "chacha20")
-    ))]
-    RustCrypto,
-}
+    {
+        match algorithm {
+            EncryptionAlgorithm::AesGcm => {
+                Arc::new(openssl::OpenSslCipher::new_aes128_gcm(key_128))
+            }
+            EncryptionAlgorithm::Aes256Gcm => {
+                Arc::new(openssl::OpenSslCipher::new_aes256_gcm(key_256))
+            }
+            EncryptionAlgorithm::ChaCha20 => {
+                Arc::new(openssl::OpenSslCipher::new_chacha20(key_256))
+            }
+            EncryptionAlgorithm::Xor => unreachable!("caller handles XOR"),
+        }
+    }
 
-#[cfg(feature = "ring-crypto")]
-fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
-    is_aead_algorithm(algorithm).then_some(AeadBackend::Ring)
-}
-
-#[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
-fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
-    is_aead_algorithm(algorithm).then_some(AeadBackend::OpenSsl)
-}
-
-#[cfg(all(
-    not(feature = "ring-crypto"),
-    not(feature = "openssl-crypto"),
-    any(feature = "aes-gcm", feature = "chacha20")
-))]
-fn preferred_aead_backend(algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
-    (is_aead_algorithm(algorithm) && software_algorithm_is_available(algorithm))
-        .then_some(AeadBackend::RustCrypto)
-}
-
-#[cfg(not(any(
-    feature = "ring-crypto",
-    feature = "openssl-crypto",
-    feature = "aes-gcm",
-    feature = "chacha20"
-)))]
-fn preferred_aead_backend(_algorithm: EncryptionAlgorithm) -> Option<AeadBackend> {
-    None
-}
-
-#[allow(unreachable_patterns)]
-fn create_aes_128(key: [u8; 16], factory: Option<&dyn HostAeadFactory>) -> Arc<dyn Encryptor> {
-    let fallback = match preferred_aead_backend(EncryptionAlgorithm::AesGcm) {
-        #[cfg(feature = "ring-crypto")]
-        Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_aes128_gcm(key)),
-        #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
-        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_aes128_gcm(key)),
-        #[cfg(all(
-            not(feature = "ring-crypto"),
-            not(feature = "openssl-crypto"),
-            feature = "aes-gcm"
-        ))]
-        Some(AeadBackend::RustCrypto) => Arc::new(aes_gcm::AesGcmCipher::new_128(key)),
-        _ => unavailable_encryptor("aes-gcm"),
-    };
-    maybe_offload_aead(EncryptionAlgorithm::AesGcm, &key, fallback, factory)
-}
-
-#[allow(unreachable_patterns)]
-fn create_aes_256(key: [u8; 32], factory: Option<&dyn HostAeadFactory>) -> Arc<dyn Encryptor> {
-    let fallback = match preferred_aead_backend(EncryptionAlgorithm::Aes256Gcm) {
-        #[cfg(feature = "ring-crypto")]
-        Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_aes256_gcm(key)),
-        #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
-        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_aes256_gcm(key)),
-        #[cfg(all(
-            not(feature = "ring-crypto"),
-            not(feature = "openssl-crypto"),
-            feature = "aes-gcm"
-        ))]
-        Some(AeadBackend::RustCrypto) => Arc::new(aes_gcm::AesGcmCipher::new_256(key)),
-        _ => unavailable_encryptor("aes-256-gcm"),
-    };
-    maybe_offload_aead(EncryptionAlgorithm::Aes256Gcm, &key, fallback, factory)
-}
-
-#[allow(unreachable_patterns)]
-fn create_chacha20(key: [u8; 32], factory: Option<&dyn HostAeadFactory>) -> Arc<dyn Encryptor> {
-    let fallback = match preferred_aead_backend(EncryptionAlgorithm::ChaCha20) {
-        #[cfg(feature = "ring-crypto")]
-        Some(AeadBackend::Ring) => Arc::new(ring::RingCipher::new_chacha20(key)),
-        #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
-        Some(AeadBackend::OpenSsl) => Arc::new(openssl::OpenSslCipher::new_chacha20(key)),
-        #[cfg(all(
-            not(feature = "ring-crypto"),
-            not(feature = "openssl-crypto"),
-            feature = "chacha20"
-        ))]
-        Some(AeadBackend::RustCrypto) => Arc::new(chacha20::ChaCha20Cipher::new(key)),
-        _ => unavailable_encryptor("chacha20"),
-    };
-    maybe_offload_aead(EncryptionAlgorithm::ChaCha20, &key, fallback, factory)
+    #[cfg(all(not(feature = "ring-crypto"), not(feature = "openssl-crypto")))]
+    {
+        let _ = (key_128, key_256);
+        match algorithm {
+            #[cfg(feature = "aes-gcm")]
+            EncryptionAlgorithm::AesGcm => Arc::new(aes_gcm::AesGcmCipher::new_128(key_128)),
+            #[cfg(feature = "aes-gcm")]
+            EncryptionAlgorithm::Aes256Gcm => Arc::new(aes_gcm::AesGcmCipher::new_256(key_256)),
+            #[cfg(feature = "chacha20")]
+            EncryptionAlgorithm::ChaCha20 => Arc::new(chacha20::ChaCha20Cipher::new(key_256)),
+            #[cfg(not(feature = "aes-gcm"))]
+            EncryptionAlgorithm::AesGcm | EncryptionAlgorithm::Aes256Gcm => {
+                unavailable_encryptor(algorithm.as_ref())
+            }
+            #[cfg(not(feature = "chacha20"))]
+            EncryptionAlgorithm::ChaCha20 => unavailable_encryptor(algorithm.as_ref()),
+            EncryptionAlgorithm::Xor => unreachable!("caller handles XOR"),
+        }
+    }
 }
 
 fn maybe_offload_aead(
@@ -421,13 +372,17 @@ fn maybe_offload_aead(
     fallback
 }
 
-pub(crate) fn validate_algorithm_with_factory(
+fn parse_and_validate_algorithm(
     algorithm: &str,
+    require_aead: bool,
     factory: Option<&dyn HostAeadFactory>,
 ) -> Result<(), Error> {
     let parsed = algorithm
         .parse::<EncryptionAlgorithm>()
         .map_err(|_| Error::InvalidAlgorithm(algorithm.to_owned()))?;
+    if require_aead && !is_aead_algorithm(parsed) {
+        return Err(Error::InvalidAlgorithm(algorithm.to_owned()));
+    }
     if algorithm_is_available_with_factory(parsed, factory) {
         Ok(())
     } else {
@@ -435,17 +390,15 @@ pub(crate) fn validate_algorithm_with_factory(
     }
 }
 
+pub(crate) fn validate_algorithm_with_factory(
+    algorithm: &str,
+    factory: Option<&dyn HostAeadFactory>,
+) -> Result<(), Error> {
+    parse_and_validate_algorithm(algorithm, false, factory)
+}
+
 pub(crate) fn validate_session_algorithm(name: &str) -> Result<(), Error> {
-    let algorithm = name
-        .parse()
-        .map_err(|_| Error::InvalidAlgorithm(name.to_owned()))?;
-    if !is_aead_algorithm(algorithm) {
-        return Err(Error::InvalidAlgorithm(name.to_owned()));
-    }
-    if !algorithm_is_available(algorithm) {
-        return Err(Error::AlgorithmUnavailable(algorithm.to_string()));
-    }
-    Ok(())
+    parse_and_validate_algorithm(name, true, None)
 }
 
 pub(crate) fn validate_session_algorithms(send: &str, recv: &str) -> Result<(), Error> {
@@ -475,9 +428,18 @@ pub(crate) fn create_encryptor_with_factory(
 
     match algorithm {
         EncryptionAlgorithm::Xor => Arc::new(xor::XorCipher::new(&key_128)),
-        EncryptionAlgorithm::AesGcm => create_aes_128(key_128, factory),
-        EncryptionAlgorithm::Aes256Gcm => create_aes_256(key_256, factory),
-        EncryptionAlgorithm::ChaCha20 => create_chacha20(key_256, factory),
+        EncryptionAlgorithm::AesGcm => maybe_offload_aead(
+            algorithm,
+            &key_128,
+            create_software_aead(algorithm, key_128, key_256),
+            factory,
+        ),
+        EncryptionAlgorithm::Aes256Gcm | EncryptionAlgorithm::ChaCha20 => maybe_offload_aead(
+            algorithm,
+            &key_256,
+            create_software_aead(algorithm, key_128, key_256),
+            factory,
+        ),
     }
 }
 
@@ -702,32 +664,23 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn preferred_backend_matches_compiled_features() {
+    fn software_aead_creation_matches_compiled_features() {
         for algorithm in [
             EncryptionAlgorithm::AesGcm,
             EncryptionAlgorithm::Aes256Gcm,
             EncryptionAlgorithm::ChaCha20,
         ] {
-            #[cfg(feature = "ring-crypto")]
-            let expected = Some(AeadBackend::Ring);
-            #[cfg(all(not(feature = "ring-crypto"), feature = "openssl-crypto"))]
-            let expected = Some(AeadBackend::OpenSsl);
-            #[cfg(all(
-                not(feature = "ring-crypto"),
-                not(feature = "openssl-crypto"),
-                any(feature = "aes-gcm", feature = "chacha20")
-            ))]
-            let expected =
-                software_algorithm_is_available(algorithm).then_some(AeadBackend::RustCrypto);
-            #[cfg(not(any(
-                feature = "ring-crypto",
-                feature = "openssl-crypto",
-                feature = "aes-gcm",
-                feature = "chacha20"
-            )))]
-            let expected = None;
-
-            assert_eq!(preferred_aead_backend(algorithm), expected);
+            let cipher = create_software_aead(algorithm, [1; 16], [2; 32]);
+            let mut pkt = ZCPacket::new_with_payload(b"backend probe");
+            pkt.fill_peer_manager_hdr(1, 2, 1);
+            let res = cipher.encrypt(&mut pkt);
+            if software_algorithm_is_available(algorithm) {
+                res.unwrap();
+                cipher.decrypt(&mut pkt).unwrap();
+                assert_eq!(pkt.payload(), b"backend probe");
+            } else {
+                assert!(matches!(res, Err(Error::AlgorithmUnavailable(_))));
+            }
         }
     }
 

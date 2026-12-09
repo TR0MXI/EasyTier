@@ -2,7 +2,7 @@
 
 use super::*;
 
-struct OspfPublicIpv6RouteHandle {
+pub(super) struct OspfPublicIpv6RouteHandle {
     pub(super) service_impl: Weak<PeerRouteServiceImpl>,
 }
 
@@ -34,9 +34,11 @@ impl PublicIpv6RouteControl for OspfPublicIpv6RouteHandle {
                     .unwrap_or(false),
                 prefix: info
                     .ipv6_public_addr_prefix
-                    .map(Into::into)
-                    .map(|prefix: Ipv6Inet| prefix.network()),
-                lease: info.ipv6_public_addr_lease.map(Into::into),
+                    .and_then(|v| try_parse_proto_ipv6_inet(v).ok())
+                    .map(|prefix| prefix.network()),
+                lease: info
+                    .ipv6_public_addr_lease
+                    .and_then(|v| try_parse_proto_ipv6_inet(v).ok()),
                 reachable: *peer_id == service_impl.my_peer_id
                     || service_impl.route_table.peer_reachable(*peer_id),
             })
@@ -192,7 +194,6 @@ impl PeerRoute {
         loop {
             crate::foundation::time::sleep(Duration::from_secs(60)).await;
             service_impl.clear_expired_peer().await;
-            // TODO：将此处日志调整到调试级别。
             tracing::debug!(?service_impl, "clear_expired_peer");
         }
     }
@@ -221,9 +222,7 @@ impl PeerRoute {
                 tracing::debug!("cost_calculator_need_update");
                 service_impl.synced_route_info.version.inc();
                 service_impl.update_route_table();
-                if let Some(public_ipv6_service) = service_impl.public_ipv6_service() {
-                    public_ipv6_service.handle_route_change();
-                }
+                service_impl.notify_public_ipv6_route_change();
             }
 
             select! {
@@ -305,6 +304,27 @@ impl PeerRoute {
             PublicIpv6AddrRpcServer::new(self.public_ipv6_service.rpc_server()),
             &self.service_impl.settings.network_name(),
         );
+    }
+
+    fn lookup_peer_id_by_ip(&self, ip: IpAddr) -> Option<PeerId> {
+        let route_table = &self.service_impl.route_table;
+        let direct = match ip {
+            IpAddr::V4(v4) => route_table.get_peer_id_by_ipv4(&v4),
+            IpAddr::V6(v6) => route_table.get_peer_id_by_ipv6(&v6),
+        };
+        if direct.is_some() {
+            return direct;
+        }
+        // 仅对虚拟子网以外的目的地址查询代理节点。
+        if self.service_impl.settings.is_ip_in_same_network(&ip) {
+            tracing::trace!(?ip, "ip addr is in same network with us");
+            return None;
+        }
+        let proxy = route_table.get_peer_id_for_proxy(&ip);
+        if proxy.is_none() {
+            tracing::debug!(?ip, "no peer id for ip");
+        }
+        proxy
     }
 
     pub(super) async fn stop(&self) {
@@ -434,14 +454,7 @@ impl Route for PeerRoute {
         };
 
         CoreListPublicIpv6InfoResponse {
-            provider_prefix: Some(
-                Ipv6Inet::new(
-                    provider.prefix.first_address(),
-                    provider.prefix.network_length(),
-                )
-                .unwrap()
-                .into(),
-            ),
+            provider_prefix: Some(provider.prefix.first().into()),
             provider_leases: leases
                 .into_iter()
                 .map(|lease| CorePublicIpv6LeaseInfo {
@@ -460,55 +473,15 @@ impl Route for PeerRoute {
     }
 
     fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
-        let route_table = &self.service_impl.route_table;
-        if let Some(peer_id) = route_table.get_peer_id_by_ipv4(ipv4_addr) {
-            return Some(peer_id);
-        }
-
-        // 仅对虚拟子网以外的 IPv4 目的地址查询代理节点。
-        if self
-            .service_impl
-            .settings
-            .is_ip_in_same_network(&IpAddr::V4(*ipv4_addr))
-        {
-            tracing::trace!(?ipv4_addr, "ipv4 addr is in same network with us");
-            return None;
-        }
-
-        if let Some(peer_id) = route_table.get_peer_id_for_proxy(&IpAddr::V4(*ipv4_addr)) {
-            return Some(peer_id);
-        }
-
-        tracing::debug!(?ipv4_addr, "no peer id for ipv4");
-        None
+        self.lookup_peer_id_by_ip(IpAddr::V4(*ipv4_addr))
     }
 
     fn get_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
-        let route_table = &self.service_impl.route_table;
-        if let Some(peer_id) = route_table.get_peer_id_by_ipv6(ipv6_addr) {
-            return Some(peer_id);
-        }
-
-        // 仅对虚拟子网以外的目的地址查询代理节点。
-        if self
-            .service_impl
-            .settings
-            .is_ip_in_same_network(&IpAddr::V6(*ipv6_addr))
-        {
-            tracing::trace!(?ipv6_addr, "ipv6 addr is in same network with us");
-            return None;
-        }
-
-        if let Some(peer_id) = route_table.get_peer_id_for_proxy(&IpAddr::V6(*ipv6_addr)) {
-            return Some(peer_id);
-        }
-
-        tracing::debug!(?ipv6_addr, "no peer id for ipv6");
-        None
+        self.lookup_peer_id_by_ip(IpAddr::V6(*ipv6_addr))
     }
 
-    async fn set_route_cost_fn(&self, _cost_fn: RouteCostCalculator) {
-        *self.service_impl.cost_calculator.write() = Some(_cost_fn);
+    async fn set_route_cost_fn(&self, cost_fn: RouteCostCalculator) {
+        *self.service_impl.cost_calculator.write() = cost_fn;
         self.service_impl.synced_route_info.version.inc();
         self.service_impl.update_route_table();
     }
@@ -578,6 +551,7 @@ impl Route for PeerRoute {
         self.service_impl.route_table.get_peer_info(peer_id)
     }
 
+    #[cfg(feature = "proxy-cidr-monitor")]
     async fn get_peer_info_last_update_time(&self) -> Instant {
         self.service_impl.get_peer_info_last_update()
     }

@@ -21,7 +21,7 @@ use crate::{
 
 use super::{
     cidr_table::ProxyCidrTable,
-    icmp_proxy_engine::{IcmpProxyAction, IcmpProxyContext, IcmpProxyEngine},
+    icmp_proxy_engine::{IcmpProxyAction, IcmpProxyEngine},
     traits::{IcmpProxyRuntime, IcmpProxySocket, ProxyRuntimeError},
 };
 
@@ -66,28 +66,18 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
         })
     }
 
-    pub async fn start(self: &Arc<Self>) -> Result<(), ProxyRuntimeError> {
+    pub fn start(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return;
         }
 
-        let snapshot = self.runtime.proxy_runtime_snapshot();
-
-        if let Some(mut response_rx) = self.response_rx.lock().take() {
-            let packets = self.packets.clone();
-            let latency_first = snapshot.latency_first;
-            self.tasks.lock().spawn(async move {
-                while let Some(mut packet) = response_rx.recv().await {
-                    let Some(header) = packet.mut_peer_manager_header() else {
-                        continue;
-                    };
-                    header.set_latency_first(latency_first);
-                    let to_peer_id = header.to_peer_id.into();
-                    if let Err(err) = packets.send_msg_for_proxy(packet, to_peer_id).await {
-                        tracing::error!(?err, "send ICMP proxy response to peer failed");
-                    }
-                }
-            });
+        if let Some(response_rx) = self.response_rx.lock().take() {
+            self.tasks.lock().spawn(super::forward_proxy_responses(
+                response_rx,
+                Arc::downgrade(&self.packets),
+                Arc::downgrade(&self.runtime),
+                "icmp",
+            ));
         }
 
         let guard = self
@@ -110,8 +100,6 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
                     .remove_expired_entries(Duration::from_secs(20));
             }
         });
-
-        Ok(())
     }
 
     pub fn stop(&self) {
@@ -186,14 +174,10 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> IcmpProxyService<P, R> {
 
     async fn handle_peer_packet(self: Arc<Self>, packet: ZCPacket) -> Option<ZCPacket> {
         let snapshot = self.runtime.proxy_runtime_snapshot();
-        match self.engine.handle_peer_packet(
-            &packet,
-            IcmpProxyContext {
-                virtual_ipv4: snapshot.virtual_ipv4,
-                enable_exit_node: snapshot.enable_exit_node,
-                no_tun: snapshot.no_tun,
-            },
-        ) {
+        match self
+            .engine
+            .handle_peer_packet(&packet, snapshot.peer_routing())
+        {
             IcmpProxyAction::Pass => Some(packet),
             IcmpProxyAction::SendToSocket {
                 destination,
@@ -265,7 +249,7 @@ impl<P: DatagramPeer, R: IcmpProxyRuntime + 'static> PeerPacketFilter
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet};
+    use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
     use tokio::sync::Semaphore;
 
     use super::*;
@@ -277,7 +261,6 @@ mod tests {
             cidr_table::{ProxyCidrRule, ProxyCidrSnapshot},
             traits::{ProxyRuntimeInfo, ProxyRuntimeSnapshot},
         },
-        packet::PacketType,
     };
 
     #[derive(Default)]
@@ -380,24 +363,11 @@ mod tests {
     }
 
     fn echo_request(destination: &str) -> ZCPacket {
-        let mut bytes = [0_u8; 28];
-        let mut request = Icmpv4Packet::new_unchecked(&mut bytes[20..]);
-        request.set_msg_type(Icmpv4Message::EchoRequest);
-        request.set_echo_ident(7);
-        request.set_echo_seq_no(11);
-        request.fill_checksum();
-        let mut ipv4 = Ipv4Packet::new_unchecked(&mut bytes[..]);
-        ipv4.set_version(4);
-        ipv4.set_header_len(20);
-        ipv4.set_total_len(28);
-        ipv4.set_hop_limit(64);
-        ipv4.set_next_header(IpProtocol::Icmp);
-        ipv4.set_src_addr("10.0.0.2".parse().unwrap());
-        ipv4.set_dst_addr(destination.parse().unwrap());
-        ipv4.fill_checksum();
-        let mut packet = ZCPacket::new_with_payload(&bytes);
-        packet.fill_peer_manager_hdr(101, 202, PacketType::Data as u8);
-        packet
+        crate::gateway::proxy::build_test_icmp_echo_request(
+            "10.0.0.2".parse().unwrap(),
+            destination.parse().unwrap(),
+            &[],
+        )
     }
 
     #[tokio::test]
@@ -405,7 +375,7 @@ mod tests {
         let runtime = runtime(true, false);
         let service = service(runtime.clone(), Arc::new(ProxyCidrTable::new()));
         let mut responses = service.response_rx.lock().take().unwrap();
-        service.start().await.unwrap();
+        service.start();
         assert!(
             service
                 .clone()
@@ -428,7 +398,7 @@ mod tests {
         let runtime = runtime(false, false);
         let table = Arc::new(ProxyCidrTable::new());
         let service = service(runtime.clone(), table.clone());
-        service.start().await.unwrap();
+        service.start();
         assert!(
             service
                 .clone()
@@ -499,7 +469,7 @@ mod tests {
     async fn exit_node_opens_socket_without_proxy_networks() {
         let runtime = runtime(false, true);
         let service = service(runtime.clone(), Arc::new(ProxyCidrTable::new()));
-        service.start().await.unwrap();
+        service.start();
         assert_eq!(runtime.starts.load(Ordering::Acquire), 0);
         let mut packet = echo_request("192.0.2.42");
         packet
@@ -520,7 +490,7 @@ mod tests {
         runtime.fail.store(true, Ordering::Release);
         let service = service(runtime.clone(), Arc::new(ProxyCidrTable::new()));
         let mut responses = service.response_rx.lock().take().unwrap();
-        service.start().await.unwrap();
+        service.start();
         assert!(service.socket().await.is_err());
         assert_eq!(runtime.stops.load(Ordering::Acquire), 1);
         assert!(!runtime.active.load(Ordering::Acquire));
@@ -546,7 +516,7 @@ mod tests {
             ..Default::default()
         });
         let service = service(runtime.clone(), Arc::new(ProxyCidrTable::new()));
-        service.start().await.unwrap();
+        service.start();
         let mut opening = Box::pin(service.socket());
         assert!(futures::poll!(&mut opening).is_pending());
         assert!(runtime.active.load(Ordering::Acquire));
@@ -566,7 +536,7 @@ mod tests {
             ..Default::default()
         });
         let service = service(runtime.clone(), Arc::new(ProxyCidrTable::new()));
-        service.start().await.unwrap();
+        service.start();
         let mut opening = Box::pin(service.socket());
         assert!(futures::poll!(&mut opening).is_pending());
         drop(opening);

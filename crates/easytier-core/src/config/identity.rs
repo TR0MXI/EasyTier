@@ -57,12 +57,6 @@ impl NetworkIdentity {
                 .map(|secret| network_secret_digest(&self.network_name, secret))
         })
     }
-
-    /// 补全当前身份的密钥摘要。
-    pub fn with_secret_digest(mut self) -> Self {
-        self.network_secret_digest = self.secret_digest();
-        self
-    }
 }
 
 /// 握手使用全零摘要表示未提供密钥。调用方决定检查报文中的摘要还是本地计算的摘要。

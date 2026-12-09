@@ -22,7 +22,7 @@ use crate::foundation::{
 pub(crate) use types::AclCacheEntry;
 use types::RuleCounters;
 pub use types::{
-    AclCacheKey, AclLogContext, AclResult, AclStatKey, AclStatType, AclStatsCounters, ConnTrackKey,
+    AclCacheKey, AclResult, AclStatKey, AclStatType, AclStatsCounters, ConnTrackKey,
     ConnTrackTable, FastLookupRule, PacketInfo, RateLimitKey, RateLimitValue, RuleId, SharedState,
 };
 
@@ -282,9 +282,7 @@ impl AclProcessor {
             if !rate_limiter.token_bucket.try_consume(1) {
                 return AclResult {
                     action: Action::Drop,
-                    matched_rule: Some(cache_entry.matched_rule.clone()),
-                    should_log: false,
-                    log_context: Some(AclLogContext::RateLimitDrop),
+                    matched_rule: cache_entry.acl_result.matched_rule,
                 };
             }
         }
@@ -295,7 +293,7 @@ impl AclProcessor {
 
         cache_entry.rule_stats.record(packet_info.packet_size);
 
-        cache_entry.acl_result.clone()
+        cache_entry.acl_result
     }
 
     pub fn get_rules_stats(&self) -> Vec<RuleStats> {
@@ -330,9 +328,7 @@ impl AclProcessor {
             _ => {
                 return AclResult {
                     action: Action::Drop,
-                    matched_rule: Some(RuleId::Default),
-                    should_log: false,
-                    log_context: Some(AclLogContext::UnsupportedChainType),
+                    matched_rule: RuleId::Default,
                 };
             }
         };
@@ -360,58 +356,41 @@ impl AclProcessor {
                     // 超过速率上限，丢弃此包。
                     return AclResult {
                         action: Action::Drop,
-                        matched_rule: Some(RuleId::Priority(rule.priority)),
-                        should_log: false,
-                        log_context: Some(AclLogContext::RateLimitDrop),
+                        matched_rule: RuleId::Priority(rule.priority),
                     };
                 }
                 rate_limiter = Some(limiter);
             }
 
-            let (matched_rule_id, conn_track_key, acl_result) =
-                if rule.stateful && rule.action == Action::Allow {
-                    let conn_track_key = ConnTrackKey::from_packet_info(packet_info);
-                    self.check_connection_state(conn_track_key, packet_info);
-                    (
-                        RuleId::Stateful(rule.priority),
-                        Some(conn_track_key),
-                        AclResult {
-                            action: Action::Allow,
-                            matched_rule: Some(RuleId::Stateful(rule.priority)),
-                            should_log: false,
-                            log_context: Some(AclLogContext::StatefulMatch {
-                                src_ip: packet_info.src_ip,
-                                dst_ip: packet_info.dst_ip,
-                            }),
-                        },
-                    )
-                } else {
-                    (
-                        RuleId::Priority(rule.priority),
-                        None,
-                        AclResult {
-                            action: rule.action,
-                            matched_rule: Some(RuleId::Priority(rule.priority)),
-                            should_log: false,
-                            log_context: Some(AclLogContext::RuleMatch {
-                                src_ip: packet_info.src_ip,
-                                dst_ip: packet_info.dst_ip,
-                                action: rule.action,
-                            }),
-                        },
-                    )
-                };
+            let (conn_track_key, acl_result) = if rule.stateful && rule.action == Action::Allow {
+                let conn_track_key = ConnTrackKey::from_packet_info(packet_info);
+                self.check_connection_state(conn_track_key, packet_info);
+                (
+                    Some(conn_track_key),
+                    AclResult {
+                        action: Action::Allow,
+                        matched_rule: RuleId::Stateful(rule.priority),
+                    },
+                )
+            } else {
+                (
+                    None,
+                    AclResult {
+                        action: rule.action,
+                        matched_rule: RuleId::Priority(rule.priority),
+                    },
+                )
+            };
 
             self.increment_stat(AclStatKey::RuleMatches);
             rule_stats.record(packet_info.packet_size);
             self.cache_result(
                 cache_key,
                 AclCacheEntry {
-                    matched_rule: matched_rule_id,
                     last_access_ms: AtomicTimestampMs::new(now_ms),
                     conn_track_key,
                     rate_limiter,
-                    acl_result: acl_result.clone(),
+                    acl_result,
                     rule_stats,
                 },
             );
@@ -431,28 +410,19 @@ impl AclProcessor {
             self.increment_stat(AclStatKey::DefaultAllows);
         }
 
-        let log_context = if default_action == Action::Drop {
-            AclLogContext::DefaultDrop
-        } else {
-            AclLogContext::DefaultAllow
-        };
-
         let acl_result = AclResult {
             action: default_action,
-            matched_rule: Some(RuleId::Default),
-            should_log: false,
-            log_context: Some(log_context),
+            matched_rule: RuleId::Default,
         };
 
         rule_stats.record(packet_info.packet_size);
         self.cache_result(
             cache_key,
             AclCacheEntry {
-                matched_rule: RuleId::Default,
                 last_access_ms: AtomicTimestampMs::new(now_ms),
                 conn_track_key: None,
                 rate_limiter: None,
-                acl_result: acl_result.clone(),
+                acl_result,
                 rule_stats,
             },
         );

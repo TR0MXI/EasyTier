@@ -131,34 +131,34 @@ async fn test_group_based_acl_rules() {
     packet_info.src_groups = Arc::new(vec!["dev".to_string()]);
     let result = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result.action, Action::Allow);
-    assert_eq!(result.matched_rule, Some(RuleId::Priority(90)));
+    assert_eq!(result.matched_rule, RuleId::Priority(90));
 
     // 来源组不匹配。
     packet_info.src_groups = Arc::new(vec!["guest".to_string()]);
     let result = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result.action, Action::Drop); // 默认丢弃。
-    assert_eq!(result.matched_rule, Some(RuleId::Default));
+    assert_eq!(result.matched_rule, RuleId::Default);
 
     // 目的组匹配，禁止访客访问数据库。
     packet_info.src_groups = Arc::new(vec!["guest".to_string()]);
     packet_info.dst_groups = Arc::new(vec!["db-server".to_string()]);
     let result = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result.action, Action::Drop);
-    assert_eq!(result.matched_rule, Some(RuleId::Priority(80)));
+    assert_eq!(result.matched_rule, RuleId::Priority(80));
 
     // 来源组和目的组均匹配。
     packet_info.src_groups = Arc::new(vec!["admin".to_string()]);
     packet_info.dst_groups = Arc::new(vec!["db-server".to_string()]);
     let result = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result.action, Action::Allow);
-    assert_eq!(result.matched_rule, Some(RuleId::Priority(100)));
+    assert_eq!(result.matched_rule, RuleId::Priority(100));
 
     // 仅部分匹配，管理组访问网页服务器。
     packet_info.src_groups = Arc::new(vec!["admin".to_string()]);
     packet_info.dst_groups = Arc::new(vec!["web-server".to_string()]);
     let result = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result.action, Action::Drop); // 默认丢弃。
-    assert_eq!(result.matched_rule, Some(RuleId::Default));
+    assert_eq!(result.matched_rule, RuleId::Default);
 
     // 规则未指定组。
     packet_info.src_ip = "1.2.3.4".parse().unwrap();
@@ -166,7 +166,7 @@ async fn test_group_based_acl_rules() {
     packet_info.dst_groups = Arc::new(vec![]);
     let result = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result.action, Action::Allow);
-    assert_eq!(result.matched_rule, Some(RuleId::Priority(70)));
+    assert_eq!(result.matched_rule, RuleId::Priority(70));
 }
 
 #[tokio::test]
@@ -200,12 +200,12 @@ async fn test_forward_acl_source_ip_whitelist() {
     packet_info.src_ip = "10.172.192.2".parse().unwrap();
     let result = processor.process_packet(&packet_info, ChainType::Forward);
     assert_eq!(result.action, Action::Allow);
-    assert_eq!(result.matched_rule, Some(RuleId::Priority(1000)));
+    assert_eq!(result.matched_rule, RuleId::Priority(1000));
 
     packet_info.src_ip = "10.172.192.3".parse().unwrap();
     let result = processor.process_packet(&packet_info, ChainType::Forward);
     assert_eq!(result.action, Action::Drop);
-    assert_eq!(result.matched_rule, Some(RuleId::Default));
+    assert_eq!(result.matched_rule, RuleId::Default);
 }
 
 fn create_test_acl_config() -> Acl {
@@ -292,7 +292,7 @@ async fn test_acl_processor_basic_functionality() {
     let result = processor.process_packet(&packet_info, ChainType::Inbound);
 
     assert_eq!(result.action, Action::Allow);
-    assert!(result.matched_rule.is_some());
+    assert_eq!(result.matched_rule, RuleId::Priority(100));
 }
 
 #[tokio::test]
@@ -442,25 +442,17 @@ async fn test_performance_and_security_balance() {
     for _ in 0..5 {
         let result = processor.process_packet(&udp_packet, ChainType::Inbound);
         assert_eq!(result.action, Action::Allow);
-        assert_eq!(result.matched_rule, Some(RuleId::Priority(300)));
+        assert_eq!(result.matched_rule, RuleId::Priority(300));
     }
     for _ in 0..3 {
         let result = processor.process_packet(&tcp_packet, ChainType::Inbound);
         assert_eq!(result.action, Action::Allow);
-        assert_eq!(result.matched_rule, Some(RuleId::Stateful(200)));
+        assert_eq!(result.matched_rule, RuleId::Stateful(200));
     }
 
     let stats = processor.get_stats();
     assert_eq!(stats.get(AclStatKey::CacheHits.as_str()), Some(&6));
     assert_eq!(stats.get(AclStatKey::RuleMatches.as_str()), Some(&2));
-}
-
-#[test]
-fn test_rate_limit_drop_log_context() {
-    // 验证限速丢包时生成的日志上下文。
-    let context = AclLogContext::RateLimitDrop;
-    let message = context.to_message();
-    assert_eq!(message, "Rate limit drop");
 }
 
 #[tokio::test]
@@ -487,7 +479,7 @@ async fn test_rate_limit_drop_behavior() {
     // 首个请求应获准。
     let result1 = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result1.action, Action::Allow);
-    assert_eq!(result1.matched_rule, Some(RuleId::Priority(200)));
+    assert_eq!(result1.matched_rule, RuleId::Priority(200));
 
     // 缓存的规则允许发送突发窗口内的第二个包。
     assert_eq!(
@@ -500,18 +492,12 @@ async fn test_rate_limit_drop_behavior() {
     // 下一请求将触发限速。
     let result2 = processor.process_packet(&packet_info, ChainType::Inbound);
     assert_eq!(result2.action, Action::Drop);
-    assert_eq!(result2.matched_rule, Some(RuleId::Priority(200)));
-    assert!(!result2.should_log);
+    assert_eq!(result2.matched_rule, RuleId::Priority(200));
 
     let stats = processor.get_rules_stats();
     let counts = stats[0].stat.as_ref().unwrap();
     assert_eq!(counts.packet_count, 2);
     assert_eq!(counts.byte_count, 2 * packet_info.packet_size as u64);
-
-    assert!(matches!(
-        result2.log_context,
-        Some(AclLogContext::RateLimitDrop)
-    ));
 
     // 清空外部限速表后，缓存命中仍直接持有令牌桶引用，不应触发 panic。
     processor.rate_limiters.clear();

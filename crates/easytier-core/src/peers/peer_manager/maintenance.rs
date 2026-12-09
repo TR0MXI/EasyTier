@@ -65,11 +65,11 @@ impl PeerMaintenanceTasks {
         tasks.lock().spawn(async move {
             loop {
                 recent_traffic.gc(Instant::now(), |peer_id| {
-                    if let Some(peer) = peers.get_peer_by_id(peer_id) {
-                        peer.has_directly_connected_conn()
-                    } else {
-                        foreign_network_client.get_peer_map().has_peer(peer_id)
-                    }
+                    super::admission::has_directly_connected_conn(
+                        &peers,
+                        &foreign_network_client,
+                        peer_id,
+                    )
                 });
                 crate::foundation::time::sleep(std::time::Duration::from_secs(30)).await;
             }

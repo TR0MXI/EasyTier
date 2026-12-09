@@ -1,8 +1,4 @@
-use std::{pin::Pin, sync::Arc};
-
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use futures::{SinkExt as _, StreamExt as _};
-use x25519_dalek::{PublicKey, StaticSecret};
+use std::sync::Arc;
 
 use crate::foundation::time::{Duration, timeout};
 
@@ -16,13 +12,13 @@ use crate::{
         context::{NetworkIdentity, NetworkSecretDigest},
         error::Error,
         packet_recv_chan_with_capacity, recv_packet_envelope_from_chan,
-        test_support::TestPeerConfig,
+        test_support::{NoiseTestPeer, TestPeerConfig, connect_peer_conn_pair, secure_mode_config},
     },
     proto::peer_rpc::{
         PeerConnNoiseMsg1Pb, PeerConnNoiseMsg2Pb, PeerConnNoiseMsg3Pb, PeerConnSessionActionPb,
         PeerIdentityType, SecureAuthLevel,
     },
-    tunnel::{Tunnel, ZCPacketSink, ZCPacketStream, ring::create_ring_tunnel_pair},
+    tunnel::ring::create_ring_tunnel_pair,
 };
 
 struct RejectingRecvLimiter;
@@ -55,33 +51,18 @@ impl PeerConn {
     }
 }
 
-fn secure_mode_config(peer_key: u8) -> crate::proto::common::SecureModeConfig {
-    let private = StaticSecret::from([peer_key; 32]);
-    let public = PublicKey::from(&private);
-    crate::proto::common::SecureModeConfig {
-        enabled: true,
-        local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-        local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-    }
-}
-
 #[tokio::test]
 async fn peer_conn_handshake_over_memory_tunnel() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(TestPeerConfig::default().build());
-    let server_ctx = Arc::new(TestPeerConfig::default().build());
-
-    let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
-    let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-
-    client_ret.unwrap();
-    server_ret.unwrap();
+    let sessions = Arc::new(PeerSessionStore::new());
+    let (client, server) = connect_peer_conn_pair(
+        1,
+        Arc::new(TestPeerConfig::default().build()),
+        sessions.clone(),
+        2,
+        Arc::new(TestPeerConfig::default().build()),
+        sessions,
+    )
+    .await;
     assert_eq!(client.get_peer_id(), 2);
     assert_eq!(server.get_peer_id(), 1);
     assert_eq!(client.get_conn_info().features, ["liveness-echo-v1"]);
@@ -230,30 +211,19 @@ async fn peer_conn_handshake_anonymizes_foreign_network_names() {
                 server_ctx = server_ctx.with_secure_mode(secure_mode_config(2));
             }
 
-            let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-            let mut client = PeerConn::new(
-                1,
-                Arc::new(client_ctx.build()),
-                client_tunnel,
-                Arc::new(PeerSessionStore::new()),
-            );
-            let mut server = PeerConn::new(
-                2,
-                Arc::new(server_ctx.build()),
-                server_tunnel,
-                Arc::new(PeerSessionStore::new()),
-            );
-            let (client_ret, server_ret) = timeout(Duration::from_secs(1), async {
-                tokio::join!(
-                    client.do_handshake_as_client(),
-                    server.do_handshake_as_server()
-                )
-            })
+            let (client, server) = timeout(
+                Duration::from_secs(1),
+                connect_peer_conn_pair(
+                    1,
+                    Arc::new(client_ctx.build()),
+                    Arc::new(PeerSessionStore::new()),
+                    2,
+                    Arc::new(server_ctx.build()),
+                    Arc::new(PeerSessionStore::new()),
+                ),
+            )
             .await
             .expect("memory tunnel handshake should complete");
-
-            client_ret.unwrap();
-            server_ret.unwrap();
             assert_eq!(
                 client.get_network_identity().network_name,
                 expected_reply,
@@ -270,24 +240,20 @@ async fn peer_conn_handshake_anonymizes_foreign_network_names() {
 
 #[tokio::test]
 async fn peer_recv_limit_drops_excess_data_without_blocking_ping() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(TestPeerConfig::default().build());
+    let sessions = Arc::new(PeerSessionStore::new());
     let mut server_ctx = TestPeerConfig::default().build();
     server_ctx.limits = Arc::new(LimitedPeerContext {
         limiter: Arc::new(RejectingRecvLimiter),
     });
-    let server_ctx = Arc::new(server_ctx);
-
-    let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
-    let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-    client_ret.unwrap();
-    server_ret.unwrap();
+    let (mut client, mut server) = connect_peer_conn_pair(
+        1,
+        Arc::new(TestPeerConfig::default().build()),
+        sessions.clone(),
+        2,
+        Arc::new(server_ctx),
+        sessions,
+    )
+    .await;
 
     let (client_tx, _client_rx) = packet_recv_chan_with_capacity(128);
     let (server_tx, mut server_rx) = packet_recv_chan_with_capacity(128);
@@ -322,74 +288,43 @@ async fn peer_recv_limit_drops_excess_data_without_blocking_ping() {
 
 #[tokio::test]
 async fn peer_conn_noise_handshake_advertises_liveness_echo() {
-    fn context(peer_key: u8) -> Arc<crate::peers::context::CorePeerContext> {
+    let context = |peer_key| {
         Arc::new(
-            TestPeerConfig::new(NetworkIdentity {
-                network_name: "net".to_owned(),
-                network_secret: Some("secret".to_owned()),
-                network_secret_digest: None,
-            })
-            .with_secure_mode(secure_mode_config(peer_key))
-            .build(),
+            TestPeerConfig::new(NetworkIdentity::new("net".to_owned(), "secret".to_owned()))
+                .with_secure_mode(secure_mode_config(peer_key))
+                .build(),
         )
-    }
-
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let mut client = PeerConn::new(
+    };
+    let (client, server) = connect_peer_conn_pair(
         1,
         context(1),
-        client_tunnel,
         Arc::new(PeerSessionStore::new()),
-    );
-    let mut server = PeerConn::new(
         2,
         context(2),
-        server_tunnel,
         Arc::new(PeerSessionStore::new()),
-    );
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-
-    client_ret.unwrap();
-    server_ret.unwrap();
+    )
+    .await;
     assert_eq!(client.get_conn_info().features, ["liveness-echo-v1"]);
     assert_eq!(server.get_conn_info().features, ["liveness-echo-v1"]);
 }
 
 #[tokio::test]
 async fn peer_conn_handshake_matches_plaintext_secret_identity() {
-    let peer_session_store = Arc::new(PeerSessionStore::new());
-    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
-    let client_ctx = Arc::new(
-        TestPeerConfig::new(NetworkIdentity {
-            network_name: "net".to_string(),
-            network_secret: Some("secret".to_string()),
-            network_secret_digest: None,
-        })
-        .build(),
-    );
-    let server_ctx = Arc::new(
-        TestPeerConfig::new(NetworkIdentity {
-            network_name: "net".to_string(),
-            network_secret: Some("secret".to_string()),
-            network_secret_digest: None,
-        })
-        .build(),
-    );
-
-    let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
-    let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
-
-    let (client_ret, server_ret) = tokio::join!(
-        client.do_handshake_as_client(),
-        server.do_handshake_as_server()
-    );
-
-    client_ret.unwrap();
-    server_ret.unwrap();
+    let sessions = Arc::new(PeerSessionStore::new());
+    let identity = NetworkIdentity {
+        network_name: "net".to_owned(),
+        network_secret: Some("secret".to_owned()),
+        network_secret_digest: None,
+    };
+    let (client, server) = connect_peer_conn_pair(
+        1,
+        Arc::new(TestPeerConfig::new(identity.clone()).build()),
+        sessions.clone(),
+        2,
+        Arc::new(TestPeerConfig::new(identity).build()),
+        sessions,
+    )
+    .await;
     assert!(client.matches_local_network_secret());
     assert!(server.matches_local_network_secret());
 }
@@ -435,71 +370,6 @@ async fn rejected_credential_does_not_pin_responder_session_identity() {
                 matches!(server_result, Err(Error::WaitRespError(ref err)) if err.contains("authentication failed"))
             );
         }
-    }
-}
-
-/// Test-only Noise endpoint that speaks the PeerConn handshake over one end of
-/// a memory tunnel. It lets tests send msg3 fields a current PeerConn never
-/// sends, and read the msg3 a real PeerConn puts on the wire.
-struct NoiseTestPeer {
-    peer_id: PeerId,
-    hs: snow::HandshakeState,
-    stream: Pin<Box<dyn ZCPacketStream>>,
-    sink: Pin<Box<dyn ZCPacketSink>>,
-}
-
-impl NoiseTestPeer {
-    fn new(peer_id: PeerId, tunnel: Box<dyn Tunnel>, initiator: bool) -> Self {
-        let builder = snow::Builder::new("Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap())
-            .prologue(b"easytier-peerconn-noise")
-            .unwrap()
-            .local_private_key(&[0x11; 32])
-            .unwrap();
-        let hs = if initiator {
-            builder.build_initiator()
-        } else {
-            builder.build_responder()
-        }
-        .unwrap();
-        let (stream, sink) = tunnel.split();
-        Self {
-            peer_id,
-            hs,
-            stream,
-            sink,
-        }
-    }
-
-    async fn send(&mut self, msg: impl prost::Message, packet_type: PacketType, dst: PeerId) {
-        let mut noise_msg = vec![0u8; 4096];
-        let len = self
-            .hs
-            .write_message(&msg.encode_to_vec(), &mut noise_msg)
-            .unwrap();
-        let mut packet = ZCPacket::new_with_payload(&noise_msg[..len]);
-        packet.fill_peer_manager_hdr(self.peer_id, dst, packet_type as u8);
-        self.sink.send(packet).await.unwrap();
-    }
-
-    /// Returns the decoded message and the sender's peer ID.
-    async fn recv<Msg: prost::Message + Default>(
-        &mut self,
-        packet_type: PacketType,
-    ) -> (Msg, PeerId) {
-        let packet = self.stream.next().await.unwrap().unwrap();
-        assert_eq!(
-            packet.peer_manager_header().unwrap().packet_type,
-            packet_type as u8
-        );
-        let mut payload = vec![0u8; 4096];
-        let len = self
-            .hs
-            .read_message(packet.payload(), &mut payload)
-            .unwrap();
-        (
-            Msg::decode(&payload[..len]).unwrap(),
-            packet.get_src_peer_id().unwrap(),
-        )
     }
 }
 

@@ -17,28 +17,28 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use url::Url;
 
 use crate::{
-    connectivity::{peer::ManualConnectorPeer, protocol::ClientProtocolUpgrader},
+    connectivity::{
+        peer::ManualConnectorPeer, protocol::ClientProtocolUpgrader, transport::IpTransport,
+    },
     events::CoreEventSink,
     host::connector::ManualConnectorHost,
     socket::{
         IpVersion, SocketContext,
         tcp::{TcpBindOptions, TcpSocketPurpose},
-        udp::{UdpBindOptions, UdpSessionMode},
+        udp::UdpBindOptions,
     },
-    tunnel::{
-        Tunnel,
-        protocol::{ProtocolTransport, protocol_transport},
-    },
+    tunnel::Tunnel,
 };
 
 pub use dialer::ManualTunnelConnector;
 #[cfg(feature = "endpoint-discovery")]
 pub(crate) use dialer::interleave_happy_eyeballs;
 pub(crate) use dialer::{collect_bind_addrs, convert_idn_to_ascii, resolve_remote_addr};
-#[cfg(test)]
+#[cfg(all(test, feature = "endpoint-discovery"))]
 pub(crate) use retry::resolve_manual_endpoint;
 use retry::{
-    ManualConnectorData, ManualConnectorState, ManualConnectorTask, restore_interrupted_connectors,
+    ConnectorEntry, ConnectorPhase, ManualConnectorData, ManualConnectorState, ManualConnectorTask,
+    restore_interrupted_connectors,
 };
 
 const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
@@ -63,31 +63,19 @@ pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManualTransport {
-    Tcp(TcpSocketPurpose),
-    Udp(UdpSessionMode),
+    Ip(IpTransport),
     ByteStream,
 }
 
 impl ManualTransport {
     pub(crate) fn from_url(url: &Url) -> anyhow::Result<Self> {
-        match protocol_transport(url.scheme()) {
-            Some(ProtocolTransport::Tcp) => Ok(Self::Tcp(TcpSocketPurpose::ManualConnect)),
-            Some(ProtocolTransport::FakeTcp) => Ok(Self::Tcp(TcpSocketPurpose::FakeTcp)),
-            Some(ProtocolTransport::Udp(mode)) => Ok(Self::Udp(mode)),
-            None if matches!(url.scheme(), "ring" | "unix") => Ok(Self::ByteStream),
-            None => anyhow::bail!("unsupported core manual connector URL: {url}"),
+        if let Some(ip) = IpTransport::from_scheme(url.scheme(), TcpSocketPurpose::ManualConnect) {
+            return Ok(Self::Ip(ip));
         }
-    }
-
-    pub(super) fn is_udp(self) -> bool {
-        matches!(self, Self::Udp(_))
-    }
-
-    pub(super) fn supports_interface_bind(self) -> bool {
-        !matches!(
-            self,
-            Self::Tcp(TcpSocketPurpose::FakeTcp) | Self::ByteStream
-        )
+        if matches!(url.scheme(), "ring" | "unix") {
+            return Ok(Self::ByteStream);
+        }
+        anyhow::bail!("unsupported core manual connector URL: {url}")
     }
 }
 
@@ -202,8 +190,8 @@ impl ManualConnectorOptions {
         ip_version: IpVersion,
     ) -> SocketContext {
         let context = match transport {
-            ManualTransport::Tcp(_) => self.tcp_bind.context.clone(),
-            ManualTransport::Udp(_) => self.udp_bind.context.clone(),
+            ManualTransport::Ip(IpTransport::Tcp(_)) => self.tcp_bind.context.clone(),
+            ManualTransport::Ip(IpTransport::Udp(_)) => self.udp_bind.context.clone(),
             ManualTransport::ByteStream => SocketContext::default(),
         };
         context.with_ip_version(ip_version)
@@ -264,77 +252,92 @@ where
             task.cancel.cancel();
             let _ = task.handle.await;
         }
-        let _state_guard = self.data.state.state_lock.lock();
         restore_interrupted_connectors(&self.data.state);
     }
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
-        let _state_guard = self.data.state.state_lock.lock();
-        self.data.state.removed.remove(&url);
-        if !self.data.state.reconnecting.contains(&url) {
-            self.data.state.connectors.insert(url);
+        let mut entries = self.data.state.entries.lock();
+        match entries.get_mut(&url) {
+            Some(entry) => {
+                if entry.phase == ConnectorPhase::RemovedWhileReconnecting {
+                    entry.phase = ConnectorPhase::Reconnecting;
+                }
+            }
+            None => {
+                entries.insert(url, ConnectorEntry::default());
+            }
         }
         Ok(())
     }
 
     pub fn remove_connector(&self, url: &Url) -> bool {
-        let mut retries = self.data.state.state_lock.lock();
-        retries.remove(url);
-        if self.data.state.connectors.remove(url).is_some() {
-            tracing::warn!(%url, "manual connector removed");
-            return true;
+        let mut entries = self.data.state.entries.lock();
+        let Some(entry) = entries.get_mut(url) else {
+            return false;
+        };
+        match entry.phase {
+            ConnectorPhase::Idle => {
+                entries.remove(url);
+                tracing::warn!(%url, "manual connector removed");
+                true
+            }
+            ConnectorPhase::Reconnecting | ConnectorPhase::RemovedWhileReconnecting => {
+                entry.retry = None;
+                entry.phase = ConnectorPhase::RemovedWhileReconnecting;
+                true
+            }
         }
-        if self.data.state.reconnecting.contains(url) {
-            self.data.state.removed.insert(url.clone());
-            return true;
-        }
-        false
     }
 
     pub fn clear_connectors(&self) {
-        let mut retries = self.data.state.state_lock.lock();
-        retries.clear();
-        self.data.state.connectors.clear();
-        for url in self.data.state.reconnecting.iter() {
-            self.data.state.removed.insert(url.key().clone());
-        }
+        self.data
+            .state
+            .entries
+            .lock()
+            .retain(|_, entry| match entry.phase {
+                ConnectorPhase::Idle => false,
+                ConnectorPhase::Reconnecting | ConnectorPhase::RemovedWhileReconnecting => {
+                    entry.retry = None;
+                    entry.phase = ConnectorPhase::RemovedWhileReconnecting;
+                    true
+                }
+            });
     }
 
     /// 清除所有手动端点的退避计划，使网络恢复后立即可触发重连。
     pub(crate) fn reset_backoffs(&self) {
-        self.data.state.state_lock.lock().clear();
+        for entry in self.data.state.entries.lock().values_mut() {
+            entry.retry = None;
+        }
     }
 
     pub fn list_connectors(&self) -> Vec<ManualConnectorSnapshot> {
-        let _state_guard = self.data.state.state_lock.lock();
+        let entries = self.data.state.entries.lock();
         let peer = self.data.peer.upgrade();
-        let mut snapshots = self
-            .data
-            .state
-            .connectors
+        entries
             .iter()
-            .map(|entry| {
-                let url = entry.key().clone();
-                let connected = peer
-                    .as_ref()
-                    .is_some_and(|peer| peer.is_client_url_alive(&url));
+            .map(|(url, entry)| {
+                let status = match entry.phase {
+                    ConnectorPhase::Idle => {
+                        if peer
+                            .as_ref()
+                            .is_some_and(|peer| peer.is_client_url_alive(url))
+                        {
+                            ManualConnectorStatus::Connected
+                        } else {
+                            ManualConnectorStatus::Disconnected
+                        }
+                    }
+                    ConnectorPhase::Reconnecting | ConnectorPhase::RemovedWhileReconnecting => {
+                        ManualConnectorStatus::Connecting
+                    }
+                };
                 ManualConnectorSnapshot {
-                    url,
-                    status: if connected {
-                        ManualConnectorStatus::Connected
-                    } else {
-                        ManualConnectorStatus::Disconnected
-                    },
+                    url: url.clone(),
+                    status,
                 }
             })
-            .collect::<Vec<_>>();
-        snapshots.extend(self.data.state.reconnecting.iter().map(|entry| {
-            ManualConnectorSnapshot {
-                url: entry.key().clone(),
-                status: ManualConnectorStatus::Connecting,
-            }
-        }));
-        snapshots
+            .collect()
     }
 }

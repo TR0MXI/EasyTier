@@ -344,21 +344,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn srv_record_keeps_dns_selection_fields() {
-        let record = DnsSrvRecord {
-            priority: 10,
-            weight: 20,
-            port: 11010,
-            target: "peer.example.com.".to_owned(),
-        };
-
-        assert_eq!(record.priority, 10);
-        assert_eq!(record.weight, 20);
-        assert_eq!(record.port, 11010);
-        assert_eq!(record.target, "peer.example.com.");
-    }
-
     #[tokio::test]
     async fn forwards_all_query_types_and_wakes_completed_futures() {
         let io = Arc::new(TestDnsIo::default());

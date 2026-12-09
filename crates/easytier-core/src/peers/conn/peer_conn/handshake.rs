@@ -1,5 +1,8 @@
 use super::*;
 
+const PEER_CONN_NOISE_PROLOGUE: &[u8] = b"easytier-peerconn-noise";
+const PEER_CONN_NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
+
 impl PeerConn {
     async fn wait_handshake(&self, need_retry: &mut bool) -> Result<HandshakeRequest, Error> {
         *need_retry = false;
@@ -309,26 +312,35 @@ impl PeerConn {
         }
     }
 
-    async fn do_noise_handshake_as_client(&self) -> Result<NoiseHandshakeResult, Error> {
-        let prologue = b"easytier-peerconn-noise".to_vec();
-
-        let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256"
+    fn noise_params() -> Result<NoiseParams, Error> {
+        PEER_CONN_NOISE_PARAMS
             .parse()
-            .map_err(|e| Error::WaitRespError(format!("parse noise params failed: {e:?}")))?;
+            .map_err(|e| Error::WaitRespError(format!("parse noise params failed: {e:?}")))
+    }
 
+    fn apply_remote_features(&self) {
+        if let Some(info) = self.info.as_ref() {
+            self.liveness.set_remote_features(&info.features);
+            if let Some(fec) = &self.fec {
+                fec.set_remote_features(&info.features);
+            }
+        }
+    }
+
+    async fn do_noise_handshake_as_client(&self) -> Result<NoiseHandshakeResult, Error> {
         let pinned_remote_pubkey = self
             .get_pinned_remote_static_pubkey_b64()
             .map(|v| Self::decode_b64_32(&v))
             .transpose()?;
 
-        let builder = snow::Builder::new(params);
+        let builder = snow::Builder::new(Self::noise_params()?);
         let (local_private_key, local_static_pubkey) = self.get_keypair()?;
 
         let network = self.context.settings.network_identity();
         let a_session_generation = self
             .peer_id_hint
             .and_then(|peer_id| {
-                self.get_peer_session_store()
+                self.peer_session_store
                     .get(&SessionKey::new(network.network_name.clone(), peer_id))
             })
             .map(|s| s.session_generation());
@@ -344,7 +356,7 @@ impl PeerConn {
         };
 
         let mut hs = builder
-            .prologue(&prologue)?
+            .prologue(PEER_CONN_NOISE_PROLOGUE)?
             .local_private_key(&local_private_key)?
             .build_initiator()?;
 
@@ -373,7 +385,7 @@ impl PeerConn {
         }
         let msg2_pb = Self::decode_handshake_message::<PeerConnNoiseMsg2Pb>(
             PacketType::NoiseHandshakeMsg2,
-            Some(&mut hs),
+            &mut hs,
             msg2,
         )?;
         if msg2_pb.a_conn_id_echo != Some(a_conn_id.into()) {
@@ -451,7 +463,7 @@ impl PeerConn {
             .as_deref()
             .and_then(|v| <[u8; 32]>::try_from(v).ok());
         let session_action = PeerSessionAction::from(action);
-        let session = self.get_peer_session_store().apply_initiator_action(
+        let session = self.peer_session_store.apply_initiator_action(
             &SessionKey::new(network.network_name.clone(), remote_peer_id),
             NegotiatedPeerSession {
                 action: session_action,
@@ -497,7 +509,7 @@ impl PeerConn {
 
     fn decode_handshake_message<MsgT>(
         expected_pkt_type: PacketType,
-        hs: Option<&mut HandshakeState>,
+        hs: &mut HandshakeState,
         pkt: ZCPacket,
     ) -> Result<MsgT, Error>
     where
@@ -521,20 +533,12 @@ impl PeerConn {
             )));
         }
 
-        let msg = match hs {
-            Some(hs) => {
-                let mut out = vec![0u8; 4096];
-                let out_len = hs
-                    .read_message(pkt.payload(), &mut out)
-                    .map_err(|e| Error::WaitRespError(format!("noise read msg failed: {e:?}")))?;
-                MsgT::decode(&out[..out_len])
-                    .map_err(|e| Error::WaitRespError(format!("decode message failed: {e:?}")))?
-            }
-            None => MsgT::decode(pkt.payload())
-                .map_err(|e| Error::WaitRespError(format!("decode message failed: {e:?}")))?,
-        };
-
-        Ok(msg)
+        let mut out = vec![0u8; 4096];
+        let out_len = hs
+            .read_message(pkt.payload(), &mut out)
+            .map_err(|e| Error::WaitRespError(format!("noise read msg failed: {e:?}")))?;
+        MsgT::decode(&out[..out_len])
+            .map_err(|e| Error::WaitRespError(format!("decode message failed: {e:?}")))
     }
 
     async fn do_noise_handshake_as_server<Fn>(
@@ -545,17 +549,12 @@ impl PeerConn {
     where
         Fn: FnMut(&mut PeerConn, &str) -> Result<(), Error> + Send,
     {
-        let prologue = b"easytier-peerconn-noise".to_vec();
-
-        let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256"
-            .parse()
-            .map_err(|e| Error::WaitRespError(format!("parse noise params failed: {e:?}")))?;
-        let builder = snow::Builder::new(params);
+        let builder = snow::Builder::new(Self::noise_params()?);
 
         let (local_static_private_key, local_static_pubkey) = self.get_keypair()?;
 
         let mut hs = builder
-            .prologue(&prologue)?
+            .prologue(PEER_CONN_NOISE_PROLOGUE)?
             .local_private_key(&local_static_private_key)?
             .build_responder()?;
 
@@ -566,7 +565,7 @@ impl PeerConn {
 
         let msg1_pb = Self::decode_handshake_message::<PeerConnNoiseMsg1Pb>(
             PacketType::NoiseHandshakeMsg1,
-            Some(&mut hs),
+            &mut hs,
             first_msg1,
         )?;
         let remote_network_name = msg1_pb.a_network_name.clone();
@@ -603,7 +602,7 @@ impl PeerConn {
             session_generation: b_session_generation,
             root_key: root_key_32,
             initial_epoch,
-        } = self.get_peer_session_store().upsert_responder_session(
+        } = self.peer_session_store.upsert_responder_session(
             &SessionKey::new(remote_network_name.clone(), remote_peer_id),
             msg1_pb.a_session_generation,
             algo.clone(),
@@ -644,7 +643,7 @@ impl PeerConn {
         self.record_control_rx(&remote_network_name, msg3_pkt.buf_len() as u64);
         let msg3_pb = Self::decode_handshake_message::<PeerConnNoiseMsg3Pb>(
             PacketType::NoiseHandshakeMsg3,
-            Some(&mut hs),
+            &mut hs,
             msg3_pkt,
         )?;
 
@@ -786,12 +785,7 @@ impl PeerConn {
             )));
         }
 
-        if let Some(info) = self.info.as_ref() {
-            self.liveness.set_remote_features(&info.features);
-            if let Some(fec) = &self.fec {
-                fec.set_remote_features(&info.features);
-            }
-        }
+        self.apply_remote_features();
 
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError("peer id conflict".to_owned()))
@@ -822,12 +816,7 @@ impl PeerConn {
             self.is_client = Some(true);
         }
 
-        if let Some(info) = self.info.as_ref() {
-            self.liveness.set_remote_features(&info.features);
-            if let Some(fec) = &self.fec {
-                fec.set_remote_features(&info.features);
-            }
-        }
+        self.apply_remote_features();
 
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError(

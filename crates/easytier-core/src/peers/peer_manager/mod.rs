@@ -63,10 +63,7 @@ use super::{
         ArcRoute, DisabledRoute, ForeignNetworkRouteInfoMap, NextHopPolicy, PeerRoute, Route,
         RouteInterface,
     },
-    traffic_metrics::{
-        InstanceLabelKind, LogicalTrafficMetrics, TrafficMetricRecorder,
-        route_peer_info_instance_id,
-    },
+    traffic_metrics::{TrafficMetricRecorder, route_peer_info_instance_id},
 };
 use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName};
 use crate::proto::peer_rpc::{
@@ -542,24 +539,6 @@ impl PeerManagerCore {
         ));
 
         let network_name = context.settings.network_name();
-        let traffic_tx_metrics = Arc::new(LogicalTrafficMetrics::new(
-            stats_manager.clone(),
-            network_name.clone(),
-            MetricName::TrafficBytesTx,
-            MetricName::TrafficPacketsTx,
-            MetricName::TrafficBytesTxByInstance,
-            MetricName::TrafficPacketsTxByInstance,
-            InstanceLabelKind::To,
-        ));
-        let traffic_control_tx_metrics = Arc::new(LogicalTrafficMetrics::new(
-            stats_manager.clone(),
-            network_name.clone(),
-            MetricName::TrafficControlBytesTx,
-            MetricName::TrafficControlPacketsTx,
-            MetricName::TrafficControlBytesTxByInstance,
-            MetricName::TrafficControlPacketsTxByInstance,
-            InstanceLabelKind::To,
-        ));
         let self_tx_counters = PeerManagerTrafficCounters {
             self_tx_packets: stats_manager.get_counter(
                 MetricName::TrafficPacketsSelfTx,
@@ -578,31 +557,11 @@ impl PeerManagerCore {
                 LabelSet::new().with_label_type(LabelType::NetworkName(network_name.clone())),
             ),
         };
-        let traffic_rx_metrics = Arc::new(LogicalTrafficMetrics::new(
-            stats_manager.clone(),
-            network_name.clone(),
-            MetricName::TrafficBytesRx,
-            MetricName::TrafficPacketsRx,
-            MetricName::TrafficBytesRxByInstance,
-            MetricName::TrafficPacketsRxByInstance,
-            InstanceLabelKind::From,
-        ));
-        let traffic_control_rx_metrics = Arc::new(LogicalTrafficMetrics::new(
-            stats_manager.clone(),
-            network_name.clone(),
-            MetricName::TrafficControlBytesRx,
-            MetricName::TrafficControlPacketsRx,
-            MetricName::TrafficControlBytesRxByInstance,
-            MetricName::TrafficControlPacketsRxByInstance,
-            InstanceLabelKind::From,
-        ));
         let route_algo_inst_for_metrics = route_algo_inst.clone();
-        let traffic_metrics = Arc::new(TrafficMetricRecorder::new(
+        let traffic_metrics = Arc::new(TrafficMetricRecorder::for_network(
             my_peer_id,
-            traffic_tx_metrics,
-            traffic_control_tx_metrics,
-            traffic_rx_metrics,
-            traffic_control_rx_metrics,
+            stats_manager.clone(),
+            network_name.clone(),
             move |peer_id| {
                 let route_algo_inst = route_algo_inst_for_metrics.clone();
                 async move {
@@ -884,9 +843,7 @@ impl RouteInterface for PeerManagerRouteInterface {
             return ret;
         };
 
-        let networks = foreign_network_manager
-            .list_foreign_network_route_infos()
-            .await;
+        let networks = foreign_network_manager.list_foreign_network_route_infos();
         for info in networks {
             if info.peer_ids.is_empty() {
                 continue;

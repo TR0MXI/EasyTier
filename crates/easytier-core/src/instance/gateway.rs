@@ -44,15 +44,17 @@ impl<H: CoreInstanceHost> GatewayRuntime<H> {
         let stack =
             stack::StackGateways::new(services, runtime_host, connectivity, &wrapped_transport);
         let vpn_portal = portal::assemble(services, vpn_portal_config, &mut adapters)?;
+        #[cfg(feature = "proxy-cidr-monitor")]
+        let proxy_cidr_monitor =
+            ProxyCidrMonitorRuntime::new(adapters.proxy_cidr_monitor_enabled, services.events);
+        #[cfg(not(feature = "proxy-cidr-monitor"))]
+        let proxy_cidr_monitor = ProxyCidrMonitorRuntime::new((), services.events);
         Ok(Self {
             packet_proxy,
             wrapped_transport,
             stack,
             vpn_portal,
-            proxy_cidr_monitor: ProxyCidrMonitorRuntime::new(
-                adapters.proxy_cidr_monitor_enabled,
-                services.events,
-            ),
+            proxy_cidr_monitor,
             dhcp: DhcpRuntime::new(),
         })
     }

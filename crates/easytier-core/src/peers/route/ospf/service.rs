@@ -32,7 +32,7 @@ pub(super) struct PeerRouteServiceImpl {
 
     pub(super) interface: ArcSwapOption<RouteInterfaceBox>,
 
-    pub(super) cost_calculator: parking_lot::RwLock<Option<RouteCostCalculator>>,
+    pub(super) cost_calculator: parking_lot::RwLock<RouteCostCalculator>,
     pub(super) route_table: OspfRouteTable,
     pub(super) route_table_with_cost: OspfRouteTable,
     pub(super) foreign_network_maps: ArcSwap<ForeignNetworkRouteMaps>,
@@ -82,7 +82,7 @@ impl PeerRouteServiceImpl {
 
             interface: ArcSwapOption::empty(),
 
-            cost_calculator: parking_lot::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
+            cost_calculator: parking_lot::RwLock::new(Box::new(DefaultRouteCostCalculator)),
 
             route_table: OspfRouteTable::new(),
             route_table_with_cost: OspfRouteTable::new(),
@@ -145,7 +145,7 @@ impl PeerRouteServiceImpl {
         self.public_ipv6_service.lock().upgrade()
     }
 
-    fn notify_public_ipv6_route_change(&self) -> bool {
+    pub(super) fn notify_public_ipv6_route_change(&self) -> bool {
         self.public_ipv6_service()
             .map(|service| service.handle_route_change())
             .unwrap_or(false)
@@ -192,10 +192,6 @@ impl PeerRouteServiceImpl {
         self.sessions
             .remove_if(&dst_peer_id, |_, current| Arc::ptr_eq(current, &session));
         shrink_dashmap(&self.sessions, None);
-    }
-
-    pub(super) fn list_session_peers(&self) -> Vec<PeerId> {
-        self.sessions.iter().map(|x| *x.key()).collect()
     }
 
     pub fn mark_interface_peers_dirty(&self) {
@@ -473,28 +469,16 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn update_route_table(&self) {
-        if let Some(calc) = self.cost_calculator.write().as_mut() {
-            calc.begin_update();
-        }
-
-        let calc_locked = self.cost_calculator.read();
-        let calc = calc_locked
-            .as_ref()
-            .expect("OSPF route cost calculator is always installed");
+        self.cost_calculator.write().begin_update();
+        let calc = self.cost_calculator.read();
         let route_snapshot = self.local_route_snapshot();
 
         self.route_table.build_dual_from_snapshot(
             &self.route_table_with_cost,
             self.my_peer_id,
             &route_snapshot,
-            calc,
+            &*calc,
         );
-
-        drop(calc_locked);
-
-        if let Some(calc) = self.cost_calculator.write().as_mut() {
-            calc.end_update();
-        }
     }
 
     pub(super) fn update_foreign_network_owner_map(&self) {
@@ -533,11 +517,7 @@ impl PeerRouteServiceImpl {
     }
 
     pub(super) fn cost_calculator_need_update(&self) -> bool {
-        self.cost_calculator
-            .read()
-            .as_ref()
-            .map(|x| x.need_update())
-            .unwrap_or(false)
+        self.cost_calculator.read().need_update()
     }
 
     pub(super) fn handle_peer_context_event(&self, _event: &PeerContextEvent) {
@@ -646,6 +626,7 @@ impl PeerRouteServiceImpl {
 
         self.synced_route_info
             .verify_and_update_all_current_group_trusts(
+                self.my_peer_id,
                 &self.settings.acl_group_declarations(),
                 trust_admin_groups_without_proof,
             );
@@ -720,6 +701,7 @@ impl PeerRouteServiceImpl {
         self.peer_info_last_update.store(Instant::now());
     }
 
+    #[cfg(feature = "proxy-cidr-monitor")]
     pub(super) fn get_peer_info_last_update(&self) -> Instant {
         self.peer_info_last_update.load()
     }

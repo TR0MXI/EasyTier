@@ -79,13 +79,16 @@ fn cleanup_task_restarts_after_its_runtime_stops() {
         });
 }
 
-#[tokio::test]
-async fn test_label_set() {
+#[test]
+fn test_label_set() {
     let labels = LabelSet::new()
         .with_label("peer_id", "peer1")
         .with_label("method", "ping");
 
-    assert_eq!(labels.to_key(), "method=ping,peer_id=peer1");
+    assert_eq!(
+        labels.labels(),
+        &[Label::new("method", "ping"), Label::new("peer_id", "peer1")]
+    );
 
     let instance_labels = LabelSet::new()
         .with_label_type(LabelType::NetworkName("default".to_string()))
@@ -97,8 +100,12 @@ async fn test_label_set() {
         ));
 
     assert_eq!(
-        instance_labels.to_key(),
-        "from_instance_id=9b7d4368-b688-4897-a1f4-b6caaed9e8a6,network_name=default,to_instance_id=87ede5a2-9c3d-492d-9bbe-989b9d07e742"
+        instance_labels.labels(),
+        &[
+            Label::new("from_instance_id", "9b7d4368-b688-4897-a1f4-b6caaed9e8a6"),
+            Label::new("network_name", "default"),
+            Label::new("to_instance_id", "87ede5a2-9c3d-492d-9bbe-989b9d07e742"),
+        ]
     );
 }
 

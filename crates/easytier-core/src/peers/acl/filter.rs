@@ -266,33 +266,14 @@ impl AclFilter {
         ))
     }
 
-    /// 处理 ACL 判定结果，并按配置记录日志。
+    /// 处理 ACL 判定结果并更新全局统计。
     pub fn handle_acl_result(
         &self,
         result: &AclResult,
-        packet_info: &PacketInfo,
+        _packet_info: &PacketInfo,
         chain_type: ChainType,
         processor: &AclProcessor,
     ) {
-        if result.should_log
-            && let Some(ref log_context) = result.log_context
-        {
-            let log_message = log_context.to_message();
-            tracing::info!(
-                src_ip = %packet_info.src_ip,
-                dst_ip = %packet_info.dst_ip,
-                src_port = packet_info.src_port,
-                dst_port = packet_info.dst_port,
-                src_group = packet_info.src_groups.join(","),
-                dst_group = packet_info.dst_groups.join(","),
-                protocol = ?packet_info.protocol,
-                action = ?result.action,
-                rule = result.matched_rule_str().as_deref().unwrap_or("unknown"),
-                chain_type = ?chain_type,
-                "ACL: {}", log_message
-            );
-        }
-
         // 更新处理器中的全局统计。
         match result.action {
             Action::Allow => {
@@ -453,8 +434,6 @@ mod tests {
         sync::Arc,
     };
 
-    use crate::foundation::time::Instant;
-
     use easytier_proto::acl::{Acl, AclV1, Action, Chain, ChainType, Protocol, Rule};
 
     use crate::{
@@ -609,12 +588,31 @@ mod tests {
     }
 
     #[test]
-    fn classify_chain_type_keeps_unspecified_ipv4_as_forward_when_no_local_ipv4() {
-        let packet_info = packet_info(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-
-        let chain = AclFilter::classify_chain_type(true, &packet_info, || None, |_| false);
-
-        assert_eq!(chain, ChainType::Forward);
+    fn classify_chain_type_handles_unspecified_ipv4_and_public_ipv6_lease() {
+        let leased_ipv6 = Ipv6Addr::new(0x2001, 0xdb8, 0x100, 0, 0, 0, 0, 0x123);
+        let non_local_ipv6 = Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 2, 0, 0, 0, 0x100);
+        for (label, dst_ip, expected) in [
+            (
+                "unspecified ipv4 without local ipv4",
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                ChainType::Forward,
+            ),
+            (
+                "public ipv6 lease",
+                IpAddr::V6(leased_ipv6),
+                ChainType::Inbound,
+            ),
+            (
+                "non-local ipv6",
+                IpAddr::V6(non_local_ipv6),
+                ChainType::Forward,
+            ),
+        ] {
+            let info = packet_info(dst_ip);
+            let chain =
+                AclFilter::classify_chain_type(true, &info, || None, |ip| ip == leased_ipv6);
+            assert_eq!(chain, expected, "{label}");
+        }
     }
 
     #[test]
@@ -671,30 +669,6 @@ mod tests {
                 &TestRoute,
             ));
         }
-    }
-
-    #[test]
-    fn classify_chain_type_treats_public_ipv6_lease_as_inbound() {
-        let leased_ipv6 = Ipv6Addr::new(0x2001, 0xdb8, 0x100, 0, 0, 0, 0, 0x123);
-        let packet_info = packet_info(IpAddr::V6(leased_ipv6));
-
-        let chain =
-            AclFilter::classify_chain_type(true, &packet_info, || None, |ip| ip == leased_ipv6);
-
-        assert_eq!(chain, ChainType::Inbound);
-    }
-
-    #[test]
-    fn classify_chain_type_keeps_non_local_ipv6_as_forward() {
-        let leased_ipv6 = Ipv6Addr::new(0x2001, 0xdb8, 0x100, 0, 0, 0, 0, 0x123);
-        let packet_info = packet_info(IpAddr::V6(Ipv6Addr::new(
-            0x2001, 0xdb8, 0xffff, 2, 0, 0, 0, 0x100,
-        )));
-
-        let chain =
-            AclFilter::classify_chain_type(true, &packet_info, || None, |ip| ip == leased_ipv6);
-
-        assert_eq!(chain, ChainType::Forward);
     }
 
     // IPv6 测试包同时包含扩展首部和分片首部，偏移为零表示原子分片；IPv4 使用未分片包。
@@ -819,7 +793,8 @@ mod tests {
         async fn get_peer_info(&self, _: u32) -> Option<crate::proto::peer_rpc::RoutePeerInfo> {
             unreachable!()
         }
-        async fn get_peer_info_last_update_time(&self) -> Instant {
+        #[cfg(feature = "proxy-cidr-monitor")]
+        async fn get_peer_info_last_update_time(&self) -> crate::foundation::time::Instant {
             unreachable!()
         }
         fn get_peer_groups(&self, _: u32) -> Arc<Vec<String>> {

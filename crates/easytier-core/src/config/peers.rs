@@ -145,6 +145,39 @@ impl AclRuleConfig {
             .collect()
     }
 
+    fn push_whitelist_rules(
+        rules: &mut Vec<Rule>,
+        protocol: Protocol,
+        label: &str,
+        ports: Vec<String>,
+        priority: u32,
+        stateful: bool,
+    ) {
+        let name = format!("{}_whitelist", label.to_ascii_lowercase());
+        rules.push(Rule {
+            name: name.clone(),
+            description: format!("Auto-generated {label} whitelist rule"),
+            priority,
+            enabled: true,
+            protocol: protocol as i32,
+            ports,
+            action: Action::Allow as i32,
+            stateful,
+            ..Default::default()
+        });
+        rules.push(Rule {
+            name: format!("{name}_deny_other"),
+            description: format!("Auto-generated {label} whitelist rule to deny other ports"),
+            priority: 0,
+            enabled: true,
+            protocol: protocol as i32,
+            ports: vec!["0-65535".to_string()],
+            action: Action::Drop as i32,
+            stateful: false,
+            ..Default::default()
+        });
+    }
+
     fn generate_acl_from_whitelists(&mut self) -> anyhow::Result<()> {
         if self.tcp_whitelist.is_empty() && self.udp_whitelist.is_empty() {
             return Ok(());
@@ -163,79 +196,27 @@ impl AclRuleConfig {
 
         if !self.tcp_whitelist.is_empty() {
             let tcp_ports = Self::parse_port_list(&self.tcp_whitelist)?;
-            inbound_chain.rules.push(Rule {
-                name: "tcp_whitelist".to_string(),
-                description: "Auto-generated TCP whitelist rule".to_string(),
-                priority: rule_priority,
-                enabled: true,
-                protocol: Protocol::Tcp as i32,
-                ports: tcp_ports,
-                source_ips: vec![],
-                destination_ips: vec![],
-                source_ports: vec![],
-                action: Action::Allow as i32,
-                rate_limit: 0,
-                burst_limit: 0,
-                stateful: true,
-                source_groups: vec![],
-                destination_groups: vec![],
-            });
-            inbound_chain.rules.push(Rule {
-                name: "tcp_whitelist_deny_other".to_string(),
-                description: "Auto-generated TCP whitelist rule to deny other ports".to_string(),
-                priority: 0,
-                enabled: true,
-                protocol: Protocol::Tcp as i32,
-                ports: vec!["0-65535".to_string()],
-                source_ips: vec![],
-                destination_ips: vec![],
-                source_ports: vec![],
-                action: Action::Drop as i32,
-                rate_limit: 0,
-                burst_limit: 0,
-                stateful: false,
-                source_groups: vec![],
-                destination_groups: vec![],
-            });
-            rule_priority -= 1;
+            Self::push_whitelist_rules(
+                &mut inbound_chain.rules,
+                Protocol::Tcp,
+                "TCP",
+                tcp_ports,
+                rule_priority,
+                true,
+            );
+            rule_priority = rule_priority.saturating_sub(1);
         }
 
         if !self.udp_whitelist.is_empty() {
             let udp_ports = Self::parse_port_list(&self.udp_whitelist)?;
-            inbound_chain.rules.push(Rule {
-                name: "udp_whitelist".to_string(),
-                description: "Auto-generated UDP whitelist rule".to_string(),
-                priority: rule_priority,
-                enabled: true,
-                protocol: Protocol::Udp as i32,
-                ports: udp_ports,
-                source_ips: vec![],
-                destination_ips: vec![],
-                source_ports: vec![],
-                action: Action::Allow as i32,
-                rate_limit: 0,
-                burst_limit: 0,
-                stateful: false,
-                source_groups: vec![],
-                destination_groups: vec![],
-            });
-            inbound_chain.rules.push(Rule {
-                name: "udp_whitelist_deny_other".to_string(),
-                description: "Auto-generated UDP whitelist rule to deny other ports".to_string(),
-                priority: 0,
-                enabled: true,
-                protocol: Protocol::Udp as i32,
-                ports: vec!["0-65535".to_string()],
-                source_ips: vec![],
-                destination_ips: vec![],
-                source_ports: vec![],
-                action: Action::Drop as i32,
-                rate_limit: 0,
-                burst_limit: 0,
-                stateful: false,
-                source_groups: vec![],
-                destination_groups: vec![],
-            });
+            Self::push_whitelist_rules(
+                &mut inbound_chain.rules,
+                Protocol::Udp,
+                "UDP",
+                udp_ports,
+                rule_priority,
+                false,
+            );
         }
 
         let acl = self.acl.get_or_insert_with(Acl::default);
@@ -272,7 +253,7 @@ impl AclRuleConfig {
 }
 
 /// 公网 IPv6 前缀提供方配置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicIpv6ProviderConfig {
     /// 是否启用前缀提供服务。
     pub provider_enabled: bool,
@@ -454,30 +435,25 @@ pub(crate) fn check_network_in_relay_whitelist(
 pub(crate) fn peer_acl_groups(
     acl: Option<&Acl>,
 ) -> (Vec<PeerGroupIdentity>, Vec<PeerGroupIdentity>) {
-    let group = acl
+    let Some(group) = acl
         .and_then(|acl| acl.acl_v1.as_ref())
-        .and_then(|acl| acl.group.as_ref());
-    let declarations = group.map_or_else(Vec::new, |group| {
-        group
-            .declares
-            .iter()
-            .map(|identity| PeerGroupIdentity {
-                group_name: identity.group_name.clone(),
-                group_secret: identity.group_secret.clone(),
-            })
-            .collect()
-    });
-    let memberships = group.map_or_else(Vec::new, |group| {
-        group
-            .declares
-            .iter()
-            .filter(|identity| group.members.contains(&identity.group_name))
-            .map(|identity| PeerGroupIdentity {
-                group_name: identity.group_name.clone(),
-                group_secret: identity.group_secret.clone(),
-            })
-            .collect()
-    });
+        .and_then(|acl| acl.group.as_ref())
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let declarations: Vec<PeerGroupIdentity> = group
+        .declares
+        .iter()
+        .map(|identity| PeerGroupIdentity {
+            group_name: identity.group_name.clone(),
+            group_secret: identity.group_secret.clone(),
+        })
+        .collect();
+    let memberships = declarations
+        .iter()
+        .filter(|identity| group.members.contains(&identity.group_name))
+        .cloned()
+        .collect();
     (declarations, memberships)
 }
 
@@ -525,7 +501,35 @@ mod tests {
         assert_eq!(chain.name, "inbound_whitelist");
         assert_eq!(chain.rules.len(), 4);
         assert_eq!(chain.rules[0].ports, ["80", "8000-9000"]);
+        assert_eq!(chain.rules[0].priority, 1000);
         assert_eq!(chain.rules[2].ports, ["53"]);
+        assert_eq!(chain.rules[2].priority, 999);
+    }
+
+    #[test]
+    fn whitelist_zero_priority_saturates_without_underflow() {
+        let tcp_only = AclRuleConfig {
+            tcp_whitelist: vec!["80".to_string()],
+            whitelist_priority: Some(0),
+            ..Default::default()
+        }
+        .build()
+        .unwrap()
+        .unwrap();
+        assert_eq!(tcp_only.acl_v1.unwrap().chains[0].rules[0].priority, 0);
+
+        let both = AclRuleConfig {
+            tcp_whitelist: vec!["80".to_string()],
+            udp_whitelist: vec!["53".to_string()],
+            whitelist_priority: Some(0),
+            ..Default::default()
+        }
+        .build()
+        .unwrap()
+        .unwrap();
+        let rules = &both.acl_v1.unwrap().chains[0].rules;
+        assert_eq!(rules[0].priority, 0);
+        assert_eq!(rules[2].priority, 0);
     }
 
     #[test]

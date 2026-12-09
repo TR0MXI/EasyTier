@@ -19,7 +19,7 @@ pub(crate) use hole_punch::{
 use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// 在连接写入端为中继包分配序号并加密载荷。
 pub(crate) trait RelayEncryptor: Send + Sync {
@@ -201,15 +201,20 @@ impl ZCPacket {
         self.inner.get_mut(offset..)
     }
 
-    /// 分配网卡数据包缓冲区。
-    pub fn new_nic_packet() -> Self {
-        Self {
-            inner: BytesMut::new(),
-            packet_type: ZCPacketType::NIC,
-            flow_key: None,
-            batch: None,
-            relay_encryptor: None,
-        }
+    fn header_ref<H: FromBytes + KnownLayout + Immutable>(
+        &self,
+        offset: fn(&ZCPacketOffsets) -> usize,
+    ) -> Option<&H> {
+        let bytes = self.bytes_from_offset(offset(&self.packet_type.get_packet_offsets()))?;
+        H::ref_from_prefix(bytes).ok().map(|(header, _)| header)
+    }
+
+    fn header_mut<H: FromBytes + IntoBytes + KnownLayout>(
+        &mut self,
+        offset: fn(&ZCPacketOffsets) -> usize,
+    ) -> Option<&mut H> {
+        let bytes = self.mut_bytes_from_offset(offset(&self.packet_type.get_packet_offsets()))?;
+        H::mut_from_prefix(bytes).ok().map(|(header, _)| header)
     }
 
     /// 接管已有缓冲区并指定其封装布局。
@@ -235,16 +240,6 @@ impl ZCPacket {
             PAYLOAD_OFFSET_FOR_NIC_PACKET + payload_len + TAIL_RESERVED_SIZE,
         );
         buf.resize(PAYLOAD_OFFSET_FOR_NIC_PACKET, 0);
-        Self::new_from_buf(buf, ZCPacketType::NIC)
-    }
-
-    /// 创建用于 TUN 交付的数据包。
-    pub fn new_for_tun(cap: usize, packet_info_len: usize) -> Self {
-        let header_len = PAYLOAD_OFFSET_FOR_NIC_PACKET
-            .checked_sub(packet_info_len)
-            .expect("packet information exceeds NIC header");
-        let mut buf = BytesMut::with_capacity(cap.max(header_len));
-        buf.resize(header_len, 0);
         Self::new_from_buf(buf, ZCPacketType::NIC)
     }
 
@@ -298,50 +293,22 @@ impl ZCPacket {
 
     /// 借用可修改的节点首部。
     pub fn mut_peer_manager_header(&mut self) -> Option<&mut PeerManagerHeader> {
-        let offset = self
-            .packet_type
-            .get_packet_offsets()
-            .peer_manager_header_offset;
-        let bytes = self.mut_bytes_from_offset(offset)?;
-        PeerManagerHeader::mut_from_prefix(bytes)
-            .ok()
-            .map(|(header, _)| header)
+        self.header_mut(|offsets| offsets.peer_manager_header_offset)
     }
 
     /// 借用可修改的 TCP 隧道首部。
     pub fn mut_tcp_tunnel_header(&mut self) -> Option<&mut TCPTunnelHeader> {
-        let offset = self
-            .packet_type
-            .get_packet_offsets()
-            .tcp_tunnel_header_offset;
-        let bytes = self.mut_bytes_from_offset(offset)?;
-        TCPTunnelHeader::mut_from_prefix(bytes)
-            .ok()
-            .map(|(header, _)| header)
+        self.header_mut(|offsets| offsets.tcp_tunnel_header_offset)
     }
 
     /// 借用可修改的 UDP 隧道首部。
     pub fn mut_udp_tunnel_header(&mut self) -> Option<&mut UDPTunnelHeader> {
-        let offset = self
-            .packet_type
-            .get_packet_offsets()
-            .udp_tunnel_header_offset;
-        let bytes = self.mut_bytes_from_offset(offset)?;
-        UDPTunnelHeader::mut_from_prefix(bytes)
-            .ok()
-            .map(|(header, _)| header)
+        self.header_mut(|offsets| offsets.udp_tunnel_header_offset)
     }
 
     /// 借用可修改的 WireGuard 隧道首部。
     pub fn mut_wg_tunnel_header(&mut self) -> Option<&mut WGTunnelHeader> {
-        let offset = self
-            .packet_type
-            .get_packet_offsets()
-            .wg_tunnel_header_offset;
-        let bytes = self.mut_bytes_from_offset(offset)?;
-        WGTunnelHeader::mut_from_prefix(bytes)
-            .ok()
-            .map(|(header, _)| header)
+        self.header_mut(|offsets| offsets.wg_tunnel_header_offset)
     }
 
     /// 借用有效载荷字节。
@@ -357,26 +324,12 @@ impl ZCPacket {
 
     /// 读取节点管理首部。
     pub fn peer_manager_header(&self) -> Option<&PeerManagerHeader> {
-        let offset = self
-            .packet_type
-            .get_packet_offsets()
-            .peer_manager_header_offset;
-        let bytes = self.bytes_from_offset(offset)?;
-        PeerManagerHeader::ref_from_prefix(bytes)
-            .ok()
-            .map(|(header, _)| header)
+        self.header_ref(|offsets| offsets.peer_manager_header_offset)
     }
 
     /// 读取 UDP 隧道首部。
     pub fn udp_tunnel_header(&self) -> Option<&UDPTunnelHeader> {
-        let offset = self
-            .packet_type
-            .get_packet_offsets()
-            .udp_tunnel_header_offset;
-        let bytes = self.bytes_from_offset(offset)?;
-        UDPTunnelHeader::ref_from_prefix(bytes)
-            .ok()
-            .map(|(header, _)| header)
+        self.header_ref(|offsets| offsets.udp_tunnel_header_offset)
     }
 
     /// 借用 UDP 隧道的载荷。
@@ -386,17 +339,6 @@ impl ZCPacket {
             .get_packet_offsets()
             .udp_tunnel_header_offset
             + UDP_TUNNEL_HEADER_SIZE..]
-    }
-
-    /// 取得可独立持有的 UDP 载荷字节。
-    pub fn udp_payload_bytes(mut self) -> BytesMut {
-        self.inner.advance(
-            self.packet_type
-                .get_packet_offsets()
-                .udp_tunnel_header_offset
-                + UDP_TUNNEL_HEADER_SIZE,
-        );
-        self.inner
     }
 
     /// 返回有效载荷的长度。
@@ -562,12 +504,6 @@ impl ZCPacket {
         Some((peer_manager_header, payload_len))
     }
 
-    /// 取出外部网络封装中的节点包。
-    pub fn foreign_network_packet(self) -> Self {
-        self.try_into_foreign_network_packet()
-            .expect("foreign_network_packet requires validated frames")
-    }
-
     pub(crate) fn try_into_foreign_network_packet(mut self) -> Option<Self> {
         let batch = self.batch.take();
         let hdr = self.foreign_network_hdr()?;
@@ -602,6 +538,22 @@ impl ZCPacket {
     }
 }
 
+pub(crate) fn new_udp_packet<F>(fill_header: F, udp_body: &[u8]) -> ZCPacket
+where
+    F: FnOnce(&mut UDPTunnelHeader),
+{
+    let mut buf = BytesMut::new();
+    buf.resize(UDP_TUNNEL_HEADER_SIZE + udp_body.len(), 0);
+    buf[UDP_TUNNEL_HEADER_SIZE..].copy_from_slice(udp_body);
+
+    let mut packet = ZCPacket::new_from_buf(buf, ZCPacketType::UDP);
+    let header = packet
+        .mut_udp_tunnel_header()
+        .expect("new_udp_packet reserved UDP_TUNNEL_HEADER_SIZE bytes for the header");
+    fill_header(header);
+    packet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,18 +571,10 @@ mod tests {
 
     impl ZCPacket {
         fn tcp_tunnel_header(&self) -> Option<&TCPTunnelHeader> {
-            let offset = self
-                .packet_type
-                .get_packet_offsets()
-                .tcp_tunnel_header_offset;
-            let bytes = self.bytes_from_offset(offset)?;
-            TCPTunnelHeader::ref_from_prefix(bytes)
-                .ok()
-                .map(|(header, _)| header)
+            self.header_ref(|offsets| offsets.tcp_tunnel_header_offset)
         }
     }
 
-    #[cfg(feature = "aes-gcm")]
     #[test]
     fn foreign_envelope_validates_name_and_entire_inner_header() {
         let inner = ZCPacket::new_with_payload(b"x");
@@ -657,6 +601,11 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
     #[test]
     fn rpc_batch_foreign_wrapping_preserves_each_wire_packet() {
         let packets: Vec<_> = (0u32..207)
@@ -688,7 +637,8 @@ mod tests {
             );
         }
         let restored: Vec<_> = wrapped
-            .foreign_network_packet()
+            .try_into_foreign_network_packet()
+            .unwrap()
             .into_batch()
             .map(|mut packet| {
                 assert!(packet.peer_manager_header().unwrap().is_encrypted());
@@ -720,18 +670,13 @@ mod tests {
 
         assert_eq!(packet.payload(), b"hello world");
         assert_eq!(packet.payload_len(), 11);
-        println!("{:?}", packet.inner);
 
         let tcp_packet = packet.convert_type(ZCPacketType::TCP).into_bytes();
         assert_eq!(&tcp_packet[..1], b"\x0b");
-        println!("{:?}", tcp_packet);
     }
 
     #[test]
-    fn initializes_new_tun_and_converted_headers() {
-        let prefix_len = ZCPacketType::NIC.get_packet_offsets().payload_offset - 4;
-        assert_eq!(&ZCPacket::new_for_tun(0, 4).inner[..], vec![0; prefix_len]);
-
+    fn initializes_converted_headers() {
         let source = ZCPacket::new_with_payload(b"payload").convert_type(ZCPacketType::DummyTunnel);
         let expected_body = source.tunnel_payload().to_vec();
         let converted = source.convert_type(ZCPacketType::TCP);

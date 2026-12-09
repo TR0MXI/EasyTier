@@ -276,7 +276,15 @@ impl AttachedPeerRuntime {
     pub fn peer_id(&self) -> PeerId {
         self.peer_manager.my_peer_id()
     }
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(
+            feature = "aes-gcm",
+            feature = "openssl-crypto",
+            feature = "ring-crypto",
+            feature = "chacha20"
+        )
+    ))]
     fn credential_id(&self) -> Option<uuid::Uuid> {
         self.cleanup_resources
             .lock()
@@ -333,7 +341,13 @@ impl AttachedPeerRuntime {
                     pause.started.notify_one();
                     pause.resume.notified().await;
                 }
-                cleanup(network_peer_manager, peer_manager, connections).await;
+                cleanup_partial(
+                    network_peer_manager,
+                    peer_manager,
+                    Some((connections.attached_peer_id, connections.network_conn_id)),
+                    Some((connections.network_peer_id, connections.attached_conn_id)),
+                )
+                .await;
                 #[cfg(test)]
                 if let Some(pause) = cleanup_pause {
                     pause.finished.notify_one();
@@ -447,45 +461,28 @@ fn build_peer_snapshot(
     Ok((snapshot, credential_public_key))
 }
 
-async fn cleanup(
-    network_peer_manager: Arc<PeerManagerCore>,
-    attached_peer_manager: Arc<PeerManagerCore>,
-    connections: AttachedConnections,
-) {
-    cleanup_partial(
-        network_peer_manager,
-        attached_peer_manager,
-        Some((connections.attached_peer_id, connections.network_conn_id)),
-        Some((connections.network_peer_id, connections.attached_conn_id)),
-    )
-    .await;
-}
-
 async fn cleanup_partial(
     network_peer_manager: Arc<PeerManagerCore>,
     attached_peer_manager: Arc<PeerManagerCore>,
     network_connection: Option<(PeerId, PeerConnId)>,
     attached_connection: Option<(PeerId, PeerConnId)>,
 ) {
-    if let (Some((attached_peer_id, network_conn_id)), Some((network_peer_id, attached_conn_id))) =
-        (network_connection, attached_connection)
-    {
-        let _ = tokio::join!(
-            network_peer_manager.close_peer_conn(attached_peer_id, &network_conn_id),
-            attached_peer_manager.close_peer_conn(network_peer_id, &attached_conn_id),
-        );
-    } else {
-        if let Some((attached_peer_id, network_conn_id)) = network_connection {
-            let _ = network_peer_manager
-                .close_peer_conn(attached_peer_id, &network_conn_id)
-                .await;
-        }
-        if let Some((network_peer_id, attached_conn_id)) = attached_connection {
-            let _ = attached_peer_manager
-                .close_peer_conn(network_peer_id, &attached_conn_id)
-                .await;
-        }
-    }
+    tokio::join!(
+        async {
+            if let Some((attached_peer_id, network_conn_id)) = network_connection {
+                let _ = network_peer_manager
+                    .close_peer_conn(attached_peer_id, &network_conn_id)
+                    .await;
+            }
+        },
+        async {
+            if let Some((network_peer_id, attached_conn_id)) = attached_connection {
+                let _ = attached_peer_manager
+                    .close_peer_conn(network_peer_id, &attached_conn_id)
+                    .await;
+            }
+        },
+    );
     if let Some((attached_peer_id, _)) = network_connection {
         let _ = network_peer_manager
             .get_peer_map()

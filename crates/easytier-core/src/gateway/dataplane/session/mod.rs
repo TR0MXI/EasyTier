@@ -231,6 +231,26 @@ where
         Ok((operation_id, admission.cancellation))
     }
 
+    fn admit_resource<R>(
+        &self,
+        resource_id: DataPlaneResourceId,
+        kind: DataPlaneOperationKind,
+        reserved_result_bytes: usize,
+        reserves_resource: bool,
+        lookup: impl FnOnce(&SessionState, DataPlaneResourceId) -> DataPlaneResult<R>,
+    ) -> DataPlaneResult<(R, DataPlaneOperationId, CancellationToken)> {
+        let mut state = self.lock_state();
+        let resource = lookup(&state, resource_id)?;
+        let (operation_id, cancel) = self.admit_locked(
+            &mut state,
+            kind,
+            Some(resource_id),
+            reserved_result_bytes,
+            reserves_resource,
+        )?;
+        Ok((resource, operation_id, cancel))
+    }
+
     pub(super) fn require_read_size(&self, max_len: usize) -> DataPlaneResult<()> {
         if max_len > self.limits.max_read_size {
             return Err(Self::error(
@@ -338,7 +358,7 @@ where
         let result = match result {
             PendingOperationResult::TcpConnected { stream, peer_addr } => {
                 let local_addr = stream.local_addr();
-                let stream = Self::insert_tcp_resource_locked(resources, stream)?;
+                let stream = Self::insert_resource_locked(resources, ResourceIo::tcp(stream))?;
                 DataPlaneOperationResult::TcpConnected {
                     stream,
                     local_addr,
@@ -347,7 +367,8 @@ where
             }
             PendingOperationResult::TcpBound(listener) => {
                 let local_addr = listener.local_addr();
-                let listener = Self::insert_listener_resource_locked(resources, listener)?;
+                let listener =
+                    Self::insert_resource_locked(resources, ResourceIo::tcp_listener(listener))?;
                 DataPlaneOperationResult::TcpBound {
                     listener,
                     local_addr,
@@ -355,7 +376,7 @@ where
             }
             PendingOperationResult::TcpAccepted { stream, peer_addr } => {
                 let local_addr = stream.local_addr();
-                let stream = Self::insert_tcp_resource_locked(resources, stream)?;
+                let stream = Self::insert_resource_locked(resources, ResourceIo::tcp(stream))?;
                 DataPlaneOperationResult::TcpAccepted {
                     stream,
                     local_addr,
@@ -369,7 +390,7 @@ where
             PendingOperationResult::TcpWriteShutdown => DataPlaneOperationResult::TcpWriteShutdown,
             PendingOperationResult::UdpBound(socket) => {
                 let local_addr = socket.local_addr();
-                let socket = Self::insert_udp_resource_locked(resources, socket)?;
+                let socket = Self::insert_resource_locked(resources, ResourceIo::udp(socket))?;
                 DataPlaneOperationResult::UdpBound { socket, local_addr }
             }
             PendingOperationResult::UdpReceived {
@@ -557,24 +578,18 @@ where
         ready();
 
         let mut state = state;
+        let should_wait = |state: &mut SessionState| {
+            !state.broker.has_completions()
+                && state.lifecycle != SessionLifecycle::Stopped
+                && state.broker.wake_generation() == wake_generation
+        };
         match timeout {
             Some(timeout) => {
-                self.completion_condvar.wait_while_for(
-                    &mut state,
-                    |state| {
-                        !state.broker.has_completions()
-                            && state.lifecycle != SessionLifecycle::Stopped
-                            && state.broker.wake_generation() == wake_generation
-                    },
-                    timeout,
-                );
+                self.completion_condvar
+                    .wait_while_for(&mut state, should_wait, timeout);
             }
             None => {
-                self.completion_condvar.wait_while(&mut state, |state| {
-                    !state.broker.has_completions()
-                        && state.lifecycle != SessionLifecycle::Stopped
-                        && state.broker.wake_generation() == wake_generation
-                });
+                self.completion_condvar.wait_while(&mut state, should_wait);
             }
         }
         state.broker.has_completions()
@@ -588,8 +603,7 @@ where
         state.resources.reserved = 0;
         state.retained_result_bytes = 0;
         drop(state);
-        self.completion_condvar.notify_all();
-        self.completion_notify.notify_one();
+        self.notify_completion();
     }
 
     /// 异步等待完成队列的通知。
@@ -702,8 +716,7 @@ where
         state.resources.entries.clear();
         drop(state);
         self.consumer_lease.lock().take();
-        self.completion_condvar.notify_all();
-        self.completion_notify.notify_one();
+        self.notify_completion();
         if notify {
             tracing::trace!("data-plane session queued stop completions");
         }

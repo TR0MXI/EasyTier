@@ -5,10 +5,6 @@
 //! - **读多写少、需要无锁遍历或快照**：优先使用 [`SharedArcMap`]（或 `easytier_utils::collections::SharedMap`）与 `arc_swap::ArcSwap`。
 //! - **同步短临界区**：统一使用 `parking_lot::{Mutex, RwLock}`；仅在跨 `.await` 持锁时使用 `tokio::sync::{Mutex, RwLock}`。
 
-/// 按时间淘汰条目的集合。
-pub mod expiring_set {
-    pub use easytier_utils::collections::ExpiringSet;
-}
 #[cfg(any(feature = "proxy-smoltcp-stack", feature = "encoded-rpc-session", test))]
 pub(crate) mod operation_broker;
 pub use easytier_utils::collections::SharedArcMap;

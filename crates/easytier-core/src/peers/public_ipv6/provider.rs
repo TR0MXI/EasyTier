@@ -211,7 +211,7 @@ impl PublicIpv6ProviderRuntime {
             anyhow::bail!("public IPv6 provider is enabled but no host adapter was provided");
         }
         if let Some(service) = &self.service {
-            service.apply_config().await;
+            service.reconcile_now().await;
         }
         Ok(())
     }
@@ -233,7 +233,7 @@ impl PublicIpv6ProviderRuntime {
         let Some(service) = &self.service else {
             return false;
         };
-        let applied = service.apply_config().await;
+        let applied = service.reconcile_now().await;
         service.start().await;
         applied
     }
@@ -328,11 +328,6 @@ impl PublicIpv6ProviderService {
             "skipping public IPv6 provider reconcile because config kept changing"
         );
         true
-    }
-
-    /// 应用新的提供方配置。
-    pub async fn apply_config(&self) -> bool {
-        self.reconcile_now().await
     }
 
     /// 启动后台协调任务。

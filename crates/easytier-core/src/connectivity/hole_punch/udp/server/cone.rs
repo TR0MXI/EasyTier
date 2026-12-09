@@ -1,21 +1,21 @@
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use crate::{
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
+    proto::peer_rpc::SendPunchPacketConeRequest,
     socket::udp::VirtualUdpSocket,
 };
 
-use super::super::SendPunchPacketCone;
-
 pub async fn send_cone_hole_punch_packets<S>(
     udp: Arc<S>,
-    request: &SendPunchPacketCone,
+    dest_addr: SocketAddr,
+    request: &SendPunchPacketConeRequest,
     mut observer: crate::socket::udp::UdpHolePunchObserver,
 ) -> anyhow::Result<()>
 where
     S: VirtualUdpSocket + 'static,
 {
-    let dest_ip = request.dest_addr.ip();
+    let dest_ip = dest_addr.ip();
     if dest_ip.is_unspecified() || dest_ip.is_multicast() {
         anyhow::bail!(
             "send_punch_packet_for_cone dest_ip is malformed: {:?}",
@@ -36,14 +36,10 @@ where
     let punch_packet =
         new_hole_punch_packet(request.transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
     let punch_bytes = punch_packet.as_ref();
-    let send_batch = |dest_addr| async move {
+    let send_batch = |addr| async move {
         for _ in 0..packet_count_per_batch {
-            if let Err(err) = udp.send_to(punch_bytes, dest_addr).await {
-                tracing::error!(
-                    ?err,
-                    ?dest_addr,
-                    "failed to send hole punch packet to dest addr"
-                );
+            if let Err(err) = udp.send_to(punch_bytes, addr).await {
+                tracing::error!(?err, ?addr, "failed to send hole punch packet to dest addr");
             }
         }
     };
@@ -51,8 +47,8 @@ where
     for _ in 0..packet_batch_count {
         tracing::info!(?request, "sending hole punching packet");
 
-        send_batch(request.dest_addr).await;
-        if let Some(addr) = observed_addr.filter(|addr| *addr != request.dest_addr) {
+        send_batch(dest_addr).await;
+        if let Some(addr) = observed_addr.filter(|addr| *addr != dest_addr) {
             send_batch(addr).await;
         }
         let interval =
@@ -64,7 +60,7 @@ where
                 addr = observer.wait_for_source_addr() => {
                     let addr = addr?;
                     observed_addr = Some(addr);
-                    if addr != request.dest_addr {
+                    if addr != dest_addr {
                         send_batch(addr).await;
                     }
                     interval.await;

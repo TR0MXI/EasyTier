@@ -376,23 +376,19 @@ impl<H: CoreInstanceHost> ConnectivityRuntime<H> {
         let udp_hole_punch = self.udp_hole_punch.as_ref().map(Arc::downgrade);
 
         slot.replace(AbortOnDropHandle::new(tokio::spawn(async move {
+            fn sorted_dedup<T: Ord, U: Into<T>>(items: Vec<U>) -> Vec<T> {
+                let mut normalized: Vec<T> = items.into_iter().map(Into::into).collect();
+                normalized.sort_unstable();
+                normalized.dedup();
+                normalized
+            }
+
             let collect_fingerprint = || async {
                 let addrs = host.collect_ip_addrs(&context).await;
-                let mut v4s: Vec<Ipv4Addr> = addrs
-                    .interface_ipv4s
-                    .into_iter()
-                    .map(Ipv4Addr::from)
-                    .collect();
-                v4s.sort_unstable();
-                v4s.dedup();
-                let mut v6s: Vec<Ipv6Addr> = addrs
-                    .interface_ipv6s
-                    .into_iter()
-                    .map(Ipv6Addr::from)
-                    .collect();
-                v6s.sort_unstable();
-                v6s.dedup();
-                (v4s, v6s)
+                (
+                    sorted_dedup::<Ipv4Addr, _>(addrs.interface_ipv4s),
+                    sorted_dedup::<Ipv6Addr, _>(addrs.interface_ipv6s),
+                )
             };
 
             // 启动时立即采集初始基线，确保首个轮询周期内即可感知网络切换。

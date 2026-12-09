@@ -77,6 +77,20 @@ impl Default for ClientStatus {
     }
 }
 
+impl ClientStatus {
+    fn reset(&mut self, error: Option<String>) {
+        self.state = if error.is_some() {
+            PortalClientState::Error
+        } else {
+            PortalClientState::Offline
+        };
+        self.peer_id = None;
+        self.endpoint = None;
+        self.tunnel_ip = None;
+        self.error = error;
+    }
+}
+
 #[derive(Clone)]
 struct PortalClientTrafficMetrics {
     upload_bytes: CounterHandle,
@@ -109,14 +123,51 @@ impl PortalClientTrafficMetrics {
     }
 }
 
-struct PortalSessions<N: PortalNetwork> {
+struct PortalClientRegistry {
+    config: PortalRuntimeConfig,
+    traffic_metrics: BTreeMap<String, PortalClientTrafficMetrics>,
+}
+
+impl PortalClientRegistry {
+    fn new(config: PortalRuntimeConfig, stats: &StatsManager, network_name: &str) -> Self {
+        let traffic_metrics = config
+            .clients
+            .iter()
+            .map(|client| {
+                (
+                    client.name.clone(),
+                    PortalClientTrafficMetrics::new(stats, network_name, &client.name),
+                )
+            })
+            .collect();
+        Self {
+            config,
+            traffic_metrics,
+        }
+    }
+
+    fn client(&self, name: &str) -> Option<(PortalClientConfig, PortalClientTrafficMetrics)> {
+        let client = self
+            .config
+            .clients
+            .iter()
+            .find(|client| client.name == name)?;
+        let traffic = self.traffic_metrics.get(name)?;
+        Some((client.clone(), traffic.clone()))
+    }
+}
+
+struct PortalShared<N: PortalNetwork> {
     network: Arc<N>,
-    config: Arc<StdRwLock<PortalRuntimeConfig>>,
-    config_barrier: Arc<RwLock<()>>,
+    registry: Option<StdRwLock<PortalClientRegistry>>,
+    config_barrier: RwLock<()>,
     statuses: Arc<RwLock<BTreeMap<String, ClientStatus>>>,
-    session_locks: Arc<RwLock<BTreeMap<String, Arc<Mutex<()>>>>>,
-    traffic_metrics: Arc<StdRwLock<BTreeMap<String, PortalClientTrafficMetrics>>>,
+    session_locks: RwLock<BTreeMap<String, Arc<Mutex<()>>>>,
     events: Arc<dyn CoreEventSink>,
+}
+
+struct PortalSessions<N: PortalNetwork> {
+    shared: Arc<PortalShared<N>>,
     cancel: CancellationToken,
 }
 
@@ -129,17 +180,11 @@ struct PortalRuntime {
 /// 管理 VPN 入口及客户端的生命周期。
 pub(crate) struct PortalModule<N: PortalNetwork> {
     operation: Mutex<()>,
-    network: Arc<N>,
+    shared: Arc<PortalShared<N>>,
     #[cfg(any(feature = "web-client", test))]
     stats: Arc<StatsManager>,
     runtime_config: CoreRuntimeConfigStore,
-    config: Option<Arc<StdRwLock<PortalRuntimeConfig>>>,
-    config_barrier: Arc<RwLock<()>>,
     host: Option<Arc<dyn PortalHost>>,
-    events: Arc<dyn CoreEventSink>,
-    statuses: Arc<RwLock<BTreeMap<String, ClientStatus>>>,
-    session_locks: Arc<RwLock<BTreeMap<String, Arc<Mutex<()>>>>>,
-    traffic_metrics: Arc<StdRwLock<BTreeMap<String, PortalClientTrafficMetrics>>>,
     runtime: Mutex<Option<PortalRuntime>>,
 }
 
@@ -153,40 +198,27 @@ impl<N: PortalNetwork> PortalModule<N> {
         host: Option<Arc<dyn PortalHost>>,
         events: Arc<dyn CoreEventSink>,
     ) -> anyhow::Result<Arc<Self>> {
+        let snapshot = runtime_config.snapshot();
         if let Some(config) = config.as_ref() {
-            validate_clients(config, runtime_config.snapshot().as_ref())?;
+            validate_clients(config, snapshot.as_ref())?;
         }
-        let network_name = runtime_config
-            .snapshot()
-            .peer
-            .runtime
-            .network_identity
-            .network_name
-            .clone();
-        let traffic_metrics = config
-            .as_ref()
-            .into_iter()
-            .flat_map(|config| &config.clients)
-            .map(|client| {
-                (
-                    client.name.clone(),
-                    PortalClientTrafficMetrics::new(&stats, &network_name, &client.name),
-                )
-            })
-            .collect();
+        let network_name = &snapshot.peer.runtime.network_identity.network_name;
+        let registry = config
+            .map(|config| StdRwLock::new(PortalClientRegistry::new(config, &stats, network_name)));
         Ok(Arc::new(Self {
             operation: Mutex::new(()),
-            network,
+            shared: Arc::new(PortalShared {
+                network,
+                registry,
+                config_barrier: RwLock::new(()),
+                statuses: Arc::new(RwLock::new(BTreeMap::new())),
+                session_locks: RwLock::new(BTreeMap::new()),
+                events,
+            }),
             #[cfg(any(feature = "web-client", test))]
             stats,
             runtime_config,
-            config: config.map(|config| Arc::new(StdRwLock::new(config))),
-            config_barrier: Arc::new(RwLock::new(())),
             host,
-            events,
-            statuses: Arc::new(RwLock::new(BTreeMap::new())),
-            session_locks: Arc::new(RwLock::new(BTreeMap::new())),
-            traffic_metrics: Arc::new(StdRwLock::new(traffic_metrics)),
             runtime: Mutex::new(None),
         }))
     }
@@ -195,11 +227,10 @@ impl<N: PortalNetwork> PortalModule<N> {
         &self,
         runtime_config: &CoreInstanceRuntimeConfig,
     ) -> anyhow::Result<()> {
-        let Some(config) = self.config.as_ref() else {
+        let Some(registry) = self.shared.registry.as_ref() else {
             return Ok(());
         };
-        let config = config.read();
-        super::validate_runtime_compatibility(&config, runtime_config)
+        super::validate_runtime_compatibility(&registry.read().config, runtime_config)
     }
 
     /// 热替换客户端集合。未修改的客户端保留原会话，变更或删除的客户端执行标准清理流程，之后可以重新握手。调用方提供完整补丁生效后的运行快照供校验。
@@ -210,7 +241,7 @@ impl<N: PortalNetwork> PortalModule<N> {
         runtime: &CoreInstanceRuntimeConfig,
     ) -> anyhow::Result<Vec<PortalClientConfig>> {
         let _operation = self.operation.lock().await;
-        let Some(config) = self.config.as_ref() else {
+        let Some(registry) = self.shared.registry.as_ref() else {
             anyhow::bail!("VPN portal is not configured");
         };
         let Some(host) = self.host.as_ref() else {
@@ -220,7 +251,7 @@ impl<N: PortalNetwork> PortalModule<N> {
         validate_clients(&candidate, runtime)?;
 
         // 串行化宿主客户端更新与核心配置发布，避免热更新窗口内新入站或排队会话读取到旧的虚拟 IP 与 ACL 组。
-        let _config_barrier = self.config_barrier.write().await;
+        let _config_barrier = self.shared.config_barrier.write().await;
         host.update_clients(&candidate.clients).await?;
 
         let applied: BTreeSet<String> = candidate
@@ -228,46 +259,47 @@ impl<N: PortalNetwork> PortalModule<N> {
             .iter()
             .map(|client| client.name.clone())
             .collect();
+        let network_name = self
+            .runtime_config
+            .snapshot()
+            .peer
+            .runtime
+            .network_identity
+            .network_name
+            .clone();
         let removed: Vec<String> = {
-            let mut current = config.write();
-            let removed: Vec<String> = current
+            let mut current = registry.write();
+            let removed = current
+                .config
                 .clients
                 .iter()
                 .map(|client| client.name.clone())
                 .filter(|name| !applied.contains(name))
                 .collect();
-            current.clients = candidate.clients.clone();
+            current.config.clients = candidate.clients.clone();
+            current
+                .traffic_metrics
+                .retain(|name, _| applied.contains(name));
+            for name in &applied {
+                current
+                    .traffic_metrics
+                    .entry(name.clone())
+                    .or_insert_with(|| {
+                        PortalClientTrafficMetrics::new(&self.stats, &network_name, name)
+                    });
+            }
             removed
         };
-        let applied_clients = candidate.clients;
 
         {
-            let network_name = self
-                .runtime_config
-                .snapshot()
-                .peer
-                .runtime
-                .network_identity
-                .network_name
-                .clone();
-            let mut traffic_metrics = self.traffic_metrics.write();
-            traffic_metrics.retain(|name, _| applied.contains(name));
-            for name in &applied {
-                traffic_metrics.entry(name.clone()).or_insert_with(|| {
-                    PortalClientTrafficMetrics::new(&self.stats, &network_name, name)
-                });
-            }
-        }
-
-        {
-            let mut statuses = self.statuses.write().await;
+            let mut statuses = self.shared.statuses.write().await;
             statuses.retain(|name, _| applied.contains(name));
             for name in &applied {
                 statuses.entry(name.clone()).or_default();
             }
         }
         {
-            let mut locks = self.session_locks.write().await;
+            let mut locks = self.shared.session_locks.write().await;
             for name in removed {
                 // 活跃会话持有的记录由会话在正常清理时释放。
                 if locks
@@ -278,15 +310,15 @@ impl<N: PortalNetwork> PortalModule<N> {
                 }
             }
         }
-        Ok(applied_clients)
+        Ok(candidate.clients)
     }
 
     /// 启动入口监听和客户端服务。
     pub async fn start(&self) -> anyhow::Result<()> {
         let _operation = self.operation.lock().await;
-        let Some(config) = &self.config else {
+        if self.shared.registry.is_none() {
             return Ok(());
-        };
+        }
         let stale_runtime = {
             let mut runtime = self.runtime.lock().await;
             if runtime
@@ -321,13 +353,7 @@ impl<N: PortalNetwork> PortalModule<N> {
         let mut tasks = JoinSet::new();
         let mut listener_urls = Vec::with_capacity(prepared.len());
         let sessions = Arc::new(PortalSessions {
-            network: self.network.clone(),
-            config: config.clone(),
-            config_barrier: self.config_barrier.clone(),
-            statuses: self.statuses.clone(),
-            session_locks: self.session_locks.clone(),
-            traffic_metrics: self.traffic_metrics.clone(),
-            events: self.events.clone(),
+            shared: self.shared.clone(),
             cancel: cancel.clone(),
         });
         for (listener, listener_url) in prepared {
@@ -345,7 +371,8 @@ impl<N: PortalNetwork> PortalModule<N> {
             listener_urls: listener_urls.clone(),
         });
         for local_url in &listener_urls {
-            self.events
+            self.shared
+                .events
                 .emit(CoreEvent::VpnPortalStarted(local_url.to_string()));
         }
         start_signal.cancel();
@@ -386,64 +413,41 @@ impl<N: PortalNetwork> PortalModule<N> {
     async fn run_session(
         mut session: PortalSession,
         listener_url: url::Url,
-        shared: Arc<PortalSessions<N>>,
+        sessions: Arc<PortalSessions<N>>,
     ) {
-        let PortalSessions {
-            network,
-            config,
-            config_barrier,
-            statuses,
-            session_locks,
-            traffic_metrics,
-            events,
-            cancel,
-        } = shared.as_ref();
+        let shared = sessions.shared.as_ref();
+        let cancel = &sessions.cancel;
+        let Some(registry) = shared.registry.as_ref() else {
+            return;
+        };
         let client_name = {
-            let _barrier = config_barrier.read().await;
-            let current = config.read();
-            let Some(client) = current
-                .clients
-                .iter()
-                .find(|client| client.name == session.client_name)
-            else {
+            let _barrier = shared.config_barrier.read().await;
+            let Some((client, _)) = registry.read().client(&session.client_name) else {
                 tracing::warn!(client = %session.client_name, "unknown VPN portal client session");
                 return;
             };
-            client.name.clone()
+            client.name
         };
         let session_lock = {
-            let mut locks = session_locks.write().await;
+            let mut locks = shared.session_locks.write().await;
             locks.entry(client_name.clone()).or_default().clone()
         };
         let _session_guard = tokio::select! {
             _ = cancel.cancelled() => return,
             guard = session_lock.lock() => guard,
         };
-        let barrier = config_barrier.read().await;
+        let barrier = shared.config_barrier.read().await;
         // Host retirement closes this generation's endpoint, including while queued.
         if session.endpoint.has_changed().is_err() || cancel.is_cancelled() {
             return;
         }
-        let (client, traffic) = {
-            let Some(client) = config
-                .read()
-                .clients
-                .iter()
-                .find(|client| client.name == client_name)
-                .cloned()
-            else {
-                // 等待会话锁期间，并发配置更新已移除该客户端。
-                tracing::warn!(client = %client_name, "VPN portal client removed before session started");
-                return;
-            };
-            let Some(traffic) = traffic_metrics.read().get(&client.name).cloned() else {
-                tracing::warn!(client = %client.name, "VPN portal client removed before session started");
-                return;
-            };
-            (client, traffic)
+        let Some((client, traffic)) = registry.read().client(&client_name) else {
+            // 等待会话锁期间，并发配置更新已移除该客户端。
+            tracing::warn!(client = %client_name, "VPN portal client removed before session started");
+            return;
         };
         let generation = {
-            let mut statuses = statuses.write().await;
+            let mut statuses = shared.statuses.write().await;
             let status = statuses.entry(client.name.clone()).or_default();
             status.generation = status.generation.wrapping_add(1);
             status.state = PortalClientState::Connecting;
@@ -454,7 +458,8 @@ impl<N: PortalNetwork> PortalModule<N> {
         };
 
         // 持读屏障跨越 attach 与 Online 状态发布，避免同名客户端热更新与凭证组注册交错。
-        let attached = match network
+        let attached = match shared
+            .network
             .clone()
             .attach(&client, session.identity_private_key)
             .await
@@ -463,7 +468,7 @@ impl<N: PortalNetwork> PortalModule<N> {
             Err(error) => {
                 drop(barrier);
                 Self::finish_generation(
-                    statuses,
+                    &shared.statuses,
                     &client.name,
                     generation,
                     Some(error.to_string()),
@@ -473,37 +478,28 @@ impl<N: PortalNetwork> PortalModule<N> {
             }
         };
 
-        {
-            let mut statuses = statuses.write().await;
+        let published = {
+            let mut statuses = shared.statuses.write().await;
             let retired = session.endpoint.has_changed().is_err() || cancel.is_cancelled();
-            let Some(status) = statuses.get_mut(&client.name) else {
-                drop(statuses);
-                drop(barrier);
-                attached.close().await;
-                return;
-            };
-            if status.generation != generation {
-                drop(statuses);
-                drop(barrier);
-                attached.close().await;
-                return;
+            match statuses.get_mut(&client.name) {
+                Some(status) if status.generation == generation && !retired => {
+                    status.state = PortalClientState::Online;
+                    status.peer_id = Some(attached.peer_id());
+                    true
+                }
+                Some(status) if status.generation == generation => {
+                    status.reset(None);
+                    false
+                }
+                _ => false,
             }
-            if retired {
-                status.state = PortalClientState::Offline;
-                status.peer_id = None;
-                status.endpoint = None;
-                status.tunnel_ip = None;
-                status.error = None;
-                drop(statuses);
-                drop(barrier);
-                attached.close().await;
-                return;
-            }
-            status.state = PortalClientState::Online;
-            status.peer_id = Some(attached.peer_id());
-        }
+        };
         drop(barrier);
-        events.emit(CoreEvent::VpnPortalClientConnected {
+        if !published {
+            attached.close().await;
+            return;
+        }
+        shared.events.emit(CoreEvent::VpnPortalClientConnected {
             portal: listener_url.to_string(),
             client: client.name.clone(),
         });
@@ -547,7 +543,7 @@ impl<N: PortalNetwork> PortalModule<N> {
         };
         Self::supervise_session_io(
             endpoint,
-            statuses.clone(),
+            shared.statuses.clone(),
             client.name.clone(),
             generation,
             cancel.clone(),
@@ -557,8 +553,8 @@ impl<N: PortalNetwork> PortalModule<N> {
         .await;
 
         attached.close().await;
-        Self::finish_generation(statuses, &client.name, generation, None).await;
-        events.emit(CoreEvent::VpnPortalClientDisconnected {
+        Self::finish_generation(&shared.statuses, &client.name, generation, None).await;
+        shared.events.emit(CoreEvent::VpnPortalClientDisconnected {
             portal: listener_url.to_string(),
             client: client.name,
         });
@@ -631,21 +627,11 @@ impl<N: PortalNetwork> PortalModule<N> {
         error: Option<String>,
     ) {
         let mut statuses = statuses.write().await;
-        let Some(status) = statuses.get_mut(name) else {
-            return;
-        };
-        if status.generation != generation {
-            return;
+        if let Some(status) = statuses.get_mut(name)
+            && status.generation == generation
+        {
+            status.reset(error);
         }
-        status.state = if error.is_some() {
-            PortalClientState::Error
-        } else {
-            PortalClientState::Offline
-        };
-        status.peer_id = None;
-        status.endpoint = None;
-        status.tunnel_ip = None;
-        status.error = error;
     }
 
     async fn shutdown_runtime(&self, mut runtime: PortalRuntime) {
@@ -655,7 +641,7 @@ impl<N: PortalNetwork> PortalModule<N> {
                 tracing::debug!(?error, "VPN portal listener task failed");
             }
         }
-        for status in self.statuses.write().await.values_mut() {
+        for status in self.shared.statuses.write().await.values_mut() {
             *status = ClientStatus::default();
         }
     }
@@ -671,7 +657,12 @@ impl<N: PortalNetwork> PortalModule<N> {
 
     /// 读取当前入口状态。
     pub async fn info_snapshot(&self) -> PortalInfoSnapshot {
-        let Some(config) = self.config.as_ref().map(|config| config.read().clone()) else {
+        let Some(config) = self
+            .shared
+            .registry
+            .as_ref()
+            .map(|registry| registry.read().config.clone())
+        else {
             return PortalInfoSnapshot {
                 vpn_type: "null".to_owned(),
                 clients: Vec::new(),
@@ -686,7 +677,7 @@ impl<N: PortalNetwork> PortalModule<N> {
             .filter(|runtime| !runtime.cancel.is_cancelled())
             .and_then(|runtime| runtime.listener_urls.first().cloned());
         let allowed_ips = self.allowed_ips().await;
-        let statuses = self.statuses.read().await;
+        let statuses = self.shared.statuses.read().await;
         let clients = config
             .clients
             .iter()
@@ -732,7 +723,7 @@ impl<N: PortalNetwork> PortalModule<N> {
 
     async fn allowed_ips(&self) -> Vec<String> {
         let snapshot = self.runtime_config.snapshot();
-        let mut allowed = self.network.advertised_proxy_cidrs().await;
+        let mut allowed = self.shared.network.advertised_proxy_cidrs().await;
         for proxy in &snapshot.peer.runtime.core.routes.proxy_networks {
             let mapped = proxy.mapped.unwrap_or(proxy.real);
             allowed.insert(format!("{mapped:#}"));

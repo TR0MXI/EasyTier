@@ -9,26 +9,13 @@ use thiserror::Error;
 
 #[rustfmt::skip]
 pub(super) mod consts {
-    pub const SOCKS5_VERSION:                          u8 = 0x05;
-
-    pub const SOCKS5_AUTH_METHOD_NONE:                 u8 = 0x00;
-
-    pub const SOCKS5_AUTH_NO_ACCEPTABLE_METHODS:      u8 = 0xff;
-
-    pub const SOCKS5_CMD_TCP_CONNECT:                  u8 = 0x01;
-
-    pub const SOCKS5_ADDR_TYPE_IPV4:                   u8 = 0x01;
-    pub const SOCKS5_ADDR_TYPE_DOMAIN_NAME:            u8 = 0x03;
-    pub const SOCKS5_ADDR_TYPE_IPV6:                   u8 = 0x04;
-
-    pub const SOCKS5_REPLY_SUCCEEDED:                  u8 = 0x00;
-    pub const SOCKS5_REPLY_CONNECTION_NOT_ALLOWED:     u8 = 0x02;
-    pub const SOCKS5_REPLY_NETWORK_UNREACHABLE:        u8 = 0x03;
-    pub const SOCKS5_REPLY_HOST_UNREACHABLE:           u8 = 0x04;
-    pub const SOCKS5_REPLY_CONNECTION_REFUSED:         u8 = 0x05;
-    pub const SOCKS5_REPLY_TTL_EXPIRED:                u8 = 0x06;
-    pub const SOCKS5_REPLY_COMMAND_NOT_SUPPORTED:      u8 = 0x07;
-    pub const SOCKS5_REPLY_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
+    pub const SOCKS5_VERSION:                     u8 = 0x05;
+    pub const SOCKS5_AUTH_METHOD_NONE:            u8 = 0x00;
+    pub const SOCKS5_AUTH_NO_ACCEPTABLE_METHODS:  u8 = 0xff;
+    pub const SOCKS5_CMD_TCP_CONNECT:             u8 = 0x01;
+    pub const SOCKS5_ADDR_TYPE_IPV4:              u8 = 0x01;
+    pub const SOCKS5_ADDR_TYPE_DOMAIN_NAME:       u8 = 0x03;
+    pub const SOCKS5_ADDR_TYPE_IPV6:              u8 = 0x04;
 }
 
 #[derive(Error, Debug)]
@@ -52,39 +39,23 @@ pub(crate) enum SocksError {
 pub(crate) type Result<T, E = SocksError> = core::result::Result<T, E>;
 
 /// SOCKS5 协议应答码。
+#[repr(u8)]
 #[derive(Error, Debug, Copy, Clone)]
 pub(crate) enum ReplyError {
     #[error("Succeeded")]
-    Succeeded,
+    Succeeded = 0x00,
     #[error("Connection not allowed by ruleset")]
-    ConnectionNotAllowed,
+    ConnectionNotAllowed = 0x02,
     #[error("Network unreachable")]
-    NetworkUnreachable,
+    NetworkUnreachable = 0x03,
     #[error("Host unreachable")]
-    HostUnreachable,
+    HostUnreachable = 0x04,
     #[error("Connection refused")]
-    ConnectionRefused,
+    ConnectionRefused = 0x05,
     #[error("Connection timeout")]
-    ConnectionTimeout,
+    ConnectionTimeout = 0x06,
     #[error("Command not supported")]
-    CommandNotSupported,
+    CommandNotSupported = 0x07,
     #[error("Address type not supported")]
-    AddressTypeNotSupported,
-}
-
-impl ReplyError {
-    #[inline]
-    #[rustfmt::skip]
-    pub fn as_u8(self) -> u8 {
-        match self {
-            ReplyError::Succeeded               => consts::SOCKS5_REPLY_SUCCEEDED,
-            ReplyError::ConnectionNotAllowed    => consts::SOCKS5_REPLY_CONNECTION_NOT_ALLOWED,
-            ReplyError::NetworkUnreachable      => consts::SOCKS5_REPLY_NETWORK_UNREACHABLE,
-            ReplyError::HostUnreachable         => consts::SOCKS5_REPLY_HOST_UNREACHABLE,
-            ReplyError::ConnectionRefused       => consts::SOCKS5_REPLY_CONNECTION_REFUSED,
-            ReplyError::ConnectionTimeout       => consts::SOCKS5_REPLY_TTL_EXPIRED,
-            ReplyError::CommandNotSupported     => consts::SOCKS5_REPLY_COMMAND_NOT_SUPPORTED,
-            ReplyError::AddressTypeNotSupported => consts::SOCKS5_REPLY_ADDRESS_TYPE_NOT_SUPPORTED,
-        }
-    }
+    AddressTypeNotSupported = 0x08,
 }

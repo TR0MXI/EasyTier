@@ -13,7 +13,7 @@ use rand::seq::IteratorRandom as _;
 use stun_codec::{Message, MessageClass, MessageDecoder, MessageEncoder};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
-    sync::{Mutex, broadcast},
+    sync::broadcast,
     task::JoinSet,
 };
 use tracing::{Instrument as _, Level};
@@ -197,19 +197,20 @@ fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
     xor_v2.or(mapped)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct StunClient<S> {
     stun_server: SocketAddr,
-    resp_timeout: Duration,
-    req_repeat: u32,
     socket: Arc<S>,
-    stun_packet_receiver: Arc<Mutex<StunPacketReceiver>>,
+    stun_packet_receiver: StunPacketReceiver,
 }
 
 impl<S> StunClient<S>
 where
     S: VirtualUdpSocket,
 {
+    const RESP_TIMEOUT: Duration = Duration::from_millis(3000);
+    const REQ_REPEAT: u32 = 2;
+
     fn new(
         stun_server: SocketAddr,
         socket: Arc<S>,
@@ -217,15 +218,13 @@ where
     ) -> Self {
         Self {
             stun_server,
-            resp_timeout: Duration::from_millis(3000),
-            req_repeat: 2,
             socket,
-            stun_packet_receiver: Arc::new(Mutex::new(stun_packet_receiver)),
+            stun_packet_receiver,
         }
     }
 
     async fn wait_stun_response_until(
-        &self,
+        &mut self,
         tids: &[u32],
         stun_host: &SocketAddr,
         deadline: crate::foundation::time::Instant,
@@ -233,9 +232,9 @@ where
         let mut now = crate::foundation::time::Instant::now();
 
         while now < deadline {
-            let mut receiver = self.stun_packet_receiver.lock().await;
             let packet =
-                crate::foundation::time::timeout(deadline - now, receiver.recv()).await??;
+                crate::foundation::time::timeout(deadline - now, self.stun_packet_receiver.recv())
+                    .await??;
             now = crate::foundation::time::Instant::now();
 
             if packet.data.len() < 20 {
@@ -271,46 +270,38 @@ where
         anyhow::bail!("timed out waiting for STUN response")
     }
 
-    fn extract_changed_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
-        message.attributes().find_map(|attribute| match attribute {
-            Attribute::OtherAddress(addr) => Some(addr.address()),
-            Attribute::ChangedAddress(addr) => Some(addr.address()),
-            _ => None,
-        })
-    }
-
     #[tracing::instrument(ret, level = Level::TRACE, skip(self))]
     pub(super) async fn bind_request(
-        self,
+        mut self,
         change_ip: bool,
         change_port: bool,
     ) -> anyhow::Result<BindRequestResponse> {
         const REPEAT_STAGGER: Duration = Duration::from_millis(350);
 
         let stun_host = self.stun_server;
-        let deadline = crate::foundation::time::Instant::now() + self.resp_timeout;
-        let mut tids = Vec::with_capacity(self.req_repeat as usize);
+        let deadline = crate::foundation::time::Instant::now() + Self::RESP_TIMEOUT;
+        let mut tids = Vec::with_capacity(Self::REQ_REPEAT as usize);
         let mut message_and_addr = None;
 
-        for attempt in 0..self.req_repeat {
+        for attempt in 0..Self::REQ_REPEAT {
             let tid = rand::random::<u32>();
             let mut message =
                 Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
             if change_ip || change_port {
                 message.add_attribute(ChangeRequest::new(change_ip, change_port));
             }
+            tracing::trace!(?message, tid, "send stun request");
             let bytes = MessageEncoder::new()
-                .encode_into_bytes(message.clone())
+                .encode_into_bytes(message)
                 .with_context(|| "encode stun message")?;
             tids.push(tid);
-            tracing::trace!(?message, ?bytes, tid, "send stun request");
             self.socket.send_to(&bytes, stun_host).await?;
 
             let now = crate::foundation::time::Instant::now();
             if now >= deadline {
                 break;
             }
-            let wait_until = if attempt + 1 < self.req_repeat {
+            let wait_until = if attempt + 1 < Self::REQ_REPEAT {
                 (now + REPEAT_STAGGER).min(deadline)
             } else {
                 deadline
@@ -323,14 +314,13 @@ where
                     message_and_addr = Some(found);
                     break;
                 }
-                Err(_) if attempt + 1 < self.req_repeat => continue,
+                Err(_) if attempt + 1 < Self::REQ_REPEAT => continue,
                 Err(err) => return Err(err),
             }
         }
 
         let (message, recv_addr) = message_and_addr
             .ok_or_else(|| anyhow::anyhow!("timed out waiting for STUN response"))?;
-        let changed_socket_addr = Self::extract_changed_addr(&message);
         let response = BindRequestResponse {
             local_addr: self.socket.local_addr()?,
             stun_server_addr: stun_host,
@@ -340,12 +330,7 @@ where
             real_port_changed: stun_host.port() != recv_addr.port(),
         };
 
-        tracing::trace!(
-            ?stun_host,
-            ?recv_addr,
-            ?changed_socket_addr,
-            "finish stun bind request"
-        );
+        tracing::trace!(?stun_host, ?recv_addr, "finish stun bind request");
         Ok(response)
     }
 }
@@ -414,7 +399,7 @@ where
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StunTransport {
+enum StunTransport {
     Udp,
     Tcp,
 }
@@ -572,16 +557,6 @@ impl StunNatTypeDetectResult {
             }
         }
         servers
-    }
-
-    /// 返回发起探测的本地地址。
-    pub fn local_addr(&self) -> SocketAddr {
-        self.source_addr
-    }
-
-    /// 将另一轮探测结果合入当前结果。
-    pub fn extend_result(&mut self, other: Self) {
-        self.stun_resps.extend(other.stun_resps);
     }
 
     /// 返回观测到的最小映射端口。
@@ -769,8 +744,6 @@ struct TcpStunClient<R> {
     runtime: Arc<R>,
     socket_context: SocketContext,
     stun_server: SocketAddr,
-    conn_timeout: Duration,
-    io_timeout: Duration,
     source_port: u16,
 }
 
@@ -778,6 +751,9 @@ impl<R> TcpStunClient<R>
 where
     R: StunSocketRuntime,
 {
+    const CONN_TIMEOUT: Duration = Duration::from_millis(1500);
+    const IO_TIMEOUT: Duration = Duration::from_millis(3000);
+
     fn new(
         runtime: Arc<R>,
         socket_context: SocketContext,
@@ -788,8 +764,6 @@ where
             runtime,
             socket_context,
             stun_server,
-            conn_timeout: Duration::from_millis(1500),
-            io_timeout: Duration::from_millis(3000),
             source_port,
         }
     }
@@ -855,7 +829,7 @@ where
             .with_reuse_port(true)
             .with_only_v6(bind_addr.is_ipv6());
         crate::foundation::time::timeout(
-            self.conn_timeout,
+            Self::CONN_TIMEOUT,
             self.runtime.connect_tcp(
                 TcpConnectOptions::stun_probe(self.stun_server, bind_addr).with_bind(bind),
             ),
@@ -873,9 +847,9 @@ where
         let bytes = MessageEncoder::new()
             .encode_into_bytes(message)
             .with_context(|| "encode tcp stun message")?;
-        crate::foundation::time::timeout(self.io_timeout, stream.write_all(&bytes)).await??;
+        crate::foundation::time::timeout(Self::IO_TIMEOUT, stream.write_all(&bytes)).await??;
 
-        let message = Self::tcp_read_stun_message(&mut stream, self.io_timeout).await?;
+        let message = Self::tcp_read_stun_message(&mut stream, Self::IO_TIMEOUT).await?;
         if message.class() != MessageClass::SuccessResponse
             || message.method() != BINDING
             || tid_to_u32(&message.transaction_id()) != tid
@@ -992,31 +966,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
-
-    use crate::host::dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord};
+    use crate::host::testkit::TestDns;
 
     use super::*;
-
-    struct EmptyDns;
-
-    #[async_trait]
-    impl DnsResolver for EmptyDns {
-        async fn resolve(&self, _query: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
-            Ok(Vec::new())
-        }
-    }
-
-    #[async_trait]
-    impl DnsRecordResolver for EmptyDns {
-        async fn resolve_txt(&self, _query: DnsQuery) -> anyhow::Result<String> {
-            Ok(String::new())
-        }
-
-        async fn resolve_srv(&self, _query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
-            Ok(Vec::new())
-        }
-    }
 
     #[test]
     fn explicit_endpoints_keep_ports_and_default_bare_ips() {
@@ -1037,7 +989,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_endpoint_does_not_hide_later_servers() {
         let mut resolver = HostResolverIter::new(
-            Arc::new(EmptyDns),
+            Arc::new(TestDns),
             SocketContext::default(),
             vec![
                 "bad.example:not-a-port".to_owned(),

@@ -13,18 +13,18 @@ use crate::packet::stun::{Attribute, ChangeRequest, tid_to_u32, u32_to_tid};
 use crate::socket::udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StunResponseSendSource {
+enum StunResponseSendSource {
     SameSocket,
     NewSocket,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StunResponse {
-    pub bytes: Vec<u8>,
-    pub send_source: StunResponseSendSource,
+struct StunResponse {
+    bytes: Vec<u8>,
+    send_source: StunResponseSendSource,
 }
 
-pub fn build_stun_response(addr: SocketAddr, req_buf: &[u8]) -> anyhow::Result<StunResponse> {
+fn build_stun_response(addr: SocketAddr, req_buf: &[u8]) -> anyhow::Result<StunResponse> {
     let mut decoder = MessageDecoder::<Attribute>::new();
     let req_msg = decoder
         .decode_from_bytes(req_buf)
@@ -48,7 +48,7 @@ pub fn build_stun_response(addr: SocketAddr, req_buf: &[u8]) -> anyhow::Result<S
     let mut resp_msg = Message::<Attribute>::new(
         MessageClass::SuccessResponse,
         BINDING,
-        // 去掉该前缀，使普通 STUN 客户端无法将回复识别为自身请求的响应。
+        // 按 EasyTier 规范重建事务标识（保留 0xdeadbeef 前缀和尾部 4 字节编号，清零中间保留位）。
         u32_to_tid(tid_to_u32(&tid)),
     );
     resp_msg.add_attribute(Attribute::XorMappedAddress(XorMappedAddress::new(addr)));

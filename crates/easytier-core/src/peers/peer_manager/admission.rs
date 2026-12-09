@@ -169,25 +169,29 @@ impl PeerConnectionAdmission {
             ));
         }
         if is_local_network {
-            let local_secure_mode = self
-                .context
-                .settings
-                .secure_mode()
-                .as_ref()
-                .map(|cfg| cfg.enabled)
-                .unwrap_or(false);
-            let peer_id = add_new_peer_conn(
-                self.peers.as_ref(),
-                &local_identity,
-                local_secure_mode,
-                peer,
-            )
-            .await?;
-            self.recent_traffic.clear(peer_id);
+            self.add_local_peer_conn(&local_identity, peer).await?;
         } else {
             self.foreign_network_client.add_new_peer_conn(peer).await?;
         }
         Ok((peer_id, conn_id))
+    }
+
+    async fn add_local_peer_conn(
+        &self,
+        local_identity: &NetworkIdentity,
+        peer: PeerConn,
+    ) -> Result<(), Error> {
+        let local_secure_mode = self
+            .context
+            .settings
+            .secure_mode()
+            .as_ref()
+            .map(|cfg| cfg.enabled)
+            .unwrap_or(false);
+        let peer_id =
+            add_new_peer_conn(self.peers.as_ref(), local_identity, local_secure_mode, peer).await?;
+        self.recent_traffic.clear(peer_id);
+        Ok(())
     }
 
     fn release_reserved_peer_id(&self, network_name: &str) {
@@ -290,27 +294,7 @@ impl PeerConnectionAdmission {
         }
 
         let add_peer_ret = if is_local_network {
-            let local_secure_mode = self
-                .context
-                .settings
-                .secure_mode()
-                .as_ref()
-                .map(|cfg| cfg.enabled)
-                .unwrap_or(false);
-            match add_new_peer_conn(
-                self.peers.as_ref(),
-                &local_identity,
-                local_secure_mode,
-                conn,
-            )
-            .await
-            {
-                Ok(peer_id) => {
-                    self.recent_traffic.clear(peer_id);
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
+            self.add_local_peer_conn(&local_identity, conn).await
         } else {
             self.foreign_network_manager.add_peer_conn(conn).await
         };
@@ -327,6 +311,18 @@ impl PeerConnectionAdmission {
     }
 }
 
+pub(super) fn has_directly_connected_conn(
+    peers: &PeerMap,
+    foreign_network_client: &ForeignNetworkClient,
+    peer_id: PeerId,
+) -> bool {
+    if let Some(peer) = peers.get_peer_by_id(peer_id) {
+        peer.has_directly_connected_conn()
+    } else {
+        foreign_network_client.get_peer_map().has_peer(peer_id)
+    }
+}
+
 impl PeerManagerCore {
     pub(crate) fn is_client_url_alive(&self, url: &Url) -> bool {
         self.peers.is_client_url_alive(url) || self.foreign_network_client.is_client_url_alive(url)
@@ -334,11 +330,7 @@ impl PeerManagerCore {
 
     /// 判断节点是否存在直接连接。
     pub fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
-        if let Some(peer) = self.peers.get_peer_by_id(peer_id) {
-            peer.has_directly_connected_conn()
-        } else {
-            self.foreign_network_client.get_peer_map().has_peer(peer_id)
-        }
+        has_directly_connected_conn(&self.peers, &self.foreign_network_client, peer_id)
     }
 
     /// 将已拨通的隧道作为客户端接入。

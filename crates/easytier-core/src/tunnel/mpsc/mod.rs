@@ -24,7 +24,7 @@ use crate::{
     foundation::time::{Instant, Sleep, sleep, timeout},
     packet::{
         PacketType, ZCPacket,
-        traffic::{TrafficKind, is_control_zc_packet, traffic_kind},
+        traffic::{TrafficKind, is_control_zc_packet, packet_traffic_kind},
     },
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
@@ -130,65 +130,50 @@ fn is_control_plane(packet: &ZCPacket) -> bool {
 }
 
 fn can_expire(packet: &ZCPacket) -> bool {
-    let Some(header) = packet.peer_manager_header() else {
-        return false;
-    };
-    if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
-        return !header.is_encrypted()
-            && packet
-                .foreign_network_inner_packet_type()
-                .is_some_and(|kind| traffic_kind(kind) == TrafficKind::Data);
-    }
-    traffic_kind(header.packet_type) == TrafficKind::Data
+    packet_traffic_kind(packet) == Some(TrafficKind::Data)
+}
+
+struct PriorityQueueSender {
+    control: Sender<QueuedPacket>,
+    heartbeat: Sender<QueuedPacket>,
+    base_slots: Arc<AtomicSlotPool>,
+    borrow_slots: Arc<AtomicSlotPool>,
+    network_slots: OnceLock<Arc<AtomicSlotPool>>,
+    max_queue_delay_us: Arc<AtomicU32>,
 }
 
 /// 基于三级优先级队列（Heartbeat > Control > Data）的隧道发送端。
 #[derive(Clone)]
 pub struct MpscTunnelSender {
     sender: Sender<QueuedPacket>,
-    control: Option<Sender<QueuedPacket>>,
-    heartbeat: Option<Sender<QueuedPacket>>,
-    base_slots: Option<Arc<AtomicSlotPool>>,
-    borrow_slots: Option<Arc<AtomicSlotPool>>,
-    network_slots: Option<Arc<OnceLock<Arc<AtomicSlotPool>>>>,
-    max_queue_delay_us: Option<Arc<AtomicU32>>,
+    priority: Option<Arc<PriorityQueueSender>>,
 }
 
 impl MpscTunnelSender {
     pub(crate) fn set_network_slots(&mut self, slots: Arc<AtomicSlotPool>) {
-        if let Some(cell) = &self.network_slots {
-            let _ = cell.set(slots);
-        } else {
-            let cell = OnceLock::new();
-            let _ = cell.set(slots);
-            self.network_slots = Some(Arc::new(cell));
+        if let Some(priority) = &self.priority {
+            let _ = priority.network_slots.set(slots);
         }
     }
 
     pub(crate) fn set_max_queue_delay_us(&self, delay: u32) {
-        if let Some(max_queue_delay_us) = &self.max_queue_delay_us {
-            max_queue_delay_us.store(delay, Ordering::Relaxed);
+        if let Some(priority) = &self.priority {
+            priority.max_queue_delay_us.store(delay, Ordering::Relaxed);
         }
     }
 
     /// 返回当前数据队列的压力千分比（0..=1000），供选路与自适应 FEC 无锁读取。
     pub fn queue_pressure_permille(&self) -> u16 {
-        let Some(base_slots) = &self.base_slots else {
+        let Some(priority) = &self.priority else {
             return 0;
         };
-        let used_base = ORDINARY_QUEUE_CAPACITY.saturating_sub(base_slots.available_permits());
-        let (used_borrow, borrow_avail) = self
-            .borrow_slots
-            .as_ref()
-            .map(|pool| {
-                let avail = pool.available_permits();
-                (MAX_CONN_BORROW_SLOTS.saturating_sub(avail), avail)
-            })
-            .unwrap_or((0, 0));
-        let extra_headroom = self
+        let used_base =
+            ORDINARY_QUEUE_CAPACITY.saturating_sub(priority.base_slots.available_permits());
+        let borrow_avail = priority.borrow_slots.available_permits();
+        let used_borrow = MAX_CONN_BORROW_SLOTS.saturating_sub(borrow_avail);
+        let extra_headroom = priority
             .network_slots
-            .as_ref()
-            .and_then(|cell| cell.get())
+            .get()
             .map(|pool| borrow_avail.min(pool.available_permits()))
             .unwrap_or(0);
         let cap = ORDINARY_QUEUE_CAPACITY + used_borrow + extra_headroom;
@@ -199,62 +184,58 @@ impl MpscTunnelSender {
     }
 
     fn prepare(&self, packet: ZCPacket) -> PreparedSend<'_> {
-        if let Some(heartbeat) = &self.heartbeat
-            && is_heartbeat(&packet)
-        {
-            return PreparedSend::Ready(
-                heartbeat,
-                QueuedPacket {
-                    packet,
-                    _slot: None,
-                    enqueued_at: None,
-                },
-            );
-        }
-        if let Some(control) = &self.control
-            && is_control_plane(&packet)
-        {
-            if control.is_closed() {
-                return PreparedSend::Shutdown(packet);
+        if let Some(priority) = &self.priority {
+            if is_heartbeat(&packet) {
+                return PreparedSend::Ready(
+                    &priority.heartbeat,
+                    QueuedPacket {
+                        packet,
+                        _slot: None,
+                        enqueued_at: None,
+                    },
+                );
             }
-            return PreparedSend::Ready(
-                control,
-                QueuedPacket {
-                    packet,
-                    _slot: None,
-                    enqueued_at: None,
-                },
-            );
+            if is_control_plane(&packet) {
+                if priority.control.is_closed() {
+                    return PreparedSend::Shutdown(packet);
+                }
+                return PreparedSend::Ready(
+                    &priority.control,
+                    QueuedPacket {
+                        packet,
+                        _slot: None,
+                        enqueued_at: None,
+                    },
+                );
+            }
         }
         if self.sender.is_closed() {
             return PreparedSend::Shutdown(packet);
         }
-        let slot = if let Some(base_slots) = &self.base_slots {
-            let grant = base_slots
+        let (slot, delay_enabled) = if let Some(priority) = &self.priority {
+            let grant = priority
+                .base_slots
                 .try_acquire()
                 .map(|_base| SlotGrant::Single { _base })
                 .or_else(|| {
-                    let conn_cap = self.borrow_slots.as_ref()?.try_acquire()?;
-                    let network = self.network_slots.as_ref()?.get()?.try_acquire()?;
+                    let conn_cap = priority.borrow_slots.try_acquire()?;
+                    let network = priority.network_slots.get()?.try_acquire()?;
                     Some(SlotGrant::Borrowed {
                         _conn_cap: conn_cap,
                         _network: network,
                     })
                 });
             match grant {
-                Some(grant) => Some(grant),
+                Some(grant) => (
+                    Some(grant),
+                    priority.max_queue_delay_us.load(Ordering::Relaxed) != 0,
+                ),
                 None => return PreparedSend::BufferFull(packet),
             }
         } else {
-            None
+            (None, false)
         };
-        let enqueued_at = (slot.is_some()
-            && self
-                .max_queue_delay_us
-                .as_ref()
-                .is_some_and(|delay| delay.load(Ordering::Relaxed) != 0)
-            && can_expire(&packet))
-        .then(Instant::now);
+        let enqueued_at = (delay_enabled && can_expire(&packet)).then(Instant::now);
         PreparedSend::Ready(
             &self.sender,
             QueuedPacket {
@@ -328,31 +309,28 @@ impl MpscTunnelReceiver {
         } else {
             ORDINARY_QUEUE_CAPACITY
         });
-        let (control_tx, control_rx) = if connection {
-            let (tx, rx) = channel(CONTROL_QUEUE_CAPACITY);
-            (Some(tx), Some(rx))
+        let (priority, control_rx, heartbeat_rx, max_queue_delay_us) = if connection {
+            let (control_tx, control_rx) = channel(CONTROL_QUEUE_CAPACITY);
+            let (heartbeat_tx, heartbeat_rx) = channel(HEARTBEAT_QUEUE_CAPACITY);
+            let max_queue_delay_us = Arc::new(AtomicU32::new(0));
+            (
+                Some(Arc::new(PriorityQueueSender {
+                    control: control_tx,
+                    heartbeat: heartbeat_tx,
+                    base_slots: Arc::new(AtomicSlotPool::new(ORDINARY_QUEUE_CAPACITY)),
+                    borrow_slots: Arc::new(AtomicSlotPool::new(MAX_CONN_BORROW_SLOTS)),
+                    network_slots: OnceLock::new(),
+                    max_queue_delay_us: max_queue_delay_us.clone(),
+                })),
+                Some(control_rx),
+                Some(heartbeat_rx),
+                Some(max_queue_delay_us),
+            )
         } else {
-            (None, None)
+            (None, None, None, None)
         };
-        let (heartbeat_tx, heartbeat_rx) = if connection {
-            let (tx, rx) = channel(HEARTBEAT_QUEUE_CAPACITY);
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let max_queue_delay_us = connection.then(|| Arc::new(AtomicU32::new(0)));
         (
-            MpscTunnelSender {
-                sender,
-                control: control_tx,
-                heartbeat: heartbeat_tx,
-                base_slots: connection
-                    .then(|| Arc::new(AtomicSlotPool::new(ORDINARY_QUEUE_CAPACITY))),
-                borrow_slots: connection
-                    .then(|| Arc::new(AtomicSlotPool::new(MAX_CONN_BORROW_SLOTS))),
-                network_slots: connection.then(|| Arc::new(OnceLock::new())),
-                max_queue_delay_us: max_queue_delay_us.clone(),
-            },
+            MpscTunnelSender { sender, priority },
             Self {
                 receiver,
                 control: control_rx,

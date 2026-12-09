@@ -281,10 +281,6 @@ where
         self.cached_ip_addrs(context).await
     }
 
-    async fn collect_foreign_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse {
-        self.cached_ip_addrs(context).await
-    }
-
     fn mapped_listeners(&self) -> Vec<Url> {
         self.environment.mapped_listeners()
     }
@@ -298,30 +294,11 @@ where
         ip: Ipv6Addr,
         context: SocketContext,
     ) -> Option<PreferredIpv6Source> {
-        if !valid_public_ipv6_candidate(ip) {
+        if !super::is_public_unicast_ipv6(ip) {
             return None;
         }
         self.sockets.preferred_ipv6_source(ip, context).await
     }
-
-    async fn preferred_foreign_ipv6_source(
-        &self,
-        ip: Ipv6Addr,
-        context: SocketContext,
-    ) -> Option<PreferredIpv6Source> {
-        if !valid_public_ipv6_candidate(ip) {
-            return None;
-        }
-        self.sockets.preferred_ipv6_source(ip, context).await
-    }
-}
-
-fn valid_public_ipv6_candidate(ip: Ipv6Addr) -> bool {
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-        || ip.is_multicast())
 }
 
 #[cfg(test)]

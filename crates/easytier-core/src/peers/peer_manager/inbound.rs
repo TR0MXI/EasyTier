@@ -9,19 +9,16 @@ use super::{
 use crate::{
     config::PeerId,
     foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
-    packet::{
-        PacketType, ZCPacket,
-        traffic::{TrafficKind, is_relay_data_packet_type, traffic_kind},
-    },
+    packet::{PacketType, ZCPacket, traffic::is_relay_data_packet_type},
     peers::{
-        PacketRecvChanReceiver, PeerPacketEnvelope, PeerPacketIngress,
+        PacketRecvChanReceiver, PeerPacketEnvelope, PeerPacketIngress, advance_forward_counter,
         conn::peer_map::PeerMap,
         context::PeerSettings,
         foreign_network::{ForeignNetworkManager, client::ForeignNetworkClient},
         local_delivery::{LocalPacket, LocalPacketDelivery},
         recv_packet_envelope_from_chan,
         relay_peer_map::RelayPeerMap,
-        traffic_metrics::TrafficMetricRecorder,
+        traffic_metrics::{ForwardTrafficCounters, TrafficMetricRecorder},
     },
 };
 
@@ -70,10 +67,7 @@ impl PeerManagerCore {
             counters: PeerPacketRouterCounters {
                 self_tx_packets: self.counters.self_tx_packets.clone(),
                 self_tx_bytes: self.counters.self_tx_bytes.clone(),
-                forward_data_tx_bytes: counter(MetricName::TrafficBytesForwarded),
-                forward_data_tx_packets: counter(MetricName::TrafficPacketsForwarded),
-                forward_control_tx_bytes: counter(MetricName::TrafficControlBytesForwarded),
-                forward_control_tx_packets: counter(MetricName::TrafficControlPacketsForwarded),
+                forward: ForwardTrafficCounters::new(&stats, &labels),
                 compress_tx_bytes_before: self.counters.compress_tx_bytes_before.clone(),
                 compress_tx_bytes_after: self.counters.compress_tx_bytes_after.clone(),
             },
@@ -123,10 +117,7 @@ impl ForeignForwardCounters {
 struct PeerPacketRouterCounters {
     self_tx_packets: CounterHandle,
     self_tx_bytes: CounterHandle,
-    forward_data_tx_packets: CounterHandle,
-    forward_data_tx_bytes: CounterHandle,
-    forward_control_tx_packets: CounterHandle,
-    forward_control_tx_bytes: CounterHandle,
+    forward: ForwardTrafficCounters,
     compress_tx_bytes_before: CounterHandle,
     compress_tx_bytes_after: CounterHandle,
 }
@@ -231,17 +222,13 @@ impl PeerPacketRouter {
 
     async fn forward_packet(&self, mut ret: ZCPacket) {
         let buf_len = ret.batch_buf_len();
-        let Some(hdr) = ret.mut_peer_manager_header() else {
+        let Some(hdr) = ret.peer_manager_header() else {
             tracing::warn!(?ret, "invalid packet in forward_packet, skip");
             return;
         };
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let packet_type = hdr.packet_type;
-        if hdr.forward_counter > 7 {
-            tracing::warn!(?hdr, "forward counter exceed, drop packet");
-            return;
-        }
 
         // 凭证节点不转发握手包。
         if self.is_credential_node
@@ -254,20 +241,9 @@ impl PeerPacketRouter {
             return;
         }
 
-        if hdr.forward_counter > 2 && hdr.is_latency_first() {
-            tracing::trace!(?hdr, "set_latency_first false because too many hop");
-            hdr.set_latency_first(false);
+        if !advance_forward_counter(&mut ret) {
+            return;
         }
-
-        hdr.forward_counter += 1;
-        let forward_counter = hdr.forward_counter;
-        let latency_first = hdr.is_latency_first();
-        ret.for_each_packet_mut(|packet| {
-            if let Some(header) = packet.mut_peer_manager_header() {
-                header.forward_counter = forward_counter;
-                header.set_latency_first(latency_first);
-            }
-        });
 
         if from_peer_id == self.my_peer_id {
             self.counters.compress_tx_bytes_before.add(buf_len as u64);
@@ -284,20 +260,9 @@ impl PeerPacketRouter {
             self.counters.self_tx_bytes.add(encoded_len);
             self.counters.self_tx_packets.add(ret.batch_len() as u64);
         } else {
-            match traffic_kind(packet_type) {
-                TrafficKind::Data => {
-                    self.counters.forward_data_tx_bytes.add(buf_len as u64);
-                    self.counters
-                        .forward_data_tx_packets
-                        .add(ret.batch_len() as u64);
-                }
-                TrafficKind::Control => {
-                    self.counters.forward_control_tx_bytes.add(buf_len as u64);
-                    self.counters
-                        .forward_control_tx_packets
-                        .add(ret.batch_len() as u64);
-                }
-            }
+            self.counters
+                .forward
+                .record(packet_type, buf_len as u64, ret.batch_len() as u64);
         }
 
         tracing::trace!(?to_peer_id, my_peer_id = ?self.my_peer_id, "need forward");
@@ -326,10 +291,7 @@ impl PeerPacketRouter {
         mut local: LocalPacket,
         ingress: PeerPacketIngress,
     ) -> Option<LocalPacket> {
-        let header = local.packet.peer_manager_header()?;
-        let from_peer_id = header.from_peer_id.get();
-        let packet_type = header.packet_type;
-        let is_encrypted = header.is_encrypted();
+        let packet_type = local.packet.peer_manager_header()?.packet_type;
         if packet_type == PacketType::RelayHandshake as u8 {
             // Msg1 包含 X25519 Noise 握手与挂起包刷出，移交有界异步任务避免阻塞单包路由器。
             if let Ok(permit) = self.relay_handshake_permits.clone().try_acquire_owned() {
@@ -351,44 +313,18 @@ impl PeerPacketRouter {
                 .await;
             return None;
         }
-        if self.encoding.is_secure_mode_enabled {
-            if is_encrypted {
-                match self
-                    .relay_peer_map
-                    .decrypt_if_needed(&mut local.packet)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        tracing::error!("secure session not found");
-                        return None;
-                    }
-                    Err(e) => {
-                        tracing::error!(?e, "secure decrypt failed");
-                        return None;
-                    }
-                }
-            } else if requires_end_to_end_relay_decryption(true, ingress, from_peer_id) {
-                tracing::warn!(
-                    ?from_peer_id,
-                    packet_type,
-                    connection = ?ingress.peer_connection(),
-                    "dropping unencrypted relayed or spoofed packet in secure mode"
-                );
-                return None;
-            }
+        if !self
+            .relay_peer_map
+            .verify_and_decrypt_local(&mut local.packet, |from| {
+                !ingress.requires_end_to_end_relay_decryption(true, from)
+            })
+            .await
+        {
+            return None;
         }
 
         Some(local)
     }
-}
-
-fn requires_end_to_end_relay_decryption(
-    secure_mode_enabled: bool,
-    ingress: PeerPacketIngress,
-    from_peer_id: PeerId,
-) -> bool {
-    ingress.requires_end_to_end_relay_decryption(secure_mode_enabled, from_peer_id)
 }
 
 pub(super) fn is_relay_data_zc_packet(packet: &ZCPacket) -> bool {
@@ -642,27 +578,11 @@ mod tests {
             conn_id: PeerConnId::nil(),
             origin: PeerConnectionOrigin::Listener,
         };
-        assert!(!requires_end_to_end_relay_decryption(
-            true,
-            PeerPacketIngress::Local,
-            99
-        ));
-        assert!(!requires_end_to_end_relay_decryption(
-            true,
-            relay_ingress,
-            20
-        ));
-        assert!(requires_end_to_end_relay_decryption(
-            true,
-            relay_ingress,
-            10
-        ));
-        assert!(requires_end_to_end_relay_decryption(true, relay_ingress, 0));
-        assert!(!requires_end_to_end_relay_decryption(
-            false,
-            relay_ingress,
-            10
-        ));
+        assert!(!PeerPacketIngress::Local.requires_end_to_end_relay_decryption(true, 99));
+        assert!(!relay_ingress.requires_end_to_end_relay_decryption(true, 20));
+        assert!(relay_ingress.requires_end_to_end_relay_decryption(true, 10));
+        assert!(relay_ingress.requires_end_to_end_relay_decryption(true, 0));
+        assert!(!relay_ingress.requires_end_to_end_relay_decryption(false, 10));
     }
 
     #[tokio::test]
@@ -706,16 +626,18 @@ mod tests {
         );
         assert!(stats.get_all_metrics().is_empty());
         // A reachable transit destination alone does not establish a network label.
-        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
-        use crate::peers::conn::{peer_conn::PeerConn, peer_session::PeerSessionStore};
-        let mut client = PeerConn::new(1, context.clone(), left, Arc::new(PeerSessionStore::new()));
-        let mut server = PeerConn::new(3, context, right, Arc::new(PeerSessionStore::new()));
-        let (client_result, server_result) = tokio::join!(
-            client.do_handshake_as_client(),
-            server.do_handshake_as_server_ext(|_, _| Ok(())),
-        );
-        client_result.unwrap();
-        server_result.unwrap();
+        use crate::peers::{
+            conn::peer_session::PeerSessionStore, test_support::connect_peer_conn_pair,
+        };
+        let (client, _server) = connect_peer_conn_pair(
+            1,
+            context.clone(),
+            Arc::new(PeerSessionStore::new()),
+            3,
+            context,
+            Arc::new(PeerSessionStore::new()),
+        )
+        .await;
         peer_map.add_new_peer_conn(client).await.unwrap();
         let mut transit = ZCPacket::new_for_foreign_network(&unknown_net, 3, &inner);
         transit.fill_peer_manager_hdr(2, 3, PacketType::ForeignNetworkPacket as u8);
@@ -739,14 +661,15 @@ mod tests {
 
     #[tokio::test]
     async fn foreign_parent_envelope_authenticates_parent_ingress_before_local_delivery() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-        use easytier_proto::common::{Flags, SecureModeConfig};
+        use easytier_proto::common::Flags;
 
         use crate::peers::{
-            conn::{peer_conn::PeerConn, peer_session::PeerSessionStore},
+            conn::peer_session::PeerSessionStore,
             context::{NetworkIdentity, TrustedKeyMetadata, TrustedKeySource},
             route::{NextHopPolicy, Route},
-            test_support::TestPeerConfig,
+            test_support::{
+                TestPeerConfig, connect_peer_conn_pair, secure_mode_config, test_static_keypair,
+            },
         };
         use crate::proto::peer_rpc::{PeerIdentityType, RoutePeerInfo};
 
@@ -784,6 +707,7 @@ mod tests {
             async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
                 None
             }
+            #[cfg(feature = "proxy-cidr-monitor")]
             async fn get_peer_info_last_update_time(&self) -> crate::foundation::time::Instant {
                 crate::foundation::time::Instant::now()
             }
@@ -800,15 +724,7 @@ mod tests {
             }
         }
 
-        let params: snow::params::NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
-        let server_kp = snow::Builder::new(params.clone())
-            .generate_keypair()
-            .unwrap();
-        let admin_kp = snow::Builder::new(params.clone())
-            .generate_keypair()
-            .unwrap();
-        let cred_kp = snow::Builder::new(params).generate_keypair().unwrap();
-
+        let (_, cred_pubkey) = test_static_keypair(3);
         let flags = Flags {
             relay_network_whitelist: "*".to_owned(),
             ..Default::default()
@@ -819,17 +735,13 @@ mod tests {
                 "parent-secret".to_owned(),
             ))
             .with_flags(flags)
-            .with_secure_mode(SecureModeConfig {
-                enabled: true,
-                local_private_key: Some(BASE64_STANDARD.encode(&server_kp.private)),
-                local_public_key: Some(BASE64_STANDARD.encode(&server_kp.public)),
-            })
+            .with_secure_mode(secure_mode_config(1))
             .build(),
         );
         server_ctx.trusted_key_manager().update_trusted_keys(
             "parent-net",
             HashMap::from([(
-                cred_kp.public.clone(),
+                cred_pubkey.to_vec(),
                 TrustedKeyMetadata {
                     source: TrustedKeySource::OspfCredential,
                     expiry_unix: None,
@@ -838,7 +750,7 @@ mod tests {
         );
 
         let (packet_tx, _packet_rx) = crate::peers::packet_recv_chan_with_capacity(16);
-        let peer_map = Arc::new(PeerMap::new(packet_tx, server_ctx.clone(), 1));
+        let peer_map = Arc::new(PeerMap::new(packet_tx.clone(), server_ctx.clone(), 1));
         peer_map
             .add_route(Arc::new(StubSiblingRoute {
                 network_name: "hosted-net".to_owned(),
@@ -853,27 +765,18 @@ mod tests {
                 "parent-net".to_owned(),
                 "parent-secret".to_owned(),
             ))
-            .with_secure_mode(SecureModeConfig {
-                enabled: true,
-                local_private_key: Some(BASE64_STANDARD.encode(&admin_kp.private)),
-                local_public_key: Some(BASE64_STANDARD.encode(&admin_kp.public)),
-            })
+            .with_secure_mode(secure_mode_config(2))
             .build(),
         );
-        let (a_c, a_s) = crate::tunnel::ring::create_ring_tunnel_pair();
-        let mut admin_client = PeerConn::new(20, admin_ctx, a_c, Arc::new(PeerSessionStore::new()));
-        let mut admin_server = PeerConn::new(
+        let (_admin_client, admin_server) = connect_peer_conn_pair(
+            20,
+            admin_ctx,
+            Arc::new(PeerSessionStore::new()),
             1,
             server_ctx.clone(),
-            a_s,
             Arc::new(PeerSessionStore::new()),
-        );
-        let (r1, r2) = tokio::join!(
-            admin_client.do_handshake_as_client(),
-            admin_server.do_handshake_as_server_ext(|_, _| Ok(())),
-        );
-        r1.unwrap();
-        r2.unwrap();
+        )
+        .await;
         assert_eq!(
             admin_server.get_peer_identity_type(),
             PeerIdentityType::Admin
@@ -883,27 +786,18 @@ mod tests {
         // 2. 建立父网络 Credential 节点连接 (peer_id = 10)。
         let cred_ctx = Arc::new(
             TestPeerConfig::new(NetworkIdentity::new_credential("parent-net".to_owned()))
-                .with_secure_mode(SecureModeConfig {
-                    enabled: true,
-                    local_private_key: Some(BASE64_STANDARD.encode(&cred_kp.private)),
-                    local_public_key: Some(BASE64_STANDARD.encode(&cred_kp.public)),
-                })
+                .with_secure_mode(secure_mode_config(3))
                 .build(),
         );
-        let (c_c, c_s) = crate::tunnel::ring::create_ring_tunnel_pair();
-        let mut cred_client = PeerConn::new(10, cred_ctx, c_c, Arc::new(PeerSessionStore::new()));
-        let mut cred_server = PeerConn::new(
+        let (_cred_client, cred_server) = connect_peer_conn_pair(
+            10,
+            cred_ctx,
+            Arc::new(PeerSessionStore::new()),
             1,
             server_ctx.clone(),
-            c_s,
             Arc::new(PeerSessionStore::new()),
-        );
-        let (r1, r2) = tokio::join!(
-            cred_client.do_handshake_as_client(),
-            cred_server.do_handshake_as_server_ext(|_, _| Ok(())),
-        );
-        r1.unwrap();
-        r2.unwrap();
+        )
+        .await;
         assert_eq!(
             cred_server.get_peer_identity_type(),
             PeerIdentityType::Credential
@@ -953,7 +847,7 @@ mod tests {
             server_ctx.clone(),
             Flags::default(),
             Arc::new(PeerSessionStore::new()),
-            peer_map.local_packet_sender(),
+            packet_tx,
             Arc::downgrade(&peer_map),
         );
         let stats = StatsManager::new();
@@ -1004,21 +898,15 @@ mod tests {
             ))
             .build(),
         );
-        let (f_c, f_s) = crate::tunnel::ring::create_ring_tunnel_pair();
-        let mut foreign_client = PeerConn::new(
+        let (_foreign_client, foreign_server) = connect_peer_conn_pair(
             77,
             foreign_client_ctx,
-            f_c,
             Arc::new(PeerSessionStore::new()),
-        );
-        let mut foreign_server =
-            PeerConn::new(400, server_ctx, f_s, Arc::new(PeerSessionStore::new()));
-        let (r1, r2) = tokio::join!(
-            foreign_client.do_handshake_as_client(),
-            foreign_server.do_handshake_as_server_ext(|_, _| Ok(())),
-        );
-        r1.unwrap();
-        r2.unwrap();
+            400,
+            server_ctx,
+            Arc::new(PeerSessionStore::new()),
+        )
+        .await;
         foreign_mgr.add_peer_conn(foreign_server).await.unwrap();
         assert_eq!(foreign_mgr.get_network_peer_id(&hosted_net), Some(400));
 

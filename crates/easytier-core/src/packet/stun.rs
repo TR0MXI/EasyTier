@@ -74,141 +74,114 @@ macro_rules! impl_encode {
     };
 }
 
-/// STUN 响应中的备用服务器地址属性。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ChangedAddress(SocketAddr);
-impl ChangedAddress {
-    /// 该属性在线格式中的类型编号。
-    pub const CODEPOINT: u16 = 0x0005;
+macro_rules! define_xor_addr_attribute {
+    (
+        $(#[$attr_meta:meta])*
+        $name:ident,
+        codepoint = $codepoint:literal,
+        new_doc = $new_doc:literal,
+        decoder = $decoder:ident,
+        decoder_doc = $decoder_doc:literal,
+        decoder_new_doc = $decoder_new_doc:literal,
+        encoder = $encoder:ident,
+        encoder_doc = $encoder_doc:literal,
+        encoder_new_doc = $encoder_new_doc:literal
+    ) => {
+        $(#[$attr_meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        pub struct $name(SocketAddr);
 
-    /// 将套接字地址封装为 CHANGED-ADDRESS 属性。
-    pub fn new(addr: SocketAddr) -> Self {
-        ChangedAddress(addr)
-    }
+        impl $name {
+            /// 该属性在线格式中的类型编号。
+            pub const CODEPOINT: u16 = $codepoint;
 
-    /// 返回属性中的套接字地址。
-    pub fn address(&self) -> SocketAddr {
-        self.0
-    }
-}
-impl stun_codec::Attribute for ChangedAddress {
-    type Decoder = ChangedAddressDecoder;
-    type Encoder = ChangedAddressEncoder;
+            #[doc = $new_doc]
+            pub fn new(addr: SocketAddr) -> Self {
+                Self(addr)
+            }
 
-    fn get_type(&self) -> AttributeType {
-        AttributeType::new(Self::CODEPOINT)
-    }
+            /// 返回属性中的套接字地址。
+            pub fn address(&self) -> SocketAddr {
+                self.0
+            }
+        }
 
-    fn before_encode<A: stun_codec::Attribute>(
-        &mut self,
-        message: &Message<A>,
-    ) -> bytecodec::Result<()> {
-        self.0 = socket_addr_xor(self.0, message.transaction_id());
-        Ok(())
-    }
+        impl stun_codec::Attribute for $name {
+            type Decoder = $decoder;
+            type Encoder = $encoder;
 
-    fn after_decode<A: stun_codec::Attribute>(
-        &mut self,
-        message: &Message<A>,
-    ) -> bytecodec::Result<()> {
-        self.0 = socket_addr_xor(self.0, message.transaction_id());
-        Ok(())
-    }
-}
+            fn get_type(&self) -> AttributeType {
+                AttributeType::new(Self::CODEPOINT)
+            }
 
-/// 备用地址属性的解码器。
-#[derive(Debug, Default)]
-pub struct ChangedAddressDecoder(SocketAddrDecoder);
-impl ChangedAddressDecoder {
-    /// 创建 CHANGED-ADDRESS 属性解码器。
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-impl_decode!(ChangedAddressDecoder, ChangedAddress, |item| Ok(
-    ChangedAddress(item)
-));
+            fn before_encode<A: stun_codec::Attribute>(
+                &mut self,
+                message: &Message<A>,
+            ) -> bytecodec::Result<()> {
+                self.0 = socket_addr_xor(self.0, message.transaction_id());
+                Ok(())
+            }
 
-/// 备用地址属性的编码器。
-#[derive(Debug, Default)]
-pub struct ChangedAddressEncoder(SocketAddrEncoder);
-impl ChangedAddressEncoder {
-    /// 创建 CHANGED-ADDRESS 属性编码器。
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-impl_encode!(ChangedAddressEncoder, ChangedAddress, |item: Self::Item| {
-    item.0
-});
+            fn after_decode<A: stun_codec::Attribute>(
+                &mut self,
+                message: &Message<A>,
+            ) -> bytecodec::Result<()> {
+                self.0 = socket_addr_xor(self.0, message.transaction_id());
+                Ok(())
+            }
+        }
 
-/// STUN 响应的源地址属性。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SourceAddress(SocketAddr);
-impl SourceAddress {
-    /// 该属性在线格式中的类型编号。
-    pub const CODEPOINT: u16 = 0x0004;
+        #[doc = $decoder_doc]
+        #[derive(Debug, Default)]
+        pub struct $decoder(SocketAddrDecoder);
 
-    /// 将套接字地址封装为 SOURCE-ADDRESS 属性。
-    pub fn new(addr: SocketAddr) -> Self {
-        SourceAddress(addr)
-    }
+        impl $decoder {
+            #[doc = $decoder_new_doc]
+            pub fn new() -> Self {
+                Self::default()
+            }
+        }
+        impl_decode!($decoder, $name, |item| Ok($name(item)));
 
-    /// 返回属性中的套接字地址。
-    pub fn address(&self) -> SocketAddr {
-        self.0
-    }
-}
-impl stun_codec::Attribute for SourceAddress {
-    type Decoder = SourceAddressDecoder;
-    type Encoder = SourceAddressEncoder;
+        #[doc = $encoder_doc]
+        #[derive(Debug, Default)]
+        pub struct $encoder(SocketAddrEncoder);
 
-    fn get_type(&self) -> AttributeType {
-        AttributeType::new(Self::CODEPOINT)
-    }
-
-    fn before_encode<A: stun_codec::Attribute>(
-        &mut self,
-        message: &Message<A>,
-    ) -> bytecodec::Result<()> {
-        self.0 = socket_addr_xor(self.0, message.transaction_id());
-        Ok(())
-    }
-
-    fn after_decode<A: stun_codec::Attribute>(
-        &mut self,
-        message: &Message<A>,
-    ) -> bytecodec::Result<()> {
-        self.0 = socket_addr_xor(self.0, message.transaction_id());
-        Ok(())
-    }
+        impl $encoder {
+            #[doc = $encoder_new_doc]
+            pub fn new() -> Self {
+                Self::default()
+            }
+        }
+        impl_encode!($encoder, $name, |item: Self::Item| item.0);
+    };
 }
 
-/// 源地址属性的解码器。
-#[derive(Debug, Default)]
-pub struct SourceAddressDecoder(SocketAddrDecoder);
-impl SourceAddressDecoder {
-    /// 创建 SOURCE-ADDRESS 属性解码器。
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-impl_decode!(SourceAddressDecoder, SourceAddress, |item| Ok(
-    SourceAddress(item)
-));
+define_xor_addr_attribute!(
+    /// STUN 响应中的备用服务器地址属性。
+    ChangedAddress,
+    codepoint = 0x0005,
+    new_doc = "将套接字地址封装为 CHANGED-ADDRESS 属性。",
+    decoder = ChangedAddressDecoder,
+    decoder_doc = "备用地址属性的解码器。",
+    decoder_new_doc = "创建 CHANGED-ADDRESS 属性解码器。",
+    encoder = ChangedAddressEncoder,
+    encoder_doc = "备用地址属性的编码器。",
+    encoder_new_doc = "创建 CHANGED-ADDRESS 属性编码器。"
+);
 
-/// 源地址属性的编码器。
-#[derive(Debug, Default)]
-pub struct SourceAddressEncoder(SocketAddrEncoder);
-impl SourceAddressEncoder {
-    /// 创建 SOURCE-ADDRESS 属性编码器。
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-impl_encode!(SourceAddressEncoder, SourceAddress, |item: Self::Item| {
-    item.0
-});
+define_xor_addr_attribute!(
+    /// STUN 响应的源地址属性。
+    SourceAddress,
+    codepoint = 0x0004,
+    new_doc = "将套接字地址封装为 SOURCE-ADDRESS 属性。",
+    decoder = SourceAddressDecoder,
+    decoder_doc = "源地址属性的解码器。",
+    decoder_new_doc = "创建 SOURCE-ADDRESS 属性解码器。",
+    encoder = SourceAddressEncoder,
+    encoder_doc = "源地址属性的编码器。",
+    encoder_new_doc = "创建 SOURCE-ADDRESS 属性编码器。"
+);
 
 /// [RFC 5780 第 7.2 节](https://datatracker.ietf.org/doc/html/rfc5780#section-7.2) 规定的 `CHANGE-REQUEST` 属性。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

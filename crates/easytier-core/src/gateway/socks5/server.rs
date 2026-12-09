@@ -1,9 +1,12 @@
-use super::codec::{ReplyError, Result, SocksError, TargetAddr, consts, read_address};
+use super::{
+    HostSocks5ServerRuntime,
+    codec::{ReplyError, Result, SocksError, TargetAddr, consts, read_address},
+};
 use crate::foundation::time::{Duration, Instant, sleep_until};
 use anyhow::Context;
 use std::future::poll_fn;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,19 +14,8 @@ use std::task::Poll;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, error, info, trace};
 
-#[derive(Clone, Copy)]
-pub(crate) struct Socks5Config {
-    /// 执行 TCP CONNECT 建连的超时（秒）。
-    pub(crate) request_timeout: u64,
-}
-
-impl Default for Socks5Config {
-    fn default() -> Self {
-        Self {
-            request_timeout: 10,
-        }
-    }
-}
+/// 执行 TCP CONNECT 建连的超时（秒）。
+const REQUEST_TIMEOUT_SECS: u64 = 10;
 
 #[async_trait::async_trait]
 pub(crate) trait AsyncTcpConnector {
@@ -32,31 +24,17 @@ pub(crate) trait AsyncTcpConnector {
     async fn tcp_connect(&self, addr: SocketAddr, timeout_s: u64) -> Result<Self::S>;
 }
 
-#[async_trait::async_trait]
-pub(crate) trait Socks5ServerRuntime: Send + Sync {
-    async fn resolve_dns(&self, target_addr: TargetAddr) -> Result<TargetAddr>;
-}
-
 /// 在 TCP 字节流上实现 SOCKS5 无认证 TCP CONNECT 服务端握手和转发。
 pub(crate) struct Socks5Socket<T: AsyncRead + AsyncWrite + Unpin, C: AsyncTcpConnector> {
     inner: T,
-    config: Socks5Config,
-    target_addr: Option<TargetAddr>,
     tcp_connector: C,
-    runtime: Arc<dyn Socks5ServerRuntime>,
+    runtime: Arc<HostSocks5ServerRuntime>,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin, C: AsyncTcpConnector> Socks5Socket<T, C> {
-    pub fn new(
-        socket: T,
-        config: Socks5Config,
-        tcp_connector: C,
-        runtime: Arc<dyn Socks5ServerRuntime>,
-    ) -> Self {
+    pub fn new(socket: T, tcp_connector: C, runtime: Arc<HostSocks5ServerRuntime>) -> Self {
         Self {
             inner: socket,
-            config,
-            target_addr: None,
             tcp_connector,
             runtime,
         }
@@ -71,7 +49,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, C: AsyncTcpConnector> Socks5Socket<T, C>
         match self.request().await {
             Ok(()) => Ok(()),
             Err(SocksError::ReplyError(e)) => {
-                self.reply_error(&e).await?;
+                self.reply_error(e).await?;
                 Err(e.into())
             }
             Err(e) => Err(e),
@@ -115,14 +93,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin, C: AsyncTcpConnector> Socks5Socket<T, C>
 
     /// 读取、解析域名并执行 TCP CONNECT 命令。
     async fn request(&mut self) -> Result<()> {
-        self.read_command().await?;
-        self.resolve_dns().await?;
-        self.execute_command_connect().await
+        let target = self.read_command().await?;
+        let addr = self.runtime.resolve_target(target).await?;
+        self.execute_command_connect(addr).await
     }
 
     /// 按 SOCKS5 应答码向客户端报告错误。
-    async fn reply_error(&mut self, error: &ReplyError) -> Result<()> {
-        let reply = new_reply(error, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    async fn reply_error(&mut self, error: ReplyError) -> Result<()> {
+        let reply = new_reply(error, Ipv4Addr::UNSPECIFIED);
         debug!("reply error to be written: {:?}", &reply);
 
         self.inner
@@ -134,7 +112,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, C: AsyncTcpConnector> Socks5Socket<T, C>
     }
 
     /// 读取命令请求中的版本、命令、保留位、地址类型、目的地址和端口，并检查格式。
-    async fn read_command(&mut self) -> Result<()> {
+    async fn read_command(&mut self) -> Result<TargetAddr> {
         let mut header = [0u8; 4];
         self.inner
             .read_exact(&mut header)
@@ -159,46 +137,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin, C: AsyncTcpConnector> Socks5Socket<T, C>
                 ReplyError::AddressTypeNotSupported
             })?;
         debug!("Request target is {target_addr}");
-        self.target_addr = Some(target_addr);
-        Ok(())
-    }
-
-    /// 解析目的域名。
-    async fn resolve_dns(&mut self) -> Result<()> {
-        trace!("resolving dns");
-        if let Some(target_addr) = self.target_addr.take() {
-            self.target_addr = match target_addr {
-                TargetAddr::Domain(_, _) => Some(self.runtime.resolve_dns(target_addr).await?),
-                TargetAddr::Ip(_) => Some(target_addr),
-            };
-        }
-        Ok(())
+        Ok(target_addr)
     }
 
     /// 连接客户端指定的目标地址并双向转发字节流。
-    async fn execute_command_connect(&mut self) -> Result<()> {
-        let addr = match self.target_addr.as_ref().context("target_addr empty")? {
-            TargetAddr::Ip(addr) => *addr,
-            TargetAddr::Domain(_, _) => {
-                return Err(io::Error::other(
-                    "domain must be resolved when SOCKS DNS resolution is enabled",
-                )
-                .into());
-            }
-        };
-
+    async fn execute_command_connect(&mut self, addr: SocketAddr) -> Result<()> {
         let outbound = self
             .tcp_connector
-            .tcp_connect(addr, self.config.request_timeout)
+            .tcp_connect(addr, REQUEST_TIMEOUT_SECS)
             .await?;
 
         debug!("Connected to remote destination");
 
         self.inner
-            .write_all(&new_reply(
-                &ReplyError::Succeeded,
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            ))
+            .write_all(&new_reply(ReplyError::Succeeded, Ipv4Addr::LOCALHOST))
             .await
             .context("Can't write successful reply")?;
         self.inner.flush().await.context("Can't flush the reply!")?;
@@ -359,32 +311,32 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressStream<'_, S> {
     }
 }
 
-/// 按 SOCKS5 规范生成应答码。
-fn new_reply(error: &ReplyError, sock_addr: SocketAddr) -> Vec<u8> {
-    let mut reply = Vec::with_capacity(22);
-    reply.extend_from_slice(&[consts::SOCKS5_VERSION, error.as_u8(), 0x00]);
-    match sock_addr {
-        SocketAddr::V4(sock) => {
-            reply.push(consts::SOCKS5_ADDR_TYPE_IPV4);
-            reply.extend_from_slice(&sock.ip().octets());
-            reply.extend_from_slice(&sock.port().to_be_bytes());
-        }
-        SocketAddr::V6(sock) => {
-            reply.push(consts::SOCKS5_ADDR_TYPE_IPV6);
-            reply.extend_from_slice(&sock.ip().octets());
-            reply.extend_from_slice(&sock.port().to_be_bytes());
-        }
-    }
-    reply
+/// 按 SOCKS5 规范生成 IPv4 应答报文。
+fn new_reply(error: ReplyError, addr: Ipv4Addr) -> [u8; 10] {
+    let [a, b, c, d] = addr.octets();
+    [
+        consts::SOCKS5_VERSION,
+        error as u8,
+        0x00,
+        consts::SOCKS5_ADDR_TYPE_IPV4,
+        a,
+        b,
+        c,
+        d,
+        0,
+        0,
+    ]
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
     use std::sync::Mutex;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     use super::*;
+    use crate::host::dns::{DnsQuery, DnsResolver};
 
     struct TestConnector {
         outbound: Mutex<Option<DuplexStream>>,
@@ -404,13 +356,20 @@ mod tests {
         }
     }
 
-    struct TestRuntime;
+    struct EmptyDns;
 
     #[async_trait::async_trait]
-    impl Socks5ServerRuntime for TestRuntime {
-        async fn resolve_dns(&self, target_addr: TargetAddr) -> Result<TargetAddr> {
-            Ok(target_addr)
+    impl DnsResolver for EmptyDns {
+        async fn resolve(&self, _: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+            Ok(Vec::new())
         }
+    }
+
+    fn empty_dns_runtime() -> Arc<HostSocks5ServerRuntime> {
+        Arc::new(HostSocks5ServerRuntime::new(
+            Arc::new(EmptyDns),
+            Default::default(),
+        ))
     }
 
     fn connector(outbound: DuplexStream) -> TestConnector {
@@ -423,12 +382,7 @@ mod tests {
     async fn rejects_methods_without_no_auth() {
         let (server, mut client) = tokio::io::duplex(64);
         let (outbound, _destination) = tokio::io::duplex(64);
-        let socket = Socks5Socket::new(
-            server,
-            Socks5Config::default(),
-            connector(outbound),
-            Arc::new(TestRuntime),
-        );
+        let socket = Socks5Socket::new(server, connector(outbound), empty_dns_runtime());
         let task = tokio::spawn(socket.upgrade_to_socks5());
         client.write_all(&[5, 1, 2]).await.unwrap();
         let mut reply = [0; 2];
@@ -444,12 +398,7 @@ mod tests {
     async fn no_auth_connect_handshake_transfers_bidirectionally() {
         let (server_stream, mut client_stream) = tokio::io::duplex(1024);
         let (outbound, mut destination_stream) = tokio::io::duplex(1024);
-        let socket = Socks5Socket::new(
-            server_stream,
-            Socks5Config::default(),
-            connector(outbound),
-            Arc::new(TestRuntime),
-        );
+        let socket = Socks5Socket::new(server_stream, connector(outbound), empty_dns_runtime());
         let task = tokio::spawn(socket.upgrade_to_socks5());
 
         client_stream.write_all(&[5, 1, 0]).await.unwrap();
@@ -482,28 +431,9 @@ mod tests {
 
     #[tokio::test]
     async fn host_dns_failure_returns_socks_connect_reply() {
-        use crate::{
-            gateway::socks5::HostSocks5ServerRuntime,
-            host::dns::{DnsQuery, DnsResolver},
-        };
-        struct EmptyDns;
-        #[async_trait::async_trait]
-        impl DnsResolver for EmptyDns {
-            async fn resolve(&self, _: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
-                Ok(Vec::new())
-            }
-        }
         let (server, mut client) = tokio::io::duplex(64);
         let (outbound, _dest) = tokio::io::duplex(64);
-        let socket = Socks5Socket::new(
-            server,
-            Socks5Config::default(),
-            connector(outbound),
-            Arc::new(HostSocks5ServerRuntime::new(
-                Arc::new(EmptyDns),
-                Default::default(),
-            )),
-        );
+        let socket = Socks5Socket::new(server, connector(outbound), empty_dns_runtime());
         client
             .write_all(&[5, 1, 0, 5, 1, 0, 3, 4, b'p', b'e', b'e', b'r', 0, 80])
             .await
@@ -512,23 +442,6 @@ mod tests {
         let mut replies = Vec::new();
         client.read_to_end(&mut replies).await.unwrap();
         assert_eq!(replies, [5, 0, 5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
-    }
-
-    #[tokio::test]
-    async fn unresolved_domain_keeps_dns_disabled_failure_semantics() {
-        let (server_stream, _client_stream) = tokio::io::duplex(128);
-        let (outbound, _destination_stream) = tokio::io::duplex(128);
-        let mut socket = Socks5Socket::new(
-            server_stream,
-            Socks5Config::default(),
-            connector(outbound),
-            Arc::new(TestRuntime),
-        );
-        socket.target_addr = Some(TargetAddr::Domain("peer.example".into(), 443));
-
-        let error = socket.execute_command_connect().await.unwrap_err();
-
-        assert!(matches!(error, SocksError::Io(_)));
     }
 
     /// Relays between two in-memory peers and reports when the relay ends.

@@ -14,18 +14,15 @@ const UDP_SESSION_RX_QUEUE_CAPACITY: usize = 512;
 const UDP_SESSION_RX_RESERVED_CAPACITY: usize = 16;
 const UDP_SESSION_TX_QUEUE_CAPACITY: usize = 128;
 
-pub use layer::{UdpSessionDialer, UdpSessionLayer, UdpSessionSetupError};
+pub use layer::{UdpSessionLayer, UdpSessionSetupError};
 pub use listener::{UdpSessionAcceptKind, UdpSessionSocketListener, accept_udp_session};
 pub use packet::{
-    UdpSessionPacketError, extract_dst_addr_from_v4_hole_punch_packet,
-    extract_v6_hole_punch_packet, is_stun_packet, new_sack_packet, new_syn_packet,
-    new_v4_hole_punch_packet, new_v6_hole_punch_packet, parse_quic_initial_dcid,
-    parse_udp_session_datagram,
+    extract_dst_addr_from_v4_hole_punch_packet, extract_v6_hole_punch_packet, is_stun_packet,
+    new_sack_packet, new_syn_packet, new_v4_hole_punch_packet, new_v6_hole_punch_packet,
 };
 pub use session::{
     UdpHolePunchObserver, UdpHolePunchObserverRegistry, UdpSession, UdpSessionConnectError,
-    UdpSessionConnectRequest, UdpSessionConnector, UdpSessionDirectIo, UdpSessionKind,
-    UdpSessionLayerControl, UdpSessionListenRequest, UdpSessionListener, UdpSessionProtocol,
+    UdpSessionDirectIo, UdpSessionKind, UdpSessionListenRequest, UdpSessionProtocol,
     UdpSessionSendBurst, UdpSessionSendPoller, UdpSessionSocket,
 };
 pub(crate) use session::{

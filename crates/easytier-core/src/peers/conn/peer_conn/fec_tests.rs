@@ -6,9 +6,6 @@ use std::{
     },
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use x25519_dalek::{PublicKey, StaticSecret};
-
 use crate::{
     foundation::time::{Duration, timeout},
     packet::{PacketType, ZCPacket},
@@ -18,9 +15,9 @@ use crate::{
             peer_session::{PeerSession, PeerSessionStore},
         },
         context::NetworkIdentity,
-        test_support::TestPeerConfig,
+        test_support::{TestPeerConfig, secure_mode_config},
     },
-    proto::common::{Flags, SecureModeConfig, TunnelInfo},
+    proto::common::{Flags, TunnelInfo},
     tunnel::{
         SinkItem,
         filter::{TunnelFilter, TunnelWithFilter},
@@ -103,13 +100,7 @@ fn context(peer_key: u8, flags: Flags, noise: bool) -> Arc<crate::peers::context
     })
     .with_flags(flags);
     if noise {
-        let private = StaticSecret::from([peer_key; 32]);
-        let public = PublicKey::from(&private);
-        context = context.with_secure_mode(SecureModeConfig {
-            enabled: true,
-            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-            local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-        });
+        context = context.with_secure_mode(secure_mode_config(peer_key));
     }
     Arc::new(context.build())
 }

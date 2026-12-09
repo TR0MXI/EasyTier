@@ -571,7 +571,6 @@ mod tests {
             route::{Route, RouteInterfaceBox},
             test_support::TestPeerConfig,
         },
-        tunnel::ring::create_ring_tunnel_pair,
     };
     use std::time::Duration;
 
@@ -601,6 +600,7 @@ mod tests {
             None
         }
 
+        #[cfg(feature = "proxy-cidr-monitor")]
         async fn get_peer_info_last_update_time(&self) -> crate::foundation::time::Instant {
             crate::foundation::time::Instant::now()
         }
@@ -630,15 +630,15 @@ mod tests {
         let mut remote_conns = Vec::new();
         let mut direct_conn_ids = Vec::new();
         for peer_id in [2, 3] {
-            let (left, right) = create_ring_tunnel_pair();
-            let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
-            let mut server = PeerConn::new(peer_id, context.clone(), right, sessions.clone());
-            let (left, right) = tokio::join!(
-                client.do_handshake_as_client(),
-                server.do_handshake_as_server_ext(|_, _| Ok(())),
-            );
-            left.unwrap();
-            right.unwrap();
+            let (client, mut server) = crate::peers::test_support::connect_peer_conn_pair(
+                1,
+                context.clone(),
+                sessions.clone(),
+                peer_id,
+                context.clone(),
+                sessions.clone(),
+            )
+            .await;
             server.start_recv_loop(sender.clone()).await;
             direct_conn_ids.push(client.get_conn_id());
             peers.add_new_peer_conn(client).await.unwrap();

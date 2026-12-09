@@ -34,41 +34,16 @@ impl From<NatType> for UdpNatType {
     }
 }
 
-impl From<UdpNatType> for NatType {
-    fn from(val: UdpNatType) -> Self {
-        match val {
-            UdpNatType::Unknown => NatType::Unknown,
-            UdpNatType::Open(nat_type) => nat_type,
-            UdpNatType::Cone(nat_type) => nat_type,
-            UdpNatType::EasySymmetric(nat_type, _) => nat_type,
-            UdpNatType::HardSymmetric(nat_type) => nat_type,
-        }
-    }
-}
-
 impl UdpNatType {
     pub fn is_open(&self) -> bool {
         matches!(self, UdpNatType::Open(_))
     }
 
-    pub fn is_unknown(&self) -> bool {
-        matches!(self, UdpNatType::Unknown)
-    }
-
     pub fn is_sym(&self) -> bool {
-        self.is_hard_sym() || self.is_easy_sym()
-    }
-
-    pub fn is_hard_sym(&self) -> bool {
-        matches!(self, UdpNatType::HardSymmetric(_))
-    }
-
-    pub fn is_easy_sym(&self) -> bool {
-        matches!(self, UdpNatType::EasySymmetric(_, _))
-    }
-
-    pub fn is_cone(&self) -> bool {
-        matches!(self, UdpNatType::Cone(_))
+        matches!(
+            self,
+            UdpNatType::EasySymmetric(_, _) | UdpNatType::HardSymmetric(_)
+        )
     }
 
     pub fn get_inc_of_easy_sym(&self) -> Option<bool> {
@@ -83,56 +58,30 @@ impl UdpNatType {
         other: Self,
         disable_sym_hole_punching: bool,
     ) -> UdpPunchClientMethod {
+        use UdpNatType::*;
+        use UdpPunchClientMethod as Method;
+
         if disable_sym_hole_punching && self.is_sym() {
-            if other.is_sym() {
-                return UdpPunchClientMethod::None;
+            return if other.is_sym() {
+                Method::None
             } else {
-                return UdpPunchClientMethod::ConeToCone;
-            }
+                Method::ConeToCone
+            };
         }
 
-        if other.is_unknown() {
-            if self.is_sym() {
-                return UdpPunchClientMethod::SymToCone;
-            } else {
-                return UdpPunchClientMethod::ConeToCone;
-            }
-        }
-
-        if self.is_unknown() {
-            if other.is_sym() {
-                return UdpPunchClientMethod::None;
-            } else {
-                return UdpPunchClientMethod::ConeToCone;
-            }
-        }
-
-        if self.is_open() || other.is_open() {
-            return UdpPunchClientMethod::None;
-        }
-
-        if self.is_cone() {
-            if other.is_sym() {
-                UdpPunchClientMethod::None
-            } else {
-                UdpPunchClientMethod::ConeToCone
-            }
-        } else if self.is_easy_sym() {
-            if other.is_hard_sym() {
-                UdpPunchClientMethod::None
-            } else if other.is_easy_sym() {
-                UdpPunchClientMethod::EasySymToEasySym
-            } else {
-                UdpPunchClientMethod::SymToCone
-            }
-        } else if self.is_hard_sym() {
-            if other.is_sym() {
-                UdpPunchClientMethod::None
-            } else {
-                UdpPunchClientMethod::SymToCone
-            }
-        } else {
-            unreachable!("invalid nat type");
+        match (self, other) {
+            (EasySymmetric(..) | HardSymmetric(_), Unknown) => Method::SymToCone,
+            (_, Unknown) => Method::ConeToCone,
+            (Unknown, EasySymmetric(..) | HardSymmetric(_)) => Method::None,
+            (Unknown, _) => Method::ConeToCone,
+            (Open(_), _) | (_, Open(_)) => Method::None,
+            (Cone(_), Cone(_)) => Method::ConeToCone,
+            (Cone(_), EasySymmetric(..) | HardSymmetric(_)) => Method::None,
+            (EasySymmetric(..), Cone(_)) => Method::SymToCone,
+            (EasySymmetric(..), EasySymmetric(..)) => Method::EasySymToEasySym,
+            (EasySymmetric(..), HardSymmetric(_)) => Method::None,
+            (HardSymmetric(_), Cone(_)) => Method::SymToCone,
+            (HardSymmetric(_), EasySymmetric(..) | HardSymmetric(_)) => Method::None,
         }
     }
 

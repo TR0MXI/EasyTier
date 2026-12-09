@@ -10,7 +10,10 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::oneshot;
 
-use crate::events::{CoreEvent, CoreEventSink};
+use crate::{
+    connectivity::socket_url,
+    events::{CoreEvent, CoreEventSink},
+};
 
 const UPNP_RENEW_INTERVAL: Duration = Duration::from_secs(240);
 const UPNP_RENEW_RETRY_INTERVAL: Duration = Duration::from_secs(15);
@@ -163,7 +166,7 @@ impl UdpPortMappingLease for ManagedUdpPortMappingLease {
     fn public_addr_resolved(&self, mapped_addr: SocketAddr) {
         self.events.emit(CoreEvent::UdpPortMappingEstablished {
             local_listener: self.local_listener.clone(),
-            mapped_listener: udp_url(mapped_addr),
+            mapped_listener: socket_url("udp", mapped_addr),
             backend: self.backend.name().to_owned(),
         });
         tracing::info!(
@@ -265,21 +268,17 @@ async fn discover_udp_port_mapping(
 ) -> anyhow::Result<Box<dyn ActiveUdpPortMapping>> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let igd_started = Arc::new(AtomicBool::new(false));
-    let mut igd_fut: Option<PortMappingAttemptFuture> = Some(Box::pin({
+    let mut igd_fut: PortMappingAttemptFuture = Box::pin({
         let platform = platform.clone();
         let listener = local_listener.clone();
-        let started = igd_started.clone();
         async move {
-            started.store(true, Ordering::Relaxed);
             platform
                 .establish_udp_port_mapping(UdpPortMappingBackend::Igd, &listener)
                 .await
         }
-    }));
-
+    });
     let nat_pmp_started = Arc::new(AtomicBool::new(false));
-    let mut nat_pmp_fut: Option<PortMappingAttemptFuture> = Some(Box::pin({
+    let mut nat_pmp_fut: PortMappingAttemptFuture = Box::pin({
         let platform = platform.clone();
         let listener = local_listener.clone();
         let started = nat_pmp_started.clone();
@@ -289,63 +288,67 @@ async fn discover_udp_port_mapping(
                 .establish_udp_port_mapping(UdpPortMappingBackend::NatPmp, &listener)
                 .await
         }
-    }));
+    });
 
-    let mut igd_error: Option<UdpPortMappingAttemptError> = None;
-    let mut nat_pmp_error: Option<UdpPortMappingAttemptError> = None;
-
-    while igd_fut.is_some() || nat_pmp_fut.is_some() {
-        tokio::select! {
-            biased;
-            res = async { igd_fut.as_mut().expect("guarded by is_some").await }, if igd_fut.is_some() => {
-                igd_fut = None;
-                match res {
-                    Ok(mapping) => {
-                        if let Some(losing) = nat_pmp_fut.take()
-                            && nat_pmp_started.load(Ordering::Relaxed)
-                        {
-                            spawn_cleanup_losing_mapping(
-                                UdpPortMappingBackend::NatPmp,
-                                local_listener.clone(),
-                                losing,
-                            );
-                        }
-                        return Ok(mapping);
-                    }
-                    Err(error) => {
-                        log_attempt_error(UdpPortMappingBackend::Igd, &error, local_listener);
-                        igd_error = Some(error);
+    let (igd_error, nat_pmp_error) = tokio::select! {
+        biased;
+        res = &mut igd_fut => match res {
+            Ok(mapping) => {
+                if nat_pmp_started.load(Ordering::Relaxed) {
+                    spawn_cleanup_losing_mapping(
+                        UdpPortMappingBackend::NatPmp,
+                        local_listener.clone(),
+                        nat_pmp_fut,
+                    );
+                }
+                return Ok(mapping);
+            }
+            Err(igd_error) => {
+                log_attempt_error(UdpPortMappingBackend::Igd, &igd_error, local_listener);
+                match nat_pmp_fut.await {
+                    Ok(mapping) => return Ok(mapping),
+                    Err(nat_pmp_error) => {
+                        log_attempt_error(
+                            UdpPortMappingBackend::NatPmp,
+                            &nat_pmp_error,
+                            local_listener,
+                        );
+                        (igd_error, nat_pmp_error)
                     }
                 }
             }
-            res = async { nat_pmp_fut.as_mut().expect("guarded by is_some").await }, if nat_pmp_fut.is_some() => {
-                nat_pmp_fut = None;
-                match res {
-                    Ok(mapping) => {
-                        if let Some(losing) = igd_fut.take()
-                            && igd_started.load(Ordering::Relaxed)
-                        {
-                            spawn_cleanup_losing_mapping(
-                                UdpPortMappingBackend::Igd,
-                                local_listener.clone(),
-                                losing,
-                            );
-                        }
-                        return Ok(mapping);
-                    }
-                    Err(error) => {
-                        log_attempt_error(UdpPortMappingBackend::NatPmp, &error, local_listener);
-                        nat_pmp_error = Some(error);
+        },
+        res = &mut nat_pmp_fut => match res {
+            Ok(mapping) => {
+                // `biased` 保证先轮询 IGD，因此 NAT-PMP 胜出时 IGD 必定已启动。
+                spawn_cleanup_losing_mapping(
+                    UdpPortMappingBackend::Igd,
+                    local_listener.clone(),
+                    igd_fut,
+                );
+                return Ok(mapping);
+            }
+            Err(nat_pmp_error) => {
+                log_attempt_error(
+                    UdpPortMappingBackend::NatPmp,
+                    &nat_pmp_error,
+                    local_listener,
+                );
+                match igd_fut.await {
+                    Ok(mapping) => return Ok(mapping),
+                    Err(igd_error) => {
+                        log_attempt_error(UdpPortMappingBackend::Igd, &igd_error, local_listener);
+                        (igd_error, nat_pmp_error)
                     }
                 }
             }
-        }
-    }
+        },
+    };
 
     Err(combined_mapping_error(
         local_listener,
-        igd_error.expect("igd attempt must finish before loop exits"),
-        nat_pmp_error.expect("nat-pmp attempt must finish before loop exits"),
+        igd_error,
+        nat_pmp_error,
     ))
 }
 
@@ -428,15 +431,6 @@ pub(crate) fn should_map_udp_listener(local_listener: &url::Url) -> bool {
 
 fn listener_ipv4_host(local_listener: &url::Url) -> Option<Ipv4Addr> {
     local_listener.host_str()?.parse().ok()
-}
-
-fn udp_url(addr: SocketAddr) -> url::Url {
-    let mut url = url::Url::parse("udp://0.0.0.0").expect("static UDP URL should be valid");
-    url.set_ip_host(addr.ip())
-        .expect("socket IP should be a valid URL host");
-    url.set_port(Some(addr.port()))
-        .expect("UDP URL should accept a port");
-    url
 }
 
 #[cfg(test)]

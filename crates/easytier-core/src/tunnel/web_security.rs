@@ -1,4 +1,3 @@
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
@@ -9,9 +8,10 @@ use crate::{
     packet::{PacketType, ZCPacket, ZCPacketType},
     proto::common::TunnelInfo,
     tunnel::{
-        SplitTunnel, StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
+        StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
         filter::{TunnelFilter, TunnelWithFilter},
         secure_datagram::{SecureDatagramDirection, SecureDatagramSession},
+        wrapper::TunnelWrapper,
     },
 };
 
@@ -24,35 +24,13 @@ const WEB_INITIAL_EPOCH: u32 = 0;
 const WEB_SECURE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const WEB_SECURE_ACCEPT_TIMEOUT: Duration = WEB_SECURE_HANDSHAKE_TIMEOUT;
 
-struct RawSplitTunnel {
-    info: Option<TunnelInfo>,
-    split: Mutex<Option<SplitTunnel>>,
-}
-
-impl RawSplitTunnel {
-    fn new(
-        info: Option<TunnelInfo>,
-        stream: std::pin::Pin<Box<dyn ZCPacketStream>>,
-        sink: std::pin::Pin<Box<dyn ZCPacketSink>>,
-    ) -> Self {
-        Self {
-            info,
-            split: Mutex::new(Some((stream, sink))),
-        }
-    }
-}
-
-impl Tunnel for RawSplitTunnel {
-    fn split(&self) -> SplitTunnel {
-        self.split
-            .lock()
-            .take()
-            .expect("split can only be called once")
-    }
-
-    fn info(&self) -> Option<TunnelInfo> {
-        self.info.clone()
-    }
+fn noise_builder() -> Result<Builder<'static>, TunnelError> {
+    let params: NoiseParams = NOISE_PATTERN
+        .parse()
+        .map_err(|e| TunnelError::InternalError(format!("parse noise params failed: {e}")))?;
+    Builder::new(params)
+        .prologue(NOISE_PROLOGUE)
+        .map_err(|e| TunnelError::InternalError(format!("set prologue failed: {e}")))
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +163,7 @@ fn wrap_secure_tunnel(
     session: Arc<SecureDatagramSession>,
     role: SecureTunnelRole,
 ) -> Box<dyn Tunnel> {
-    let raw = RawSplitTunnel::new(info, stream, sink);
+    let raw = TunnelWrapper::new(stream, sink, info);
     Box::new(TunnelWithFilter::new(
         raw,
         SecureDatagramTunnelFilter { session, role },
@@ -200,12 +178,7 @@ pub async fn upgrade_client_tunnel(
     let info = tunnel.info();
     let (mut stream, mut sink) = tunnel.split();
 
-    let params: NoiseParams = NOISE_PATTERN
-        .parse()
-        .map_err(|e| TunnelError::InternalError(format!("parse noise params failed: {e}")))?;
-    let mut state = Builder::new(params)
-        .prologue(NOISE_PROLOGUE)
-        .map_err(|e| TunnelError::InternalError(format!("set prologue failed: {e}")))?
+    let mut state = noise_builder()?
         .build_initiator()
         .map_err(|e| TunnelError::InternalError(format!("build initiator failed: {e}")))?;
 
@@ -263,7 +236,7 @@ pub async fn accept_or_upgrade_server_tunnel(
         Ok(None) => return Err(TunnelError::Shutdown),
         Err(_) => {
             return Ok((
-                Box::new(RawSplitTunnel::new(info, stream, sink)) as Box<dyn Tunnel>,
+                Box::new(TunnelWrapper::new(stream, sink, info)) as Box<dyn Tunnel>,
                 false,
             ));
         }
@@ -272,18 +245,13 @@ pub async fn accept_or_upgrade_server_tunnel(
     let Some(msg1_cipher) = decode_noise_payload(first_payload) else {
         let stream = Box::pin(futures::stream::once(async move { Ok(first_packet) }).chain(stream));
         return Ok((
-            Box::new(RawSplitTunnel::new(info, stream, sink)) as Box<dyn Tunnel>,
+            Box::new(TunnelWrapper::new(stream, sink, info)) as Box<dyn Tunnel>,
             false,
         ));
     };
     let web_cipher_algorithm = web_secure_cipher_algorithm()?;
 
-    let params: NoiseParams = NOISE_PATTERN
-        .parse()
-        .map_err(|e| TunnelError::InternalError(format!("parse noise params failed: {e}")))?;
-    let mut state = Builder::new(params)
-        .prologue(NOISE_PROLOGUE)
-        .map_err(|e| TunnelError::InternalError(format!("set prologue failed: {e}")))?
+    let mut state = noise_builder()?
         .build_responder()
         .map_err(|e| TunnelError::InternalError(format!("build responder failed: {e}")))?;
 
@@ -347,7 +315,7 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn upgrade_client_tunnel_times_out_when_server_never_replies() {
         if !web_secure_tunnel_supported() {
             return;
@@ -382,7 +350,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn accept_secure_tunnel_after_short_client_delay() {
         if !web_secure_tunnel_supported() {
             return;

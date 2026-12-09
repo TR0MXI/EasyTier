@@ -7,15 +7,17 @@ use smoltcp::wire::{IPV4_HEADER_LEN, Icmpv4Message, Icmpv4Packet, Ipv4Packet};
 use crate::packet::{PacketType, ZCPacket};
 
 use super::{
-    cidr_table::ProxyCidrTable,
+    cidr_table::{ProxyCidrTable, ProxyPeerRoutingContext},
     ip_reassembler::{ComposeIpv4PacketArgs, IpProtocol, IpReassembler, compose_ipv4_packet},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IcmpProxyContext {
-    pub virtual_ipv4: Option<Ipv4Addr>,
-    pub enable_exit_node: bool,
-    pub no_tun: bool,
+struct IcmpResponseMeta {
+    src_v4: Ipv4Addr,
+    dst_v4: Ipv4Addr,
+    from_peer_id: u32,
+    to_peer_id: u32,
+    ip_id: u16,
+    no_proxy: bool,
 }
 
 #[derive(Debug)]
@@ -68,14 +70,11 @@ impl IcmpProxyEngine {
     pub fn handle_peer_packet(
         &self,
         packet: &ZCPacket,
-        context: IcmpProxyContext,
+        context: ProxyPeerRoutingContext,
     ) -> IcmpProxyAction {
-        if self.cidr_table.is_empty() && !context.enable_exit_node && !context.no_tun {
+        if !self.cidr_table.can_proxy(context) || context.virtual_ipv4.is_none() {
             return IcmpProxyAction::Pass;
         }
-        let Some(virtual_ipv4) = context.virtual_ipv4 else {
-            return IcmpProxyAction::Pass;
-        };
         let Some(header) = packet.peer_manager_header() else {
             return IcmpProxyAction::Pass;
         };
@@ -93,12 +92,12 @@ impl IcmpProxyEngine {
         }
 
         let mapped_destination = ipv4.dst_addr();
-        let real_destination = self.cidr_table.lookup_v4(mapped_destination);
-        let is_local_no_tun = context.no_tun && mapped_destination == virtual_ipv4;
-        let allow_exit_node = context.enable_exit_node && header.is_exit_node();
-        if real_destination.is_none() && !allow_exit_node && !is_local_no_tun {
+        let Some(resolved) =
+            self.cidr_table
+                .resolve_peer_dst(mapped_destination, header.is_exit_node(), context)
+        else {
             return IcmpProxyAction::Pass;
-        }
+        };
 
         let reassembled;
         let request_bytes = if IpReassembler::is_packet_fragmented(&ipv4) {
@@ -118,7 +117,7 @@ impl IcmpProxyEngine {
             return IcmpProxyAction::Pass;
         }
 
-        if is_local_no_tun {
+        if resolved.is_local_no_tun {
             return self.local_reply(
                 mapped_destination,
                 ipv4.src_addr(),
@@ -128,7 +127,7 @@ impl IcmpProxyEngine {
             );
         }
 
-        let real_destination = real_destination.unwrap_or(mapped_destination);
+        let real_destination = resolved.real_dst;
         let key = IcmpNatKey {
             real_destination,
             identifier: request.echo_ident(),
@@ -186,33 +185,18 @@ impl IcmpProxyEngine {
         let ip_id = ipv4.ident();
         // compose_ipv4_packet 固定写回 20 字节标准 IPv4 首部，存在 IPv4 选项时前移切片起点以保留 ICMP 载荷对齐。
         let options_len = header_len - IPV4_HEADER_LEN;
-        let mut responses = Vec::new();
-        let _ = compose_ipv4_packet(
-            ComposeIpv4PacketArgs {
-                buf: &mut packet[options_len..],
-                src_v4: &entry.mapped_destination,
-                dst_v4: &entry.source_ip,
-                next_protocol: IpProtocol::Icmp,
-                payload_len,
-                payload_mtu: 1200,
+        Self::compose_responses(
+            &mut packet[options_len..],
+            payload_len,
+            IcmpResponseMeta {
+                src_v4: entry.mapped_destination,
+                dst_v4: entry.source_ip,
+                from_peer_id: entry.local_peer_id,
+                to_peer_id: entry.source_peer_id,
                 ip_id,
+                no_proxy: true,
             },
-            |buf| {
-                let mut packet = ZCPacket::new_with_payload(buf);
-                packet.fill_peer_manager_hdr(
-                    entry.local_peer_id,
-                    entry.source_peer_id,
-                    PacketType::Data as u8,
-                );
-                packet
-                    .mut_peer_manager_header()
-                    .expect("peer manager header")
-                    .set_no_proxy(true);
-                responses.push(packet);
-                Ok(())
-            },
-        );
-        responses
+        )
     }
 
     pub fn remove_expired_entries(&self, max_age: Duration) {
@@ -223,6 +207,42 @@ impl IcmpProxyEngine {
 
     pub fn remove_expired_fragments(&self) {
         self.reassembler.remove_expired_packets();
+    }
+
+    fn compose_responses(
+        buf: &mut [u8],
+        payload_len: usize,
+        meta: IcmpResponseMeta,
+    ) -> Vec<ZCPacket> {
+        let mut responses = Vec::new();
+        let _ = compose_ipv4_packet(
+            ComposeIpv4PacketArgs {
+                buf,
+                src_v4: &meta.src_v4,
+                dst_v4: &meta.dst_v4,
+                next_protocol: IpProtocol::Icmp,
+                payload_len,
+                payload_mtu: 1200,
+                ip_id: meta.ip_id,
+            },
+            |frag| {
+                let mut packet = ZCPacket::new_with_payload(frag);
+                packet.fill_peer_manager_hdr(
+                    meta.from_peer_id,
+                    meta.to_peer_id,
+                    PacketType::Data as u8,
+                );
+                if meta.no_proxy {
+                    packet
+                        .mut_peer_manager_header()
+                        .expect("peer manager header")
+                        .set_no_proxy(true);
+                }
+                responses.push(packet);
+                Ok(())
+            },
+        );
+        responses
     }
 
     fn local_reply(
@@ -243,29 +263,18 @@ impl IcmpProxyEngine {
         reply.fill_checksum();
 
         let payload_len = buffer.len() - 20;
-        let mut responses = Vec::new();
-        let _ = compose_ipv4_packet(
-            ComposeIpv4PacketArgs {
-                buf: &mut buffer,
-                src_v4: &source,
-                dst_v4: &destination,
-                next_protocol: IpProtocol::Icmp,
-                payload_len,
-                payload_mtu: 1200,
+        IcmpProxyAction::SendToPeer(Self::compose_responses(
+            &mut buffer,
+            payload_len,
+            IcmpResponseMeta {
+                src_v4: source,
+                dst_v4: destination,
+                from_peer_id: source_peer_id,
+                to_peer_id: destination_peer_id,
                 ip_id: rand::random(),
+                no_proxy: false,
             },
-            |buf| {
-                let mut packet = ZCPacket::new_with_payload(buf);
-                packet.fill_peer_manager_hdr(
-                    source_peer_id,
-                    destination_peer_id,
-                    PacketType::Data as u8,
-                );
-                responses.push(packet);
-                Ok(())
-            },
-        );
-        IcmpProxyAction::SendToPeer(responses)
+        ))
     }
 }
 
@@ -279,30 +288,7 @@ mod tests {
         destination: Ipv4Addr,
         payload: &[u8],
     ) -> ZCPacket {
-        let mut bytes = vec![0_u8; 20 + 8 + payload.len()];
-        {
-            let mut request = Icmpv4Packet::new_unchecked(&mut bytes[20..]);
-            request.set_msg_type(Icmpv4Message::EchoRequest);
-            request.set_echo_ident(7);
-            request.set_echo_seq_no(11);
-            request.data_mut().copy_from_slice(payload);
-            request.fill_checksum();
-        }
-        {
-            let packet_len = bytes.len() as u16;
-            let mut ipv4 = Ipv4Packet::new_unchecked(&mut bytes);
-            ipv4.set_version(4);
-            ipv4.set_header_len(20);
-            ipv4.set_total_len(packet_len);
-            ipv4.set_hop_limit(64);
-            ipv4.set_next_header(IpProtocol::Icmp);
-            ipv4.set_src_addr(source);
-            ipv4.set_dst_addr(destination);
-            ipv4.fill_checksum();
-        }
-        let mut packet = ZCPacket::new_with_payload(&bytes);
-        packet.fill_peer_manager_hdr(101, 202, PacketType::Data as u8);
-        packet
+        crate::gateway::proxy::build_test_icmp_echo_request(source, destination, payload)
     }
 
     fn echo_request(source: Ipv4Addr, destination: Ipv4Addr) -> ZCPacket {
@@ -324,7 +310,7 @@ mod tests {
         assert!(matches!(
             engine.handle_peer_packet(
                 &packet,
-                IcmpProxyContext {
+                ProxyPeerRoutingContext {
                     virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
                     ..Default::default()
                 }
@@ -340,7 +326,7 @@ mod tests {
 
         let IcmpProxyAction::SendToPeer(replies) = engine.handle_peer_packet(
             &packet,
-            IcmpProxyContext {
+            ProxyPeerRoutingContext {
                 virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
                 no_tun: true,
                 ..Default::default()
@@ -372,7 +358,7 @@ mod tests {
         assert!(matches!(
             engine.handle_peer_packet(
                 &packet,
-                IcmpProxyContext {
+                ProxyPeerRoutingContext {
                     virtual_ipv4: Some("8.0.0.1".parse().unwrap()),
                     no_tun: true,
                     ..Default::default()
@@ -395,7 +381,7 @@ mod tests {
             packet: request,
         } = engine.handle_peer_packet(
             &packet,
-            IcmpProxyContext {
+            ProxyPeerRoutingContext {
                 virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
                 ..Default::default()
             },
@@ -442,7 +428,7 @@ mod tests {
         assert!(matches!(
             engine.handle_peer_packet(
                 &request,
-                IcmpProxyContext {
+                ProxyPeerRoutingContext {
                     virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
                     ..Default::default()
                 },
@@ -487,7 +473,7 @@ mod tests {
 
         let IcmpProxyAction::SendToPeer(replies) = engine.handle_peer_packet(
             &packet,
-            IcmpProxyContext {
+            ProxyPeerRoutingContext {
                 virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
                 no_tun: true,
                 ..Default::default()
@@ -518,7 +504,7 @@ mod tests {
         assert!(matches!(
             engine.handle_peer_packet(
                 &packet,
-                IcmpProxyContext {
+                ProxyPeerRoutingContext {
                     virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
                     ..Default::default()
                 },
@@ -576,7 +562,7 @@ mod tests {
         assert!(matches!(
             engine.handle_peer_packet(
                 &request,
-                IcmpProxyContext {
+                ProxyPeerRoutingContext {
                     virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
                     ..Default::default()
                 },
@@ -636,7 +622,7 @@ mod tests {
             .unwrap()
             .set_exit_node(true);
 
-        let disabled_ctx = IcmpProxyContext {
+        let disabled_ctx = ProxyPeerRoutingContext {
             virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
             enable_exit_node: false,
             no_tun: true,
@@ -647,7 +633,7 @@ mod tests {
         ));
         assert!(engine.nat_table.is_empty());
 
-        let enabled_ctx = IcmpProxyContext {
+        let enabled_ctx = ProxyPeerRoutingContext {
             enable_exit_node: true,
             ..disabled_ctx
         };

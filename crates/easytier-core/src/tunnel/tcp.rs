@@ -81,72 +81,14 @@ impl TcpTunnelUpgrader {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        net::SocketAddr,
-        pin::Pin,
-        task::{Context, Poll},
+    use crate::{
+        packet::{PEER_MANAGER_HEADER_SIZE, ZCPacket, ZCPacketType},
+        socket::tcp::tests::MockTcpSocket,
     };
-
-    use crate::packet::{PEER_MANAGER_HEADER_SIZE, ZCPacket, ZCPacketType};
     use futures::{SinkExt, StreamExt};
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-
-    struct MockTcpSocket {
-        stream: DuplexStream,
-        local_addr: SocketAddr,
-        peer_addr: SocketAddr,
-    }
-
-    impl MockTcpSocket {
-        fn new(stream: DuplexStream, local_addr: SocketAddr, peer_addr: SocketAddr) -> Self {
-            Self {
-                stream,
-                local_addr,
-                peer_addr,
-            }
-        }
-    }
-
-    impl AsyncRead for MockTcpSocket {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.stream).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for MockTcpSocket {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.stream).poll_write(cx, buf)
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.stream).poll_flush(cx)
-        }
-
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.stream).poll_shutdown(cx)
-        }
-    }
-
-    impl VirtualTcpSocket for MockTcpSocket {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok(self.local_addr)
-        }
-
-        fn peer_addr(&self) -> io::Result<SocketAddr> {
-            Ok(self.peer_addr)
-        }
-    }
 
     fn set_tcp_tunnel_len(packet: &mut ZCPacket) {
         let tcp_len = PEER_MANAGER_HEADER_SIZE + packet.payload_len();
@@ -160,7 +102,7 @@ mod tests {
     #[tokio::test]
     async fn tcp_tunnel_upgrader_preserves_metadata_and_framing() {
         let (socket_stream, mut peer_stream) = tokio::io::duplex(65536);
-        let socket = MockTcpSocket::new(
+        let socket = MockTcpSocket::with_stream(
             socket_stream,
             "127.0.0.1:1000".parse().unwrap(),
             "127.0.0.1:2000".parse().unwrap(),

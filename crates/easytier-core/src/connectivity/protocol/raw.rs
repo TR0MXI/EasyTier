@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::{
     connectivity::{
-        resolve_url_addrs,
+        resolve_url_addrs, socket_url,
         transport::{self, ConnectedUdpSession},
     },
     host::{connector::ConnectedByteStream, dns::DnsResolver},
@@ -193,7 +193,6 @@ where
     host: Arc<H>,
     dns: Arc<dyn DnsResolver>,
     ip_version: IpVersion,
-    bind_addrs: Vec<SocketAddr>,
     bind: UdpBindOptions,
 }
 
@@ -208,7 +207,6 @@ where
             host,
             dns,
             ip_version: IpVersion::Both,
-            bind_addrs: Vec::new(),
             bind: UdpBindOptions::direct_connect(),
         }
     }
@@ -216,12 +214,6 @@ where
     /// 限定拨号使用的 IP 版本。
     pub fn with_ip_version(mut self, ip_version: IpVersion) -> Self {
         self.ip_version = ip_version;
-        self
-    }
-
-    /// 指定拨号时可用的本地地址。
-    pub fn with_bind_addrs(mut self, bind_addrs: Vec<SocketAddr>) -> Self {
-        self.bind_addrs = bind_addrs;
         self
     }
 
@@ -251,11 +243,10 @@ where
         .choose(&mut rand::rng())
         .copied()
         .ok_or(TunnelError::NoDnsRecordFound(self.ip_version))?;
-        let bind_addrs = udp_bind_addrs_for_remote(remote_addr, &self.bind_addrs);
         let connected = transport::connect_udp(
             self.host.clone(),
             remote_addr,
-            bind_addrs,
+            Vec::new(),
             self.bind.clone(),
             UdpSessionMode::EasyTierMux,
         )
@@ -467,17 +458,6 @@ pub(crate) fn upgrade_accepted_udp_with_local_url(
     UdpTunnelUpgrader::new(info).upgrade(session)
 }
 
-fn udp_bind_addrs_for_remote(
-    remote_addr: SocketAddr,
-    configured: &[SocketAddr],
-) -> Vec<SocketAddr> {
-    if remote_addr.is_ipv6() {
-        Vec::new()
-    } else {
-        configured.to_vec()
-    }
-}
-
 fn connected_tunnel_info(
     scheme: &str,
     tunnel_type: &str,
@@ -503,16 +483,6 @@ fn tcp_tunnel_type(socket: &impl VirtualTcpSocket, scheme: &str) -> Result<Strin
     }
 }
 
-fn socket_url(scheme: &str, addr: SocketAddr) -> Url {
-    let mut url =
-        Url::parse(&format!("{scheme}://0.0.0.0")).expect("static transport URL should be valid");
-    url.set_ip_host(addr.ip())
-        .expect("socket IP should be a valid URL host");
-    url.set_port(Some(addr.port()))
-        .expect("transport URL should accept a port");
-    url
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use parking_lot::Mutex;
@@ -527,9 +497,9 @@ pub(crate) mod tests {
     use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
     use crate::{
+        host::testkit::TestUdpSocket,
         packet::ZCPacket,
-        socket::tcp::VirtualTcpListener,
-        socket::udp::{UdpSessionKind, VirtualUdpSocket},
+        socket::{tcp::VirtualTcpListener, udp::UdpSessionKind},
     };
 
     use super::*;
@@ -683,28 +653,6 @@ pub(crate) mod tests {
         }
     }
 
-    struct MockUdpSocket {
-        local_addr: SocketAddr,
-    }
-
-    impl VirtualUdpSocket for MockUdpSocket {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok(self.local_addr)
-        }
-
-        fn prepare_session(&self) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
-            Ok(data.len())
-        }
-
-        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            std::future::pending().await
-        }
-    }
-
     #[test]
     fn raw_upgrader_preserves_requested_and_resolved_addresses() {
         let local_addr: SocketAddr = "127.0.0.1:1000".parse().unwrap();
@@ -846,46 +794,11 @@ pub(crate) mod tests {
         assert!(matches!(accepted_error, TunnelError::InternalError(_)));
     }
 
-    #[test]
-    fn raw_udp_uses_default_bind_for_ipv6_remote() {
-        let configured = vec!["192.0.2.1:0".parse().unwrap()];
-
-        assert_eq!(
-            udp_bind_addrs_for_remote("198.51.100.1:11010".parse().unwrap(), &configured),
-            configured
-        );
-        assert!(
-            udp_bind_addrs_for_remote("[2001:db8::1]:11010".parse().unwrap(), &configured)
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn accepted_udp_uses_explicit_listener_url() {
-        let local_addr = "127.0.0.1:1000".parse().unwrap();
-        let peer_addr = "127.0.0.1:2000".parse().unwrap();
-        let local_url: Url = "udp://listener.example:1000?bind_device=eth0"
-            .parse()
-            .unwrap();
-        let session = UdpSession::identity_standalone(
-            Arc::new(MockUdpSocket { local_addr }),
-            peer_addr,
-            UdpSessionKind::EasyTierMux,
-        )
-        .unwrap();
-
-        let tunnel = upgrade_accepted_udp_with_local_url(session, local_url.clone()).unwrap();
-        let info = tunnel.info().unwrap();
-
-        assert_eq!(info.local_addr.unwrap().url, local_url.as_str());
-        assert_eq!(info.remote_addr, info.resolved_remote_addr);
-    }
-
     #[tokio::test]
     async fn accepted_udp_rejects_non_udp_listener_url() {
         let local_addr = "127.0.0.1:1000".parse().unwrap();
         let session = UdpSession::identity_standalone(
-            Arc::new(MockUdpSocket { local_addr }),
+            Arc::new(TestUdpSocket(local_addr)),
             "127.0.0.1:2000".parse().unwrap(),
             UdpSessionKind::EasyTierMux,
         )
@@ -899,64 +812,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn byte_stream_upgrader_uses_host_endpoint_metadata() {
-        let local_url: Url = "ring://local".parse().unwrap();
-        let remote_url: Url = "ring://remote".parse().unwrap();
-        let tunnel = upgrade_connected_byte_stream(ConnectedByteStream::new(
+    fn byte_stream_upgrader_preserves_endpoint_metadata() {
+        let socket = || {
             MockTcpSocket::new(
                 "127.0.0.1:1000".parse().unwrap(),
                 "127.0.0.1:2000".parse().unwrap(),
-            ),
+            )
+        };
+        let local_url: Url = "ring://local".parse().unwrap();
+        let remote_url: Url = "ring://remote".parse().unwrap();
+
+        let connected = upgrade_connected_byte_stream(ConnectedByteStream::new(
+            socket(),
             Some(local_url.clone()),
             remote_url.clone(),
             None,
         ))
         .unwrap();
-        let info = tunnel.info().unwrap();
+        let accepted =
+            upgrade_accepted_byte_stream(socket(), local_url.clone(), Some(remote_url.clone()))
+                .unwrap();
+        for info in [connected.info().unwrap(), accepted.info().unwrap()] {
+            assert_eq!(info.tunnel_type, "ring");
+            assert_eq!(info.local_addr.unwrap().url, local_url.as_str());
+            assert_eq!(info.remote_addr.unwrap().url, remote_url.as_str());
+            assert_eq!(info.resolved_remote_addr.unwrap().url, remote_url.as_str());
+        }
 
-        assert_eq!(info.tunnel_type, "ring");
-        assert_eq!(info.local_addr.unwrap().url, local_url.as_str());
-        assert_eq!(info.remote_addr.unwrap().url, remote_url.as_str());
-        assert_eq!(info.resolved_remote_addr.unwrap().url, remote_url.as_str());
-    }
-
-    #[test]
-    fn accepted_byte_stream_uses_explicit_endpoint_metadata() {
-        let local_url: Url = "ring://local".parse().unwrap();
-        let remote_url: Url = "ring://remote".parse().unwrap();
-        let tunnel = upgrade_accepted_byte_stream(
-            MockTcpSocket::new(
-                "127.0.0.1:1000".parse().unwrap(),
-                "127.0.0.1:2000".parse().unwrap(),
-            ),
-            local_url.clone(),
-            Some(remote_url.clone()),
-        )
-        .unwrap();
-        let info = tunnel.info().unwrap();
-
-        assert_eq!(info.tunnel_type, "ring");
-        assert_eq!(info.local_addr.unwrap().url, local_url.as_str());
-        assert_eq!(info.remote_addr.unwrap().url, remote_url.as_str());
-        assert_eq!(info.resolved_remote_addr.unwrap().url, remote_url.as_str());
-    }
-
-    #[test]
-    fn accepted_byte_stream_allows_unnamed_remote_endpoint() {
-        let tunnel = upgrade_accepted_byte_stream(
-            MockTcpSocket::new(
-                "127.0.0.1:1000".parse().unwrap(),
-                "127.0.0.1:2000".parse().unwrap(),
-            ),
+        let unnamed = upgrade_accepted_byte_stream(
+            socket(),
             "unix:///tmp/easytier.sock".parse().unwrap(),
             None,
         )
         .unwrap();
-        let info = tunnel.info().unwrap();
-
-        assert_eq!(info.tunnel_type, "unix");
-        assert!(info.remote_addr.is_none());
-        assert!(info.resolved_remote_addr.is_none());
+        let unnamed_info = unnamed.info().unwrap();
+        assert_eq!(unnamed_info.tunnel_type, "unix");
+        assert!(unnamed_info.remote_addr.is_none());
+        assert!(unnamed_info.resolved_remote_addr.is_none());
     }
 
     #[tokio::test]

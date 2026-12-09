@@ -16,6 +16,11 @@ impl OperationId {
         (value != 0).then_some(Self(value))
     }
 
+    #[cfg(any(
+        feature = "proxy-smoltcp-stack",
+        feature = "encoded-rpc-session",
+        all(feature = "management-rpc", test)
+    ))]
     pub(crate) fn get(self) -> u64 {
         self.0
     }
@@ -54,24 +59,28 @@ pub(crate) struct TakenOperation<M, T> {
     pub(crate) value: T,
 }
 
-enum OperationState<O> {
+enum OperationPhase<O> {
     Pending,
     Queued(O),
     Drained(O),
-    Discarding,
 }
 
-struct Operation<K, O, M> {
+struct LiveOperation<K, O, M> {
     kind: K,
-    metadata: Option<M>,
+    metadata: M,
     cancellation: CancellationToken,
-    state: OperationState<O>,
+    phase: OperationPhase<O>,
+}
+
+enum OperationEntry<K, O, M> {
+    Live(LiveOperation<K, O, M>),
+    Discarding,
 }
 
 pub(crate) struct OperationBroker<K, O, M> {
     max_operations: usize,
     next_operation_id: u64,
-    operations: HashMap<OperationId, Operation<K, O, M>>,
+    operations: HashMap<OperationId, OperationEntry<K, O, M>>,
     completions: VecDeque<OperationId>,
     wake_generation: u64,
 }
@@ -103,12 +112,12 @@ where
         let cancellation = CancellationToken::new();
         let replaced = self.operations.insert(
             id,
-            Operation {
+            OperationEntry::Live(LiveOperation {
                 kind,
-                metadata: Some(metadata),
+                metadata,
                 cancellation: cancellation.clone(),
-                state: OperationState::Pending,
-            },
+                phase: OperationPhase::Pending,
+            }),
         );
         debug_assert!(replaced.is_none());
         Ok(Admission { id, cancellation })
@@ -146,74 +155,67 @@ where
         else {
             return false;
         };
-        let operation = entry.get_mut();
-        match operation.state {
-            OperationState::Pending => {
+        match entry.get_mut() {
+            OperationEntry::Live(operation)
+                if matches!(operation.phase, OperationPhase::Pending) =>
+            {
                 if cancel {
                     operation.cancellation.cancel();
                 }
-                let outcome = complete(
-                    operation.kind,
-                    operation
-                        .metadata
-                        .as_mut()
-                        .expect("pending operation metadata is present"),
-                );
+                let outcome = complete(operation.kind, &mut operation.metadata);
                 let notify = self.completions.is_empty();
-                operation.state = OperationState::Queued(outcome);
+                operation.phase = OperationPhase::Queued(outcome);
                 self.completions.push_back(operation_id);
                 notify
             }
-            OperationState::Discarding => {
+            OperationEntry::Discarding => {
                 if !cancel {
                     entry.remove();
                 }
                 false
             }
-            OperationState::Queued(_) | OperationState::Drained(_) => false,
+            OperationEntry::Live(_) => false,
         }
     }
 
     pub(crate) fn free(&mut self, operation_id: OperationId) -> Option<ReleasedOperation<M, O>> {
-        let mut operation = self.operations.remove(&operation_id)?;
-        let state = std::mem::replace(&mut operation.state, OperationState::Discarding);
-        match state {
-            OperationState::Pending => {
-                operation.cancellation.cancel();
-                let released = ReleasedOperation {
-                    metadata: operation
-                        .metadata
-                        .take()
-                        .expect("pending operation metadata is present"),
-                    outcome: None,
+        let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.operations.entry(operation_id)
+        else {
+            return None;
+        };
+        match entry.get() {
+            OperationEntry::Discarding => return None,
+            OperationEntry::Live(op) if matches!(op.phase, OperationPhase::Pending) => {
+                let OperationEntry::Live(operation) =
+                    std::mem::replace(entry.get_mut(), OperationEntry::Discarding)
+                else {
+                    return None;
                 };
-                self.operations.insert(operation_id, operation);
-                Some(released)
+                operation.cancellation.cancel();
+                return Some(ReleasedOperation {
+                    metadata: operation.metadata,
+                    outcome: None,
+                });
             }
-            OperationState::Queued(outcome) => {
+            OperationEntry::Live(_) => {}
+        }
+        let OperationEntry::Live(operation) = entry.remove() else {
+            return None;
+        };
+        let outcome = match operation.phase {
+            OperationPhase::Queued(outcome) => {
                 self.completions
                     .retain(|completion| *completion != operation_id);
-                Some(ReleasedOperation {
-                    metadata: operation
-                        .metadata
-                        .take()
-                        .expect("queued operation metadata is present"),
-                    outcome: Some(outcome),
-                })
+                Some(outcome)
             }
-            OperationState::Drained(outcome) => Some(ReleasedOperation {
-                metadata: operation
-                    .metadata
-                    .take()
-                    .expect("drained operation metadata is present"),
-                outcome: Some(outcome),
-            }),
-            OperationState::Discarding => {
-                operation.state = OperationState::Discarding;
-                self.operations.insert(operation_id, operation);
-                None
-            }
-        }
+            OperationPhase::Drained(outcome) => Some(outcome),
+            OperationPhase::Pending => None,
+        };
+        Some(ReleasedOperation {
+            metadata: operation.metadata,
+            outcome,
+        })
     }
 
     pub(crate) fn drain<S>(
@@ -226,20 +228,21 @@ where
             let Some(operation_id) = self.completions.pop_front() else {
                 break;
             };
-            let Some(operation) = self.operations.get_mut(&operation_id) else {
+            let Some(OperationEntry::Live(operation)) = self.operations.get_mut(&operation_id)
+            else {
                 continue;
             };
-            let old_state = std::mem::replace(&mut operation.state, OperationState::Discarding);
-            match old_state {
-                OperationState::Queued(outcome) => {
+            let old_phase = std::mem::replace(&mut operation.phase, OperationPhase::Pending);
+            match old_phase {
+                OperationPhase::Queued(outcome) => {
                     completions.push(Completion {
                         operation_id,
                         kind: operation.kind,
                         status: status(&outcome),
                     });
-                    operation.state = OperationState::Drained(outcome);
+                    operation.phase = OperationPhase::Drained(outcome);
                 }
-                other => operation.state = other,
+                other => operation.phase = other,
             }
         }
         completions
@@ -250,43 +253,46 @@ where
     }
 
     pub(crate) fn pending_kind(&self, operation_id: OperationId) -> Option<K> {
-        self.operations.get(&operation_id).and_then(|operation| {
-            matches!(operation.state, OperationState::Pending).then_some(operation.kind)
-        })
+        match self.operations.get(&operation_id) {
+            Some(OperationEntry::Live(operation))
+                if matches!(operation.phase, OperationPhase::Pending) =>
+            {
+                Some(operation.kind)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn request_cancellation(&self, operation_id: OperationId) -> bool {
-        let Some(operation) = self.operations.get(&operation_id) else {
+        let Some(OperationEntry::Live(operation)) = self.operations.get(&operation_id) else {
             return false;
         };
-        if !matches!(operation.state, OperationState::Pending) {
+        if !matches!(operation.phase, OperationPhase::Pending) {
             return false;
         }
         operation.cancellation.cancel();
         true
     }
 
+    #[cfg(any(
+        feature = "proxy-smoltcp-stack",
+        feature = "encoded-rpc-session",
+        all(feature = "management-rpc", test)
+    ))]
     pub(crate) fn with_drained<T>(
         &self,
         operation_id: OperationId,
         inspect: impl FnOnce(K, &M, &O) -> T,
     ) -> Result<T, AccessError> {
-        let operation = self
-            .operations
-            .get(&operation_id)
-            .ok_or(AccessError::Missing)?;
-        match &operation.state {
-            OperationState::Drained(outcome) => Ok(inspect(
-                operation.kind,
-                operation
-                    .metadata
-                    .as_ref()
-                    .expect("drained operation metadata is present"),
-                outcome,
-            )),
-            OperationState::Pending | OperationState::Queued(_) | OperationState::Discarding => {
-                Err(AccessError::NotDrained)
-            }
+        match self.operations.get(&operation_id) {
+            Some(OperationEntry::Live(LiveOperation {
+                kind,
+                metadata,
+                phase: OperationPhase::Drained(outcome),
+                ..
+            })) => Ok(inspect(*kind, metadata, outcome)),
+            Some(_) => Err(AccessError::NotDrained),
+            None => Err(AccessError::Missing),
         }
     }
 
@@ -295,37 +301,41 @@ where
         operation_id: OperationId,
         take: impl FnOnce(&O) -> Option<T>,
     ) -> Result<Option<TakenOperation<M, T>>, AccessError> {
-        let Some(mut operation) = self.operations.remove(&operation_id) else {
+        let std::collections::hash_map::Entry::Occupied(entry) =
+            self.operations.entry(operation_id)
+        else {
             return Err(AccessError::Missing);
         };
-        let old_state = std::mem::replace(&mut operation.state, OperationState::Discarding);
-        let outcome = match old_state {
-            OperationState::Drained(outcome) => outcome,
-            other => {
-                operation.state = other;
-                self.operations.insert(operation_id, operation);
-                return Err(AccessError::NotDrained);
-            }
+        let OperationEntry::Live(LiveOperation {
+            phase: OperationPhase::Drained(outcome),
+            ..
+        }) = entry.get()
+        else {
+            return Err(AccessError::NotDrained);
         };
-        let Some(value) = take(&outcome) else {
-            operation.state = OperationState::Drained(outcome);
-            self.operations.insert(operation_id, operation);
+        let Some(value) = take(outcome) else {
             return Ok(None);
         };
+        let OperationEntry::Live(operation) = entry.remove() else {
+            return Err(AccessError::Missing);
+        };
         Ok(Some(TakenOperation {
-            metadata: operation
-                .metadata
-                .take()
-                .expect("drained operation metadata is present"),
+            metadata: operation.metadata,
             value,
         }))
     }
 
+    #[cfg(feature = "proxy-smoltcp-stack")]
     pub(crate) fn pending_ids(&self) -> Vec<OperationId> {
         self.operations
             .iter()
-            .filter_map(|(operation_id, operation)| {
-                matches!(operation.state, OperationState::Pending).then_some(*operation_id)
+            .filter_map(|(operation_id, entry)| match entry {
+                OperationEntry::Live(operation)
+                    if matches!(operation.phase, OperationPhase::Pending) =>
+                {
+                    Some(*operation_id)
+                }
+                _ => None,
             })
             .collect()
     }
@@ -339,8 +349,10 @@ where
     }
 
     pub(crate) fn discard_all(&mut self) {
-        for operation in self.operations.values() {
-            operation.cancellation.cancel();
+        for entry in self.operations.values() {
+            if let OperationEntry::Live(operation) = entry {
+                operation.cancellation.cancel();
+            }
         }
         self.operations.clear();
         self.completions.clear();

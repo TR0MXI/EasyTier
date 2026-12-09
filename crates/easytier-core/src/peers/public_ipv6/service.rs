@@ -1,7 +1,7 @@
 //! 公网 IPv6 租约分配、实例的获取和续约流程，以及处理客户端租约请求的 RPC 服务。
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::Ipv6Addr,
     sync::{Arc, Weak, atomic::Ordering},
     time::{Duration, SystemTime},
@@ -30,6 +30,7 @@ use crate::{
 
 use super::{
     PublicIpv6PeerRouteInfo, PublicIpv6RouteControl, PublicIpv6Runtime, PublicIpv6SyncTrigger,
+    try_parse_proto_ipv6_inet,
 };
 
 // 延长租期并提前续租，减少稳定运行时的 RPC，同时保留应对提供方暂时故障的时间。
@@ -81,7 +82,19 @@ struct PublicIpv6ProviderState {
 struct PublicIpv6ClientState {
     provider: PublicIpv6Provider,
     lease: PublicIpv6ProviderLease,
-    last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct ClientStateSlot {
+    selected_provider: Option<PublicIpv6Provider>,
+    state: Option<PublicIpv6ClientState>,
+    epoch: u64,
+}
+
+#[derive(Default)]
+pub(super) struct PublicIpv6RuntimeCache {
+    pub(super) my_addr: Option<Ipv6Inet>,
+    routes: BTreeSet<Ipv6Inet>,
 }
 
 const NO_GATEWAY_PEER_ID: u64 = u64::MAX;
@@ -94,11 +107,10 @@ pub(crate) struct PublicIpv6Service {
 
     lease_op_lock: AsyncMutex<()>,
     provider_state: parking_lot::Mutex<Option<PublicIpv6ProviderState>>,
-    client_state: parking_lot::Mutex<Option<PublicIpv6ClientState>>,
+    client_state: parking_lot::Mutex<ClientStateSlot>,
     cached_gateway_peer_id: AtomicU64,
     client_wakeup: Notify,
-    route_cache: parking_lot::Mutex<BTreeSet<Ipv6Inet>>,
-    pub(super) my_addr_cache: parking_lot::Mutex<Option<Ipv6Inet>>,
+    pub(super) runtime_cache: parking_lot::Mutex<PublicIpv6RuntimeCache>,
 }
 
 impl PublicIpv6Service {
@@ -115,11 +127,10 @@ impl PublicIpv6Service {
             sync_trigger,
             lease_op_lock: AsyncMutex::new(()),
             provider_state: parking_lot::Mutex::new(None),
-            client_state: parking_lot::Mutex::new(None),
+            client_state: parking_lot::Mutex::new(ClientStateSlot::default()),
             cached_gateway_peer_id: AtomicU64::new(NO_GATEWAY_PEER_ID),
             client_wakeup: Notify::new(),
-            route_cache: parking_lot::Mutex::new(BTreeSet::new()),
-            my_addr_cache: parking_lot::Mutex::new(None),
+            runtime_cache: parking_lot::Mutex::new(PublicIpv6RuntimeCache::default()),
         }
     }
 
@@ -137,23 +148,51 @@ impl PublicIpv6Service {
         Self::selected_provider_from_snapshot(&self.route_control.peer_route_snapshot())
     }
 
-    fn current_client_state(&self) -> Option<PublicIpv6ClientState> {
-        self.client_state.lock().clone()
+    fn local_provider(&self) -> Result<PublicIpv6Provider, &'static str> {
+        let provider = self
+            .selected_provider()
+            .ok_or("no active ipv6 public address provider")?;
+        if provider.peer_id != self.my_peer_id() {
+            return Err("this peer is not the selected ipv6 public address provider");
+        }
+        Ok(provider)
     }
 
-    fn set_client_state(&self, next: Option<PublicIpv6ClientState>) -> bool {
-        let mut guard = self.client_state.lock();
-        if *guard == next {
+    fn set_client_state_locked(
+        slot: &mut ClientStateSlot,
+        next: Option<PublicIpv6ClientState>,
+        gateway_cache: &AtomicU64,
+    ) -> bool {
+        if slot.state == next {
             return false;
         }
         let gateway = next
             .as_ref()
             .map(|state| u64::from(state.provider.peer_id))
             .unwrap_or(NO_GATEWAY_PEER_ID);
-        self.cached_gateway_peer_id
-            .store(gateway, Ordering::Release);
-        *guard = next;
+        gateway_cache.store(gateway, Ordering::Release);
+        slot.state = next;
         true
+    }
+
+    fn sync_client_provider_locked(
+        slot: &mut ClientStateSlot,
+        provider: Option<&PublicIpv6Provider>,
+        gateway_cache: &AtomicU64,
+    ) -> bool {
+        if slot.selected_provider.as_ref() != provider {
+            slot.selected_provider = provider.cloned();
+            slot.epoch = slot.epoch.wrapping_add(1);
+        }
+        if slot
+            .state
+            .as_ref()
+            .is_some_and(|state| provider != Some(&state.provider))
+        {
+            Self::set_client_state_locked(slot, None, gateway_cache)
+        } else {
+            false
+        }
     }
 
     pub(super) fn selected_provider_from_snapshot(
@@ -173,32 +212,35 @@ impl PublicIpv6Service {
             .min_by_key(|provider| provider.inst_id)
     }
 
-    fn clear_provider_state_if_provider_changed(
-        &self,
-        provider: Option<&PublicIpv6Provider>,
-    ) -> bool {
-        self.provider_state
-            .lock()
-            .take_if(|state| provider != Some(&state.provider))
-            .is_some()
+    fn clear_stale_provider_state(&self) {
+        let mut current = self.provider_state.lock();
+        let provider = self.selected_provider();
+        current.take_if(|state| provider.as_ref() != Some(&state.provider));
     }
 
-    fn clear_client_state_if_provider_changed(
+    fn snapshot_and_sync_client_provider_locked(
         &self,
-        provider: Option<&PublicIpv6Provider>,
-    ) -> bool {
-        let current = self.current_client_state();
-        let should_clear = current
-            .as_ref()
-            .is_some_and(|state| provider != Some(&state.provider));
-        should_clear && self.set_client_state(None)
+        slot: &mut ClientStateSlot,
+    ) -> (Option<PublicIpv6Provider>, bool) {
+        let provider = self.selected_provider();
+        let client_changed = Self::sync_client_provider_locked(
+            slot,
+            provider.as_ref(),
+            &self.cached_gateway_peer_id,
+        );
+        (provider, client_changed)
+    }
+
+    fn publish_client_lease_locked(&self, slot: &ClientStateSlot) -> bool {
+        let addr = slot.state.as_ref().map(|state| state.lease.addr);
+        self.route_control.publish_self_public_ipv6_lease(addr)
     }
 
     fn collect_runtime_from_snapshot(
         &self,
+        mut my_addr: Option<Ipv6Inet>,
         peers: &[PublicIpv6PeerRouteInfo],
     ) -> (Option<Ipv6Inet>, BTreeSet<Ipv6Inet>) {
-        let mut my_addr = self.current_client_state().map(|state| state.lease.addr);
         let mut routes = BTreeSet::new();
 
         for info in peers {
@@ -219,79 +261,73 @@ impl PublicIpv6Service {
         (my_addr, routes)
     }
 
-    pub(super) fn reconcile_runtime_from_snapshot(&self, peers: &[PublicIpv6PeerRouteInfo]) {
-        let (mut my_addr, routes) = self.collect_runtime_from_snapshot(peers);
+    pub(super) fn reconcile_runtime(&self) {
+        let mut cache = self.runtime_cache.lock();
+        let (client_lease, peers) = {
+            let slot = self.client_state.lock();
+            (
+                slot.state.as_ref().map(|state| state.lease.addr),
+                self.route_control.peer_route_snapshot(),
+            )
+        };
+        let (mut my_addr, routes) = self.collect_runtime_from_snapshot(client_lease, &peers);
         if !self.runtime.ipv6_public_addr_auto() {
             my_addr = None;
         }
 
-        let mut cached_my_addr = self.my_addr_cache.lock();
-        if *cached_my_addr != my_addr {
-            let old = *cached_my_addr;
-            *cached_my_addr = my_addr;
+        if cache.my_addr != my_addr {
+            let old = cache.my_addr;
+            cache.my_addr = my_addr;
             self.runtime.public_ipv6_lease_changed(old, my_addr);
         }
-        drop(cached_my_addr);
 
-        let mut cached_routes = self.route_cache.lock();
-        if *cached_routes != routes {
+        if cache.routes != routes {
             let added = routes
-                .difference(&cached_routes)
+                .difference(&cache.routes)
                 .copied()
                 .collect::<Vec<_>>();
-            let removed = cached_routes
+            let removed = cache
+                .routes
                 .difference(&routes)
                 .copied()
                 .collect::<Vec<_>>();
-            *cached_routes = routes;
+            cache.routes = routes;
             self.runtime.public_ipv6_routes_changed(added, removed);
         }
     }
 
-    pub(super) fn reconcile_runtime(&self) {
-        let peers = self.route_control.peer_route_snapshot();
-        self.reconcile_runtime_from_snapshot(&peers);
-    }
-
     pub fn handle_route_change(&self) -> bool {
-        let peers = self.route_control.peer_route_snapshot();
-        let provider = Self::selected_provider_from_snapshot(&peers);
-        let _provider_changed = self.clear_provider_state_if_provider_changed(provider.as_ref());
-        let client_changed = self.clear_client_state_if_provider_changed(provider.as_ref());
-
-        let peer_info_changed = if client_changed {
-            self.publish_current_client_lease()
-        } else {
-            false
+        let peer_info_changed = {
+            let mut slot = self.client_state.lock();
+            let (_provider, client_changed) =
+                self.snapshot_and_sync_client_provider_locked(&mut slot);
+            if client_changed {
+                self.publish_client_lease_locked(&slot)
+            } else {
+                false
+            }
         };
-
-        // 发布当前客户端租约会同步更新本地节点信息，因此需要重新获取快照再协调状态。
-        if client_changed {
-            self.reconcile_runtime();
-        } else {
-            self.reconcile_runtime_from_snapshot(&peers);
-        }
+        self.clear_stale_provider_state();
+        self.reconcile_runtime();
         self.client_wakeup.notify_one();
         peer_info_changed
     }
 
-    fn publish_current_client_lease(&self) -> bool {
-        self.route_control.publish_self_public_ipv6_lease(
-            self.current_client_state()
-                .as_ref()
-                .map(|state| state.lease.addr),
-        )
-    }
-
-    fn clear_client_lease_state(&self, mut state_changed: bool) -> bool {
-        state_changed |= self.set_client_state(None);
-        let peer_info_changed = if state_changed {
-            self.route_control.publish_self_public_ipv6_lease(None)
-        } else {
-            false
+    fn clear_client_slot_and_reconcile(&self) -> bool {
+        let (state_changed, peer_info_changed) = {
+            let mut slot = self.client_state.lock();
+            let mut state_changed =
+                Self::sync_client_provider_locked(&mut slot, None, &self.cached_gateway_peer_id);
+            state_changed |=
+                Self::set_client_state_locked(&mut slot, None, &self.cached_gateway_peer_id);
+            let peer_info_changed = if state_changed {
+                self.publish_client_lease_locked(&slot)
+            } else {
+                false
+            };
+            (state_changed, peer_info_changed)
         };
         if state_changed {
-            // 上一步发布租约已修改本地节点信息，传入快照里的本节点记录已过期。
             self.reconcile_runtime();
         }
         peer_info_changed
@@ -305,14 +341,7 @@ impl PublicIpv6Service {
         Ipv6PublicAddrLeaseReply {
             provider_peer_id: provider.peer_id,
             provider_inst_id: Some(provider.inst_id.into()),
-            provider_prefix: Some(
-                Ipv6Inet::new(
-                    provider.prefix.first_address(),
-                    provider.prefix.network_length(),
-                )
-                .unwrap()
-                .into(),
-            ),
+            provider_prefix: Some(provider.prefix.first().into()),
             leased_addr: lease.map(|lease| lease.addr.into()),
             valid_until: lease.map(|lease| lease.valid_until.into()),
             reused: lease.map(|lease| lease.reused).unwrap_or(false),
@@ -320,10 +349,17 @@ impl PublicIpv6Service {
         }
     }
 
-    async fn collect_reserved_addrs(&self, prefix: Ipv6Cidr) -> HashSet<Ipv6Addr> {
-        self.runtime
-            .collect_reserved_public_ipv6_addrs(prefix)
-            .await
+    fn active_provider_lease_mut<'a>(
+        current: &'a mut Option<PublicIpv6ProviderState>,
+        provider: &PublicIpv6Provider,
+        inst_id: &uuid::Uuid,
+        now: crate::foundation::time::Instant,
+    ) -> Option<&'a mut PublicIpv6ProviderLease> {
+        current
+            .as_mut()
+            .filter(|state| state.provider == *provider)
+            .and_then(|state| state.leases.get_mut(inst_id))
+            .filter(|lease| lease.local_valid_until > now)
     }
 
     async fn acquire_lease(
@@ -332,45 +368,42 @@ impl PublicIpv6Service {
         requester_inst_id: uuid::Uuid,
         renew_only: bool,
         requested_addr: Option<Ipv6Inet>,
-    ) -> Result<PublicIpv6ProviderLease, String> {
+    ) -> Result<(PublicIpv6Provider, PublicIpv6ProviderLease), String> {
         let _lease_guard = self.lease_op_lock.lock().await;
-        let provider = self
-            .selected_provider()
-            .ok_or_else(|| "no active ipv6 public address provider".to_string())?;
-        if provider.peer_id != self.my_peer_id() {
-            return Err("this peer is not the selected ipv6 public address provider".to_string());
-        }
-
-        {
+        let provider = {
             let mut current = self.provider_state.lock();
-            if let Some(existing) = current
-                .as_mut()
-                .filter(|state| state.provider == provider)
-                .and_then(|state| state.leases.get_mut(&requester_inst_id))
-                .filter(|lease| lease.local_valid_until > crate::foundation::time::Instant::now())
+            let provider = self.local_provider().map_err(str::to_owned)?;
+            let now = crate::foundation::time::Instant::now();
+            if let Some(existing) =
+                Self::active_provider_lease_mut(&mut current, &provider, &requester_inst_id, now)
             {
+                if existing.peer_id != requester_peer_id {
+                    return Err("lease owner mismatch".to_string());
+                }
                 if requested_addr.is_some() && requested_addr != Some(existing.addr) {
                     return Err("requested lease does not match the active allocation".to_string());
                 }
-                existing.peer_id = requester_peer_id;
                 existing.valid_until = crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL;
-                existing.local_valid_until =
-                    crate::foundation::time::Instant::now() + PUBLIC_IPV6_LEASE_TTL;
+                existing.local_valid_until = now + PUBLIC_IPV6_LEASE_TTL;
                 existing.reused = true;
-                return Ok(existing.clone());
+                return Ok((provider, existing.clone()));
             }
-        }
+            provider
+        };
 
         if renew_only {
             return Err("lease not found".to_string());
         }
 
-        let mut reserved = self.collect_reserved_addrs(provider.prefix).await;
+        let mut reserved = self
+            .runtime
+            .collect_reserved_public_ipv6_addrs(provider.prefix)
+            .await;
+        // 宿主查询可能挂起；在 provider_state 锁内重新校验提供方并使用当前租约，防止过期分配或并发切换冲突。
+        let mut current = self.provider_state.lock();
         if self.selected_provider().as_ref() != Some(&provider) {
             return Err("ipv6 provider changed during address allocation".to_string());
         }
-        // 宿主查询可能挂起；提交分配时使用当前租约，以保留并发释放和清理的结果。
-        let mut current = self.provider_state.lock();
         current.take_if(|state| state.provider != provider);
         let state = current.get_or_insert_with(|| PublicIpv6ProviderState {
             provider: provider.clone(),
@@ -381,35 +414,31 @@ impl PublicIpv6Service {
             .leases
             .retain(|_, lease| lease.local_valid_until > now);
         reserved.extend(state.leases.values().map(|lease| lease.addr.address()));
-        let mut allocated = allocate_public_ipv6_leases(
-            provider.prefix,
-            &[requester_inst_id],
-            &reserved,
-            &HashMap::new(),
-        );
-        let Some(mut lease) = allocated.pop() else {
+        let Some(addr) = allocate_public_ipv6_addr(provider.prefix, requester_inst_id, &reserved)
+        else {
             return Err(format!(
                 "no free ipv6 address left in provider prefix {}",
                 provider.prefix
             ));
         };
-        lease.peer_id = requester_peer_id;
-        lease.valid_until = crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL;
-        lease.local_valid_until = crate::foundation::time::Instant::now() + PUBLIC_IPV6_LEASE_TTL;
+        let lease = PublicIpv6ProviderLease {
+            peer_id: requester_peer_id,
+            inst_id: requester_inst_id,
+            addr,
+            valid_until: crate::foundation::time::wall_now() + PUBLIC_IPV6_LEASE_TTL,
+            local_valid_until: now + PUBLIC_IPV6_LEASE_TTL,
+            reused: false,
+        };
 
         state.leases.insert(requester_inst_id, lease.clone());
-        Ok(lease)
+        Ok((provider, lease))
     }
 
     fn release_lease(&self, requester_peer_id: PeerId, requester_inst_id: uuid::Uuid) -> bool {
-        let Some(provider) = self.selected_provider() else {
+        let mut current = self.provider_state.lock();
+        let Ok(provider) = self.local_provider() else {
             return false;
         };
-        if provider.peer_id != self.my_peer_id() {
-            return false;
-        }
-
-        let mut current = self.provider_state.lock();
         let Some(state) = current.as_mut().filter(|state| state.provider == provider) else {
             return false;
         };
@@ -427,51 +456,31 @@ impl PublicIpv6Service {
         &self,
         requester_peer_id: PeerId,
         requester_inst_id: uuid::Uuid,
-        requested_addr: Option<Ipv6Inet>,
     ) -> Result<(PublicIpv6Provider, PublicIpv6ProviderLease), String> {
-        let provider = self
-            .selected_provider()
-            .ok_or_else(|| "no active ipv6 public address provider".to_string())?;
-        if provider.peer_id != self.my_peer_id() {
-            return Err("this peer is not the selected ipv6 public address provider".to_string());
-        }
-
-        let current = self.provider_state.lock();
-        let Some(lease) = current
-            .as_ref()
-            .filter(|state| state.provider == provider)
-            .and_then(|state| state.leases.get(&requester_inst_id))
-            .filter(|lease| lease.local_valid_until > crate::foundation::time::Instant::now())
+        let mut current = self.provider_state.lock();
+        let provider = self.local_provider().map_err(str::to_owned)?;
+        let now = crate::foundation::time::Instant::now();
+        let Some(lease) =
+            Self::active_provider_lease_mut(&mut current, &provider, &requester_inst_id, now)
         else {
             return Err("lease not found".to_string());
         };
         if lease.peer_id != requester_peer_id {
             return Err("lease owner mismatch".to_string());
         }
-        if requested_addr.is_some() && requested_addr != Some(lease.addr) {
-            return Err("requested lease does not match the active allocation".to_string());
-        }
         Ok((provider, lease.clone()))
     }
 
-    pub async fn gc_provider_leases(&self) {
-        let peers = self.route_control.peer_route_snapshot();
-        let provider = Self::selected_provider_from_snapshot(&peers);
-        self.clear_provider_state_if_provider_changed(provider.as_ref());
+    pub fn gc_provider_leases(&self) {
+        let mut current = self.provider_state.lock();
+        let provider = self.selected_provider();
+        current.take_if(|state| provider.as_ref() != Some(&state.provider));
 
-        let Some(provider) = provider else {
+        let Some(provider) = provider.filter(|p| p.peer_id == self.my_peer_id()) else {
             return;
         };
-        if provider.peer_id != self.my_peer_id() {
-            return;
-        }
 
-        if let Some(state) = self
-            .provider_state
-            .lock()
-            .as_mut()
-            .filter(|state| state.provider == provider)
-        {
+        if let Some(state) = current.as_mut().filter(|state| state.provider == provider) {
             let now = crate::foundation::time::Instant::now();
             state
                 .leases
@@ -481,42 +490,78 @@ impl PublicIpv6Service {
 
     pub async fn sync_client_state(&self) -> bool {
         if !self.runtime.ipv6_public_addr_auto() {
-            return self
-                .clear_client_lease_state(self.clear_client_state_if_provider_changed(None));
+            return self.clear_client_slot_and_reconcile();
         }
 
-        let peers = self.route_control.peer_route_snapshot();
-        let provider = Self::selected_provider_from_snapshot(&peers);
-        self.clear_provider_state_if_provider_changed(provider.as_ref());
-        let state_changed = self.clear_client_state_if_provider_changed(provider.as_ref());
-
-        let Some(provider) = provider else {
-            return self.clear_client_lease_state(state_changed);
-        };
-
-        if provider.peer_id == self.my_peer_id() {
-            return self.clear_client_lease_state(state_changed);
-        }
-
-        let current = self.current_client_state();
-        let now_mono = crate::foundation::time::Instant::now();
-        let need_rpc = current.as_ref().is_none_or(|state| {
-            state.provider != provider
-                || state.lease.local_valid_until <= now_mono + PUBLIC_IPV6_RENEW_INTERVAL
-        });
-
-        if !need_rpc {
-            if state_changed {
-                self.reconcile_runtime();
+        let (
+            provider,
+            started_epoch,
+            current_for_provider,
+            early_state_changed,
+            early_peer_info_changed,
+        ) = {
+            let mut slot = self.client_state.lock();
+            let (provider, mut state_changed) =
+                self.snapshot_and_sync_client_provider_locked(&mut slot);
+            match provider {
+                Some(provider) if provider.peer_id != self.my_peer_id() => {
+                    let current = slot
+                        .state
+                        .as_ref()
+                        .filter(|state| state.provider == provider)
+                        .cloned();
+                    let now_mono = crate::foundation::time::Instant::now();
+                    let need_rpc = current.as_ref().is_none_or(|state| {
+                        state.lease.local_valid_until <= now_mono + PUBLIC_IPV6_RENEW_INTERVAL
+                    });
+                    let peer_info_changed = if state_changed {
+                        self.publish_client_lease_locked(&slot)
+                    } else {
+                        false
+                    };
+                    if !need_rpc {
+                        drop(slot);
+                        self.clear_stale_provider_state();
+                        if state_changed {
+                            self.reconcile_runtime();
+                        }
+                        return peer_info_changed;
+                    }
+                    (
+                        provider,
+                        slot.epoch,
+                        current,
+                        state_changed,
+                        peer_info_changed,
+                    )
+                }
+                _ => {
+                    state_changed |= Self::set_client_state_locked(
+                        &mut slot,
+                        None,
+                        &self.cached_gateway_peer_id,
+                    );
+                    let peer_info_changed = if state_changed {
+                        self.publish_client_lease_locked(&slot)
+                    } else {
+                        false
+                    };
+                    drop(slot);
+                    self.clear_stale_provider_state();
+                    if state_changed {
+                        self.reconcile_runtime();
+                    }
+                    return peer_info_changed;
+                }
             }
-            return false;
-        }
+        };
+        self.clear_stale_provider_state();
 
         let Some(peer_rpc) = self.peer_rpc.upgrade() else {
-            if state_changed {
+            if early_state_changed {
                 self.reconcile_runtime();
             }
-            return false;
+            return early_peer_info_changed;
         };
 
         let mut ctrl = BaseController::default();
@@ -530,8 +575,7 @@ impl PublicIpv6Service {
             );
 
         let inst_id = self.runtime.instance_id();
-        let reply = if let Some(state) = current.as_ref().filter(|state| state.provider == provider)
-        {
+        let reply = if let Some(state) = current_for_provider.as_ref() {
             match rpc_stub
                 .renew_lease(
                     ctrl.clone(),
@@ -547,7 +591,7 @@ impl PublicIpv6Service {
                 Ok(_) | Err(_) => {
                     rpc_stub
                         .acquire_lease(
-                            ctrl.clone(),
+                            ctrl,
                             AcquireIpv6PublicAddrLeaseRequest {
                                 peer_id: self.my_peer_id(),
                                 inst_id: Some(inst_id.into()),
@@ -568,68 +612,80 @@ impl PublicIpv6Service {
                 .await
         };
 
-        let mut state_changed = state_changed;
-
-        let valid_reply = match reply {
-            Ok(reply) if reply.error_msg.is_none() => match reply.leased_addr {
-                Some(addr) => match try_parse_proto_ipv6_inet(addr) {
-                    Ok(leased_addr) => Some((reply, leased_addr)),
-                    Err(err) => {
-                        tracing::warn!(
-                            %err,
-                            "ignoring public ipv6 lease reply with malformed leased_addr"
+        let valid_reply = Self::parse_valid_lease_reply(reply);
+        let (post_state_changed, post_peer_info_changed) = {
+            let mut slot = self.client_state.lock();
+            // 若在 RPC 期间提供方发生变化或停用自动租约，丢弃过期响应，避免覆盖新状态。
+            let mut post_changed = false;
+            if slot.epoch == started_epoch && self.runtime.ipv6_public_addr_auto() {
+                if let Some((reply, leased_addr)) = valid_reply {
+                    let now_wall = crate::foundation::time::wall_now();
+                    let parsed_valid_until = reply
+                        .valid_until
+                        .and_then(|ts| SystemTime::try_from(ts).ok());
+                    let lease_ttl = client_lease_ttl_from_wire(parsed_valid_until, now_wall);
+                    let valid_until = parsed_valid_until.unwrap_or(now_wall + lease_ttl);
+                    let local_valid_until = crate::foundation::time::Instant::now() + lease_ttl;
+                    let next_state = PublicIpv6ClientState {
+                        provider: provider.clone(),
+                        lease: PublicIpv6ProviderLease {
+                            peer_id: self.my_peer_id(),
+                            inst_id,
+                            addr: leased_addr,
+                            valid_until,
+                            local_valid_until,
+                            reused: reply.reused,
+                        },
+                    };
+                    post_changed = Self::set_client_state_locked(
+                        &mut slot,
+                        Some(next_state),
+                        &self.cached_gateway_peer_id,
+                    );
+                } else {
+                    let now_mono = crate::foundation::time::Instant::now();
+                    let should_clear = slot
+                        .state
+                        .as_ref()
+                        .is_none_or(|state| state.lease.local_valid_until <= now_mono);
+                    if should_clear {
+                        post_changed = Self::set_client_state_locked(
+                            &mut slot,
+                            None,
+                            &self.cached_gateway_peer_id,
                         );
-                        None
                     }
-                },
-                None => return false,
-            },
-            Ok(_) | Err(_) => None,
-        };
-
-        if let Some((reply, leased_addr)) = valid_reply {
-            let now_wall = crate::foundation::time::wall_now();
-            let parsed_valid_until = reply
-                .valid_until
-                .and_then(|ts| SystemTime::try_from(ts).ok());
-            let lease_ttl = client_lease_ttl_from_wire(parsed_valid_until, now_wall);
-            let valid_until = parsed_valid_until.unwrap_or(now_wall + lease_ttl);
-            let local_valid_until = crate::foundation::time::Instant::now() + lease_ttl;
-            let next_state = PublicIpv6ClientState {
-                provider: provider.clone(),
-                lease: PublicIpv6ProviderLease {
-                    peer_id: self.my_peer_id(),
-                    inst_id,
-                    addr: leased_addr,
-                    valid_until,
-                    local_valid_until,
-                    reused: reply.reused,
-                },
-                last_error: None,
-            };
-            state_changed |= self.set_client_state(Some(next_state));
-        } else {
-            let now_mono = crate::foundation::time::Instant::now();
-            let should_clear = current
-                .as_ref()
-                .map(|state| state.lease.local_valid_until <= now_mono)
-                .unwrap_or(true);
-            if should_clear {
-                state_changed |= self.set_client_state(None);
+                }
             }
-        }
-
-        let peer_info_changed = if state_changed {
-            self.publish_current_client_lease()
-        } else {
-            false
+            let peer_info_changed = if post_changed {
+                self.publish_client_lease_locked(&slot)
+            } else {
+                false
+            };
+            (post_changed, peer_info_changed)
         };
 
-        if state_changed {
+        if early_state_changed || post_state_changed {
             self.reconcile_runtime();
         }
+        early_peer_info_changed || post_peer_info_changed
+    }
 
-        peer_info_changed
+    fn parse_valid_lease_reply(
+        reply: rpc_types::error::Result<Ipv6PublicAddrLeaseReply>,
+    ) -> Option<(Ipv6PublicAddrLeaseReply, Ipv6Inet)> {
+        let reply = reply.ok().filter(|r| r.error_msg.is_none())?;
+        let addr = reply.leased_addr?;
+        match try_parse_proto_ipv6_inet(addr) {
+            Ok(leased_addr) => Some((reply, leased_addr)),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "ignoring public ipv6 lease reply with malformed leased_addr"
+                );
+                None
+            }
+        }
     }
 
     pub async fn provider_gc_routine(self: Arc<Self>) {
@@ -638,7 +694,7 @@ impl PublicIpv6Service {
         }
         loop {
             crate::foundation::time::sleep(Duration::from_secs(15)).await;
-            self.gc_provider_leases().await;
+            self.gc_provider_leases();
         }
     }
 
@@ -660,11 +716,11 @@ impl PublicIpv6Service {
     }
 
     pub fn list_routes(&self) -> BTreeSet<Ipv6Inet> {
-        self.route_cache.lock().clone()
+        self.runtime_cache.lock().routes.clone()
     }
 
     pub fn my_addr(&self) -> Option<Ipv6Inet> {
-        *self.my_addr_cache.lock()
+        self.runtime_cache.lock().my_addr
     }
 
     #[inline]
@@ -676,15 +732,10 @@ impl PublicIpv6Service {
     pub fn local_provider_state(
         &self,
     ) -> Option<(PublicIpv6Provider, Vec<PublicIpv6ProviderLease>)> {
-        let provider = self.selected_provider()?;
-        if provider.peer_id != self.my_peer_id() {
-            return None;
-        }
-
+        let current = self.provider_state.lock();
+        let provider = self.local_provider().ok()?;
         let now = crate::foundation::time::Instant::now();
-        let mut leases = self
-            .provider_state
-            .lock()
+        let mut leases = current
             .as_ref()
             .filter(|state| state.provider == provider)
             .into_iter()
@@ -697,51 +748,52 @@ impl PublicIpv6Service {
     }
 }
 
-fn try_parse_proto_ipv6_inet(addr: crate::proto::common::Ipv6Inet) -> Result<Ipv6Inet, String> {
-    let ip: Ipv6Addr = addr
-        .address
-        .ok_or_else(|| "missing ipv6 address".to_owned())?
-        .into();
-    let prefix_len = u8::try_from(addr.network_length)
-        .map_err(|_| format!("invalid ipv6 prefix length {}", addr.network_length))?;
-    Ipv6Inet::new(ip, prefix_len)
-        .map_err(|err| format!("invalid ipv6 inet prefix length {prefix_len}: {err}"))
-}
-
 #[derive(Clone)]
 pub(crate) struct PublicIpv6AddrRpcServerImpl {
     service: Weak<PublicIpv6Service>,
 }
 
 impl PublicIpv6AddrRpcServerImpl {
-    fn selected_provider(
-        service: &PublicIpv6Service,
-    ) -> rpc_types::error::Result<PublicIpv6Provider> {
-        service
-            .selected_provider()
-            .ok_or_else(|| anyhow::anyhow!("provider not available").into())
+    fn prepare_request(
+        &self,
+        request_peer_id: PeerId,
+        inst_id: Option<crate::proto::common::Uuid>,
+    ) -> rpc_types::error::Result<(Arc<PublicIpv6Service>, uuid::Uuid)> {
+        crate::rpc::dispatch::verify_rpc_sender_peer_id(
+            request_peer_id,
+            "public ipv6 lease peer_id",
+        )?;
+        let service = self
+            .service
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("public ipv6 service stopped"))?;
+        let inst_id = inst_id
+            .ok_or_else(|| anyhow::anyhow!("inst_id is required"))?
+            .into();
+        Ok((service, inst_id))
     }
 
-    fn build_error_reply(
+    fn lease_reply(
         service: &PublicIpv6Service,
-        error_msg: String,
+        result: Result<(PublicIpv6Provider, PublicIpv6ProviderLease), String>,
     ) -> rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
-        Ok(PublicIpv6Service::build_lease_reply(
-            &Self::selected_provider(service)?,
-            None,
-            Some(error_msg),
-        ))
-    }
-    fn verify_sender_peer_id(request_peer_id: PeerId) -> rpc_types::error::Result<()> {
-        if let Some(authenticated_peer) = crate::rpc::dispatch::current_rpc_from_peer_id()
-            && authenticated_peer != request_peer_id
-        {
-            return Err(rpc_types::error::Error::MalformatRpcPacket(format!(
-                "public ipv6 lease peer_id {} does not match authenticated sender {}",
-                request_peer_id, authenticated_peer
-            )));
+        match result {
+            Ok((provider, lease)) => Ok(PublicIpv6Service::build_lease_reply(
+                &provider,
+                Some(&lease),
+                None,
+            )),
+            Err(error_msg) => {
+                let provider = service
+                    .selected_provider()
+                    .ok_or_else(|| anyhow::anyhow!("provider not available"))?;
+                Ok(PublicIpv6Service::build_lease_reply(
+                    &provider,
+                    None,
+                    Some(error_msg),
+                ))
+            }
         }
-        Ok(())
     }
 }
 
@@ -754,26 +806,11 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
         _: BaseController,
         request: AcquireIpv6PublicAddrLeaseRequest,
     ) -> rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
-        Self::verify_sender_peer_id(request.peer_id)?;
-        let Some(service) = self.service.upgrade() else {
-            return Err(anyhow::anyhow!("public ipv6 service stopped").into());
-        };
-        let inst_id: uuid::Uuid = request
-            .inst_id
-            .ok_or_else(|| anyhow::anyhow!("inst_id is required"))?
-            .into();
-
-        match service
+        let (service, inst_id) = self.prepare_request(request.peer_id, request.inst_id)?;
+        let result = service
             .acquire_lease(request.peer_id, inst_id, false, None)
-            .await
-        {
-            Ok(lease) => Ok(PublicIpv6Service::build_lease_reply(
-                &Self::selected_provider(&service)?,
-                Some(&lease),
-                None,
-            )),
-            Err(error_msg) => Self::build_error_reply(&service, error_msg),
-        }
+            .await;
+        Self::lease_reply(&service, result)
     }
 
     async fn renew_lease(
@@ -781,31 +818,16 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
         _: BaseController,
         request: RenewIpv6PublicAddrLeaseRequest,
     ) -> rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
-        Self::verify_sender_peer_id(request.peer_id)?;
-        let Some(service) = self.service.upgrade() else {
-            return Err(anyhow::anyhow!("public ipv6 service stopped").into());
-        };
-        let inst_id: uuid::Uuid = request
-            .inst_id
-            .ok_or_else(|| anyhow::anyhow!("inst_id is required"))?
-            .into();
+        let (service, inst_id) = self.prepare_request(request.peer_id, request.inst_id)?;
         let requested_addr = request
             .leased_addr
             .map(try_parse_proto_ipv6_inet)
             .transpose()
             .map_err(rpc_types::error::Error::MalformatRpcPacket)?;
-
-        match service
+        let result = service
             .acquire_lease(request.peer_id, inst_id, true, requested_addr)
-            .await
-        {
-            Ok(lease) => Ok(PublicIpv6Service::build_lease_reply(
-                &Self::selected_provider(&service)?,
-                Some(&lease),
-                None,
-            )),
-            Err(error_msg) => Self::build_error_reply(&service, error_msg),
-        }
+            .await;
+        Self::lease_reply(&service, result)
     }
 
     async fn release_lease(
@@ -813,14 +835,7 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
         _: BaseController,
         request: ReleaseIpv6PublicAddrLeaseRequest,
     ) -> rpc_types::error::Result<Void> {
-        Self::verify_sender_peer_id(request.peer_id)?;
-        let Some(service) = self.service.upgrade() else {
-            return Err(anyhow::anyhow!("public ipv6 service stopped").into());
-        };
-        let inst_id: uuid::Uuid = request
-            .inst_id
-            .ok_or_else(|| anyhow::anyhow!("inst_id is required"))?
-            .into();
+        let (service, inst_id) = self.prepare_request(request.peer_id, request.inst_id)?;
         service.release_lease(request.peer_id, inst_id);
         Ok(Default::default())
     }
@@ -830,87 +845,41 @@ impl PublicIpv6AddrRpc for PublicIpv6AddrRpcServerImpl {
         _: BaseController,
         request: GetIpv6PublicAddrLeaseRequest,
     ) -> rpc_types::error::Result<Ipv6PublicAddrLeaseReply> {
-        Self::verify_sender_peer_id(request.peer_id)?;
-        let Some(service) = self.service.upgrade() else {
-            return Err(anyhow::anyhow!("public ipv6 service stopped").into());
-        };
-        let inst_id: uuid::Uuid = request
-            .inst_id
-            .ok_or_else(|| anyhow::anyhow!("inst_id is required"))?
-            .into();
-        match service.get_lease(request.peer_id, inst_id, None) {
-            Ok((provider, lease)) => Ok(PublicIpv6Service::build_lease_reply(
-                &provider,
-                Some(&lease),
-                None,
-            )),
-            Err(error_msg) => Self::build_error_reply(&service, error_msg),
-        }
+        let (service, inst_id) = self.prepare_request(request.peer_id, request.inst_id)?;
+        Self::lease_reply(&service, service.get_lease(request.peer_id, inst_id))
     }
 }
 
-pub(super) fn allocate_public_ipv6_leases(
+pub(super) fn allocate_public_ipv6_addr(
     prefix: Ipv6Cidr,
-    auto_peer_ids: &[uuid::Uuid],
+    inst_id: uuid::Uuid,
     reserved: &HashSet<Ipv6Addr>,
-    old_map: &HashMap<uuid::Uuid, Ipv6Inet>,
-) -> Vec<PublicIpv6ProviderLease> {
-    let prefix_len = prefix.network_length();
-    let host_bits = 128_u32.saturating_sub(prefix_len as u32);
-    let max_offsets = if host_bits == 128 {
-        None
-    } else {
-        Some(1_u128 << host_bits)
-    };
+) -> Option<Ipv6Inet> {
+    let host_bits = 128_u32.saturating_sub(prefix.network_length() as u32);
+    if host_bits == 128 {
+        return None;
+    }
+    let max_offsets = 1_u128 << host_bits;
     let network = u128::from(prefix.first_address());
-
-    let mut used_offsets = reserved
+    let used_offsets = reserved
         .iter()
         .filter(|addr| prefix.contains(addr))
         .map(|addr| u128::from(*addr).saturating_sub(network))
         .collect::<HashSet<_>>();
 
-    let mut leases = Vec::with_capacity(auto_peer_ids.len());
-    for inst_id in auto_peer_ids.iter().copied() {
-        let addr = if let Some(existing) = old_map.get(&inst_id).copied()
-            && prefix.contains(&existing.address())
-            && used_offsets.insert(u128::from(existing.address()).saturating_sub(network))
-        {
-            existing
-        } else {
-            let Some(max_offsets) = max_offsets else {
-                continue;
-            };
-            let usable_slots = max_offsets.saturating_sub(1);
-            let offset = if usable_slots == 0 {
-                used_offsets.insert(0).then_some(0)
-            } else {
-                let start_offset = (inst_id.as_u128() % usable_slots) + 1;
-                (0..usable_slots)
-                    .map(|step| ((start_offset - 1 + step) % usable_slots) + 1)
-                    .find(|offset| used_offsets.insert(*offset))
-            };
-            let Some(offset) = offset else {
-                break;
-            };
-
-            Ipv6Inet::new(Ipv6Addr::from(network + offset), 128).unwrap()
-        };
-
-        leases.push(PublicIpv6ProviderLease {
-            peer_id: 0,
-            inst_id,
-            addr,
-            valid_until: SystemTime::UNIX_EPOCH,
-            local_valid_until: crate::foundation::time::Instant::now(),
-            reused: old_map
-                .get(&inst_id)
-                .map(|old| *old == addr)
-                .unwrap_or(false),
-        });
-    }
-
-    leases
+    let usable_slots = max_offsets.saturating_sub(1);
+    let offset = if usable_slots == 0 {
+        (!used_offsets.contains(&0)).then_some(0)
+    } else {
+        let start_offset = (inst_id.as_u128() % usable_slots) + 1;
+        (0..usable_slots)
+            .map(|step| ((start_offset - 1 + step) % usable_slots) + 1)
+            .find(|offset| !used_offsets.contains(offset))
+    }?;
+    Some(
+        Ipv6Inet::new(Ipv6Addr::from(network + offset), 128)
+            .expect("128 is a valid IPv6 prefix length"),
+    )
 }
 
 #[cfg(test)]

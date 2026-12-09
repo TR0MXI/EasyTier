@@ -17,19 +17,6 @@ use crate::{
     peers::route::Route,
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ProxyCidrConfigSnapshot {
-    pub manual_routes: Option<BTreeSet<Ipv4Cidr>>,
-}
-
-impl From<&CoreInstanceRuntimeConfig> for ProxyCidrConfigSnapshot {
-    fn from(config: &CoreInstanceRuntimeConfig) -> Self {
-        Self {
-            manual_routes: config.services.manual_routes.clone(),
-        }
-    }
-}
-
 #[cfg(feature = "proxy-cidr-monitor")]
 pub(crate) struct ProxyCidrMonitorRuntime {
     enabled: bool,
@@ -106,16 +93,6 @@ pub struct ProxyCidrDiff {
     pub removed: Vec<Ipv4Cidr>,
 }
 
-pub(crate) fn resolve_proxy_cidrs(
-    peer_routes: BTreeSet<Ipv4Cidr>,
-    config: ProxyCidrConfigSnapshot,
-) -> BTreeSet<Ipv4Cidr> {
-    if let Some(manual_routes) = config.manual_routes {
-        return manual_routes;
-    }
-    peer_routes
-}
-
 pub(crate) fn diff_proxy_cidrs(
     previous: &BTreeSet<Ipv4Cidr>,
     current: BTreeSet<Ipv4Cidr>,
@@ -127,21 +104,6 @@ pub(crate) fn diff_proxy_cidrs(
         added,
         removed,
     }
-}
-
-pub(crate) async fn collect_proxy_cidrs(
-    route: &(dyn Route + Send + Sync),
-    config: &CoreInstanceRuntimeConfig,
-) -> BTreeSet<Ipv4Cidr> {
-    let peer_routes = route.list_proxy_cidrs().await;
-    resolve_proxy_cidrs_from_runtime(peer_routes, config)
-}
-
-fn resolve_proxy_cidrs_from_runtime(
-    peer_routes: BTreeSet<Ipv4Cidr>,
-    config: &CoreInstanceRuntimeConfig,
-) -> BTreeSet<Ipv4Cidr> {
-    resolve_proxy_cidrs(peer_routes, config.into())
 }
 
 pub(crate) async fn collect_proxy_cidr_diff(
@@ -158,7 +120,22 @@ async fn collect_proxy_cidr_diff_from_snapshot(
     config: &CoreInstanceRuntimeConfig,
     previous: &BTreeSet<Ipv4Cidr>,
 ) -> ProxyCidrDiff {
-    let current = collect_proxy_cidrs(route, config).await;
+    collect_proxy_cidr_diff_with(config, previous, || route.list_proxy_cidrs()).await
+}
+
+async fn collect_proxy_cidr_diff_with<F, Fut>(
+    config: &CoreInstanceRuntimeConfig,
+    previous: &BTreeSet<Ipv4Cidr>,
+    peer_routes: F,
+) -> ProxyCidrDiff
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = BTreeSet<Ipv4Cidr>>,
+{
+    let current = match &config.services.manual_routes {
+        Some(manual_routes) => manual_routes.clone(),
+        None => peer_routes().await,
+    };
     diff_proxy_cidrs(previous, current)
 }
 
@@ -226,6 +203,8 @@ impl ProxyCidrMonitor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::{
         config::peers::PeerRuntimeSnapshot,
@@ -236,58 +215,41 @@ mod tests {
         values.iter().map(|value| value.parse().unwrap()).collect()
     }
 
-    #[test]
-    fn manual_routes_override_peer_routes() {
-        let resolved = resolve_proxy_cidrs(
-            cidrs(&["10.0.0.0/8"]),
-            ProxyCidrConfigSnapshot {
-                manual_routes: Some(cidrs(&["192.0.2.0/24"])),
-            },
-        );
-        assert_eq!(resolved, cidrs(&["192.0.2.0/24"]));
-    }
-
-    #[test]
-    fn dynamic_routes_report_ordered_diff() {
-        let current = resolve_proxy_cidrs(
-            cidrs(&["10.0.0.0/8"]),
-            ProxyCidrConfigSnapshot {
-                manual_routes: None,
-            },
-        );
-        let diff = diff_proxy_cidrs(&cidrs(&["10.0.0.0/8", "172.16.0.0/12"]), current);
-
-        assert_eq!(diff.current, cidrs(&["10.0.0.0/8"]));
-        assert!(diff.added.is_empty());
-        assert_eq!(diff.removed, vec!["172.16.0.0/12".parse().unwrap()]);
-    }
-
-    #[test]
-    fn runtime_store_update_changes_the_monitor_config_snapshot() {
-        let initial_peer = PeerRuntimeSnapshot::default();
+    #[tokio::test]
+    async fn manual_routes_override_and_dynamic_routes_report_ordered_diff() {
+        let calls = AtomicUsize::new(0);
+        let peer_routes = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(cidrs(&["10.0.0.0/8"]))
+        };
         let store = CoreRuntimeConfigStore::new(
             CoreRuntimeConfig {
                 manual_routes: Some(cidrs(&["192.0.2.0/24"])),
                 ..Default::default()
             },
-            Arc::new(initial_peer),
+            Arc::new(PeerRuntimeSnapshot::default()),
         );
         let initial = store.snapshot();
+        let diff =
+            collect_proxy_cidr_diff_with(initial.as_ref(), &BTreeSet::new(), peer_routes).await;
+        assert_eq!(diff.current, cidrs(&["192.0.2.0/24"]));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
 
-        let updated_peer = PeerRuntimeSnapshot::default();
         store.replace(CoreInstanceRuntimeConfig {
             services: CoreRuntimeConfig::default(),
-            peer: Arc::new(updated_peer),
+            peer: Arc::new(PeerRuntimeSnapshot::default()),
         });
         let updated = store.snapshot();
-
-        assert_eq!(
-            resolve_proxy_cidrs_from_runtime(cidrs(&["10.0.0.0/8"]), initial.as_ref()),
-            cidrs(&["192.0.2.0/24"])
-        );
-        assert_eq!(
-            resolve_proxy_cidrs_from_runtime(cidrs(&["10.0.0.0/8"]), updated.as_ref()),
-            cidrs(&["10.0.0.0/8"])
-        );
+        assert!(!Arc::ptr_eq(&initial, &updated));
+        let diff = collect_proxy_cidr_diff_with(
+            updated.as_ref(),
+            &cidrs(&["10.0.0.0/8", "172.16.0.0/12"]),
+            peer_routes,
+        )
+        .await;
+        assert_eq!(diff.current, cidrs(&["10.0.0.0/8"]));
+        assert!(diff.added.is_empty());
+        assert_eq!(diff.removed, vec!["172.16.0.0/12".parse().unwrap()]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

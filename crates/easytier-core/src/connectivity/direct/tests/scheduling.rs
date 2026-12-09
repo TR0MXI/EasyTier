@@ -347,6 +347,29 @@ async fn slow_dns_does_not_hold_numeric_dials_or_their_fallback() {
             stop(&data, &protocol).await;
         }
     }
+
+    // 成功拨通数字候选时应立即结束当前协议组，不必等待仍在挂起的域名 DNS 解析。
+    let (mut data, protocol, mut attempts) = connector(DialResult::Success, DialResult::Pending);
+    let dns = Arc::new(PendingDns::default());
+    Arc::get_mut(&mut data).unwrap().dns = dns.clone();
+    let mut list = ip_list();
+    list.listeners
+        .push(Url::parse("tcp://pending.example:11010").unwrap().into());
+    let peer_id = protocol.remote.my_peer_id();
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        data.try_direct_connect_with_ip_list(peer_id, list),
+    )
+    .await
+    .expect("successful numeric dial must return while DNS stays pending")
+    .unwrap();
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+    assert_eq!(
+        attempts.try_recv().unwrap().0.ip(),
+        IpAddr::V4(INTERFACE_IP)
+    );
+    assert_eq!(data.host.active.load(Ordering::Relaxed), 0);
+    stop(&data, &protocol).await;
 }
 
 #[tokio::test(start_paused = true)]

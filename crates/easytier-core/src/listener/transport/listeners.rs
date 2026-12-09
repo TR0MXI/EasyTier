@@ -9,7 +9,8 @@ use crate::{
     connectivity::{protocol::ServerProtocolAdmissionController, resolve_url_addrs},
     host::dns::DnsResolver,
     socket::{
-        IpVersion, ListenerConnectionCounter, SocketContext, SocketListener,
+        EmptyConnectionCounter, IpVersion, ListenerConnectionCounter, SocketContext,
+        SocketListener,
         tcp::{TcpListenOptions, TcpSocketListener, VirtualTcpListenerFactory},
         udp::{
             UdpSessionAcceptKind, UdpSessionListenRequest, UdpSessionSocket as _,
@@ -155,20 +156,14 @@ where
             return Ok(());
         }
         let mut options = self.options.clone();
-        if options.bind.local_addr.is_none() {
-            options.bind.local_addr = Some(
-                resolve_listener_addr(&self.url, options.bind.context.clone(), self.dns.as_ref())
-                    .await?,
-            );
-        }
-        if let Some(local_addr) = options.bind.local_addr {
-            options.bind.context.ip_version = if local_addr.is_ipv4() {
-                IpVersion::V4
-            } else {
-                IpVersion::V6
-            };
-            options.bind.only_v6 = local_addr.is_ipv6();
-        }
+        resolve_bind_addr(
+            &self.url,
+            &mut options.bind.local_addr,
+            &mut options.bind.context,
+            &mut options.bind.only_v6,
+            self.dns.as_ref(),
+        )
+        .await?;
         let mut inner =
             TcpSocketListener::new_with_options(self.url.clone(), options, self.host.clone());
         inner.listen().await?;
@@ -195,13 +190,6 @@ where
             .as_ref()
             .map(SocketListener::local_url)
             .unwrap_or_else(|| self.url.clone())
-    }
-
-    fn connection_counter(&self) -> Arc<dyn ListenerConnectionCounter> {
-        self.inner
-            .as_ref()
-            .map(SocketListener::connection_counter)
-            .unwrap_or_else(|| Arc::new(EmptyTransportConnectionCounter))
     }
 }
 
@@ -281,20 +269,14 @@ where
             return Ok(());
         }
         let mut request = self.request.clone();
-        if request.bind.local_addr.is_none() {
-            request.bind.local_addr = Some(
-                resolve_listener_addr(&self.url, request.bind.context.clone(), self.dns.as_ref())
-                    .await?,
-            );
-        }
-        if let Some(local_addr) = request.bind.local_addr {
-            request.bind.context.ip_version = if local_addr.is_ipv4() {
-                IpVersion::V4
-            } else {
-                IpVersion::V6
-            };
-            request.bind.only_v6 = local_addr.is_ipv6();
-        }
+        resolve_bind_addr(
+            &self.url,
+            &mut request.bind.local_addr,
+            &mut request.bind.context,
+            &mut request.bind.only_v6,
+            self.dns.as_ref(),
+        )
+        .await?;
         let mut inner = UdpSessionSocketListener::new_with_request(
             self.url.clone(),
             request,
@@ -341,17 +323,32 @@ where
         self.inner
             .as_ref()
             .map(SocketListener::connection_counter)
-            .unwrap_or_else(|| Arc::new(EmptyTransportConnectionCounter))
+            .unwrap_or_else(|| Arc::new(EmptyConnectionCounter))
     }
 }
 
-#[derive(Debug)]
-pub(super) struct EmptyTransportConnectionCounter;
-
-impl ListenerConnectionCounter for EmptyTransportConnectionCounter {
-    fn get(&self) -> Option<u32> {
-        None
-    }
+async fn resolve_bind_addr(
+    url: &Url,
+    local_addr: &mut Option<std::net::SocketAddr>,
+    context: &mut SocketContext,
+    only_v6: &mut bool,
+    dns: &dyn DnsResolver,
+) -> anyhow::Result<()> {
+    let resolved = match *local_addr {
+        Some(addr) => addr,
+        None => {
+            let addr = resolve_listener_addr(url, context.clone(), dns).await?;
+            *local_addr = Some(addr);
+            addr
+        }
+    };
+    context.ip_version = if resolved.is_ipv4() {
+        IpVersion::V4
+    } else {
+        IpVersion::V6
+    };
+    *only_v6 = resolved.is_ipv6();
+    Ok(())
 }
 
 async fn resolve_listener_addr(

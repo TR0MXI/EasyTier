@@ -393,32 +393,9 @@ impl LabelSet {
         self
     }
 
-    /// 从多个预定义标签创建标签集合。
-    pub fn from_label_types(label_types: &[LabelType]) -> Self {
-        let mut labels = Vec::with_capacity(label_types.len());
-        for label_type in label_types {
-            labels.push(Label::from_label_type(label_type));
-        }
-        labels.sort_by(|a, b| a.key.cmp(&b.key)); // 按键排序，使标签的哈希值与插入顺序无关。
-        Self { labels }
-    }
-
     /// 借用集合中的所有标签。
     pub fn labels(&self) -> &[Label] {
         &self.labels
-    }
-
-    /// 生成此标签集合的字符串键。
-    pub fn to_key(&self) -> String {
-        if self.labels.is_empty() {
-            return String::new();
-        }
-
-        let mut parts = Vec::with_capacity(self.labels.len());
-        for label in &self.labels {
-            parts.push(format!("{}={}", label.key, label.value));
-        }
-        parts.join(",")
     }
 }
 

@@ -135,7 +135,7 @@ impl RelayPeerMap {
         self.is_secure_mode_enabled
     }
 
-    fn get_local_keypair(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    fn get_local_private_key(&self) -> Result<Vec<u8>, Error> {
         let cfg = self
             .context
             .settings
@@ -144,10 +144,18 @@ impl RelayPeerMap {
         let private = cfg
             .private_key()
             .map_err(|e| Error::RouteError(Some(format!("invalid private key: {e:?}"))))?;
-        let public = cfg
-            .public_key()
+        cfg.public_key()
             .map_err(|e| Error::RouteError(Some(format!("invalid public key: {e:?}"))))?;
-        Ok((private.as_bytes().to_vec(), public.as_bytes().to_vec()))
+        Ok(private.as_bytes().to_vec())
+    }
+
+    fn handshake_next_hop_policy(hdr: &crate::packet::PeerManagerHeader) -> NextHopPolicy {
+        if hdr.is_latency_first() || hdr.forward_counter > 0 {
+            // 旧节点不会标记延迟优先握手，转发请求仍应绕过可能过期的直连捷径。
+            NextHopPolicy::LeastCost
+        } else {
+            NextHopPolicy::LeastHop
+        }
     }
 
     async fn get_remote_static_pubkey(&self, peer_id: PeerId) -> Result<Vec<u8>, Error> {
@@ -374,7 +382,7 @@ impl RelayPeerMap {
     ) -> Result<Arc<PeerSession>, Error> {
         let network = self.context.settings.network_identity();
         let session_key = SessionKey::new(network.network_name.clone(), dst_peer_id);
-        let (local_private_key, _local_public_key) = self.get_local_keypair()?;
+        let local_private_key = self.get_local_private_key()?;
         let remote_static = self.get_remote_static_pubkey(dst_peer_id).await?;
         let params: NoiseParams = "Noise_IK_25519_ChaChaPoly_SHA256"
             .parse()
@@ -544,12 +552,7 @@ impl RelayPeerMap {
         let header = msg1
             .peer_manager_header()
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
-        let ack_policy = if header.is_latency_first() || header.forward_counter > 0 {
-            // 旧节点不会标记延迟优先握手，转发请求仍应绕过可能过期的直连捷径。
-            NextHopPolicy::LeastCost
-        } else {
-            NextHopPolicy::LeastHop
-        };
+        let ack_policy = Self::handshake_next_hop_policy(header);
 
         // 双方同时等待中继握手确认时，本地标识更小的一端继续担任发起方，直接忽略对端请求。
         // 若远端标识更小，须先完成 Noise 解密与静态公钥校验并建立会话后再撤销本地待确认发起，
@@ -566,7 +569,7 @@ impl RelayPeerMap {
             )));
         }
 
-        let (local_private_key, _local_public_key) = self.get_local_keypair()?;
+        let local_private_key = self.get_local_private_key()?;
         let params: NoiseParams = "Noise_IK_25519_ChaChaPoly_SHA256"
             .parse()
             .map_err(|e| Error::RouteError(Some(format!("parse noise params failed: {e:?}"))))?;
@@ -663,11 +666,7 @@ impl RelayPeerMap {
             .peer_manager_header()
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
         let from_peer_id = hdr.from_peer_id.get();
-        let handshake_policy = if hdr.is_latency_first() || hdr.forward_counter > 0 {
-            NextHopPolicy::LeastCost
-        } else {
-            NextHopPolicy::LeastHop
-        };
+        let handshake_policy = Self::handshake_next_hop_policy(hdr);
         let Some(session) = self
             .peer_session_store
             .get_by_ref(&self.metric_network_name, from_peer_id)
@@ -683,6 +682,44 @@ impl RelayPeerMap {
         self.touch_state(from_peer_id);
         session.decrypt_payload(from_peer_id, self.my_peer_id, packet)?;
         Ok(true)
+    }
+
+    /// 安全模式下对发往本地的报文执行端到端解密或明文来源校验；返回 `false` 时调用方应丢弃报文。
+    pub(crate) async fn verify_and_decrypt_local(
+        self: &Arc<Self>,
+        packet: &mut ZCPacket,
+        allow_unencrypted: impl FnOnce(PeerId) -> bool,
+    ) -> bool {
+        if !self.is_secure_mode_enabled() {
+            return true;
+        }
+        let Some(hdr) = packet.peer_manager_header() else {
+            return false;
+        };
+        let from_peer_id = hdr.from_peer_id.get();
+        let packet_type = hdr.packet_type;
+        if hdr.is_encrypted() {
+            match self.decrypt_if_needed(packet).await {
+                Ok(true) => true,
+                Ok(false) => {
+                    tracing::error!("secure session not found");
+                    false
+                }
+                Err(e) => {
+                    tracing::error!(?e, "secure decrypt failed");
+                    false
+                }
+            }
+        } else if allow_unencrypted(from_peer_id) {
+            true
+        } else {
+            tracing::warn!(
+                ?from_peer_id,
+                packet_type,
+                "dropping unencrypted relayed or spoofed packet in secure mode"
+            );
+            false
+        }
     }
 
     pub fn evict_idle_sessions(&self, idle: Duration) {
@@ -716,14 +753,11 @@ impl RelayPeerMap {
 mod tests {
     use std::sync::{Mutex as StdMutex, Weak};
 
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-    use x25519_dalek::{PublicKey, StaticSecret};
-
     use super::*;
     use crate::{
         peers::conn::peer_conn::session_filter::PeerSessionTunnelFilter,
         peers::context::{CorePeerContext, NetworkIdentity},
-        proto::common::SecureModeConfig,
+        peers::test_support::{TestPeerConfig, secure_mode_config, test_static_keypair},
         tunnel::filter::TunnelFilter,
     };
 
@@ -818,20 +852,12 @@ mod tests {
     }
 
     fn relay_test_context(seed: u8) -> (Arc<CorePeerContext>, Vec<u8>) {
-        let private = StaticSecret::from([seed; 32]);
-        let public = PublicKey::from(&private);
-        let context = crate::peers::test_support::TestPeerConfig::new(NetworkIdentity {
-            network_name: "test".to_owned(),
-            network_secret: Some("secret".to_owned()),
-            network_secret_digest: None,
-        })
-        .with_secure_mode(SecureModeConfig {
-            enabled: true,
-            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
-            local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
-        })
-        .build();
-        (Arc::new(context), public.as_bytes().to_vec())
+        let (_, public) = test_static_keypair(seed);
+        let context =
+            TestPeerConfig::new(NetworkIdentity::new("test".to_owned(), "secret".to_owned()))
+                .with_secure_mode(secure_mode_config(seed))
+                .build();
+        (Arc::new(context), public.to_vec())
     }
 
     fn relay_test_pair() -> (

@@ -9,8 +9,8 @@ use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 
 use crate::{
     gateway::proxy::{
-        cidr_table::ProxyCidrTable, proxy_acl::ProxyAclHandler,
-        traits::WrappedTcpDestinationRuntime,
+        cidr_table::ProxyCidrTable, proxy_acl::ProxyAclHandler, traits::TcpProxyRuntime,
+        wrapped_transport::WrappedTransportKind,
     },
     packet::{PacketType, ZCPacket},
     peers::{
@@ -19,17 +19,15 @@ use crate::{
     },
 };
 
-#[async_trait::async_trait]
 pub trait WrappedTcpPeerGroupResolver: Send + Sync {
-    async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>>;
+    fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>>;
 }
 
-#[async_trait::async_trait]
 impl<T> WrappedTcpPeerGroupResolver for T
 where
     T: Route + Send + Sync + ?Sized,
 {
-    async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>> {
+    fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>> {
         Route::get_peer_groups_by_ip(self, ip)
     }
 }
@@ -47,10 +45,10 @@ pub struct WrappedTcpDestinationPlan {
     pub acl_handler: ProxyAclHandler,
 }
 
-pub async fn plan_wrapped_tcp_destination<GroupResolver>(
+pub fn plan_wrapped_tcp_destination<GroupResolver>(
     request: WrappedTcpDestinationRequest,
     cidr_table: &ProxyCidrTable,
-    runtime: &dyn WrappedTcpDestinationRuntime,
+    runtime: &dyn TcpProxyRuntime,
     group_resolver: &GroupResolver,
     acl_filter: Arc<AclFilter>,
 ) -> anyhow::Result<WrappedTcpDestinationPlan>
@@ -66,10 +64,8 @@ where
 
     let src_ip = request.src.ip();
     let dst_ip = mapped_dst.ip();
-    let (src_groups, dst_groups) = tokio::join!(
-        group_resolver.get_peer_groups_by_ip(&src_ip),
-        group_resolver.get_peer_groups_by_ip(&dst_ip),
-    );
+    let src_groups = group_resolver.get_peer_groups_by_ip(&src_ip);
+    let dst_groups = group_resolver.get_peer_groups_by_ip(&dst_ip);
 
     if runtime.should_deny_tcp_proxy(mapped_dst) {
         anyhow::bail!(
@@ -79,7 +75,7 @@ where
     }
 
     let send_to_self = runtime.is_ip_local_virtual_ip(&dst_ip);
-    let socket_dst = if send_to_self && runtime.no_tun() {
+    let socket_dst = if send_to_self && runtime.proxy_runtime_snapshot().no_tun {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mapped_dst.port())
     } else {
         mapped_dst
@@ -111,15 +107,9 @@ where
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WrappedTcpProxyTransport {
-    Kcp,
-    Quic,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct WrappedTcpProxyNicContext {
-    pub transport: WrappedTcpProxyTransport,
+    pub transport: WrappedTransportKind,
     pub my_peer_id: u32,
     pub local_ipv4: Option<Ipv4Addr>,
     pub smoltcp_enabled: bool,
@@ -197,10 +187,10 @@ where
         .expect("peer manager header");
     hdr.to_peer_id = ctx.my_peer_id.into();
     match ctx.transport {
-        WrappedTcpProxyTransport::Kcp => {
+        WrappedTransportKind::Kcp => {
             hdr.mark_kcp_src_modified();
         }
-        WrappedTcpProxyTransport::Quic => {
+        WrappedTransportKind::Quic => {
             hdr.mark_quic_src_modified();
         }
     }
@@ -210,7 +200,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway::proxy::cidr_table::{ProxyCidrRule, ProxyCidrSnapshot};
+    use crate::gateway::proxy::{
+        cidr_table::{ProxyCidrRule, ProxyCidrSnapshot},
+        traits::{ProxyRuntimeInfo, ProxyRuntimeSnapshot, TcpProxyConnectContext},
+    };
 
     struct TestDestinationRuntime {
         local_ip: IpAddr,
@@ -218,25 +211,31 @@ mod tests {
         denied: Option<SocketAddr>,
     }
 
-    impl WrappedTcpDestinationRuntime for TestDestinationRuntime {
+    impl ProxyRuntimeInfo for TestDestinationRuntime {
+        fn proxy_runtime_snapshot(&self) -> ProxyRuntimeSnapshot {
+            ProxyRuntimeSnapshot {
+                no_tun: self.no_tun,
+                ..Default::default()
+            }
+        }
+
         fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
             *ip == self.local_ip
         }
+    }
 
-        fn no_tun(&self) -> bool {
-            self.no_tun
-        }
-
+    impl TcpProxyRuntime for TestDestinationRuntime {
         fn should_deny_tcp_proxy(&self, dst: SocketAddr) -> bool {
             self.denied == Some(dst)
         }
+
+        fn record_tcp_proxy_connect(&self, _: TcpProxyConnectContext, _: SocketAddr) {}
     }
 
     struct TestGroupResolver;
 
-    #[async_trait::async_trait]
     impl WrappedTcpPeerGroupResolver for TestGroupResolver {
-        async fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>> {
+        fn get_peer_groups_by_ip(&self, ip: &IpAddr) -> Arc<Vec<String>> {
             Arc::new(vec![format!("group-{ip}")])
         }
     }
@@ -258,7 +257,7 @@ mod tests {
         })
     }
 
-    async fn destination_plan(
+    fn destination_plan(
         runtime: &TestDestinationRuntime,
         dst: &str,
     ) -> anyhow::Result<WrappedTcpDestinationPlan> {
@@ -273,14 +272,12 @@ mod tests {
             &TestGroupResolver,
             Arc::new(AclFilter::new()),
         )
-        .await
     }
 
-    #[tokio::test]
-    async fn destination_plan_maps_cidr_and_builds_forward_acl_context() {
-        let plan = destination_plan(&destination_runtime("10.30.0.1", false), "100.64.2.3:443")
-            .await
-            .unwrap();
+    #[test]
+    fn destination_plan_maps_cidr_and_builds_forward_acl_context() {
+        let plan =
+            destination_plan(&destination_runtime("10.30.0.1", false), "100.64.2.3:443").unwrap();
 
         assert_eq!(plan.socket_dst, "10.10.2.3:443".parse().unwrap());
         assert_eq!(plan.acl_handler.chain_type, ChainType::Forward);
@@ -294,11 +291,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn destination_plan_rewrites_local_no_tun_socket_after_acl_identity() {
-        let plan = destination_plan(&destination_runtime("10.10.2.3", true), "100.64.2.3:443")
-            .await
-            .unwrap();
+    #[test]
+    fn destination_plan_rewrites_local_no_tun_socket_after_acl_identity() {
+        let plan =
+            destination_plan(&destination_runtime("10.10.2.3", true), "100.64.2.3:443").unwrap();
 
         assert_eq!(plan.socket_dst, "127.0.0.1:443".parse().unwrap());
         assert_eq!(plan.acl_handler.chain_type, ChainType::Inbound);
@@ -308,13 +304,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn destination_plan_denies_mapped_running_listener() {
+    #[test]
+    fn destination_plan_denies_mapped_running_listener() {
         let mut runtime = destination_runtime("10.30.0.1", false);
         runtime.denied = Some("10.10.2.3:443".parse().unwrap());
 
         let err = destination_plan(&runtime, "100.64.2.3:443")
-            .await
             .err()
             .expect("mapped listener must be denied");
         assert!(err.to_string().contains("running listeners"));
@@ -324,7 +319,7 @@ mod tests {
         crate::gateway::proxy::build_test_tcp_packet(src, dst, syn, ack)
     }
 
-    fn context(transport: WrappedTcpProxyTransport) -> WrappedTcpProxyNicContext {
+    fn context(transport: WrappedTransportKind) -> WrappedTcpProxyNicContext {
         WrappedTcpProxyNicContext {
             transport,
             my_peer_id: 42,
@@ -342,7 +337,7 @@ mod tests {
         assert!(
             try_process_wrapped_tcp_packet_from_nic(
                 &mut packet,
-                context(WrappedTcpProxyTransport::Kcp),
+                context(WrappedTransportKind::Kcp),
                 |_, _| false,
                 |_| async { true },
             )
@@ -363,7 +358,7 @@ mod tests {
         assert!(
             !try_process_wrapped_tcp_packet_from_nic(
                 &mut packet,
-                context(WrappedTcpProxyTransport::Kcp),
+                context(WrappedTransportKind::Kcp),
                 |_, _| false,
                 |_| async { false },
             )
@@ -383,7 +378,7 @@ mod tests {
         assert!(
             try_process_wrapped_tcp_packet_from_nic(
                 &mut packet,
-                context(WrappedTcpProxyTransport::Quic),
+                context(WrappedTransportKind::Quic),
                 |src_addr, dst_addr| {
                     src_addr == SocketAddr::V4(src) && dst_addr == SocketAddr::V4(dst)
                 },
@@ -406,7 +401,7 @@ mod tests {
         assert!(
             !try_process_wrapped_tcp_packet_from_nic(
                 &mut packet,
-                context(WrappedTcpProxyTransport::Quic),
+                context(WrappedTransportKind::Quic),
                 |_, _| false,
                 |_| async { true },
             )
@@ -423,7 +418,7 @@ mod tests {
         assert!(
             !try_process_wrapped_tcp_packet_from_nic(
                 &mut packet,
-                context(WrappedTcpProxyTransport::Kcp),
+                context(WrappedTransportKind::Kcp),
                 |_, _| false,
                 |_| async { true },
             )
@@ -437,10 +432,7 @@ mod tests {
         let src = SocketAddrV4::new(own_ip, 50000);
         let dst = SocketAddrV4::new(own_ip, 80);
 
-        for transport in [
-            WrappedTcpProxyTransport::Kcp,
-            WrappedTcpProxyTransport::Quic,
-        ] {
+        for transport in [WrappedTransportKind::Kcp, WrappedTransportKind::Quic] {
             let mut packet = build_tcp_packet(src, dst, true, false);
 
             assert!(

@@ -57,15 +57,12 @@ use super::{
     public_ipv6::{DisabledPublicIpv6Runtime, PublicIpv6Runtime},
     relay_peer_map::RelayPeerMap,
     route::{NextHopPolicy, PeerRoute, Route, RouteInterface},
-    traffic_metrics::{TrafficMetricRecorder, data_packet_payload_len},
+    traffic_metrics::{ForwardTrafficCounters, TrafficMetricRecorder, data_packet_payload_len},
     util::shrink_dashmap,
-    whitelist::check_network_in_relay_whitelist,
 };
+use crate::config::peers::check_network_in_relay_whitelist;
 use crate::proto::peer_rpc::{PeerIdentityType, PeerInfoForGlobalMap};
-use crate::{
-    config::PeerConnId,
-    packet::traffic::{TrafficKind, is_relay_data_packet_type, traffic_kind},
-};
+use crate::{config::PeerConnId, packet::traffic::is_relay_data_packet_type};
 
 /// 公共服务器生成的主机名前缀。
 pub const PUBLIC_SERVER_HOSTNAME_PREFIX: &str = "PublicServer_";
@@ -914,7 +911,11 @@ impl ForeignNetworkManager {
             for peer in item.peer_map.list_peers() {
                 let peer_info = ForeignNetworkPeerInfo {
                     peer_id: peer,
-                    conns: item.peer_map.list_peer_conns(peer).await.unwrap_or(vec![]),
+                    conns: item
+                        .peer_map
+                        .list_peer_conns(peer)
+                        .await
+                        .unwrap_or_default(),
                 };
                 entry.peers.push(peer_info);
             }
@@ -924,15 +925,22 @@ impl ForeignNetworkManager {
         ret
     }
 
-    pub async fn list_foreign_network_route_infos(&self) -> Vec<ForeignNetworkRouteInfo> {
-        self.list_foreign_network_infos(false)
-            .await
-            .into_iter()
-            .map(|(network_name, info)| ForeignNetworkRouteInfo {
-                network_name,
-                peer_ids: info.peers.into_iter().map(|peer| peer.peer_id).collect(),
-                network_secret_digest: info.network_secret_digest,
-                my_peer_id_for_this_network: info.my_peer_id_for_this_network,
+    pub fn list_foreign_network_route_infos(&self) -> Vec<ForeignNetworkRouteInfo> {
+        self.data
+            .network_peer_maps
+            .iter()
+            .map(|entry| {
+                let item = entry.value();
+                ForeignNetworkRouteInfo {
+                    network_name: entry.key().clone(),
+                    peer_ids: item.peer_map.list_peers(),
+                    network_secret_digest: item
+                        .network
+                        .network_secret_digest
+                        .unwrap_or_default()
+                        .to_vec(),
+                    my_peer_id_for_this_network: item.my_peer_id,
+                }
             })
             .collect()
     }
@@ -952,12 +960,6 @@ impl ForeignNetworkManager {
         msg: ZCPacket,
     ) -> Result<(), Error> {
         if let Some(entry) = self.data.get_network_entry(network_name) {
-            let packet_type = msg
-                .peer_manager_header()
-                .map(|hdr| hdr.packet_type)
-                .unwrap_or(0);
-            let msg_len = msg.batch_buf_len() as u64;
-            let packet_count = msg.batch_len() as u64;
             if dst_peer_id == entry.my_peer_id {
                 entry.peer_map.send_msg_to_self_with_ingress(
                     msg,
@@ -965,12 +967,14 @@ impl ForeignNetworkManager {
                         peer_id: verified_parent_peer_id,
                     },
                 );
-                entry
-                    .traffic_metrics
-                    .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
-                    .await;
                 return Ok(());
             }
+            let packet_type = msg
+                .peer_manager_header()
+                .map(|hdr| hdr.packet_type)
+                .unwrap_or(0);
+            let msg_len = msg.batch_buf_len() as u64;
+            let packet_count = msg.batch_len() as u64;
             let send_result = entry
                 .peer_map
                 .send_msg(msg, dst_peer_id, NextHopPolicy::LeastHop)
@@ -996,7 +1000,7 @@ impl ForeignNetworkManager {
         for network_name in network_names {
             if let Some(entry) = self.data.get_network_entry(&network_name) {
                 let ret = entry.peer_map.close_peer_conn(peer_id, conn_id).await;
-                if ret.is_ok() || !matches!(ret.as_ref().unwrap_err(), Error::NotFound) {
+                if !matches!(ret, Err(Error::NotFound)) {
                     return ret;
                 }
             }

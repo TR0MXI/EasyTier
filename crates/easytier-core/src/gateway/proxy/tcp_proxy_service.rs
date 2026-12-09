@@ -231,7 +231,9 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                 let Some(service) = service.upgrade() else {
                     break;
                 };
-                service.engine.cleanup_expired_syn(Duration::from_secs(30));
+                service
+                    .engine
+                    .cleanup_expired_entries(Duration::from_secs(30), Duration::from_secs(10));
                 service.drain_completed_tasks();
             }
         });
@@ -460,10 +462,8 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             &mut packet,
             TcpProxyPeerContext {
                 local_inet: snapshot.local_inet,
-                virtual_ipv4: snapshot.virtual_ipv4,
+                routing: snapshot.peer_routing(),
                 local_port: self.engine.local_port(),
-                enable_exit_node: snapshot.enable_exit_node,
-                no_tun: snapshot.no_tun,
                 smoltcp_enabled: snapshot.smoltcp_enabled,
             },
         );

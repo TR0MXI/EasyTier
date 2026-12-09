@@ -20,24 +20,20 @@ pub fn can_reuse_port_mapping_listener(listener: &ReusableUdpPunchListener) -> b
     can_reuse_public_listener(listener) && listener.has_port_mapping_lease
 }
 
-pub fn select_reusable_public_listener_idx(
+pub fn select_reusable_listener_idx(
     listeners: &[ReusableUdpPunchListener],
+    require_port_mapping: bool,
 ) -> Option<usize> {
     listeners
         .iter()
         .enumerate()
-        .filter(|(_, listener)| can_reuse_public_listener(listener))
-        .max_by_key(|(_, listener)| listener.last_active_time)
-        .map(|(idx, _)| idx)
-}
-
-pub fn select_reusable_port_mapping_listener_idx(
-    listeners: &[ReusableUdpPunchListener],
-) -> Option<usize> {
-    listeners
-        .iter()
-        .enumerate()
-        .filter(|(_, listener)| can_reuse_port_mapping_listener(listener))
+        .filter(|(_, listener)| {
+            if require_port_mapping {
+                can_reuse_port_mapping_listener(listener)
+            } else {
+                can_reuse_public_listener(listener)
+            }
+        })
         .max_by_key(|(_, listener)| listener.last_active_time)
         .map(|(idx, _)| idx)
 }
@@ -167,7 +163,7 @@ mod tests {
             listener(1002, true, false, Duration::from_secs(2)),
         ];
 
-        assert_eq!(select_reusable_public_listener_idx(&listeners), Some(2));
+        assert_eq!(select_reusable_listener_idx(&listeners, false), Some(2));
     }
 
     #[test]
@@ -178,10 +174,7 @@ mod tests {
             listener(1002, true, true, Duration::from_secs(2)),
         ];
 
-        assert_eq!(
-            select_reusable_port_mapping_listener_idx(&listeners),
-            Some(2)
-        );
+        assert_eq!(select_reusable_listener_idx(&listeners, true), Some(2));
     }
 
     #[test]

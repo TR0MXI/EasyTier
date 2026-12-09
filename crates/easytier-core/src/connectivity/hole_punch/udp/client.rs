@@ -1,9 +1,6 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 use crate::foundation::time::Instant;
@@ -16,25 +13,32 @@ use crate::{
     config::PeerId,
     connectivity::stun::StunInfoProvider,
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
+    proto::{
+        peer_rpc::{
+            SelectPunchListenerRequest, SendPunchPacketBothEasySymRequest,
+            SendPunchPacketConeRequest, SendPunchPacketEasySymRequest,
+            SendPunchPacketHardSymRequest,
+        },
+        rpc_types::{self, controller::BaseController},
+    },
     socket::udp::{UdpBindOptions, UdpSessionSetupError, VirtualUdpSocket},
 };
 
 use super::{
-    SelectPunchListener, SendPunchPacketBothEasySym, SendPunchPacketCone, SendPunchPacketEasySym,
-    SendPunchPacketHardSym, UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling,
-    UdpNatType, UdpPunchSocket, UdpSocketArray,
+    UdpHolePunchRpcSource, UdpHolePunchRuntime, UdpNatType, UdpPunchSocket, UdpSocketArray,
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum UdpHolePunchClientError {
-    #[error("signaling: {0}")]
-    Signaling(#[from] UdpHolePunchSignalError),
+    #[error(transparent)]
+    Rpc(#[from] rpc_types::error::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
 pub type UdpHolePunchClientResult<T> = Result<T, UdpHolePunchClientError>;
 
+const PUNCH_RPC_TIMEOUT_MS: i32 = 4000;
 const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
 const UDP_ARRAY_SIZE_FOR_EASY_SYM_PREDICTABLE: usize = 24;
 const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
@@ -44,6 +48,45 @@ const BOTH_EASY_SYM_CANDIDATE_CONNECT_TIMEOUT: std::time::Duration =
 const DST_PORT_OFFSET: u16 = 20;
 const REMOTE_WAIT_TIME_MS: u64 = 5000;
 
+fn punch_rpc_controller() -> BaseController {
+    BaseController {
+        timeout_ms: PUNCH_RPC_TIMEOUT_MS,
+        ..Default::default()
+    }
+}
+
+async fn select_remote_punch_listener<S: UdpHolePunchRpcSource>(
+    rpc_source: &S,
+    dst_peer_id: PeerId,
+    transaction_id: Option<u32>,
+) -> UdpHolePunchClientResult<(SocketAddr, Option<u32>)> {
+    let resp = rpc_source
+        .rpc_stub(dst_peer_id)
+        .select_punch_listener(
+            BaseController::default(),
+            SelectPunchListenerRequest {
+                force_new: false,
+                prefer_port_mapping: true,
+                transaction_id,
+            },
+        )
+        .await?;
+    let listener_mapped_addr = SocketAddr::from(
+        resp.listener_mapped_addr
+            .ok_or_else(|| anyhow::anyhow!("missing listener_mapped_addr"))?,
+    );
+    if let Some(expected_tid) = transaction_id
+        && resp
+            .transaction_id
+            .is_some_and(|registered| registered != expected_tid)
+    {
+        return Err(
+            anyhow::anyhow!("listener registered a different hole-punch transaction").into(),
+        );
+    }
+    Ok((listener_mapped_addr, resp.transaction_id))
+}
+
 pub fn apply_peer_easy_sym_port_offset(base_port: u16, peer_is_incremental: bool) -> u16 {
     if peer_is_incremental {
         base_port.saturating_add(DST_PORT_OFFSET)
@@ -52,42 +95,20 @@ pub fn apply_peer_easy_sym_port_offset(base_port: u16, peer_is_incremental: bool
     }
 }
 
-#[tracing::instrument(skip(runtime, signaling), fields(dst_peer_id), err)]
+#[tracing::instrument(skip(runtime, rpc_source), fields(dst_peer_id), err)]
 pub async fn punch_cone_to_cone<R, S>(
     runtime: Arc<R>,
-    signaling: Arc<S>,
+    rpc_source: Arc<S>,
     dst_peer_id: PeerId,
 ) -> UdpHolePunchClientResult<Option<UdpPunchSocket>>
 where
     R: UdpHolePunchRuntime,
-    S: UdpHolePunchSignaling + 'static,
+    S: UdpHolePunchRpcSource,
 {
     tracing::info!(?dst_peer_id, "start hole punching");
     let tid = rand::random();
 
-    let select_fut = async {
-        let resp = signaling
-            .select_punch_listener(
-                dst_peer_id,
-                SelectPunchListener {
-                    force_new: false,
-                    prefer_port_mapping: true,
-                    transaction_id: Some(tid),
-                },
-            )
-            .await?;
-        if resp
-            .transaction_id
-            .is_some_and(|registered| registered != tid)
-        {
-            return Err(UdpHolePunchClientError::Signaling(
-                UdpHolePunchSignalError::RemoteRejected(
-                    "listener registered a different hole-punch transaction".into(),
-                ),
-            ));
-        }
-        Ok(resp)
-    };
+    let select_fut = select_remote_punch_listener(rpc_source.as_ref(), dst_peer_id, Some(tid));
 
     let local_fut = async {
         let local_socket = UdpHolePunchRuntime::bind_udp(
@@ -105,12 +126,12 @@ where
         Ok::<_, UdpHolePunchClientError>((local_socket, resolved))
     };
 
-    let (resp, (local_socket, resolved)) = tokio::try_join!(select_fut, local_fut)?;
+    let ((remote_mapped_addr, registered_tid), (local_socket, resolved)) =
+        tokio::try_join!(select_fut, local_fut)?;
     tracing::debug!(
-        source_observation_registered = resp.transaction_id == Some(tid),
+        source_observation_registered = registered_tid == Some(tid),
         "selected hole-punch listener"
     );
-    let remote_mapped_addr = resp.listener_mapped_addr;
     let local_mapped_addr = resolved.mapped_addr;
     let _local_port_mapping_lease = resolved.port_mapping_lease;
 
@@ -124,14 +145,15 @@ where
 
     send_from_local(local_socket.as_ref(), &punch_packet, remote_mapped_addr).await?;
 
-    let signaling_for_task = signaling.clone();
+    let rpc_source_for_task = rpc_source.clone();
     let _punch_task = AbortOnDropHandle::new(tokio::spawn(async move {
-        if let Err(e) = signaling_for_task
+        if let Err(e) = rpc_source_for_task
+            .rpc_stub(dst_peer_id)
             .send_punch_packet_cone(
-                dst_peer_id,
-                SendPunchPacketCone {
-                    listener_mapped_addr: remote_mapped_addr,
-                    dest_addr: local_mapped_addr,
+                punch_rpc_controller(),
+                SendPunchPacketConeRequest {
+                    listener_mapped_addr: Some(remote_mapped_addr.into()),
+                    dest_addr: Some(local_mapped_addr.into()),
                     transaction_id: tid,
                     packet_count_per_batch: 2,
                     packet_batch_count: 5,
@@ -213,29 +235,25 @@ where
 pub struct UdpSymToConePunchClient<R, S>
 where
     R: UdpHolePunchRuntime,
-    S: UdpHolePunchSignaling + 'static,
+    S: UdpHolePunchRpcSource,
 {
     runtime: Arc<R>,
-    signaling: Arc<S>,
+    rpc_source: Arc<S>,
     stun: Arc<dyn StunInfoProvider>,
     udp_array: RwLock<Option<Arc<UdpSocketArray<R>>>>,
-    try_direct_connect: AtomicBool,
-    punch_predictably: AtomicBool,
 }
 
 impl<R, S> UdpSymToConePunchClient<R, S>
 where
     R: UdpHolePunchRuntime,
-    S: UdpHolePunchSignaling + 'static,
+    S: UdpHolePunchRpcSource,
 {
-    pub fn new(runtime: Arc<R>, signaling: Arc<S>, stun: Arc<dyn StunInfoProvider>) -> Self {
+    pub fn new(runtime: Arc<R>, rpc_source: Arc<S>, stun: Arc<dyn StunInfoProvider>) -> Self {
         Self {
             runtime,
-            signaling,
+            rpc_source,
             stun,
             udp_array: RwLock::new(None),
-            try_direct_connect: AtomicBool::new(true),
-            punch_predictably: AtomicBool::new(true),
         }
     }
 
@@ -261,7 +279,7 @@ where
     }
 
     async fn get_base_port_for_easy_sym(&self, my_nat_info: UdpNatType) -> Option<u16> {
-        if my_nat_info.is_easy_sym() {
+        if my_nat_info.get_inc_of_easy_sym().is_some() {
             match self.stun.get_udp_port_mapping(0).await {
                 Ok(addr) => Some(addr.port()),
                 ret => {
@@ -275,7 +293,7 @@ where
     }
 
     async fn remote_send_hole_punch_packet_predictable(
-        signaling: Arc<S>,
+        rpc_source: Arc<S>,
         dst_peer_id: PeerId,
         base_port_for_easy_sym: u16,
         my_nat_info: UdpNatType,
@@ -286,21 +304,24 @@ where
         let Some(inc) = my_nat_info.get_inc_of_easy_sym() else {
             return;
         };
-        let req = SendPunchPacketEasySym {
-            listener_mapped_addr: remote_mapped_addr,
-            public_ips,
+        let req = SendPunchPacketEasySymRequest {
+            listener_mapped_addr: Some(remote_mapped_addr.into()),
+            public_ips: public_ips.into_iter().map(Into::into).collect(),
             transaction_id: tid,
             base_port_num: base_port_for_easy_sym as u32,
             max_port_num: EASY_SYM_PREDICTABLE_MAX_PORT_NUM,
             is_incremental: inc,
         };
         tracing::debug!(?req, "send punch packet for easy sym start");
-        let ret = signaling.send_punch_packet_easy_sym(dst_peer_id, req).await;
+        let ret = rpc_source
+            .rpc_stub(dst_peer_id)
+            .send_punch_packet_easy_sym(punch_rpc_controller(), req)
+            .await;
         tracing::debug!(?ret, "send punch packet for easy sym return");
     }
 
     async fn remote_send_hole_punch_packet_random(
-        signaling: Arc<S>,
+        rpc_source: Arc<S>,
         dst_peer_id: PeerId,
         remote_mapped_addr: SocketAddr,
         public_ips: Vec<Ipv4Addr>,
@@ -308,15 +329,19 @@ where
         round: u32,
         port_index: u32,
     ) -> Option<u32> {
-        let req = SendPunchPacketHardSym {
-            listener_mapped_addr: remote_mapped_addr,
-            public_ips,
+        let req = SendPunchPacketHardSymRequest {
+            listener_mapped_addr: Some(remote_mapped_addr.into()),
+            public_ips: public_ips.into_iter().map(Into::into).collect(),
             transaction_id: tid,
             round,
             port_index,
         };
         tracing::debug!(?req, "send punch packet for hard sym start");
-        match signaling.send_punch_packet_hard_sym(dst_peer_id, req).await {
+        match rpc_source
+            .rpc_stub(dst_peer_id)
+            .send_punch_packet_hard_sym(punch_rpc_controller(), req)
+            .await
+        {
             Err(e) => {
                 tracing::error!(?e, "failed to send punch packet for hard sym");
                 None
@@ -383,21 +408,10 @@ where
         last_port_idx: &mut usize,
         my_nat_info: UdpNatType,
     ) -> UdpHolePunchClientResult<Option<UdpPunchSocket>> {
-        let resp = self
-            .signaling
-            .select_punch_listener(
-                dst_peer_id,
-                SelectPunchListener {
-                    force_new: false,
-                    prefer_port_mapping: true,
-                    transaction_id: None,
-                },
-            )
-            .await?;
+        let (remote_mapped_addr, _) =
+            select_remote_punch_listener(self.rpc_source.as_ref(), dst_peer_id, None).await?;
 
-        let remote_mapped_addr = resp.listener_mapped_addr;
-
-        if self.try_direct_connect.load(Ordering::Relaxed) && round.is_multiple_of(4) {
+        if round.is_multiple_of(4) {
             let socket = self.runtime.bind_direct_connect_udp().await?;
             if let Ok(socket) = self
                 .runtime
@@ -422,11 +436,7 @@ where
         let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
 
         let port_index = *last_port_idx as u32;
-        let base_port_for_easy_sym = self.get_base_port_for_easy_sym(my_nat_info).await;
-
-        if self.punch_predictably.load(Ordering::Relaxed)
-            && let Some(base_port) = base_port_for_easy_sym
-        {
+        if let Some(base_port) = self.get_base_port_for_easy_sym(my_nat_info).await {
             // 每次预测阶段在测得 base_port 后绑定全新小批套接字，避免多轮重试时旧 NAT 映射端口偏离预测窗口。
             let predictable_array = Arc::new(UdpSocketArray::new_with_context(
                 UDP_ARRAY_SIZE_FOR_EASY_SYM_PREDICTABLE,
@@ -440,10 +450,10 @@ where
                 .send_with_all(&packet, remote_mapped_addr)
                 .await?;
 
-            let signaling = self.signaling.clone();
+            let rpc_source = self.rpc_source.clone();
             let punch_task = AbortOnDropHandle::new(tokio::spawn(
                 Self::remote_send_hole_punch_packet_predictable(
-                    signaling,
+                    rpc_source,
                     dst_peer_id,
                     base_port,
                     my_nat_info,
@@ -474,10 +484,10 @@ where
         defer! { udp_array.remove_interest_tid(tid); }
         udp_array.send_with_all(&packet, remote_mapped_addr).await?;
 
-        let signaling = self.signaling.clone();
+        let rpc_source = self.rpc_source.clone();
         let punch_task =
             AbortOnDropHandle::new(tokio::spawn(Self::remote_send_hole_punch_packet_random(
-                signaling,
+                rpc_source,
                 dst_peer_id,
                 remote_mapped_addr,
                 public_ips.clone(),
@@ -505,22 +515,22 @@ where
 pub struct UdpBothEasySymPunchClient<R, S>
 where
     R: UdpHolePunchRuntime,
-    S: UdpHolePunchSignaling + 'static,
+    S: UdpHolePunchRpcSource,
 {
     runtime: Arc<R>,
-    signaling: Arc<S>,
+    rpc_source: Arc<S>,
     stun: Arc<dyn StunInfoProvider>,
 }
 
 impl<R, S> UdpBothEasySymPunchClient<R, S>
 where
     R: UdpHolePunchRuntime,
-    S: UdpHolePunchSignaling + 'static,
+    S: UdpHolePunchRpcSource,
 {
-    pub fn new(runtime: Arc<R>, signaling: Arc<S>, stun: Arc<dyn StunInfoProvider>) -> Self {
+    pub fn new(runtime: Arc<R>, rpc_source: Arc<S>, stun: Arc<dyn StunInfoProvider>) -> Self {
         Self {
             runtime,
-            signaling,
+            rpc_source,
             stun,
         }
     }
@@ -560,12 +570,13 @@ where
         udp_array.add_interest_tid(tid);
 
         let remote_ret = self
-            .signaling
+            .rpc_source
+            .rpc_stub(dst_peer_id)
             .send_punch_packet_both_easy_sym(
-                dst_peer_id,
-                SendPunchPacketBothEasySym {
+                punch_rpc_controller(),
+                SendPunchPacketBothEasySymRequest {
                     transaction_id: tid,
-                    public_ip: my_public_ip,
+                    public_ip: Some(my_public_ip.into()),
                     dst_port_num: apply_peer_easy_sym_port_offset(
                         cur_mapped_addr.port(),
                         me_is_incremental,
@@ -581,9 +592,11 @@ where
             return Err(anyhow::anyhow!("remote is busy").into());
         }
 
-        let mut remote_mapped_addr = remote_ret
-            .base_mapped_addr
-            .ok_or(anyhow::anyhow!("remote_mapped_addr is required"))?;
+        let mut remote_mapped_addr = SocketAddr::from(
+            remote_ret
+                .base_mapped_addr
+                .ok_or(anyhow::anyhow!("remote_mapped_addr is required"))?,
+        );
 
         let now = Instant::now();
         let punch_packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
@@ -674,19 +687,15 @@ mod tests {
 
     use super::*;
     use crate::{
-        proto::common::{NatType, StunInfo},
+        proto::{
+            common::{NatType, StunInfo, Void},
+            peer_rpc::{
+                SelectPunchListenerResponse, SendPunchPacketBothEasySymResponse,
+                SendPunchPacketHardSymResponse, UdpHolePunchRpc,
+            },
+        },
         socket::udp::VirtualUdpSocket,
     };
-
-    impl<R, S> UdpSymToConePunchClient<R, S>
-    where
-        R: UdpHolePunchRuntime,
-        S: UdpHolePunchSignaling + 'static,
-    {
-        fn set_try_direct_connect(&self, enabled: bool) {
-            self.try_direct_connect.store(enabled, Ordering::Relaxed);
-        }
-    }
 
     struct MockSocket {
         local_addr: SocketAddr,
@@ -848,48 +857,61 @@ mod tests {
         fn update_stun_info(&self) {}
     }
 
-    struct RejectingSignaling;
+    struct RejectingRpc;
 
-    #[async_trait]
-    impl UdpHolePunchSignaling for RejectingSignaling {
-        async fn select_punch_listener(
+    impl UdpHolePunchRpcSource for RejectingRpc {
+        fn rpc_stub(
             &self,
             _dst_peer_id: PeerId,
-            _request: SelectPunchListener,
-        ) -> Result<super::super::SelectPunchListenerResponse, UdpHolePunchSignalError> {
-            Err(UdpHolePunchSignalError::InvalidServiceKey)
+        ) -> Box<dyn UdpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static> {
+            Box::new(RejectingRpc)
+        }
+    }
+
+    #[async_trait]
+    impl UdpHolePunchRpc for RejectingRpc {
+        type Controller = BaseController;
+
+        async fn select_punch_listener(
+            &self,
+            _controller: BaseController,
+            _request: SelectPunchListenerRequest,
+        ) -> rpc_types::error::Result<SelectPunchListenerResponse> {
+            Err(rpc_types::error::Error::InvalidServiceKey(
+                "UdpHolePunchRpc".to_owned(),
+                "UdpHolePunchRpc".to_owned(),
+            ))
         }
 
         async fn send_punch_packet_cone(
             &self,
-            _dst_peer_id: PeerId,
-            _request: SendPunchPacketCone,
-        ) -> Result<(), UdpHolePunchSignalError> {
-            Ok(())
+            _controller: BaseController,
+            _request: SendPunchPacketConeRequest,
+        ) -> rpc_types::error::Result<Void> {
+            Ok(Void::default())
         }
 
         async fn send_punch_packet_hard_sym(
             &self,
-            _dst_peer_id: PeerId,
-            _request: super::super::SendPunchPacketHardSym,
-        ) -> Result<super::super::SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
+            _controller: BaseController,
+            _request: SendPunchPacketHardSymRequest,
+        ) -> rpc_types::error::Result<SendPunchPacketHardSymResponse> {
             unimplemented!("not used by cone client tests")
         }
 
         async fn send_punch_packet_easy_sym(
             &self,
-            _dst_peer_id: PeerId,
-            _request: super::super::SendPunchPacketEasySym,
-        ) -> Result<(), UdpHolePunchSignalError> {
+            _controller: BaseController,
+            _request: SendPunchPacketEasySymRequest,
+        ) -> rpc_types::error::Result<Void> {
             unimplemented!("not used by cone client tests")
         }
 
         async fn send_punch_packet_both_easy_sym(
             &self,
-            _dst_peer_id: PeerId,
-            _request: super::super::SendPunchPacketBothEasySym,
-        ) -> Result<super::super::SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError>
-        {
+            _controller: BaseController,
+            _request: SendPunchPacketBothEasySymRequest,
+        ) -> rpc_types::error::Result<SendPunchPacketBothEasySymResponse> {
             unimplemented!("not used by cone client tests")
         }
     }
@@ -897,18 +919,25 @@ mod tests {
     #[tokio::test]
     async fn cone_punch_does_not_bind_or_resolve_before_listener_rpc_succeeds() {
         let runtime = Arc::new(MockRuntime::new());
-        let signaling = Arc::new(RejectingSignaling);
+        let rpc_source = Arc::new(RejectingRpc);
 
-        let err = punch_cone_to_cone(runtime.clone(), signaling, 2)
+        let err = punch_cone_to_cone(runtime.clone(), rpc_source, 2)
             .await
             .unwrap_err();
 
         assert!(matches!(
             err,
-            UdpHolePunchClientError::Signaling(UdpHolePunchSignalError::InvalidServiceKey)
+            UdpHolePunchClientError::Rpc(rpc_types::error::Error::InvalidServiceKey(_, _))
         ));
         assert_eq!(runtime.bind_count.load(Ordering::Relaxed), 0);
         assert_eq!(runtime.resolve_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn rpc_controllers_preserve_wire_timeouts() {
+        assert_eq!(BaseController::default().timeout_ms, 5000);
+        assert_eq!(punch_rpc_controller().timeout_ms, 4000);
+        assert_eq!(punch_rpc_controller().trace_id, 0);
     }
 
     #[tokio::test]
@@ -925,15 +954,18 @@ mod tests {
         );
     }
 
-    struct RecordingSignaling {
-        listener_requests: tokio::sync::Mutex<Vec<SelectPunchListener>>,
+    struct RecordingRpcState {
+        listener_requests: tokio::sync::Mutex<Vec<SelectPunchListenerRequest>>,
         confirm_transaction_id: bool,
-        easy_requests: tokio::sync::Mutex<Vec<SendPunchPacketEasySym>>,
-        hard_requests: tokio::sync::Mutex<Vec<SendPunchPacketHardSym>>,
-        both_requests: tokio::sync::Mutex<Vec<SendPunchPacketBothEasySym>>,
-        both_response: super::super::SendPunchPacketBothEasySymResponse,
+        easy_requests: tokio::sync::Mutex<Vec<SendPunchPacketEasySymRequest>>,
+        hard_requests: tokio::sync::Mutex<Vec<SendPunchPacketHardSymRequest>>,
+        both_requests: tokio::sync::Mutex<Vec<SendPunchPacketBothEasySymRequest>>,
+        both_response: SendPunchPacketBothEasySymResponse,
         next_port_index: u32,
     }
+
+    #[derive(Clone)]
+    struct RecordingRpc(Arc<RecordingRpcState>);
 
     #[tokio::test]
     async fn cone_connects_without_reverse_hole_punch_and_retries_dropped_syn() {
@@ -943,12 +975,10 @@ mod tests {
             let mut runtime = MockRuntime::new();
             runtime.drop_syn_packets = drop_syn_packets;
             let runtime = Arc::new(runtime);
-            let mut signaling = RecordingSignaling::new(0);
-            signaling.confirm_transaction_id = confirm_transaction_id;
-            let signaling = Arc::new(signaling);
+            let rpc = Arc::new(RecordingRpc::new(0).with_confirm_tid(confirm_transaction_id));
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                punch_cone_to_cone(runtime.clone(), signaling.clone(), 2),
+                punch_cone_to_cone(runtime.clone(), rpc.clone(), 2),
             )
             .await
             .unwrap()
@@ -956,7 +986,7 @@ mod tests {
             .unwrap();
             assert_eq!(runtime.bind_count.load(Ordering::Relaxed), 1);
             assert_eq!(runtime.resolve_count.load(Ordering::Relaxed), 1);
-            let tid = signaling.listener_requests.lock().await[0]
+            let tid = rpc.0.listener_requests.lock().await[0]
                 .transaction_id
                 .unwrap();
             let socket = runtime.sockets.lock().unwrap()[0].upgrade().unwrap();
@@ -986,7 +1016,7 @@ mod tests {
         let runtime = Arc::new(runtime);
         let task_runtime = runtime.clone();
         let task = tokio::spawn(async move {
-            punch_cone_to_cone(task_runtime, Arc::new(RecordingSignaling::new(0)), 2).await
+            punch_cone_to_cone(task_runtime, Arc::new(RecordingRpc::new(0)), 2).await
         });
         let socket = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
@@ -1024,95 +1054,107 @@ mod tests {
         .unwrap();
     }
 
-    impl RecordingSignaling {
+    impl RecordingRpc {
         fn new(next_port_index: u32) -> Self {
-            Self {
+            Self(Arc::new(RecordingRpcState {
                 listener_requests: tokio::sync::Mutex::new(Vec::new()),
                 confirm_transaction_id: true,
                 easy_requests: tokio::sync::Mutex::new(Vec::new()),
                 hard_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_requests: tokio::sync::Mutex::new(Vec::new()),
-                both_response: super::super::SendPunchPacketBothEasySymResponse {
+                both_response: SendPunchPacketBothEasySymResponse {
                     is_busy: false,
-                    base_mapped_addr: Some(SocketAddr::from(([127, 0, 0, 1], 40144))),
+                    base_mapped_addr: Some(SocketAddr::from(([127, 0, 0, 1], 40144)).into()),
                 },
                 next_port_index,
-            }
+            }))
         }
 
-        fn with_both_response(
-            mut self,
-            both_response: super::super::SendPunchPacketBothEasySymResponse,
-        ) -> Self {
-            self.both_response = both_response;
+        fn with_confirm_tid(mut self, confirm_transaction_id: bool) -> Self {
+            Arc::get_mut(&mut self.0).unwrap().confirm_transaction_id = confirm_transaction_id;
+            self
+        }
+
+        fn with_both_response(mut self, both_response: SendPunchPacketBothEasySymResponse) -> Self {
+            Arc::get_mut(&mut self.0).unwrap().both_response = both_response;
             self
         }
     }
 
-    #[async_trait]
-    impl UdpHolePunchSignaling for RecordingSignaling {
-        async fn select_punch_listener(
+    impl UdpHolePunchRpcSource for RecordingRpc {
+        fn rpc_stub(
             &self,
             _dst_peer_id: PeerId,
-            request: SelectPunchListener,
-        ) -> Result<super::super::SelectPunchListenerResponse, UdpHolePunchSignalError> {
+        ) -> Box<dyn UdpHolePunchRpc<Controller = BaseController> + Send + Sync + 'static> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[async_trait]
+    impl UdpHolePunchRpc for RecordingRpc {
+        type Controller = BaseController;
+
+        async fn select_punch_listener(
+            &self,
+            _controller: BaseController,
+            request: SelectPunchListenerRequest,
+        ) -> rpc_types::error::Result<SelectPunchListenerResponse> {
             let transaction_id = self
+                .0
                 .confirm_transaction_id
                 .then_some(request.transaction_id)
                 .flatten();
-            self.listener_requests.lock().await.push(request);
-            Ok(super::super::SelectPunchListenerResponse {
-                listener_mapped_addr: SocketAddr::from(([127, 0, 0, 1], 30000)),
+            self.0.listener_requests.lock().await.push(request);
+            Ok(SelectPunchListenerResponse {
+                listener_mapped_addr: Some(SocketAddr::from(([127, 0, 0, 1], 30000)).into()),
                 transaction_id,
             })
         }
 
         async fn send_punch_packet_cone(
             &self,
-            _dst_peer_id: PeerId,
-            _request: SendPunchPacketCone,
-        ) -> Result<(), UdpHolePunchSignalError> {
-            Ok(())
+            _controller: BaseController,
+            _request: SendPunchPacketConeRequest,
+        ) -> rpc_types::error::Result<Void> {
+            Ok(Void::default())
         }
 
         async fn send_punch_packet_hard_sym(
             &self,
-            _dst_peer_id: PeerId,
-            request: SendPunchPacketHardSym,
-        ) -> Result<super::super::SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
-            self.hard_requests.lock().await.push(request);
-            Ok(super::super::SendPunchPacketHardSymResponse {
-                next_port_index: self.next_port_index,
+            _controller: BaseController,
+            request: SendPunchPacketHardSymRequest,
+        ) -> rpc_types::error::Result<SendPunchPacketHardSymResponse> {
+            self.0.hard_requests.lock().await.push(request);
+            Ok(SendPunchPacketHardSymResponse {
+                next_port_index: self.0.next_port_index,
             })
         }
 
         async fn send_punch_packet_easy_sym(
             &self,
-            _dst_peer_id: PeerId,
-            request: SendPunchPacketEasySym,
-        ) -> Result<(), UdpHolePunchSignalError> {
-            self.easy_requests.lock().await.push(request);
-            Ok(())
+            _controller: BaseController,
+            request: SendPunchPacketEasySymRequest,
+        ) -> rpc_types::error::Result<Void> {
+            self.0.easy_requests.lock().await.push(request);
+            Ok(Void::default())
         }
 
         async fn send_punch_packet_both_easy_sym(
             &self,
-            _dst_peer_id: PeerId,
-            request: SendPunchPacketBothEasySym,
-        ) -> Result<super::super::SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError>
-        {
-            self.both_requests.lock().await.push(request);
-            Ok(self.both_response.clone())
+            _controller: BaseController,
+            request: SendPunchPacketBothEasySymRequest,
+        ) -> rpc_types::error::Result<SendPunchPacketBothEasySymResponse> {
+            self.0.both_requests.lock().await.push(request);
+            Ok(self.0.both_response)
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sym_to_cone_easy_sym_uses_port_mapping_in_predictable_request() {
         let runtime = Arc::new(MockRuntime::new());
-        let signaling = Arc::new(RecordingSignaling::new(42));
+        let rpc = Arc::new(RecordingRpc::new(42));
         let stun = Arc::new(MockStunInfoProvider::default());
-        let client = UdpSymToConePunchClient::new(runtime.clone(), signaling.clone(), stun.clone());
-        client.set_try_direct_connect(false);
+        let client = UdpSymToConePunchClient::new(runtime.clone(), rpc.clone(), stun.clone());
 
         let mut last_port_idx = 7;
         let ret = client
@@ -1123,26 +1165,33 @@ mod tests {
         assert!(ret.is_none());
         assert_eq!(stun.port_mapping_count.load(Ordering::Relaxed), 1);
 
-        let easy_requests = signaling.easy_requests.lock().await;
+        let easy_requests = rpc.0.easy_requests.lock().await;
         assert_eq!(easy_requests.len(), 1);
         let req = &easy_requests[0];
         assert_eq!(
-            req.listener_mapped_addr,
+            SocketAddr::from(req.listener_mapped_addr.unwrap()),
             SocketAddr::from(([127, 0, 0, 1], 30000))
         );
-        assert_eq!(req.public_ips, vec![Ipv4Addr::new(127, 0, 0, 1)]);
+        assert_eq!(
+            req.public_ips
+                .iter()
+                .copied()
+                .map(Ipv4Addr::from)
+                .collect::<Vec<_>>(),
+            vec![Ipv4Addr::new(127, 0, 0, 1)]
+        );
         assert_eq!(req.base_port_num, 10000);
         assert_eq!(req.max_port_num, EASY_SYM_PREDICTABLE_MAX_PORT_NUM);
         assert!(req.is_incremental);
 
-        let hard_requests = signaling.hard_requests.lock().await;
+        let hard_requests = rpc.0.hard_requests.lock().await;
         assert_eq!(hard_requests.len(), 1);
         assert_eq!(last_port_idx, 42);
         drop(hard_requests);
         drop(easy_requests);
 
         client
-            .do_hole_punching(2, 4, &mut last_port_idx, NatType::SymmetricEasyInc.into())
+            .do_hole_punching(2, 5, &mut last_port_idx, NatType::SymmetricEasyInc.into())
             .await
             .unwrap();
         assert_eq!(stun.port_mapping_count.load(Ordering::Relaxed), 2);
@@ -1152,33 +1201,39 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sym_to_cone_hard_sym_sends_random_request_and_updates_port_index() {
         let runtime = Arc::new(MockRuntime::new());
-        let signaling = Arc::new(RecordingSignaling::new(321));
+        let rpc = Arc::new(RecordingRpc::new(321));
         let stun = Arc::new(MockStunInfoProvider::default());
-        let client = UdpSymToConePunchClient::new(runtime.clone(), signaling.clone(), stun.clone());
-        client.set_try_direct_connect(false);
+        let client = UdpSymToConePunchClient::new(runtime.clone(), rpc.clone(), stun.clone());
 
         let mut last_port_idx = 123;
         let ret = client
-            .do_hole_punching(2, 4, &mut last_port_idx, NatType::Symmetric.into())
+            .do_hole_punching(2, 3, &mut last_port_idx, NatType::Symmetric.into())
             .await
             .unwrap();
 
         assert!(ret.is_none());
         assert_eq!(stun.port_mapping_count.load(Ordering::Relaxed), 0);
-        assert!(signaling.easy_requests.lock().await.is_empty());
+        assert!(rpc.0.easy_requests.lock().await.is_empty());
 
-        let hard_requests = signaling.hard_requests.lock().await;
+        let hard_requests = rpc.0.hard_requests.lock().await;
         assert_eq!(hard_requests.len(), 1);
         let req = &hard_requests[0];
         assert_eq!(
-            req.listener_mapped_addr,
+            SocketAddr::from(req.listener_mapped_addr.unwrap()),
             SocketAddr::from(([127, 0, 0, 1], 30000))
         );
-        assert_eq!(req.public_ips, vec![Ipv4Addr::new(127, 0, 0, 1)]);
-        assert_eq!(req.round, 4);
+        assert_eq!(
+            req.public_ips
+                .iter()
+                .copied()
+                .map(Ipv4Addr::from)
+                .collect::<Vec<_>>(),
+            vec![Ipv4Addr::new(127, 0, 0, 1)]
+        );
+        assert_eq!(req.round, 3);
         assert_eq!(req.port_index, 123);
         assert_eq!(last_port_idx, 321);
     }
@@ -1259,7 +1314,7 @@ mod tests {
         let runtime = Arc::new(MockRuntime::new());
         let client = UdpSymToConePunchClient::new(
             runtime.clone(),
-            Arc::new(RecordingSignaling::new(0)),
+            Arc::new(RecordingRpc::new(0)),
             Arc::new(MockStunInfoProvider::default()),
         );
         let array = client.prepare_udp_array().await.unwrap();
@@ -1320,7 +1375,7 @@ mod tests {
         let runtime = Arc::new(runtime);
         let client = UdpBothEasySymPunchClient::new(
             runtime,
-            Arc::new(RecordingSignaling::new(0)),
+            Arc::new(RecordingRpc::new(0)),
             Arc::new(MockStunInfoProvider::default()),
         );
         let result = tokio::time::timeout(
@@ -1342,14 +1397,13 @@ mod tests {
     async fn both_easy_sym_sends_remote_request_and_reports_busy() {
         let runtime = Arc::new(MockRuntime::new());
         let stun = Arc::new(MockStunInfoProvider::default());
-        let signaling = Arc::new(RecordingSignaling::new(0).with_both_response(
-            super::super::SendPunchPacketBothEasySymResponse {
+        let rpc = Arc::new(RecordingRpc::new(0).with_both_response(
+            SendPunchPacketBothEasySymResponse {
                 is_busy: true,
                 base_mapped_addr: None,
             },
         ));
-        let client =
-            UdpBothEasySymPunchClient::new(runtime.clone(), signaling.clone(), stun.clone());
+        let client = UdpBothEasySymPunchClient::new(runtime.clone(), rpc.clone(), stun.clone());
 
         let mut is_busy = false;
         let err = client
@@ -1370,10 +1424,13 @@ mod tests {
             UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM
         );
 
-        let both_requests = signaling.both_requests.lock().await;
+        let both_requests = rpc.0.both_requests.lock().await;
         assert_eq!(both_requests.len(), 1);
         let req = &both_requests[0];
-        assert_eq!(req.public_ip, Ipv4Addr::new(203, 0, 113, 1));
+        assert_eq!(
+            Ipv4Addr::from(req.public_ip.unwrap()),
+            Ipv4Addr::new(203, 0, 113, 1)
+        );
         assert_eq!(req.dst_port_num, 10020);
         assert_eq!(
             req.udp_socket_count,

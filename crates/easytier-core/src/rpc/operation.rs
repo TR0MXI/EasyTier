@@ -65,14 +65,10 @@ pub enum RpcAccessError {
     Pending,
 }
 
-struct RpcOperationState {
-    broker: OperationBroker<(), Vec<u8>, ()>,
-}
-
 /// 在同一服务注册表上执行并跟踪有界数量的异步 RPC。
 pub struct RpcOperationSession {
     registry: Arc<ServiceRegistry>,
-    state: Arc<Mutex<RpcOperationState>>,
+    broker: Arc<Mutex<OperationBroker<(), Vec<u8>, ()>>>,
     max_response_len: usize,
 }
 
@@ -85,9 +81,7 @@ impl RpcOperationSession {
     ) -> Self {
         Self {
             registry,
-            state: Arc::new(Mutex::new(RpcOperationState {
-                broker: OperationBroker::new(max_operations),
-            })),
+            broker: Arc::new(Mutex::new(OperationBroker::new(max_operations))),
             max_response_len,
         }
     }
@@ -101,9 +95,8 @@ impl RpcOperationSession {
         let executor = tokio::runtime::Handle::try_current()
             .map_err(|_| RpcSubmitError::ExecutorUnavailable)?;
         let admission = self
-            .state
-            .lock()
             .broker
+            .lock()
             .admit((), ())
             .map_err(|error| match error {
                 AdmissionError::AtCapacity => RpcSubmitError::AtCapacity,
@@ -112,7 +105,7 @@ impl RpcOperationSession {
         let operation_id = RpcOperationId(admission.id);
         let cancellation = admission.cancellation;
         let registry = self.registry.clone();
-        let state = self.state.clone();
+        let broker = self.broker.clone();
         let max_response_len = self.max_response_len;
 
         executor.spawn(async move {
@@ -146,9 +139,8 @@ impl RpcOperationSession {
                     ))
                 }
             };
-            let mut state = state.lock();
-            state
-                .broker
+            broker
+                .lock()
                 .complete_with(operation_id.0, |_, _| response.unwrap_or_default());
         });
         Ok(operation_id)
@@ -156,10 +148,9 @@ impl RpcOperationSession {
 
     /// 查询已完成操作的响应长度。
     pub fn response_len(&self, operation_id: RpcOperationId) -> Result<usize, RpcAccessError> {
-        let mut state = self.state.lock();
-        state.broker.drain(usize::MAX, |_| ());
-        state
-            .broker
+        let mut broker = self.broker.lock();
+        broker.drain(usize::MAX, |_| ());
+        broker
             .with_drained(operation_id.0, |_, _, response| response.len())
             .map_err(map_access_error)
     }
@@ -170,10 +161,9 @@ impl RpcOperationSession {
         operation_id: RpcOperationId,
         take: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Result<Option<T>, RpcAccessError> {
-        let mut state = self.state.lock();
-        state.broker.drain(usize::MAX, |_| ());
-        state
-            .broker
+        let mut broker = self.broker.lock();
+        broker.drain(usize::MAX, |_| ());
+        broker
             .take_with(operation_id.0, |response| take(response))
             .map(|taken| taken.map(|taken| taken.value))
             .map_err(map_access_error)
@@ -181,12 +171,12 @@ impl RpcOperationSession {
 
     /// 取消操作并释放其响应缓冲区。
     pub fn free(&self, operation_id: RpcOperationId) -> bool {
-        self.state.lock().broker.free(operation_id.0).is_some()
+        self.broker.lock().free(operation_id.0).is_some()
     }
 
     /// 取消本会话的所有操作并清空响应。
     pub fn discard_all(&self) {
-        self.state.lock().broker.discard_all();
+        self.broker.lock().discard_all();
     }
 }
 

@@ -23,6 +23,26 @@ impl Debug for RouteSessionManager {
     }
 }
 
+fn validate_route_peer_info(info: &RoutePeerInfo) -> Result<(), String> {
+    if info.ipv4_addr.is_some() && info.network_length > 32 {
+        return Err(format!(
+            "invalid IPv4 network_length {} for peer {}",
+            info.network_length, info.peer_id
+        ));
+    }
+    for (field, inet) in [
+        ("ipv6_addr", info.ipv6_addr),
+        ("ipv6_public_addr_prefix", info.ipv6_public_addr_prefix),
+        ("ipv6_public_addr_lease", info.ipv6_public_addr_lease),
+    ] {
+        if let Some(inet) = inet {
+            try_parse_proto_ipv6_inet(inet)
+                .map_err(|e| format!("invalid {field} for peer {}: {e}", info.peer_id))?;
+        }
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl OspfRouteRpc for RouteSessionManager {
     type Controller = BaseController;
@@ -32,20 +52,20 @@ impl OspfRouteRpc for RouteSessionManager {
         request: SyncRouteInfoRequest,
     ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
         let from_peer_id = request.my_peer_id;
-        if let Some(authenticated_peer) = crate::rpc::dispatch::current_rpc_from_peer_id()
-            && authenticated_peer != from_peer_id
-        {
-            return Err(rpc_types::error::Error::MalformatRpcPacket(format!(
-                "OSPF route request my_peer_id {} does not match authenticated sender {}",
-                from_peer_id, authenticated_peer
-            )));
-        }
+        crate::rpc::dispatch::verify_rpc_sender_peer_id(
+            from_peer_id,
+            "OSPF route request my_peer_id",
+        )?;
         let from_session_id = request.my_session_id;
         let is_initiator = request.is_initiator;
         let peer_infos = request.peer_infos.map(|x| x.items);
         let conn_info = request.conn_info;
         let foreign_network = request.foreign_network_infos;
         let peer_infos = if let Some(decoded) = peer_infos {
+            for info in &decoded {
+                validate_route_peer_info(info)
+                    .map_err(rpc_types::error::Error::MalformatRpcPacket)?;
+            }
             let raw_input = ctrl.get_raw_input().ok_or_else(|| {
                 rpc_types::error::Error::MalformatRpcPacket(
                     "OSPF route request is missing raw protobuf input".to_owned(),
@@ -239,7 +259,8 @@ impl RouteSessionManager {
 
             let interface_snapshot = service_impl.interface_peer_snapshot().await;
             let peers = &interface_snapshot.peers;
-            let session_peers = self.list_session_peer_set();
+            let session_peers: BTreeSet<_> =
+                service_impl.sessions.iter().map(|x| *x.key()).collect();
             for peer_id in session_peers.iter() {
                 if !peers.contains(peer_id) {
                     if Some(*peer_id) == cur_dst_peer_id_to_initiate {
@@ -375,14 +396,6 @@ impl RouteSessionManager {
         }
     }
 
-    fn list_session_peer_set(&self) -> BTreeSet<PeerId> {
-        let Some(service_impl) = self.service_impl.upgrade() else {
-            return BTreeSet::new();
-        };
-
-        service_impl.list_session_peers().into_iter().collect()
-    }
-
     fn dump_sessions(&self) -> Result<String, Error> {
         let Some(service_impl) = self.service_impl.upgrade() else {
             return Err(Error::Stopped);
@@ -512,6 +525,7 @@ impl RouteSessionManager {
         }) = &peer_infos
         {
             // 凭证节点只能发布自己的路由信息。
+            let cred_pair;
             let (pi, rpi) = if from_is_credential {
                 if let Some(ret) = self.extract_credential_peer_info(
                     from_peer_id,
@@ -519,12 +533,16 @@ impl RouteSessionManager {
                     raw_peer_infos,
                     credential_info.as_ref().unwrap(),
                 ) {
-                    (&vec![ret.0], &vec![ret.1])
+                    cred_pair = ret;
+                    (
+                        std::slice::from_ref(&cred_pair.0),
+                        std::slice::from_ref(&cred_pair.1),
+                    )
                 } else {
-                    (&vec![], &vec![])
+                    (&[][..], &[][..])
                 }
             } else {
-                (peer_infos, raw_peer_infos)
+                (peer_infos.as_slice(), raw_peer_infos.as_slice())
             };
             if !pi.is_empty() {
                 let trust_admin_groups_without_proof = service_impl
@@ -542,11 +560,12 @@ impl RouteSessionManager {
                 service_impl
                     .synced_route_info
                     .verify_and_update_current_group_trusts(
+                        my_peer_id,
                         pi,
                         &service_impl.settings.acl_group_declarations(),
                         trust_admin_groups_without_proof,
                     );
-                session.update_dst_saved_received_peer_info_version(pi, from_peer_id, my_peer_id);
+                session.record_peer_info_versions(pi, true);
                 need_update_route_table = true;
             }
         }
@@ -555,8 +574,12 @@ impl RouteSessionManager {
         if let Some(conn_info) = &conn_info {
             let accept_conn_info =
                 !from_is_credential || credential_info.map(|tc| tc.allow_relay).unwrap_or(false);
-            if accept_conn_info && service_impl.synced_route_info.update_conn_info(conn_info) {
-                session.update_dst_saved_conn_info_version(conn_info, from_peer_id);
+            if accept_conn_info
+                && service_impl
+                    .synced_route_info
+                    .update_conn_info(my_peer_id, conn_info)
+            {
+                session.record_conn_info_versions(conn_info, true);
                 accepted_conn_info = Some(conn_info);
                 need_update_route_table = true;
             }
@@ -572,14 +595,17 @@ impl RouteSessionManager {
             if !from_is_credential {
                 foreign_network_changed = service_impl
                     .synced_route_info
-                    .update_foreign_network(foreign_network);
-                session.update_dst_saved_foreign_network_version(foreign_network, from_peer_id);
+                    .update_foreign_network(my_peer_id, foreign_network);
+                session.record_foreign_network_versions(foreign_network, true);
             }
         }
 
         if need_update_route_table || foreign_network_changed {
             // need_update_route_table 分支中 refresh_credential_trusts_with_current_topology 已重建路由表，此处不再重复重建。
-            self.update_foreign_network_and_ipv6(&service_impl, need_update_route_table);
+            service_impl.update_foreign_network_owner_map();
+            if need_update_route_table {
+                service_impl.notify_public_ipv6_route_change();
+            }
         }
 
         tracing::debug!(
@@ -619,17 +645,5 @@ impl RouteSessionManager {
             missing_peer_ids,
             missing_conn_peer_ids,
         })
-    }
-
-    fn update_foreign_network_and_ipv6(
-        &self,
-        service_impl: &PeerRouteServiceImpl,
-        route_table_updated: bool,
-    ) {
-        service_impl.update_foreign_network_owner_map();
-        if route_table_updated && let Some(public_ipv6_service) = service_impl.public_ipv6_service()
-        {
-            public_ipv6_service.handle_route_change();
-        }
     }
 }

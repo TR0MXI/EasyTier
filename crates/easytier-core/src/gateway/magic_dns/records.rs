@@ -1,7 +1,6 @@
 use arc_swap::ArcSwap;
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::Duration};
 
-use crate::foundation::time::Instant;
 use async_trait::async_trait;
 use hickory_proto::rr::LowerName;
 
@@ -17,8 +16,6 @@ pub struct MagicDnsRoute {
 /// 同一版本的 DNS 路由记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MagicDnsRouteSnapshot {
-    /// 快照对应的版本。
-    pub revision: Instant,
     /// 该版本包含的节点路由。
     pub routes: Vec<MagicDnsRouteAdvertisement>,
 }
@@ -37,8 +34,6 @@ pub struct MagicDnsRouteAdvertisement {
 pub trait MagicDnsRouteSource: Send + Sync {
     /// 读取当前记录快照。
     async fn snapshot(&self) -> MagicDnsRouteSnapshot;
-    /// 快照对应的版本。
-    async fn revision(&self) -> Instant;
 }
 
 fn magic_dns_route_advertisement(
@@ -51,7 +46,6 @@ fn magic_dns_route_advertisement(
 }
 
 pub(crate) fn magic_dns_route_snapshot(
-    revision: Instant,
     routes: Vec<crate::proto::core_peer::peer::Route>,
     local_identity: (String, Option<crate::proto::common::Ipv4Inet>),
 ) -> MagicDnsRouteSnapshot {
@@ -64,7 +58,7 @@ pub(crate) fn magic_dns_route_snapshot(
         hostname,
         ipv4_addr,
     });
-    MagicDnsRouteSnapshot { revision, routes }
+    MagicDnsRouteSnapshot { routes }
 }
 
 /// 向宿主发布路由记录的接口。
@@ -232,11 +226,8 @@ mod tests {
     fn route_snapshot_appends_local_identity() {
         let ipv4_addr: crate::proto::common::Ipv4Inet =
             "10.20.0.91/16".parse::<cidr::Ipv4Inet>().unwrap().into();
-        let snapshot = magic_dns_route_snapshot(
-            Instant::now(),
-            Vec::new(),
-            ("portable-node".to_owned(), Some(ipv4_addr)),
-        );
+        let snapshot =
+            magic_dns_route_snapshot(Vec::new(), ("portable-node".to_owned(), Some(ipv4_addr)));
 
         assert_eq!(
             snapshot.routes,
@@ -247,24 +238,17 @@ mod tests {
         );
     }
 
-    struct TestRouteSource {
-        revision: Instant,
-    }
+    struct TestRouteSource;
 
     #[async_trait]
     impl MagicDnsRouteSource for TestRouteSource {
         async fn snapshot(&self) -> MagicDnsRouteSnapshot {
             MagicDnsRouteSnapshot {
-                revision: self.revision,
                 routes: vec![MagicDnsRouteAdvertisement {
                     hostname: "node-a".to_owned(),
                     ipv4_addr: Some("10.1.0.1/24".parse::<cidr::Ipv4Inet>().unwrap().into()),
                 }],
             }
-        }
-
-        async fn revision(&self) -> Instant {
-            self.revision
         }
     }
 
@@ -307,9 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_publisher_repeats_complete_unchanged_snapshot() {
-        let source = TestRouteSource {
-            revision: Instant::now(),
-        };
+        let source = TestRouteSource;
         let mut publisher = test_publisher();
 
         let error =

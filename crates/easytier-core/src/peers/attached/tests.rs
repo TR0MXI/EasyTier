@@ -17,16 +17,42 @@ fn attached_ipv4(address: Ipv4Addr) -> cidr::Ipv4Inet {
     cidr::Ipv4Inet::new(address, 24).unwrap()
 }
 
+fn build_test_peer_manager(
+    portable: PeerNetworkConfig,
+    store: CoreRuntimeConfigStore,
+) -> (Arc<PeerManagerCore>, HostPacketReceiver) {
+    let (sender, receiver) = host_packet_channel();
+    let public_ipv6 = CorePublicIpv6Runtime::new(store.clone(), Arc::new(()), Arc::new(()));
+    let peer = Arc::new(
+        PeerManagerCore::new(
+            portable,
+            Vec::new(),
+            store,
+            CorePeerContextAdapters {
+                stun_info_source: Some(Arc::new(())),
+                events: Arc::new(()),
+                credential_storage: None,
+                aead_factory: None,
+            },
+            sender,
+            public_ipv6,
+            Arc::new(()),
+        )
+        .unwrap(),
+    );
+    (peer, receiver)
+}
+
 fn peer_manager_with_acl(
     tcp_whitelist: Vec<String>,
 ) -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
     peer_manager_with_acl_and_secure(tcp_whitelist, false)
 }
 
-fn peer_manager_with_acl_and_secure(
+fn test_network_config(
     tcp_whitelist: Vec<String>,
     secure_mode_enabled: bool,
-) -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
+) -> (PeerNetworkConfig, CoreRuntimeConfigStore) {
     let secure_mode = secure_mode_enabled.then(|| {
         let private = StaticSecret::from([99u8; 32]);
         let public = PublicKey::from(&private);
@@ -82,30 +108,42 @@ fn peer_manager_with_acl_and_secure(
         ..Default::default()
     };
     let store = CoreRuntimeConfigStore::new(services, Arc::new(portable.snapshot.clone()));
-    let (packet_sender, _packet_receiver) = host_packet_channel();
-    let public_ipv6_runtime = CorePublicIpv6Runtime::new(store.clone(), Arc::new(()), Arc::new(()));
-    let peer_manager = Arc::new(
-        PeerManagerCore::new(
-            portable,
-            Vec::new(),
-            store.clone(),
-            CorePeerContextAdapters {
-                stun_info_source: Some(Arc::new(())),
-                events: Arc::new(()),
-                credential_storage: None,
-                aead_factory: None,
-            },
-            packet_sender,
-            public_ipv6_runtime,
-            Arc::new(()),
-        )
-        .unwrap(),
-    );
+    (portable, store)
+}
+
+fn peer_manager_with_acl_and_secure(
+    tcp_whitelist: Vec<String>,
+    secure_mode_enabled: bool,
+) -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
+    let (portable, store) = test_network_config(tcp_whitelist, secure_mode_enabled);
+    let (peer_manager, _rx) = build_test_peer_manager(portable, store.clone());
     (peer_manager, store)
 }
 
 fn peer_manager() -> (Arc<PeerManagerCore>, CoreRuntimeConfigStore) {
     peer_manager_with_acl(Vec::new())
+}
+
+async fn connect_attached(
+    network: &Arc<PeerManagerCore>,
+    store: CoreRuntimeConfigStore,
+    name: &str,
+    last_octet: u8,
+    groups: &[&str],
+    key_byte: u8,
+) -> Arc<AttachedPeerRuntime> {
+    AttachedPeerRuntime::connect(
+        network.clone(),
+        store,
+        AttachedPeerConfig {
+            name: name.to_owned(),
+            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, last_octet)),
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+            identity_private_key: [key_byte; 32],
+        },
+    )
+    .await
+    .unwrap()
 }
 
 async fn connect_exit_peer(
@@ -122,31 +160,16 @@ async fn connect_exit_peer(
             Some(BASE64_STANDARD.encode(PublicKey::from(&private).as_bytes()));
     }
     let flags = snapshot.flags.clone();
-    let store =
+    let peer_store =
         CoreRuntimeConfigStore::new(CoreRuntimeConfig::default(), Arc::new(snapshot.clone()));
-    let (sender, receiver) = host_packet_channel();
-    let public_ipv6 = CorePublicIpv6Runtime::new(store.clone(), Arc::new(()), Arc::new(()));
-    let peer = Arc::new(
-        PeerManagerCore::new(
-            PeerNetworkConfig {
-                snapshot,
-                route_algo: RoutingAlgorithm::Ospf,
-                exit_nodes: Vec::new(),
-                foreign_context_default_flags: flags,
-            },
-            Vec::new(),
-            store,
-            CorePeerContextAdapters {
-                stun_info_source: Some(Arc::new(())),
-                events: Arc::new(()),
-                credential_storage: None,
-                aead_factory: None,
-            },
-            sender,
-            public_ipv6,
-            Arc::new(()),
-        )
-        .unwrap(),
+    let (peer, receiver) = build_test_peer_manager(
+        PeerNetworkConfig {
+            snapshot,
+            route_algo: RoutingAlgorithm::Ospf,
+            exit_nodes: Vec::new(),
+            foreign_context_default_flags: flags,
+        },
+        peer_store,
     );
     peer.run().await.unwrap();
     let (server, client) = create_ring_tunnel_pair();
@@ -168,18 +191,7 @@ async fn check_attached_peer_exit_nodes(secure: bool) {
     let (second, mut second_packets) = connect_exit_peer(&network, &store, second_ip).await;
     network.update_exit_nodes(vec![first_ip.into()]).await;
     let client_ip = Ipv4Addr::new(10, 82, 0, 2);
-    let attached = AttachedPeerRuntime::connect(
-        network.clone(),
-        store,
-        AttachedPeerConfig {
-            name: "exit-node-client".to_owned(),
-            virtual_ip: attached_ipv4(client_ip),
-            groups: vec!["ops".to_owned()],
-            identity_private_key: [2; 32],
-        },
-    )
-    .await
-    .unwrap();
+    let attached = connect_attached(&network, store, "exit-node-client", 2, &["ops"], 2).await;
     for (exit, address) in [(&first, first_ip), (&second, second_ip)] {
         wait_for_route(&attached.peer_manager, exit.my_peer_id(), address, true).await;
         wait_for_route(exit, attached.peer_id(), client_ip, true).await;
@@ -268,22 +280,6 @@ async fn check_attached_peer_exit_nodes(secure: bool) {
     network.clear_resources().await;
 }
 
-#[tokio::test]
-async fn attached_peer_inherits_exit_nodes_and_updates() {
-    check_attached_peer_exit_nodes(false).await;
-}
-
-#[cfg(any(
-    feature = "aes-gcm",
-    feature = "openssl-crypto",
-    feature = "ring-crypto",
-    feature = "chacha20"
-))]
-#[tokio::test]
-async fn secure_attached_peer_inherits_exit_nodes_and_updates() {
-    check_attached_peer_exit_nodes(true).await;
-}
-
 async fn wait_for_route(
     peer: &PeerManagerCore,
     attached_peer_id: PeerId,
@@ -294,7 +290,7 @@ async fn wait_for_route(
         loop {
             let found = peer.list_route_snapshots().await.iter().any(|route| {
                 route.peer_id == attached_peer_id
-                    && route.ipv4_addr == Some(cidr::Ipv4Inet::new(address, 24).unwrap().into())
+                    && route.ipv4_addr == Some(attached_ipv4(address).into())
             });
             if found == present {
                 return;
@@ -311,18 +307,15 @@ async fn wait_for_acl_groups(
     peer_id: PeerId,
     expected: &[&str],
 ) {
-    let expected = expected
-        .iter()
-        .map(|group| (*group).to_owned())
-        .collect::<BTreeSet<_>>();
+    let expected: BTreeSet<_> = expected.iter().map(|group| (*group).to_owned()).collect();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let advertised = network_peer_manager
+            let advertised: BTreeSet<_> = network_peer_manager
                 .get_route()
                 .get_peer_groups(peer_id)
                 .iter()
                 .cloned()
-                .collect::<BTreeSet<_>>();
+                .collect();
             if advertised == expected {
                 return;
             }
@@ -352,85 +345,14 @@ async fn wait_for_acl_rules(attached: &AttachedPeerRuntime) {
     .expect("attached peer manager did not apply updated ACL rules");
 }
 
-#[cfg(any(
-    feature = "aes-gcm",
-    feature = "openssl-crypto",
-    feature = "ring-crypto",
-    feature = "chacha20"
-))]
 #[tokio::test]
-async fn secure_attached_peer_updates_groups_with_declarations() {
-    let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-    network_peer_manager.run().await.unwrap();
-    let attached = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store.clone(),
-        AttachedPeerConfig {
-            name: "group-update".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
-            groups: vec!["ops".to_owned(), "audit".to_owned()],
-            identity_private_key: [2; 32],
-        },
-    )
-    .await
-    .unwrap();
-    wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &["ops"]).await;
-    store.update_peer_with(|peer| {
-        peer.acl_group_declarations.push(PeerGroupIdentity {
-            group_name: "audit".to_owned(),
-            group_secret: "audit-secret".to_owned(),
-        });
-    });
-    wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &["audit", "ops"]).await;
-
-    store.update_peer_with(|peer| peer.acl_group_declarations.clear());
-
-    wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &[]).await;
-    attached.close().await;
-    network_peer_manager.clear_resources().await;
-}
-
-#[cfg(any(
-    feature = "aes-gcm",
-    feature = "openssl-crypto",
-    feature = "ring-crypto",
-    feature = "chacha20"
-))]
-#[tokio::test]
-async fn ephemeral_credential_group_update_refreshes_route() {
-    let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-    network_peer_manager.run().await.unwrap();
-    let attached = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store,
-        AttachedPeerConfig {
-            name: "direct-group-update".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
-            groups: vec!["ops".to_owned()],
-            identity_private_key: [5; 32],
-        },
-    )
-    .await
-    .unwrap();
-    wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &["ops"]).await;
-    let credential_id = attached.credential_id().unwrap();
-
-    assert_eq!(
-        network_peer_manager
-            .update_ephemeral_credential_groups(credential_id, Vec::new())
-            .await,
-        Some(true)
-    );
-
-    wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &[]).await;
-    attached.close().await;
-    network_peer_manager.clear_resources().await;
+async fn attached_peer_inherits_exit_nodes_and_updates() {
+    check_attached_peer_exit_nodes(false).await;
 }
 
 #[tokio::test]
 async fn peer_manager_loads_initial_acl_from_its_runtime_config() {
     let (peer_manager, _store) = peer_manager_with_acl(vec!["22".to_owned()]);
-
     assert!(
         !peer_manager
             .acl_filter()
@@ -460,7 +382,7 @@ async fn invalid_acl_update_does_not_publish_manager_config() {
 
 #[tokio::test]
 async fn dropped_credential_registration_revokes_credential() {
-    let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+    let (network_peer_manager, store) = peer_manager();
     let credential_public_key = *PublicKey::from(&StaticSecret::from([4; 32])).as_bytes();
 
     let registration = AttachedCredentialRegistration::register(
@@ -477,7 +399,6 @@ async fn dropped_credential_registration_revokes_credential() {
     );
 
     drop(registration);
-
     assert!(
         !network_peer_manager
             .credential_manager()
@@ -487,7 +408,7 @@ async fn dropped_credential_registration_revokes_credential() {
 
 #[tokio::test]
 async fn secure_attached_runtime_removes_admin_and_group_secrets() {
-    let (_network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+    let (_, store) = test_network_config(Vec::new(), true);
     let network = store.snapshot();
     let config = AttachedPeerConfig {
         name: "sanitized".to_owned(),
@@ -539,7 +460,7 @@ async fn secure_attached_runtime_removes_admin_and_group_secrets() {
 
 #[tokio::test]
 async fn attached_peer_uses_its_own_cidr_when_host_uses_dhcp() {
-    let (_network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+    let (_, store) = test_network_config(Vec::new(), true);
     store.update_peer_with(|peer| peer.runtime.core.routes.ipv4 = None);
     store.update_services(|services| services.dhcp_ipv4 = true);
     let network = store.snapshot();
@@ -551,70 +472,17 @@ async fn attached_peer_uses_its_own_cidr_when_host_uses_dhcp() {
     };
 
     let (snapshot, _) = build_peer_snapshot(network.as_ref(), &config).unwrap();
-
     assert_eq!(
         snapshot.runtime.core.routes.ipv4,
         Some("10.90.0.2/16".parse().unwrap())
     );
 }
 
-#[cfg(any(
-    feature = "aes-gcm",
-    feature = "openssl-crypto",
-    feature = "ring-crypto",
-    feature = "chacha20"
-))]
-#[tokio::test]
-async fn secure_attached_peer_uses_credential_identity_and_granted_groups() {
-    let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-    network_peer_manager.run().await.unwrap();
-    let identity_private_key = [1; 32];
-    let credential_public_key =
-        *PublicKey::from(&StaticSecret::from(identity_private_key)).as_bytes();
-    assert!(
-        !network_peer_manager
-            .credential_manager()
-            .is_pubkey_trusted(&credential_public_key)
-    );
-
-    let attached = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store,
-        AttachedPeerConfig {
-            name: "credential".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
-            groups: vec!["ops".to_owned()],
-            identity_private_key,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        network_peer_manager
-            .credential_manager()
-            .is_pubkey_trusted(&credential_public_key)
-    );
-
-    assert!(
-        !attached.peer_manager.can_manage_credentials(),
-        "Secure-Mode attached peer retained administrator credentials"
-    );
-    wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &["ops"]).await;
-
-    attached.close().await;
-    assert!(
-        !network_peer_manager
-            .credential_manager()
-            .is_pubkey_trusted(&credential_public_key)
-    );
-    network_peer_manager.clear_resources().await;
-}
-
 #[tokio::test]
 async fn peer_managers_own_acl_updates_for_attached_clients() {
-    let (network_peer_manager, store) = peer_manager();
+    let (network, store) = peer_manager();
     let peer_subscribers_before_run = store.peer_change_subscriber_count();
-    network_peer_manager.run().await.unwrap();
+    network.run().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while store.peer_change_subscriber_count() == peer_subscribers_before_run {
             tokio::task::yield_now().await;
@@ -625,30 +493,8 @@ async fn peer_managers_own_acl_updates_for_attached_clients() {
     let peer_subscribers = store.peer_change_subscriber_count();
     let service_subscribers = store.service_change_subscriber_count();
 
-    let first = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store.clone(),
-        AttachedPeerConfig {
-            name: "first".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 2)),
-            groups: vec!["ops".to_owned()],
-            identity_private_key: [1; 32],
-        },
-    )
-    .await
-    .unwrap();
-    let second = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store.clone(),
-        AttachedPeerConfig {
-            name: "second".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 3)),
-            groups: Vec::new(),
-            identity_private_key: [2; 32],
-        },
-    )
-    .await
-    .unwrap();
+    let first = connect_attached(&network, store.clone(), "first", 2, &["ops"], 1).await;
+    let second = connect_attached(&network, store.clone(), "second", 3, &[], 2).await;
 
     assert_ne!(first.peer_id(), second.peer_id());
     assert!(!Arc::ptr_eq(
@@ -660,24 +506,18 @@ async fn peer_managers_own_acl_updates_for_attached_clients() {
         store.service_change_subscriber_count(),
         service_subscribers + 2
     );
+    wait_for_route(&network, first.peer_id(), Ipv4Addr::new(10, 82, 0, 2), true).await;
     wait_for_route(
-        &network_peer_manager,
-        first.peer_id(),
-        Ipv4Addr::new(10, 82, 0, 2),
-        true,
-    )
-    .await;
-    wait_for_route(
-        &network_peer_manager,
+        &network,
         second.peer_id(),
         Ipv4Addr::new(10, 82, 0, 3),
         true,
     )
     .await;
-    wait_for_acl_groups(&network_peer_manager, first.peer_id(), &["ops"]).await;
+    wait_for_acl_groups(&network, first.peer_id(), &["ops"]).await;
 
     store.update_peer_with(|peer| peer.acl_group_declarations.clear());
-    wait_for_acl_groups(&network_peer_manager, first.peer_id(), &[]).await;
+    wait_for_acl_groups(&network, first.peer_id(), &[]).await;
 
     let mut updated = store.snapshot().as_ref().clone();
     updated.services.acl.tcp_whitelist.push("22".to_owned());
@@ -692,78 +532,41 @@ async fn peer_managers_own_acl_updates_for_attached_clients() {
         store.service_change_subscriber_count(),
         service_subscribers + 1
     );
-    wait_for_route(
-        &network_peer_manager,
-        first_peer_id,
-        Ipv4Addr::new(10, 82, 0, 2),
-        false,
-    )
-    .await;
+    wait_for_route(&network, first_peer_id, Ipv4Addr::new(10, 82, 0, 2), false).await;
     second.close().await;
     assert_eq!(store.peer_change_subscriber_count(), peer_subscribers);
     assert_eq!(store.service_change_subscriber_count(), service_subscribers);
-    network_peer_manager.clear_resources().await;
+    network.clear_resources().await;
 }
 
 #[tokio::test]
 async fn attached_peer_reconnects_after_acl_group_removal() {
-    let (network_peer_manager, store) = peer_manager();
-    network_peer_manager.run().await.unwrap();
+    let (network, store) = peer_manager();
+    network.run().await.unwrap();
     store.update_peer_with(|peer| peer.acl_group_declarations.clear());
 
-    let attached = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store,
-        AttachedPeerConfig {
-            name: "reconnected".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 4)),
-            groups: vec!["ops".to_owned()],
-            identity_private_key: [3; 32],
-        },
-    )
-    .await
-    .unwrap();
-
+    let attached = connect_attached(&network, store, "reconnected", 4, &["ops"], 3).await;
     wait_for_route(
-        &network_peer_manager,
+        &network,
         attached.peer_id(),
         Ipv4Addr::new(10, 82, 0, 4),
         true,
     )
     .await;
-    wait_for_acl_groups(&network_peer_manager, attached.peer_id(), &[]).await;
+    wait_for_acl_groups(&network, attached.peer_id(), &[]).await;
     attached.close().await;
-    network_peer_manager.clear_resources().await;
+    network.clear_resources().await;
 }
+
 #[tokio::test]
 async fn cancelled_close_can_be_awaited_again() {
-    let (network_peer_manager, store) = peer_manager();
-    network_peer_manager.run().await.unwrap();
-    let identity_private_key = [6; 32];
-    let attached = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store,
-        AttachedPeerConfig {
-            name: "cancelled-close".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 4)),
-            groups: Vec::new(),
-            identity_private_key,
-        },
-    )
-    .await
-    .unwrap();
+    let (network, store) = peer_manager();
+    network.run().await.unwrap();
+    let attached = connect_attached(&network, store, "cancelled-close", 4, &[], 6).await;
     let peer_id = attached.peer_id();
-    wait_for_route(
-        &network_peer_manager,
-        peer_id,
-        Ipv4Addr::new(10, 82, 0, 4),
-        true,
-    )
-    .await;
+    wait_for_route(&network, peer_id, Ipv4Addr::new(10, 82, 0, 4), true).await;
     assert!(
-        network_peer_manager
-            .get_peer_map()
-            .has_direct_attached_peer(peer_id),
+        network.get_peer_map().has_direct_attached_peer(peer_id),
         "attached connection was not live before close"
     );
 
@@ -778,9 +581,7 @@ async fn cancelled_close_can_be_awaited_again() {
     let _ = first_close.await;
     pause.resume.notify_one();
     assert!(
-        network_peer_manager
-            .get_peer_map()
-            .has_direct_attached_peer(peer_id),
+        network.get_peer_map().has_direct_attached_peer(peer_id),
         "cancelling close unexpectedly completed connection cleanup"
     );
 
@@ -788,37 +589,18 @@ async fn cancelled_close_can_be_awaited_again() {
         .await
         .expect("retrying close did not await the in-flight cleanup");
     assert!(
-        !network_peer_manager
-            .get_peer_map()
-            .has_direct_attached_peer(peer_id),
+        !network.get_peer_map().has_direct_attached_peer(peer_id),
         "cancelled close left the attached connection live"
     );
-    wait_for_route(
-        &network_peer_manager,
-        peer_id,
-        Ipv4Addr::new(10, 82, 0, 4),
-        false,
-    )
-    .await;
-    network_peer_manager.clear_resources().await;
+    wait_for_route(&network, peer_id, Ipv4Addr::new(10, 82, 0, 4), false).await;
+    network.clear_resources().await;
 }
 
 #[tokio::test]
 async fn closing_attached_peer_unblocks_packet_receiver() {
-    let (network_peer_manager, store) = peer_manager();
-    network_peer_manager.run().await.unwrap();
-    let attached = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store,
-        AttachedPeerConfig {
-            name: "closed-receiver".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 4)),
-            groups: Vec::new(),
-            identity_private_key: [3; 32],
-        },
-    )
-    .await
-    .unwrap();
+    let (network, store) = peer_manager();
+    network.run().await.unwrap();
+    let attached = connect_attached(&network, store, "closed-receiver", 4, &[], 3).await;
     let waiting = tokio::spawn({
         let attached = attached.clone();
         async move { attached.recv_packet().await }
@@ -832,44 +614,20 @@ async fn closing_attached_peer_unblocks_packet_receiver() {
         .expect("packet receiver remained blocked after close")
         .unwrap();
     assert!(packet.is_none());
-    network_peer_manager.clear_resources().await;
+    network.clear_resources().await;
 }
 
 #[tokio::test]
 async fn dropping_attached_peer_removes_its_route() {
-    let (network_peer_manager, store) = peer_manager();
-    network_peer_manager.run().await.unwrap();
-    let attached = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store,
-        AttachedPeerConfig {
-            name: "dropped".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 4)),
-            groups: Vec::new(),
-            identity_private_key: [3; 32],
-        },
-    )
-    .await
-    .unwrap();
+    let (network, store) = peer_manager();
+    network.run().await.unwrap();
+    let attached = connect_attached(&network, store, "dropped", 4, &[], 3).await;
     let peer_id = attached.peer_id();
-    wait_for_route(
-        &network_peer_manager,
-        peer_id,
-        Ipv4Addr::new(10, 82, 0, 4),
-        true,
-    )
-    .await;
+    wait_for_route(&network, peer_id, Ipv4Addr::new(10, 82, 0, 4), true).await;
 
     drop(attached);
-
-    wait_for_route(
-        &network_peer_manager,
-        peer_id,
-        Ipv4Addr::new(10, 82, 0, 4),
-        false,
-    )
-    .await;
-    network_peer_manager.clear_resources().await;
+    wait_for_route(&network, peer_id, Ipv4Addr::new(10, 82, 0, 4), false).await;
+    network.clear_resources().await;
 }
 
 #[cfg(any(
@@ -878,65 +636,127 @@ async fn dropping_attached_peer_removes_its_route() {
     feature = "ring-crypto",
     feature = "chacha20"
 ))]
-#[tokio::test]
-async fn dropping_secure_attached_peer_refreshes_route_trust_before_disconnect() {
-    let (network_peer_manager, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
-    network_peer_manager.run().await.unwrap();
-    let identity_private_key = [7; 32];
-    let credential_public_key =
-        *PublicKey::from(&StaticSecret::from(identity_private_key)).as_bytes();
-    let attached = AttachedPeerRuntime::connect(
-        network_peer_manager.clone(),
-        store,
-        AttachedPeerConfig {
-            name: "dropped-secure".to_owned(),
-            virtual_ip: attached_ipv4(Ipv4Addr::new(10, 82, 0, 5)),
-            groups: vec!["ops".to_owned()],
-            identity_private_key,
-        },
-    )
-    .await
-    .unwrap();
-    let peer_id = attached.peer_id();
-    wait_for_route(
-        &network_peer_manager,
-        peer_id,
-        Ipv4Addr::new(10, 82, 0, 5),
-        true,
-    )
-    .await;
-    wait_for_acl_groups(&network_peer_manager, peer_id, &["ops"]).await;
+mod secure_tests {
+    use super::*;
 
-    let pause = Arc::new(CleanupPause::default());
-    *attached.cleanup_pause.lock() = Some(pause.clone());
-    drop(attached);
-    pause.started.notified().await;
+    #[tokio::test]
+    async fn secure_attached_peer_inherits_exit_nodes_and_updates() {
+        check_attached_peer_exit_nodes(true).await;
+    }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while network_peer_manager
-            .credential_manager()
-            .is_pubkey_trusted(&credential_public_key)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("dropped attached credential remained trusted");
-    wait_for_route(
-        &network_peer_manager,
-        peer_id,
-        Ipv4Addr::new(10, 82, 0, 5),
-        false,
-    )
-    .await;
-    assert!(
-        !network_peer_manager
-            .get_peer_map()
-            .has_direct_attached_peer(peer_id),
-        "credential revocation did not refresh route trust before cleanup resumed"
-    );
+    #[tokio::test]
+    async fn secure_attached_peer_updates_groups_with_declarations() {
+        let (network, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+        network.run().await.unwrap();
+        let attached = connect_attached(
+            &network,
+            store.clone(),
+            "group-update",
+            2,
+            &["ops", "audit"],
+            2,
+        )
+        .await;
+        wait_for_acl_groups(&network, attached.peer_id(), &["ops"]).await;
+        store.update_peer_with(|peer| {
+            peer.acl_group_declarations.push(PeerGroupIdentity {
+                group_name: "audit".to_owned(),
+                group_secret: "audit-secret".to_owned(),
+            });
+        });
+        wait_for_acl_groups(&network, attached.peer_id(), &["audit", "ops"]).await;
 
-    pause.resume.notify_one();
-    pause.finished.notified().await;
-    network_peer_manager.clear_resources().await;
+        store.update_peer_with(|peer| peer.acl_group_declarations.clear());
+        wait_for_acl_groups(&network, attached.peer_id(), &[]).await;
+        attached.close().await;
+        network.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn ephemeral_credential_group_update_refreshes_route() {
+        let (network, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+        network.run().await.unwrap();
+        let attached =
+            connect_attached(&network, store, "direct-group-update", 2, &["ops"], 5).await;
+        wait_for_acl_groups(&network, attached.peer_id(), &["ops"]).await;
+        let credential_id = attached.credential_id().unwrap();
+
+        assert_eq!(
+            network
+                .update_ephemeral_credential_groups(credential_id, Vec::new())
+                .await,
+            Some(true)
+        );
+        wait_for_acl_groups(&network, attached.peer_id(), &[]).await;
+        attached.close().await;
+        network.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn secure_attached_peer_uses_credential_identity_and_granted_groups() {
+        let (network, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+        network.run().await.unwrap();
+        let credential_public_key = *PublicKey::from(&StaticSecret::from([1; 32])).as_bytes();
+        assert!(
+            !network
+                .credential_manager()
+                .is_pubkey_trusted(&credential_public_key)
+        );
+
+        let attached = connect_attached(&network, store, "credential", 2, &["ops"], 1).await;
+        assert!(
+            network
+                .credential_manager()
+                .is_pubkey_trusted(&credential_public_key)
+        );
+        assert!(
+            !attached.peer_manager.can_manage_credentials(),
+            "Secure-Mode attached peer retained administrator credentials"
+        );
+        wait_for_acl_groups(&network, attached.peer_id(), &["ops"]).await;
+
+        attached.close().await;
+        assert!(
+            !network
+                .credential_manager()
+                .is_pubkey_trusted(&credential_public_key)
+        );
+        network.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_secure_attached_peer_refreshes_route_trust_before_disconnect() {
+        let (network, store) = peer_manager_with_acl_and_secure(Vec::new(), true);
+        network.run().await.unwrap();
+        let credential_public_key = *PublicKey::from(&StaticSecret::from([7; 32])).as_bytes();
+        let attached = connect_attached(&network, store, "dropped-secure", 5, &["ops"], 7).await;
+        let peer_id = attached.peer_id();
+        wait_for_route(&network, peer_id, Ipv4Addr::new(10, 82, 0, 5), true).await;
+        wait_for_acl_groups(&network, peer_id, &["ops"]).await;
+
+        let pause = Arc::new(CleanupPause::default());
+        *attached.cleanup_pause.lock() = Some(pause.clone());
+        drop(attached);
+        pause.started.notified().await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while network
+                .credential_manager()
+                .is_pubkey_trusted(&credential_public_key)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropped attached credential remained trusted");
+        wait_for_route(&network, peer_id, Ipv4Addr::new(10, 82, 0, 5), false).await;
+        assert!(
+            !network.get_peer_map().has_direct_attached_peer(peer_id),
+            "credential revocation did not refresh route trust before cleanup resumed"
+        );
+
+        pause.resume.notify_one();
+        pause.finished.notified().await;
+        network.clear_resources().await;
+    }
 }

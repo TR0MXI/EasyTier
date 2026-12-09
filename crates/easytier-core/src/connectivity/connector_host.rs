@@ -77,12 +77,7 @@ impl HostConnectorEnvironmentSnapshot {
     }
 
     fn preferred_ipv6_source(&self, ip: Ipv6Addr) -> Option<PreferredIpv6Source> {
-        if ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_unique_local()
-            || ip.is_unicast_link_local()
-            || ip.is_multicast()
-        {
+        if !super::is_public_unicast_ipv6(ip) {
             return None;
         }
         self.preferred_ipv6_sources
@@ -304,14 +299,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        sync::{
-            Mutex,
-            atomic::{AtomicBool, Ordering},
-        },
-        task::Poll,
-    };
+    use std::{io, sync::Mutex, task::Poll};
 
     use crate::{
         connectivity::{direct::DirectConnectorRpcHandler, stun::StunInfoProvider},
@@ -334,11 +322,7 @@ mod tests {
 
     use super::*;
 
-    #[derive(Default)]
-    struct UnsupportedBackend {
-        udp_send_attempts: Mutex<Vec<(Vec<u8>, SocketAddr, UdpSocketSendMeta)>>,
-        reject_preferred_source: AtomicBool,
-    }
+    struct UnsupportedBackend;
 
     struct FixedStunProvider;
 
@@ -434,17 +418,10 @@ mod tests {
         fn try_send(
             &self,
             _handle: HostSocketHandle,
-            source: &[u8],
-            peer_addr: SocketAddr,
-            meta: UdpSocketSendMeta,
+            _source: &[u8],
+            _peer_addr: SocketAddr,
+            _meta: UdpSocketSendMeta,
         ) -> io::Result<()> {
-            self.udp_send_attempts
-                .lock()
-                .unwrap()
-                .push((source.to_vec(), peer_addr, meta));
-            if self.reject_preferred_source.load(Ordering::Relaxed) && meta.src_ip.is_some() {
-                return Err(io::ErrorKind::AddrNotAvailable.into());
-            }
             Ok(())
         }
 
@@ -597,7 +574,7 @@ mod tests {
         let environment_io = Arc::new(TestEnvironmentIo::default());
         let host = new_connector_host(
             HostSocketRuntime::new(),
-            Arc::new(UnsupportedBackend::default()),
+            Arc::new(UnsupportedBackend),
             test_environment_snapshot(),
             environment_io.clone(),
         );
@@ -639,7 +616,7 @@ mod tests {
     async fn delegates_external_tunnel_connections() {
         let host = new_connector_host_with_external_tunnel(
             HostSocketRuntime::new(),
-            Arc::new(UnsupportedBackend::default()),
+            Arc::new(UnsupportedBackend),
             test_environment_snapshot(),
             Arc::new(TestEnvironmentIo::default()),
             Arc::new(ExternalFailingConnector),
@@ -667,7 +644,7 @@ mod tests {
     async fn direct_rpc_projects_host_observations_without_instance_policy() {
         let host = Arc::new(new_connector_host(
             HostSocketRuntime::new(),
-            Arc::new(UnsupportedBackend::default()),
+            Arc::new(UnsupportedBackend),
             test_environment_snapshot(),
             Arc::new(TestEnvironmentIo::default()),
         ));
@@ -712,7 +689,7 @@ mod tests {
     async fn foreign_direct_rpc_preserves_parent_managed_ipv6_addresses() {
         let host = Arc::new(new_connector_host(
             HostSocketRuntime::new(),
-            Arc::new(UnsupportedBackend::default()),
+            Arc::new(UnsupportedBackend),
             test_environment_snapshot(),
             Arc::new(TestEnvironmentIo::default()),
         ));

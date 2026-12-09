@@ -1,5 +1,8 @@
 use crate::socket::udp::UdpSessionMode;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
 
 use futures::stream::FuturesUnordered;
 
@@ -59,9 +62,9 @@ where
     let futures = FuturesUnordered::new();
     if bind_addrs.is_empty() {
         let local_addr = if remote_addr.is_ipv4() {
-            "0.0.0.0:0".parse().expect("static IPv4 bind address")
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
-            "[::]:0".parse().expect("static IPv6 bind address")
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         let bind = default_bind
             .with_local_addr(Some(local_addr))

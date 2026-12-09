@@ -8,48 +8,26 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::packet::{
     UDP_TUNNEL_HEADER_SIZE, UDPTunnelHeader, UdpPacketType, V4HolePunchPacket, V6HolePunchPacket,
-    ZCPacket, ZCPacketType,
+    ZCPacket, ZCPacketType, new_udp_packet,
 };
 
 use super::{session::UdpSessionProtocol, virtual_socket::PreferredIpv6Source};
 
-/// UDP 会话报文的解析错误。
+#[cfg(test)]
 #[derive(Debug, thiserror::Error)]
-pub enum UdpSessionPacketError {
-    /// 报文不足以容纳首部。
+pub(super) enum UdpSessionPacketError {
     #[error("udp packet size too small: {datagram_size:?}, packet: {packet:?}")]
     TooSmall {
-        /// 实际收到的数据报长度。
         datagram_size: usize,
-        /// 发生解析错误的原始数据包。
         packet: BytesMut,
     },
     #[error(
         "udp packet payload len not match: header len: {header_len:?}, real len: {datagram_size:?}"
     )]
-    /// 声明的载荷长度与实际不符。
     PayloadLenMismatch {
-        /// 首部记录的长度。
         header_len: usize,
-        /// 实际收到的数据报长度。
         datagram_size: usize,
     },
-}
-
-pub(super) fn new_udp_packet<F>(f: F, udp_body: &[u8]) -> ZCPacket
-where
-    F: FnOnce(&mut UDPTunnelHeader),
-{
-    let mut buf = BytesMut::new();
-    buf.resize(UDP_TUNNEL_HEADER_SIZE + udp_body.len(), 0);
-    buf[UDP_TUNNEL_HEADER_SIZE..].copy_from_slice(udp_body);
-
-    let mut ret = ZCPacket::new_from_buf(buf, ZCPacketType::UDP);
-    let header = ret
-        .mut_udp_tunnel_header()
-        .expect("new_udp_packet reserved UDP_TUNNEL_HEADER_SIZE bytes for the header");
-    f(header);
-    ret
 }
 
 /// 构造请求建立会话的 SYN 包。
@@ -314,11 +292,6 @@ fn parse_quic_initial_dcid_slice(data: &[u8]) -> Option<&[u8]> {
     Some(dcid)
 }
 
-/// 从 QUIC Initial 中提取目的连接标识。
-pub fn parse_quic_initial_dcid(data: &[u8]) -> Option<Vec<u8>> {
-    parse_quic_initial_dcid_slice(data).map(ToOwned::to_owned)
-}
-
 fn is_quic_packet(data: &[u8]) -> bool {
     parse_quic_initial_dcid_slice(data).is_some()
 }
@@ -395,8 +368,8 @@ pub(super) fn classify_udp_datagram(datagram: BytesMut) -> UdpDatagramClassifica
     }
 }
 
-/// 解析 EasyTier UDP 会话首部和载荷。
-pub fn parse_udp_session_datagram(
+#[cfg(test)]
+pub(super) fn parse_udp_session_datagram(
     buf: BytesMut,
     allow_stun: bool,
 ) -> Result<ZCPacket, UdpSessionPacketError> {

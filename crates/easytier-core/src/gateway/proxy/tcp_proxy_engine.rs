@@ -19,7 +19,10 @@ use crate::{
     packet::{PacketType, ZCPacket},
 };
 
-use super::{cidr_table::ProxyCidrTable, map_capacity::MapCapacity};
+use super::{
+    cidr_table::{ProxyCidrTable, ProxyPeerRoutingContext},
+    map_capacity::MapCapacity,
+};
 
 #[inline]
 fn fold_ones_complement(mut sum: u32) -> u16 {
@@ -221,10 +224,8 @@ impl TcpNatEntry {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TcpProxyPeerContext {
     pub local_inet: Option<Ipv4Inet>,
-    pub virtual_ipv4: Option<Ipv4Addr>,
+    pub routing: ProxyPeerRoutingContext,
     pub local_port: u16,
-    pub enable_exit_node: bool,
-    pub no_tun: bool,
     pub smoltcp_enabled: bool,
 }
 
@@ -344,24 +345,13 @@ impl TcpProxyEngine {
         }
     }
 
-    pub fn check_packet_from_peer_fast(
-        &self,
-        mode: TcpProxyMode,
-        ctx: &TcpProxyPeerContext,
-    ) -> bool {
-        match mode {
-            TcpProxyMode::Tcp => !self.cidr_table.is_empty() || ctx.enable_exit_node || ctx.no_tun,
-            TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => true,
-        }
-    }
-
     pub fn try_handle_peer_packet(
         &self,
         mode: TcpProxyMode,
         packet: &mut ZCPacket,
         ctx: TcpProxyPeerContext,
     ) -> TcpProxyPacketAction {
-        if !self.check_packet_from_peer_fast(mode, &ctx) {
+        if mode == TcpProxyMode::Tcp && !self.cidr_table.can_proxy(ctx.routing) {
             return TcpProxyPacketAction::Pass;
         }
 
@@ -419,9 +409,17 @@ impl TcpProxyEngine {
         };
 
         let (translated_src_port, new_syn) = if is_syn {
-            let Some(real_dst_ip) = self.real_dst_ip_for_mode(mode, dest_ip, is_exit_node, &ctx)
-            else {
-                return TcpProxyPacketAction::Pass;
+            let real_dst_ip = match mode {
+                TcpProxyMode::Tcp => {
+                    let Some(resolved) =
+                        self.cidr_table
+                            .resolve_peer_dst(dest_ip, is_exit_node, ctx.routing)
+                    else {
+                        return TcpProxyPacketAction::Pass;
+                    };
+                    resolved.real_dst
+                }
+                TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => dest_ip,
             };
             let real_dst = SocketAddr::V4(SocketAddrV4::new(real_dst_ip, dest_port));
             let Some((entry, new_syn)) = self.entry_for_syn(flow, real_dst) else {
@@ -668,10 +666,6 @@ impl TcpProxyEngine {
         self.conn_map.clear();
     }
 
-    pub fn cleanup_expired_syn(&self, timeout: Duration) {
-        self.cleanup_expired_entries(timeout, Duration::from_secs(10));
-    }
-
     pub fn cleanup_expired_entries(&self, syn_timeout: Duration, closed_retention: Duration) {
         self.flow_map.retain(|_, entry| {
             let expired = entry.start_time.elapsed() > syn_timeout
@@ -730,26 +724,6 @@ impl TcpProxyEngine {
     pub fn fake_local_ipv4(local_ip: &Ipv4Inet) -> Ipv4Addr {
         local_ip.first_address()
     }
-
-    fn real_dst_ip_for_mode(
-        &self,
-        mode: TcpProxyMode,
-        origin_ip: Ipv4Addr,
-        is_exit_node: bool,
-        ctx: &TcpProxyPeerContext,
-    ) -> Option<Ipv4Addr> {
-        match mode {
-            TcpProxyMode::Tcp => {
-                if let Some(real_ip) = self.cidr_table.lookup_v4(origin_ip) {
-                    return Some(real_ip);
-                }
-                let no_tun_local_virtual_ip = ctx.no_tun && Some(origin_ip) == ctx.virtual_ipv4;
-                ((ctx.enable_exit_node && is_exit_node) || no_tun_local_virtual_ip)
-                    .then_some(origin_ip)
-            }
-            TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => Some(origin_ip),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -777,10 +751,12 @@ mod tests {
     fn peer_ctx() -> TcpProxyPeerContext {
         TcpProxyPeerContext {
             local_inet: Some("10.144.144.204/24".parse().unwrap()),
-            virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+            routing: ProxyPeerRoutingContext {
+                virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+                enable_exit_node: false,
+                no_tun: false,
+            },
             local_port: 8899,
-            enable_exit_node: false,
-            no_tun: false,
             smoltcp_enabled: false,
         }
     }
@@ -954,7 +930,7 @@ mod tests {
             .unwrap()
             .set_exit_node(true);
         let mut real_ctx = peer_ctx();
-        real_ctx.enable_exit_node = true;
+        real_ctx.routing.enable_exit_node = true;
         assert_eq!(
             engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut real_request, real_ctx),
             TcpProxyPacketAction::Handled { new_syn: true }
@@ -1014,9 +990,9 @@ mod tests {
         };
         let after_close = capacities();
         assert!(after_close.iter().all(|capacity| *capacity >= 1024));
-        engine.cleanup_expired_syn(Duration::ZERO);
+        engine.cleanup_expired_entries(Duration::ZERO, Duration::from_secs(10));
         assert_eq!(capacities(), after_close);
-        engine.cleanup_expired_syn(Duration::ZERO);
+        engine.cleanup_expired_entries(Duration::ZERO, Duration::from_secs(10));
         assert_eq!(capacities(), [0; 3]);
     }
 
@@ -1104,7 +1080,7 @@ mod tests {
         for accepted in [false, true] {
             if accepted {
                 engine.accept_connection(translated_src, None).unwrap();
-                engine.cleanup_expired_syn(Duration::ZERO);
+                engine.cleanup_expired_entries(Duration::ZERO, Duration::from_secs(10));
             }
             let mut retry = build_tcp_packet(src, dst, true, false);
             assert_eq!(
@@ -1188,7 +1164,7 @@ mod tests {
             .accept_connection(accepted.translated_src, None)
             .unwrap();
 
-        engine.cleanup_expired_syn(Duration::ZERO);
+        engine.cleanup_expired_entries(Duration::ZERO, Duration::from_secs(10));
 
         assert_eq!(pending.state(), TcpNatEntryState::Closed);
         assert!(
@@ -1339,8 +1315,8 @@ mod tests {
         syn.mut_peer_manager_header().unwrap().set_exit_node(true);
 
         let mut disabled_ctx = peer_ctx();
-        disabled_ctx.enable_exit_node = false;
-        disabled_ctx.no_tun = true;
+        disabled_ctx.routing.enable_exit_node = false;
+        disabled_ctx.routing.no_tun = true;
         assert_eq!(
             engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut syn, disabled_ctx),
             TcpProxyPacketAction::Pass
@@ -1348,7 +1324,7 @@ mod tests {
         assert!(engine.conn_map.is_empty());
 
         let mut enabled_ctx = disabled_ctx;
-        enabled_ctx.enable_exit_node = true;
+        enabled_ctx.routing.enable_exit_node = true;
         assert_eq!(
             engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut syn, enabled_ctx),
             TcpProxyPacketAction::Handled { new_syn: true }

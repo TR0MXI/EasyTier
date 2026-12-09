@@ -5,6 +5,7 @@ use bytes::Bytes;
 use cidr::Ipv4Inet;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use super::cidr_table::ProxyPeerRoutingContext;
 use super::tcp_proxy_engine::TcpProxyMode;
 use super::udp_proxy_engine::UdpNatEntryId;
 
@@ -37,15 +38,19 @@ impl Default for ProxyRuntimeSnapshot {
     }
 }
 
+impl ProxyRuntimeSnapshot {
+    pub(crate) fn peer_routing(&self) -> ProxyPeerRoutingContext {
+        ProxyPeerRoutingContext {
+            virtual_ipv4: self.virtual_ipv4,
+            enable_exit_node: self.enable_exit_node,
+            no_tun: self.no_tun,
+        }
+    }
+}
+
 pub(crate) trait ProxyRuntimeInfo: Send + Sync {
     fn proxy_runtime_snapshot(&self) -> ProxyRuntimeSnapshot;
     fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool;
-}
-
-pub(crate) trait WrappedTcpDestinationRuntime: Send + Sync {
-    fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool;
-    fn no_tun(&self) -> bool;
-    fn should_deny_tcp_proxy(&self, dst: SocketAddr) -> bool;
 }
 
 #[async_trait::async_trait]
@@ -73,10 +78,7 @@ pub(crate) trait UdpProxyPolicy: ProxyRuntimeInfo {
 }
 
 #[async_trait::async_trait]
-pub(crate) trait UdpProxyRuntime: ProxyRuntimeInfo {
-    fn should_deny_udp_proxy(&self, dst: SocketAddr) -> bool;
-    fn udp_response_ipv4_mtu(&self) -> usize;
-
+pub(crate) trait UdpProxyRuntime: UdpProxyPolicy {
     async fn send_udp_to_socket(
         &self,
         entry_id: UdpNatEntryId,

@@ -97,61 +97,42 @@ impl DataPlaneIoDeadline {
         tokio::pin!(future);
         loop {
             let state = *deadline_rx.borrow_and_update();
-            match state {
-                IoDeadlineState::Expired => {
-                    if cancel.is_cancelled() {
+            if matches!(state, IoDeadlineState::Expired) {
+                if cancel.is_cancelled() {
+                    return Err(DataPlaneError::new(
+                        super::DataPlaneErrorKind::Cancelled,
+                        "data-plane operation cancelled",
+                    ));
+                }
+                return Err(DataPlaneError::deadline_exceeded());
+            }
+            let sleep = async {
+                match state {
+                    IoDeadlineState::At(instant) => time::sleep_until(instant).await,
+                    IoDeadlineState::None | IoDeadlineState::Expired => {
+                        std::future::pending::<()>().await
+                    }
+                }
+            };
+            tokio::pin!(sleep);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(DataPlaneError::new(
+                        super::DataPlaneErrorKind::Cancelled,
+                        "data-plane operation cancelled",
+                    ));
+                }
+                changed = deadline_rx.changed() => {
+                    if changed.is_err() {
                         return Err(DataPlaneError::new(
-                            super::DataPlaneErrorKind::Cancelled,
-                            "data-plane operation cancelled",
+                            super::DataPlaneErrorKind::HandleClosed,
+                            "data-plane resource is closed",
                         ));
                     }
-                    return Err(DataPlaneError::deadline_exceeded());
                 }
-                IoDeadlineState::None => {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            return Err(DataPlaneError::new(
-                                super::DataPlaneErrorKind::Cancelled,
-                                "data-plane operation cancelled",
-                            ));
-                        }
-                        changed = deadline_rx.changed() => {
-                            if changed.is_err() {
-                                return Err(DataPlaneError::new(
-                                    super::DataPlaneErrorKind::HandleClosed,
-                                    "data-plane resource is closed",
-                                ));
-                            }
-                        }
-                        result = &mut future => return result.map_err(Into::into),
-                    }
-                }
-                IoDeadlineState::At(instant) => {
-                    let sleep = time::sleep_until(instant);
-                    tokio::pin!(sleep);
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            return Err(DataPlaneError::new(
-                                super::DataPlaneErrorKind::Cancelled,
-                                "data-plane operation cancelled",
-                            ));
-                        }
-                        changed = deadline_rx.changed() => {
-                            if changed.is_err() {
-                                return Err(DataPlaneError::new(
-                                    super::DataPlaneErrorKind::HandleClosed,
-                                    "data-plane resource is closed",
-                                ));
-                            }
-                        }
-                        _ = &mut sleep => {
-                            return Err(DataPlaneError::deadline_exceeded());
-                        }
-                        result = &mut future => return result.map_err(Into::into),
-                    }
-                }
+                _ = &mut sleep => return Err(DataPlaneError::deadline_exceeded()),
+                result = &mut future => return result.map_err(Into::into),
             }
         }
     }

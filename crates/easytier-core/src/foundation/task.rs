@@ -90,7 +90,6 @@ pub struct PeerTaskManager<Launcher: PeerTaskLauncher> {
     launcher: Launcher,
     main_loop_task: Mutex<Option<AbortOnDropHandle<()>>>,
     peer_tasks: Arc<PeerTaskMap<Launcher>>,
-    run_signal: Arc<Notify>,
     external_signal: Option<Arc<ExternalTaskSignal>>,
 }
 
@@ -108,7 +107,6 @@ where
             launcher,
             main_loop_task: Mutex::new(None),
             peer_tasks: Arc::new(DashMap::new()),
-            run_signal: Arc::new(Notify::new()),
             external_signal,
         }
     }
@@ -120,7 +118,6 @@ where
         }
         let task = AbortOnDropHandle::new(tokio::spawn(Self::main_loop(
             self.launcher.clone(),
-            self.run_signal.clone(),
             self.external_signal.clone(),
             self.peer_tasks.clone(),
         )));
@@ -150,7 +147,6 @@ where
 
     async fn main_loop(
         launcher: L,
-        signal: Arc<Notify>,
         external_signal: Option<Arc<ExternalTaskSignal>>,
         peer_task_map: Arc<DashMap<C, AbortOnDropHandle<Result<T, Error>>>>,
     ) {
@@ -236,18 +232,15 @@ where
                     _ = crate::foundation::time::sleep(std::time::Duration::from_millis(
                         launcher.loop_interval_ms(),
                     )) => {},
-                    _ = signal.notified() => {},
                     _ = &mut notified => {
                         external_signal_version = Some(external_signal.version());
                     }
                 }
             } else {
-                select! {
-                    _ = crate::foundation::time::sleep(std::time::Duration::from_millis(
-                        launcher.loop_interval_ms(),
-                    )) => {},
-                    _ = signal.notified() => {}
-                }
+                crate::foundation::time::sleep(std::time::Duration::from_millis(
+                    launcher.loop_interval_ms(),
+                ))
+                .await;
             }
         }
     }

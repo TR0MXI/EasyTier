@@ -2,15 +2,13 @@ use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     fmt::Debug,
-    io,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 
 use async_trait::async_trait;
 use futures::{Sink, Stream};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{
@@ -33,88 +31,6 @@ type RingItem = SinkItem;
 pub type RingTunnelSocket = RingSocket<RingItem>;
 /// 环形发送队列的写入错误。
 pub type RingSinkSendError = RingSocketSendError<RingItem>;
-
-/// 将进程内环形端点适配为异步字节流。
-pub struct RingByteStream {
-    receiver: RingSocketReceiver<RingItem>,
-    sender: RingSocketSender<RingItem>,
-    buffered: Option<(RingItem, usize)>,
-}
-
-impl RingByteStream {
-    /// 拆分环形套接字，将其包装为异步字节流。
-    pub fn new(socket: Arc<RingTunnelSocket>) -> io::Result<Self> {
-        let (receiver, sender) = socket
-            .try_split()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(Self {
-            receiver,
-            sender,
-            buffered: None,
-        })
-    }
-}
-
-impl AsyncRead for RingByteStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buffer.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        loop {
-            if let Some((packet, offset)) = &mut self.buffered {
-                if *offset == packet.payload().len() {
-                    self.buffered = None;
-                    continue;
-                }
-                let remaining = &packet.payload()[*offset..];
-                let copy_len = remaining.len().min(buffer.remaining());
-                buffer.put_slice(&remaining[..copy_len]);
-                *offset += copy_len;
-                return Poll::Ready(Ok(()));
-            }
-
-            match ready!(Pin::new(&mut self.receiver).poll_next(cx)) {
-                Some(Ok(packet)) => self.buffered = Some((packet, 0)),
-                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error.to_string()))),
-                None => return Poll::Ready(Ok(())),
-            }
-        }
-    }
-}
-
-impl AsyncWrite for RingByteStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buffer.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        ready!(Pin::new(&mut self.sender).poll_ready(cx))
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        Pin::new(&mut self.sender)
-            .start_send(crate::packet::ZCPacket::new_with_payload(buffer))
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        Poll::Ready(Ok(buffer.len()))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.sender)
-            .poll_flush(cx)
-            .map_err(|error| io::Error::other(error.to_string()))
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.sender)
-            .poll_close(cx)
-            .map_err(|error| io::Error::other(error.to_string()))
-    }
-}
 
 /// 查找或注册进程内监听端点时的错误。
 #[derive(Debug, thiserror::Error)]
@@ -209,13 +125,21 @@ pub struct AcceptedRingSocket {
     pub remote_id: RingSocketId,
 }
 
+fn ring_socket_into_tunnel(
+    socket: Arc<RingTunnelSocket>,
+    local_id: RingSocketId,
+    remote_id: RingSocketId,
+) -> Box<dyn Tunnel> {
+    Box::new(RingTunnel::new(
+        socket,
+        Some(ring_tunnel_info(local_id, remote_id)),
+    ))
+}
+
 impl AcceptedRingSocket {
     /// 将连接及其地址转换为隧道。
     pub fn into_tunnel(self) -> Box<dyn Tunnel> {
-        Box::new(RingTunnel::new(
-            self.socket,
-            Some(ring_tunnel_info(self.local_id, self.remote_id)),
-        ))
+        ring_socket_into_tunnel(self.socket, self.local_id, self.remote_id)
     }
 }
 
@@ -232,10 +156,7 @@ pub struct DialedRingSocket {
 impl DialedRingSocket {
     /// 将连接及其地址转换为隧道。
     pub fn into_tunnel(self) -> Box<dyn Tunnel> {
-        Box::new(RingTunnel::new(
-            self.socket,
-            Some(ring_tunnel_info(self.local_id, self.remote_id)),
-        ))
+        ring_socket_into_tunnel(self.socket, self.local_id, self.remote_id)
     }
 }
 
@@ -256,11 +177,6 @@ impl Debug for RingTunnelSocketListener {
 }
 
 impl RingTunnelSocketListener {
-    /// 本地端点标识。
-    pub fn local_id(&self) -> RingSocketId {
-        self.local_id
-    }
-
     /// 等待新的进程内连接。
     pub async fn accept(&mut self) -> Result<AcceptedRingSocket, RingTunnelRegistryError> {
         let conn = self
@@ -356,15 +272,6 @@ impl RingSink {
         Self { id, inner }
     }
 
-    /// 尝试立即将包放入队列。
-    #[allow(
-        clippy::result_large_err,
-        reason = "return the queued packet to the caller without allocating on backpressure"
-    )]
-    pub fn try_send(&mut self, item: RingItem) -> Result<(), RingSinkSendError> {
-        self.inner.try_send(item)
-    }
-
     /// 尝试写入包，可使用队列预留容量；队列已满或关闭时返回错误。
     #[allow(
         clippy::result_large_err,
@@ -442,11 +349,6 @@ impl RingTunnel {
     pub fn new(socket: Arc<RingTunnelSocket>, info: Option<TunnelInfo>) -> Self {
         Self { socket, info }
     }
-
-    /// 已连接的环形套接字。
-    pub fn socket(&self) -> Arc<RingTunnelSocket> {
-        self.socket.clone()
-    }
 }
 
 impl Debug for RingTunnel {
@@ -496,10 +398,7 @@ pub fn create_ring_tunnel_pair() -> (Box<dyn Tunnel>, Box<dyn Tunnel>) {
 #[cfg(test)]
 mod tests {
     use futures::{SinkExt, StreamExt};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        time::{Duration, timeout},
-    };
+    use tokio::time::{Duration, timeout};
 
     use crate::packet::ZCPacket;
 
@@ -592,45 +491,5 @@ mod tests {
                 .await
                 .is_err()
         );
-    }
-
-    #[tokio::test]
-    async fn byte_stream_preserves_bytes_across_partial_reads() {
-        let (left, right) = RingTunnelSocket::pair(8);
-        let mut left = RingByteStream::new(left).unwrap();
-        let mut right = RingByteStream::new(right).unwrap();
-
-        timeout(Duration::from_millis(50), right.read(&mut []))
-            .await
-            .expect("zero-capacity read should not wait")
-            .unwrap();
-        left.write_all(b"abcdef").await.unwrap();
-
-        let mut prefix = [0; 2];
-        right.read_exact(&mut prefix).await.unwrap();
-        let mut suffix = [0; 4];
-        right.read_exact(&mut suffix).await.unwrap();
-        assert_eq!(&prefix, b"ab");
-        assert_eq!(&suffix, b"cdef");
-    }
-
-    #[tokio::test]
-    async fn byte_stream_skips_empty_packets_without_reporting_eof() {
-        let (left, right) = RingTunnelSocket::pair(8);
-        let (_left_receiver, mut left_sender) = left.split();
-        let mut right = RingByteStream::new(right).unwrap();
-
-        left_sender
-            .send(crate::packet::ZCPacket::new_with_payload(b""))
-            .await
-            .unwrap();
-        left_sender
-            .send(crate::packet::ZCPacket::new_with_payload(b"data"))
-            .await
-            .unwrap();
-
-        let mut received = [0; 4];
-        right.read_exact(&mut received).await.unwrap();
-        assert_eq!(&received, b"data");
     }
 }

@@ -60,6 +60,94 @@ pub(crate) fn should_skip_ipv4_proxy_packet(
     payload.len() < 20 || (payload[0] >> 4) != 4 || payload[9] != ip_protocol
 }
 
+#[cfg(feature = "proxy-packet")]
+pub(super) async fn forward_proxy_responses<P, R>(
+    mut response_rx: tokio::sync::mpsc::Receiver<crate::packet::ZCPacket>,
+    packets: std::sync::Weak<P>,
+    runtime: std::sync::Weak<R>,
+    protocol: &'static str,
+) where
+    P: peer::DatagramPeer,
+    R: traits::ProxyRuntimeInfo + 'static,
+{
+    while let Some(mut packet) = response_rx.recv().await {
+        let (Some(packets), Some(runtime)) = (packets.upgrade(), runtime.upgrade()) else {
+            break;
+        };
+        let latency_first = runtime.proxy_runtime_snapshot().latency_first;
+        drop(runtime);
+        let Some(hdr) = packet.mut_peer_manager_header() else {
+            continue;
+        };
+        hdr.set_latency_first(latency_first);
+        let dst_peer_id = hdr.to_peer_id.into();
+        tracing::trace!(?packet, ?dst_peer_id, protocol, "proxy response send");
+        if let Err(err) = packets.send_msg_for_proxy(packet, dst_peer_id).await {
+            tracing::error!(?err, protocol, "send proxy response to peer failed");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "proxy-packet"))]
+pub(super) fn build_test_icmp_echo_request(
+    source: std::net::Ipv4Addr,
+    destination: std::net::Ipv4Addr,
+    payload: &[u8],
+) -> crate::packet::ZCPacket {
+    use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet};
+
+    let mut bytes = vec![0_u8; 20 + 8 + payload.len()];
+    {
+        let mut request = Icmpv4Packet::new_unchecked(&mut bytes[20..]);
+        request.set_msg_type(Icmpv4Message::EchoRequest);
+        request.set_echo_ident(7);
+        request.set_echo_seq_no(11);
+        request.data_mut().copy_from_slice(payload);
+        request.fill_checksum();
+    }
+    {
+        let packet_len = bytes.len() as u16;
+        let mut ipv4 = Ipv4Packet::new_unchecked(&mut bytes);
+        ipv4.set_version(4);
+        ipv4.set_header_len(20);
+        ipv4.set_total_len(packet_len);
+        ipv4.set_hop_limit(64);
+        ipv4.set_next_header(IpProtocol::Icmp);
+        ipv4.set_src_addr(source);
+        ipv4.set_dst_addr(destination);
+        ipv4.fill_checksum();
+    }
+    let mut packet = crate::packet::ZCPacket::new_with_payload(&bytes);
+    packet.fill_peer_manager_hdr(101, 202, crate::packet::PacketType::Data as u8);
+    packet
+}
+
+#[cfg(all(test, feature = "proxy-packet"))]
+pub(super) fn build_test_udp_packet(
+    src: std::net::SocketAddrV4,
+    dst: std::net::SocketAddrV4,
+    payload: &[u8],
+) -> crate::packet::ZCPacket {
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+
+    let mut raw = vec![0_u8; 28 + payload.len()];
+    let mut ip = Ipv4Packet::new_unchecked(&mut raw);
+    ip.set_version(4);
+    ip.set_header_len(20);
+    ip.set_total_len((28 + payload.len()) as u16);
+    ip.set_next_header(IpProtocol::Udp);
+    ip.set_src_addr(*src.ip());
+    ip.set_dst_addr(*dst.ip());
+    let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+    udp.set_len((8 + payload.len()) as u16);
+    udp.set_src_port(src.port());
+    udp.set_dst_port(dst.port());
+    udp.payload_mut().copy_from_slice(payload);
+    let mut packet = crate::packet::ZCPacket::new_with_payload(&raw);
+    packet.fill_peer_manager_hdr(1, 2, crate::packet::PacketType::Data as u8);
+    packet
+}
+
 #[cfg(all(test, feature = "proxy-packet"))]
 pub(super) fn build_test_tcp_packet(
     src: std::net::SocketAddrV4,

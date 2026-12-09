@@ -20,7 +20,7 @@ pub trait PeerRpcManagerTransport: Send + Sync + 'static {
 }
 
 pub struct PeerRpcManager {
-    tspt: Arc<Box<dyn PeerRpcManagerTransport>>,
+    tspt: Arc<dyn PeerRpcManagerTransport>,
     bidirect_rpc: BidirectRpcManager,
     tasks: Mutex<JoinSet<()>>,
 }
@@ -36,7 +36,7 @@ impl std::fmt::Debug for PeerRpcManager {
 impl PeerRpcManager {
     pub fn new(tspt: impl PeerRpcManagerTransport) -> Self {
         Self {
-            tspt: Arc::new(Box::new(tspt)),
+            tspt: Arc::new(tspt),
             bidirect_rpc: BidirectRpcManager::new(),
             tasks: Mutex::new(JoinSet::new()),
         }
@@ -47,7 +47,7 @@ impl PeerRpcManager {
         T: Clone + RpcMetricsProvider,
     {
         Self {
-            tspt: Arc::new(Box::new(tspt)),
+            tspt: Arc::new(tspt),
             bidirect_rpc: BidirectRpcManager::new_with_stats_manager(stats_manager),
             tasks: Mutex::new(JoinSet::new()),
         }

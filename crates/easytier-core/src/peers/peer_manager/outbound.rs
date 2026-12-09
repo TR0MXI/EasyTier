@@ -164,11 +164,11 @@ impl PeerPacketIo {
     }
 
     fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
-        if let Some(peer) = self.peers.get_peer_by_id(peer_id) {
-            peer.has_directly_connected_conn()
-        } else {
-            self.foreign_network_client.get_peer_map().has_peer(peer_id)
-        }
+        super::admission::has_directly_connected_conn(
+            &self.peers,
+            &self.foreign_network_client,
+            peer_id,
+        )
     }
 
     fn mark_recent_traffic_with_policy(
@@ -789,7 +789,7 @@ impl PeerManagerCore {
     }
 
     /// 向代理指定的节点发送数据包。
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "proxy-packet", feature = "aes-gcm")))]
     pub async fn send_msg_for_proxy(
         &self,
         msg: ZCPacket,

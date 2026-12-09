@@ -19,7 +19,7 @@ pub use model::{
     CredentialCreateOptions, CredentialInfo, CredentialStorage, CredentialUpsertOptions,
     GeneratedCredential,
 };
-use model::{CredentialGrant, CredentialId, current_unix_timestamp};
+use model::{CredentialGrant, CredentialId, current_unix_timestamp, decode_pubkey_b64};
 
 #[derive(Default)]
 struct CredentialState {
@@ -32,17 +32,12 @@ struct CredentialState {
 }
 
 impl CredentialState {
-    fn decode_pubkey(encoded: &str) -> Option<[u8; 32]> {
-        let decoded = BASE64_STANDARD.decode(encoded).ok()?;
-        decoded.try_into().ok()
-    }
-
     fn rebuild_pubkey_index(&mut self) -> i64 {
         self.pubkey_index.clear();
         let mut earliest_expiry = i64::MAX;
         for entry in self.base.values().chain(self.managed.values()) {
             earliest_expiry = earliest_expiry.min(entry.expiry_unix);
-            if let Some(key) = Self::decode_pubkey(&entry.pubkey) {
+            if let Some(key) = decode_pubkey_b64(&entry.pubkey) {
                 self.pubkey_index
                     .entry(key)
                     .and_modify(|exp| *exp = (*exp).max(entry.expiry_unix))
@@ -50,7 +45,7 @@ impl CredentialState {
             }
         }
         for entry in self.ephemeral.values() {
-            if let Some(key) = Self::decode_pubkey(&entry.pubkey) {
+            if let Some(key) = decode_pubkey_b64(&entry.pubkey) {
                 self.pubkey_index.insert(key, i64::MAX);
             }
         }

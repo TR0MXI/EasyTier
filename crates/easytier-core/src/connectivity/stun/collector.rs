@@ -1,8 +1,10 @@
 //! 每个实例的 STUN 状态及后台探测任务。
 
+use atomic_shim::AtomicI64;
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::BTreeSet,
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
@@ -97,14 +99,14 @@ where
     dns: Arc<D>,
     udp_socket_context: SocketContext,
     tcp_socket_context: SocketContext,
-    stun_servers: Arc<RwLock<Vec<String>>>,
-    tcp_stun_servers: Arc<RwLock<Vec<String>>>,
-    stun_servers_v6: Arc<RwLock<Vec<String>>>,
-    tcp_stun_servers_v6: Vec<String>,
+    stun_servers: Arc<[String]>,
+    tcp_stun_servers: Arc<[String]>,
+    stun_servers_v6: Arc<[String]>,
+    tcp_stun_servers_v6: Arc<[String]>,
     udp_nat_test_result: Arc<RwLock<Option<StunNatTypeDetectResult>>>,
     tcp_nat_test_result: Arc<RwLock<Option<StunNatTypeDetectResult>>>,
     public_ipv6: Arc<RwLock<Option<Ipv6Addr>>>,
-    nat_test_result_time: Arc<RwLock<i64>>,
+    nat_test_result_time: Arc<AtomicI64>,
     redetect_tx: Arc<tokio::sync::watch::Sender<u64>>,
     tasks: Mutex<JoinSet<()>>,
     started: AtomicBool,
@@ -124,32 +126,11 @@ where
         tcp_stun_servers: Vec<String>,
         stun_servers_v6: Vec<String>,
     ) -> Self {
-        Self::new_with_socket_contexts(
+        Self::new_with_server_config(
             runtime,
             dns,
             socket_context.clone(),
             socket_context,
-            udp_stun_servers,
-            tcp_stun_servers,
-            stun_servers_v6,
-        )
-    }
-
-    /// 为探测指定各类套接字上下文。
-    pub fn new_with_socket_contexts(
-        runtime: Arc<R>,
-        dns: Arc<D>,
-        udp_socket_context: SocketContext,
-        tcp_socket_context: SocketContext,
-        udp_stun_servers: Vec<String>,
-        tcp_stun_servers: Vec<String>,
-        stun_servers_v6: Vec<String>,
-    ) -> Self {
-        Self::new_with_server_config(
-            runtime,
-            dns,
-            udp_socket_context,
-            tcp_socket_context,
             StunServerConfig {
                 udp_servers: udp_stun_servers,
                 tcp_servers: tcp_stun_servers,
@@ -172,14 +153,14 @@ where
             dns,
             udp_socket_context,
             tcp_socket_context,
-            stun_servers: Arc::new(RwLock::new(servers.udp_servers)),
-            tcp_stun_servers: Arc::new(RwLock::new(servers.tcp_servers)),
-            stun_servers_v6: Arc::new(RwLock::new(servers.udp_v6_servers)),
-            tcp_stun_servers_v6: servers.tcp_v6_servers,
+            stun_servers: Arc::from(servers.udp_servers),
+            tcp_stun_servers: Arc::from(servers.tcp_servers),
+            stun_servers_v6: Arc::from(servers.udp_v6_servers),
+            tcp_stun_servers_v6: Arc::from(servers.tcp_v6_servers),
             udp_nat_test_result: Arc::new(RwLock::new(None)),
             tcp_nat_test_result: Arc::new(RwLock::new(None)),
             public_ipv6: Arc::new(RwLock::new(None)),
-            nat_test_result_time: Arc::new(RwLock::new(unix_timestamp())),
+            nat_test_result_time: Arc::new(AtomicI64::new(unix_timestamp())),
             redetect_tx: Arc::new(tokio::sync::watch::channel(0u64).0),
             tasks: Mutex::new(JoinSet::new()),
             started: AtomicBool::new(false),
@@ -192,43 +173,13 @@ where
         dns: Arc<D>,
         socket_context: SocketContext,
     ) -> Self {
-        Self::new_with_default_servers_and_socket_contexts(
+        Self::new_with_server_config(
             runtime,
             dns,
             socket_context.clone(),
             socket_context,
-        )
-    }
-
-    /// 使用默认服务器和指定套接字上下文。
-    pub fn new_with_default_servers_and_socket_contexts(
-        runtime: Arc<R>,
-        dns: Arc<D>,
-        udp_socket_context: SocketContext,
-        tcp_socket_context: SocketContext,
-    ) -> Self {
-        Self::new_with_server_config(
-            runtime,
-            dns,
-            udp_socket_context,
-            tcp_socket_context,
             StunServerConfig::default(),
         )
-    }
-
-    /// 更新 IPv4 UDP 服务器列表。
-    pub fn set_stun_servers(&self, stun_servers: Vec<String>) {
-        *self.stun_servers.write() = stun_servers;
-    }
-
-    /// 更新 IPv6 UDP 服务器列表。
-    pub fn set_stun_servers_v6(&self, stun_servers_v6: Vec<String>) {
-        *self.stun_servers_v6.write() = stun_servers_v6;
-    }
-
-    /// 更新 TCP STUN 服务器列表。
-    pub fn set_tcp_stun_servers(&self, stun_servers: Vec<String>) {
-        *self.tcp_stun_servers.write() = stun_servers;
     }
 
     /// 返回默认 IPv4 UDP 服务器列表。
@@ -320,7 +271,7 @@ where
         self.tasks.lock().spawn(async move {
             loop {
                 let _ = redetect_rx.borrow_and_update();
-                let servers = sampled_servers(&stun_servers.read());
+                let servers = sampled_servers(&stun_servers);
                 let detector = UdpNatTypeDetector::new(
                     runtime.clone(),
                     dns.clone(),
@@ -351,7 +302,7 @@ where
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
-                    *nat_test_time.write() = unix_timestamp();
+                    nat_test_time.store(unix_timestamp(), Ordering::Relaxed);
                     let completed_extra_test = result.extra_bind_test.is_some();
                     *udp_nat_test_result.write() = Some(result);
                     if nat_type != NatType::Unknown
@@ -361,16 +312,8 @@ where
                     }
                 }
 
-                if redetect_rx.has_changed().unwrap_or(false) {
-                    continue;
-                }
-                tokio::select! {
-                    res = redetect_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                    }
-                    _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
+                if !wait_for_redetect_or_sleep(&mut redetect_rx, sleep_sec).await {
+                    break;
                 }
             }
         });
@@ -385,7 +328,7 @@ where
         self.tasks.lock().spawn(async move {
             loop {
                 let _ = redetect_rx.borrow_and_update();
-                let servers = sampled_servers(&tcp_stun_servers.read());
+                let servers = sampled_servers(&tcp_stun_servers);
                 let detector = TcpNatTypeDetector::new(
                     runtime.clone(),
                     dns.clone(),
@@ -398,7 +341,7 @@ where
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
-                    *nat_test_time.write() = unix_timestamp();
+                    nat_test_time.store(unix_timestamp(), Ordering::Relaxed);
                     let nat_type = result.nat_type();
                     *tcp_nat_test_result.write() = Some(result);
                     if nat_type != NatType::Unknown {
@@ -406,16 +349,8 @@ where
                     }
                 }
 
-                if redetect_rx.has_changed().unwrap_or(false) {
-                    continue;
-                }
-                tokio::select! {
-                    res = redetect_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                    }
-                    _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
+                if !wait_for_redetect_or_sleep(&mut redetect_rx, sleep_sec).await {
+                    break;
                 }
             }
         });
@@ -432,12 +367,11 @@ where
             let mut consecutive_failures: u32 = 0;
             loop {
                 let _ = redetect_rx.borrow_and_update();
-                let servers = stun_servers_v6.read().clone();
                 let mut ip = Self::get_public_ipv6(
                     runtime.clone(),
                     dns.clone(),
                     udp_socket_context.clone(),
-                    &servers,
+                    &stun_servers_v6,
                 )
                 .await;
                 if ip.is_none() && !tcp_stun_servers_v6.is_empty() {
@@ -465,16 +399,8 @@ where
                         60
                     }
                 };
-                if redetect_rx.has_changed().unwrap_or(false) {
-                    continue;
-                }
-                tokio::select! {
-                    res = redetect_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                    }
-                    _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
+                if !wait_for_redetect_or_sleep(&mut redetect_rx, sleep_sec).await {
+                    break;
                 }
             }
         });
@@ -516,7 +442,7 @@ where
                 .as_ref()
                 .map(|result| result.nat_type() as i32)
                 .unwrap_or(NatType::Unknown as i32),
-            last_update_time: *self.nat_test_result_time.read(),
+            last_update_time: self.nat_test_result_time.load(Ordering::Relaxed),
             public_ip: public_ip.into_iter().collect(),
             min_port: udp_result
                 .as_ref()
@@ -544,34 +470,14 @@ where
     }
 
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr> {
-        self.start_stun_routine();
-        let cached = self
-            .tcp_nat_test_result
-            .read()
-            .clone()
-            .map(|result| result.collect_available_stun_server())
-            .unwrap_or_default();
-        let configured = self.tcp_stun_servers.read().clone();
-        let tried_cached = !cached.is_empty();
-        let servers = if tried_cached {
-            cached
-        } else {
-            self.resolve_fallback_probe_servers(&self.tcp_socket_context, configured.clone(), &[])
-                .await
-        };
-
-        if let Some(addr) = self.try_tcp_port_mapping(&servers, local_port).await {
-            return Ok(addr);
-        }
-        if tried_cached {
-            let fallback = self
-                .resolve_fallback_probe_servers(&self.tcp_socket_context, configured, &servers)
-                .await;
-            if let Some(addr) = self.try_tcp_port_mapping(&fallback, local_port).await {
-                return Ok(addr);
-            }
-        }
-        anyhow::bail!("no TCP STUN mapping found")
+        self.probe_port_mapping(
+            &self.tcp_nat_test_result,
+            &self.tcp_stun_servers,
+            &self.tcp_socket_context,
+            |servers| async move { self.try_tcp_port_mapping(&servers, local_port).await },
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no TCP STUN mapping found"))
     }
 
     fn update_stun_info(&self) {
@@ -590,34 +496,17 @@ where
         &self,
         socket: Arc<<R as VirtualUdpSocketFactory>::Socket>,
     ) -> anyhow::Result<SocketAddr> {
-        self.start_stun_routine();
-        let cached = self
-            .udp_nat_test_result
-            .read()
-            .clone()
-            .map(|result| result.collect_available_stun_server())
-            .unwrap_or_default();
-        let configured = self.stun_servers.read().clone();
-        let tried_cached = !cached.is_empty();
-        let servers = if tried_cached {
-            cached
-        } else {
-            self.resolve_fallback_probe_servers(&self.udp_socket_context, configured.clone(), &[])
-                .await
-        };
-
-        if let Some(addr) = hedge_udp_port_mapping(socket.clone(), &servers).await {
-            return Ok(addr);
-        }
-        if tried_cached {
-            let fallback = self
-                .resolve_fallback_probe_servers(&self.udp_socket_context, configured, &servers)
-                .await;
-            if let Some(addr) = hedge_udp_port_mapping(socket, &fallback).await {
-                return Ok(addr);
-            }
-        }
-        anyhow::bail!("no UDP STUN mapping found")
+        self.probe_port_mapping(
+            &self.udp_nat_test_result,
+            &self.stun_servers,
+            &self.udp_socket_context,
+            |servers| {
+                let socket = socket.clone();
+                async move { hedge_udp_port_mapping(socket, &servers).await }
+            },
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no UDP STUN mapping found"))
     }
 }
 
@@ -626,6 +515,38 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
+    async fn probe_port_mapping<F, Fut>(
+        &self,
+        cached_result: &RwLock<Option<StunNatTypeDetectResult>>,
+        configured: &[String],
+        socket_context: &SocketContext,
+        mut probe: F,
+    ) -> Option<SocketAddr>
+    where
+        F: FnMut(Vec<SocketAddr>) -> Fut,
+        Fut: Future<Output = Option<SocketAddr>>,
+    {
+        self.start_stun_routine();
+        let cached = cached_result
+            .read()
+            .as_ref()
+            .map(StunNatTypeDetectResult::collect_available_stun_server)
+            .unwrap_or_default();
+        if cached.is_empty() {
+            let servers = self
+                .resolve_fallback_probe_servers(socket_context, configured, &[])
+                .await;
+            return probe(servers).await;
+        }
+        if let Some(addr) = probe(cached.clone()).await {
+            return Some(addr);
+        }
+        let fallback = self
+            .resolve_fallback_probe_servers(socket_context, configured, &cached)
+            .await;
+        probe(fallback).await
+    }
+
     async fn try_tcp_port_mapping(
         &self,
         servers: &[SocketAddr],
@@ -654,14 +575,14 @@ where
     async fn resolve_fallback_probe_servers(
         &self,
         socket_context: &SocketContext,
-        fallback_hosts: Vec<String>,
+        fallback_hosts: &[String],
         exclude: &[SocketAddr],
     ) -> Vec<SocketAddr> {
         let mut servers = Vec::new();
         let mut resolver = HostResolverIter::new(
             self.dns.clone(),
             socket_context.clone().with_ip_version(IpVersion::V4),
-            fallback_hosts,
+            fallback_hosts.to_vec(),
             2,
             false,
         );
@@ -728,6 +649,19 @@ where
     result.ok()
 }
 
+async fn wait_for_redetect_or_sleep(
+    redetect_rx: &mut tokio::sync::watch::Receiver<u64>,
+    sleep_sec: u64,
+) -> bool {
+    if redetect_rx.has_changed().unwrap_or(false) {
+        return true;
+    }
+    tokio::select! {
+        res = redetect_rx.changed() => res.is_ok(),
+        _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => true,
+    }
+}
+
 fn sampled_servers(servers: &[String]) -> Vec<String> {
     servers
         .iter()
@@ -743,21 +677,20 @@ fn unix_timestamp() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        io,
-        pin::Pin,
-        task::{Context, Poll},
-    };
+    use std::{collections::VecDeque, io};
 
     use bytecodec::{DecodeExt as _, EncodeExt as _};
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-    use crate::host::dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord};
-    use crate::socket::{
-        NetNamespace,
-        tcp::{TcpConnectOptions, VirtualTcpSocket, VirtualTcpSocketFactory},
-        udp::{UdpBindOptions, UdpSocketPurpose},
+    use crate::{
+        host::{
+            dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord},
+            testkit::TestTcpSocket,
+        },
+        socket::{
+            NetNamespace,
+            tcp::{TcpConnectOptions, VirtualTcpSocketFactory},
+            udp::{UdpBindOptions, UdpSocketPurpose},
+        },
     };
 
     use crate::packet::stun::Attribute;
@@ -814,46 +747,6 @@ mod tests {
         }
     }
 
-    struct MockTcpSocket(tokio::io::DuplexStream);
-
-    impl AsyncRead for MockTcpSocket {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for MockTcpSocket {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_flush(cx)
-        }
-
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_shutdown(cx)
-        }
-    }
-
-    impl VirtualTcpSocket for MockTcpSocket {
-        fn local_addr(&self) -> io::Result<SocketAddr> {
-            Ok("127.0.0.1:40000".parse().unwrap())
-        }
-
-        fn peer_addr(&self) -> io::Result<SocketAddr> {
-            Ok("127.0.0.1:3478".parse().unwrap())
-        }
-    }
-
     #[derive(Default)]
     struct MockRuntime {
         udp_binds: Mutex<Vec<UdpBindOptions>>,
@@ -876,7 +769,7 @@ mod tests {
 
     #[async_trait]
     impl VirtualTcpSocketFactory for MockRuntime {
-        type Socket = MockTcpSocket;
+        type Socket = TestTcpSocket;
 
         async fn connect_tcp(&self, _options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
             anyhow::bail!("TCP is not used by this test")
@@ -931,14 +824,17 @@ mod tests {
         let tcp_context = SocketContext::default()
             .with_socket_mark(Some(22))
             .with_netns(Some(NetNamespace::new("tcp-instance")));
-        let collector = StunInfoCollector::new_with_socket_contexts(
+        let collector = StunInfoCollector::new_with_server_config(
             Arc::new(MockRuntime::default()),
             Arc::new(MockDns),
             udp_context.clone(),
             tcp_context.clone(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
+            StunServerConfig {
+                udp_servers: Vec::new(),
+                tcp_servers: Vec::new(),
+                udp_v6_servers: Vec::new(),
+                tcp_v6_servers: Vec::new(),
+            },
         );
 
         assert_eq!(collector.udp_socket_context, udp_context);

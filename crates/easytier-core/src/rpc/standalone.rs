@@ -166,19 +166,11 @@ where
         let hook = self.hook.take().unwrap_or_else(|| Arc::new(DefaultHook));
         let rx_timeout = self.rx_timeout;
 
-        if let Err(error) = listener.listen().await.with_context(|| "failed to listen") {
-            drop(listener);
-            drop(binding_guard);
-            return Err(error.into());
-        }
-        let guard = match on_bound(&listener.local_url()) {
-            Ok(guard) => guard,
-            Err(error) => {
-                drop(listener);
-                drop(binding_guard);
-                return Err(error);
-            }
-        };
+        listener
+            .listen()
+            .await
+            .with_context(|| "failed to listen")?;
+        let guard = on_bound(&listener.local_url())?;
         drop(binding_guard);
         let bound_listener = BoundListener {
             listener,
@@ -304,6 +296,7 @@ mod tests {
         accept_tracker: Option<Arc<AcceptTracker>>,
     }
 
+    #[derive(Default)]
     struct BoundUrlListener {
         listening: bool,
         drop_order: Option<Arc<Mutex<Vec<&'static str>>>>,
@@ -511,13 +504,19 @@ mod tests {
         }
     }
 
+    async fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) {
+        timeout(limit, async {
+            while !condition() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn serve_reports_the_actual_bound_listener_url() {
-        let mut server = StandAloneServer::new(BoundUrlListener {
-            listening: false,
-            drop_order: None,
-            binding_guard_alive: None,
-        });
+        let mut server = StandAloneServer::new(BoundUrlListener::default());
         let mut bound_url = None;
 
         server
@@ -537,11 +536,9 @@ mod tests {
     #[tokio::test]
     async fn binding_guard_covers_listen_and_bound_guard_creation() {
         let binding_guard_alive = Arc::new(AtomicBool::new(true));
-        let mut server = StandAloneServer::new(BoundUrlListener {
-            listening: false,
-            drop_order: None,
-            binding_guard_alive: Some(binding_guard_alive.clone()),
-        });
+        let mut listener = BoundUrlListener::default();
+        listener.binding_guard_alive = Some(binding_guard_alive.clone());
+        let mut server = StandAloneServer::new(listener);
 
         server
             .serve_with_bound_listener(TestBindingGuard(binding_guard_alive.clone()), |_| {
@@ -557,11 +554,9 @@ mod tests {
     #[tokio::test]
     async fn listener_drops_before_its_bound_resource_guard() {
         let drop_order = Arc::new(Mutex::new(Vec::new()));
-        let mut server = StandAloneServer::new(BoundUrlListener {
-            listening: false,
-            drop_order: Some(drop_order.clone()),
-            binding_guard_alive: None,
-        });
+        let mut listener = BoundUrlListener::default();
+        listener.drop_order = Some(drop_order.clone());
+        let mut server = StandAloneServer::new(listener);
         server
             .serve_with_bound_listener((), |_| Ok(TestProtectionLease(drop_order.clone())))
             .await
@@ -596,23 +591,11 @@ mod tests {
         let (client, accepted) = create_ring_tunnel_pair();
         sender.send(accepted).await.unwrap();
 
-        timeout(Duration::from_secs(1), async {
-            while server.inflight_server() != 1 {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until(Duration::from_secs(1), || server.inflight_server() == 1).await;
         assert_eq!(hook.connected.load(Ordering::Relaxed), 1);
 
         drop(client);
-        timeout(Duration::from_secs(1), async {
-            while server.inflight_server() != 0 {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until(Duration::from_secs(1), || server.inflight_server() == 0).await;
         assert_eq!(hook.disconnected.load(Ordering::Relaxed), 1);
     }
 
@@ -631,23 +614,14 @@ mod tests {
         let (client, accepted) = create_ring_tunnel_pair();
         sender.send(accepted).await.unwrap();
         drop(sender);
-        timeout(Duration::from_secs(4), async {
-            while tracker.started.load(Ordering::Relaxed) < 3 {
-                sleep(Duration::from_millis(10)).await;
-            }
+        wait_until(Duration::from_secs(4), || {
+            tracker.started.load(Ordering::Relaxed) >= 3
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(server.inflight_server(), 1);
 
         drop(client);
-        timeout(Duration::from_secs(2), async {
-            while server.inflight_server() != 0 {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the accepted client must finish its disconnect hook");
+        wait_until(Duration::from_secs(2), || server.inflight_server() == 0).await;
         assert_eq!(hook.disconnected.load(Ordering::Relaxed), 1);
     }
 
@@ -663,23 +637,14 @@ mod tests {
 
         let (client, accepted) = create_ring_tunnel_pair();
         sender.send(accepted).await.unwrap();
-        timeout(Duration::from_secs(1), async {
-            while tracker.started.load(Ordering::Relaxed) < 2 {
-                sleep(Duration::from_millis(10)).await;
-            }
+        wait_until(Duration::from_secs(1), || {
+            tracker.started.load(Ordering::Relaxed) >= 2
         })
-        .await
-        .unwrap();
+        .await;
 
         drop(client);
-        timeout(Duration::from_secs(1), async {
-            while server.inflight_server() != 0 {
-                sleep(Duration::from_millis(10)).await;
-            }
-            sleep(Duration::from_millis(20)).await;
-        })
-        .await
-        .unwrap();
+        wait_until(Duration::from_secs(1), || server.inflight_server() == 0).await;
+        sleep(Duration::from_millis(20)).await;
 
         assert_eq!(tracker.started.load(Ordering::Relaxed), 2);
         assert_eq!(tracker.cancelled.load(Ordering::Relaxed), 0);

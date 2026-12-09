@@ -109,11 +109,16 @@ impl<H: VirtualTcpSocketFactory> CoreManualEndpointResolver<H> {
         )
         .await?;
         let candidates = interleave_happy_eyeballs(addrs, MAX_HTTP_DISCOVERY_CANDIDATES);
-        if candidates.is_empty() {
-            anyhow::bail!("no HTTP discovery address candidates");
-        }
         if candidates.len() == 1 {
-            return self.resolve_http_addr(url, candidates[0]).await;
+            return resolve_http_single_addr(
+                self.host.clone(),
+                config.http_tcp_bind.clone(),
+                config.user_agent.clone(),
+                config.network_name.clone(),
+                url,
+                candidates[0],
+            )
+            .await;
         }
 
         crate::connectivity::resolve::race_staggered(
@@ -144,18 +149,6 @@ impl<H: VirtualTcpSocketFactory> CoreManualEndpointResolver<H> {
         .map_err(|last| {
             last.unwrap_or_else(|| anyhow::anyhow!("no HTTP discovery address candidates"))
         })
-    }
-
-    async fn resolve_http_addr(&self, url: &Url, addr: SocketAddr) -> anyhow::Result<Url> {
-        resolve_http_single_addr(
-            self.host.clone(),
-            self.config.http_tcp_bind.clone(),
-            self.config.user_agent.clone(),
-            self.config.network_name.clone(),
-            url,
-            addr,
-        )
-        .await
     }
 }
 

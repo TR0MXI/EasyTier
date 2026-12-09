@@ -520,39 +520,68 @@ mod tests {
         }
     }
 
-    struct RecordingWrappedTransportEngine {
-        name: &'static str,
-        fail_start: bool,
-        events: Arc<Mutex<Vec<String>>>,
-    }
-
-    struct CancelOnceStopEngine {
-        stop_calls: AtomicUsize,
-        stop_entered: Notify,
-        release_first_stop: Notify,
-        events: Arc<Mutex<Vec<String>>>,
-    }
-
     #[derive(Default)]
-    struct AbortOncePrepareEngine {
+    struct TestWrappedTransportEngine {
+        name: Option<&'static str>,
+        include_directions_in_event: bool,
+        expect_both_directions: bool,
+        fail_start: bool,
+        suspend_first_prepare: bool,
+        suspend_first_stop: bool,
         prepare_calls: AtomicUsize,
         activate_calls: AtomicUsize,
         stop_calls: AtomicUsize,
         first_prepare_entered: Notify,
-    }
-
-    #[derive(Default)]
-    struct RecordingDatagramEngine {
+        stop_entered: Notify,
+        release_first_stop: Notify,
+        events: Option<Arc<Mutex<Vec<String>>>>,
         injections: Mutex<Vec<(WrappedTransportRole, u32, Bytes)>>,
     }
 
+    impl TestWrappedTransportEngine {
+        fn record(&self, event: String) {
+            if let Some(events) = &self.events {
+                events.lock().unwrap().push(event);
+            }
+        }
+    }
+
     #[async_trait]
-    impl WrappedTransportEngine for RecordingDatagramEngine {
-        async fn prepare(&self, _options: WrappedTransportEngineStart) -> anyhow::Result<()> {
+    impl WrappedTransportEngine for TestWrappedTransportEngine {
+        async fn prepare(&self, options: WrappedTransportEngineStart) -> anyhow::Result<()> {
+            let call = self.prepare_calls.fetch_add(1, Ordering::AcqRel);
+            if self.expect_both_directions {
+                assert_eq!(
+                    options.directions,
+                    WrappedTransportDirections {
+                        source: true,
+                        destination: true,
+                    }
+                );
+            }
+            if let Some(name) = self.name {
+                let d = options.directions;
+                self.record(if self.include_directions_in_event {
+                    format!("prepare:{name}:{}:{}", d.source, d.destination)
+                } else {
+                    format!("prepare:{name}")
+                });
+            }
+            if self.suspend_first_prepare && call == 0 {
+                self.first_prepare_entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if self.fail_start {
+                anyhow::bail!("{} start failed", self.name.unwrap_or("test"));
+            }
             Ok(())
         }
 
         async fn activate(&self) -> anyhow::Result<()> {
+            self.activate_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(name) = self.name {
+                self.record(format!("activate:{name}"));
+            }
             Ok(())
         }
 
@@ -574,139 +603,18 @@ mod tests {
             &self,
             _request: WrappedTransportConnect,
         ) -> anyhow::Result<Box<dyn TcpProxyStream>> {
-            anyhow::bail!("recording engine does not open streams")
-        }
-
-        async fn stop(&self) {}
-    }
-
-    #[async_trait]
-    impl WrappedTransportEngine for CancelOnceStopEngine {
-        async fn prepare(&self, options: WrappedTransportEngineStart) -> anyhow::Result<()> {
-            self.events.lock().unwrap().push("prepare:blocking".into());
-            assert_eq!(
-                options.directions,
-                WrappedTransportDirections {
-                    source: true,
-                    destination: true,
-                }
-            );
-            Ok(())
-        }
-
-        async fn activate(&self) -> anyhow::Result<()> {
-            self.events.lock().unwrap().push("activate:blocking".into());
-            Ok(())
-        }
-
-        async fn inject_peer_datagram(
-            &self,
-            _role: WrappedTransportRole,
-            _from_peer_id: u32,
-            _payload: Bytes,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        #[cfg(feature = "proxy-packet")]
-        async fn connect_source(
-            &self,
-            _request: WrappedTransportConnect,
-        ) -> anyhow::Result<Box<dyn TcpProxyStream>> {
-            anyhow::bail!("blocking engine does not open streams")
+            anyhow::bail!("test engine does not open streams")
         }
 
         async fn stop(&self) {
             let call = self.stop_calls.fetch_add(1, Ordering::AcqRel);
-            self.events.lock().unwrap().push("stop:blocking".into());
-            if call == 0 {
+            if let Some(name) = self.name {
+                self.record(format!("stop:{name}"));
+            }
+            if self.suspend_first_stop && call == 0 {
                 self.stop_entered.notify_one();
                 self.release_first_stop.notified().await;
             }
-        }
-    }
-
-    #[async_trait]
-    impl WrappedTransportEngine for AbortOncePrepareEngine {
-        async fn prepare(&self, _options: WrappedTransportEngineStart) -> anyhow::Result<()> {
-            if self.prepare_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-                self.first_prepare_entered.notify_one();
-                std::future::pending::<()>().await;
-            }
-            Ok(())
-        }
-
-        async fn activate(&self) -> anyhow::Result<()> {
-            self.activate_calls.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        }
-
-        async fn inject_peer_datagram(
-            &self,
-            _role: WrappedTransportRole,
-            _from_peer_id: u32,
-            _payload: Bytes,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        #[cfg(feature = "proxy-packet")]
-        async fn connect_source(
-            &self,
-            _request: WrappedTransportConnect,
-        ) -> anyhow::Result<Box<dyn TcpProxyStream>> {
-            anyhow::bail!("blocking engine does not open streams")
-        }
-
-        async fn stop(&self) {
-            self.stop_calls.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    #[async_trait]
-    impl WrappedTransportEngine for RecordingWrappedTransportEngine {
-        async fn prepare(&self, options: WrappedTransportEngineStart) -> anyhow::Result<()> {
-            let directions = options.directions;
-            self.events.lock().unwrap().push(format!(
-                "prepare:{}:{}:{}",
-                self.name, directions.source, directions.destination
-            ));
-            if self.fail_start {
-                anyhow::bail!("{} start failed", self.name);
-            }
-            Ok(())
-        }
-
-        async fn activate(&self) -> anyhow::Result<()> {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("activate:{}", self.name));
-            Ok(())
-        }
-
-        async fn inject_peer_datagram(
-            &self,
-            _role: WrappedTransportRole,
-            _from_peer_id: u32,
-            _payload: Bytes,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        #[cfg(feature = "proxy-packet")]
-        async fn connect_source(
-            &self,
-            _request: WrappedTransportConnect,
-        ) -> anyhow::Result<Box<dyn TcpProxyStream>> {
-            anyhow::bail!("recording engine does not open streams")
-        }
-
-        async fn stop(&self) {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("stop:{}", self.name));
         }
     }
 
@@ -715,10 +623,12 @@ mod tests {
         fail_start: bool,
         events: &Arc<Mutex<Vec<String>>>,
     ) -> Arc<dyn WrappedTransportEngine> {
-        Arc::new(RecordingWrappedTransportEngine {
-            name,
+        Arc::new(TestWrappedTransportEngine {
+            name: Some(name),
+            include_directions_in_event: true,
             fail_start,
-            events: events.clone(),
+            events: Some(events.clone()),
+            ..Default::default()
         })
     }
 
@@ -765,7 +675,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_filter_maps_packet_role_and_releases_stale_engine() {
-        let engine = Arc::new(RecordingDatagramEngine::default());
+        let engine = Arc::new(TestWrappedTransportEngine::default());
         let dyn_engine: Arc<dyn WrappedTransportEngine> = engine.clone();
         let filter = WrappedTransportPeerFilter {
             engine: Arc::downgrade(&dyn_engine),
@@ -1022,11 +932,12 @@ mod tests {
     #[tokio::test]
     async fn module_retries_cleanup_after_stop_is_cancelled() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let blocking = Arc::new(CancelOnceStopEngine {
-            stop_calls: AtomicUsize::new(0),
-            stop_entered: Notify::new(),
-            release_first_stop: Notify::new(),
-            events: events.clone(),
+        let blocking = Arc::new(TestWrappedTransportEngine {
+            name: Some("blocking"),
+            expect_both_directions: true,
+            suspend_first_stop: true,
+            events: Some(events.clone()),
+            ..Default::default()
         });
         let runtime = wrapped_transport_runtime(
             WrappedTransportDirections {
@@ -1075,7 +986,10 @@ mod tests {
     #[tokio::test]
     async fn module_cleans_partial_start_before_retry() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let blocking = Arc::new(AbortOncePrepareEngine::default());
+        let blocking = Arc::new(TestWrappedTransportEngine {
+            suspend_first_prepare: true,
+            ..Default::default()
+        });
         let runtime = wrapped_transport_runtime(
             WrappedTransportDirections {
                 source: true,

@@ -4,73 +4,25 @@ use crate::packet::{StandardAeadTail, ZCPacket};
 
 use super::{Encryptor, Error, aead_decrypt_packet, aead_encrypt_packet};
 
-#[derive(Clone)]
-pub struct RingCipher {
-    cipher: RingCipherKind,
-}
-
-enum RingCipherKind {
-    Aes128Gcm(LessSafeKey, [u8; 16]),
-    Aes256Gcm(LessSafeKey, [u8; 32]),
-    ChaCha20Poly1305(LessSafeKey, [u8; 32]),
-}
-
-impl RingCipherKind {
-    fn make_key(algorithm: &'static aead::Algorithm, key: &[u8]) -> LessSafeKey {
-        LessSafeKey::new(UnboundKey::new(algorithm, key).expect("fixed-size key matches algorithm"))
-    }
-
-    fn key(&self) -> &LessSafeKey {
-        match self {
-            Self::Aes128Gcm(cipher, _)
-            | Self::Aes256Gcm(cipher, _)
-            | Self::ChaCha20Poly1305(cipher, _) => cipher,
-        }
-    }
-}
-
-impl Clone for RingCipherKind {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Aes128Gcm(_, key) => {
-                Self::Aes128Gcm(Self::make_key(&aead::AES_128_GCM, key), *key)
-            }
-            Self::Aes256Gcm(_, key) => {
-                Self::Aes256Gcm(Self::make_key(&aead::AES_256_GCM, key), *key)
-            }
-            Self::ChaCha20Poly1305(_, key) => {
-                Self::ChaCha20Poly1305(Self::make_key(&aead::CHACHA20_POLY1305, key), *key)
-            }
-        }
-    }
-}
+pub struct RingCipher(LessSafeKey);
 
 impl RingCipher {
+    fn from_key(algorithm: &'static aead::Algorithm, key: &[u8]) -> Self {
+        Self(LessSafeKey::new(
+            UnboundKey::new(algorithm, key).expect("fixed-size key matches algorithm"),
+        ))
+    }
+
     pub fn new_aes128_gcm(key: [u8; 16]) -> Self {
-        Self {
-            cipher: RingCipherKind::Aes128Gcm(
-                RingCipherKind::make_key(&aead::AES_128_GCM, &key),
-                key,
-            ),
-        }
+        Self::from_key(&aead::AES_128_GCM, &key)
     }
 
     pub fn new_aes256_gcm(key: [u8; 32]) -> Self {
-        Self {
-            cipher: RingCipherKind::Aes256Gcm(
-                RingCipherKind::make_key(&aead::AES_256_GCM, &key),
-                key,
-            ),
-        }
+        Self::from_key(&aead::AES_256_GCM, &key)
     }
 
     pub fn new_chacha20(key: [u8; 32]) -> Self {
-        Self {
-            cipher: RingCipherKind::ChaCha20Poly1305(
-                RingCipherKind::make_key(&aead::CHACHA20_POLY1305, &key),
-                key,
-            ),
-        }
+        Self::from_key(&aead::CHACHA20_POLY1305, &key)
     }
 }
 
@@ -79,8 +31,7 @@ impl Encryptor for RingCipher {
         aead_decrypt_packet(packet, |tail, payload, text_len| {
             let text_and_tag_len = text_len + StandardAeadTail::TAG_SIZE;
             let nonce = aead::Nonce::assume_unique_for_key(tail.nonce);
-            self.cipher
-                .key()
+            self.0
                 .open_in_place(nonce, aead::Aad::empty(), &mut payload[..text_and_tag_len])
                 .map(|_| text_len)
                 .map_err(|_| Error::DecryptionFailed)
@@ -95,8 +46,7 @@ impl Encryptor for RingCipher {
         aead_encrypt_packet(packet, nonce, |nonce_bytes, payload| {
             let nonce = aead::Nonce::assume_unique_for_key(*nonce_bytes);
             let tag = self
-                .cipher
-                .key()
+                .0
                 .seal_in_place_separate_tag(nonce, aead::Aad::empty(), payload)
                 .map_err(|_| Error::EncryptionFailed)?;
             let mut tag_bytes = [0u8; StandardAeadTail::TAG_SIZE];

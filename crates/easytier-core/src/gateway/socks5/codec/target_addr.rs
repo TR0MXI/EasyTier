@@ -3,29 +3,8 @@ use super::consts;
 use anyhow::Context;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
-
 use tracing::debug;
-
-/// SOCKS5 地址解析错误。
-#[derive(Error, Debug)]
-pub enum AddrError {
-    #[error("Can't read IPv4")]
-    IPv4Unreadable,
-    #[error("Can't read IPv6")]
-    IPv6Unreadable,
-    #[error("Can't read port number")]
-    PortNumberUnreadable,
-    #[error("Can't read domain len")]
-    DomainLenUnreadable,
-    #[error("Can't read Domain content")]
-    DomainContentUnreadable,
-    #[error("Malformed UTF-8")]
-    Utf8,
-    #[error("Unknown address type")]
-    IncorrectAddressType,
-}
 
 /// SOCKS5 客户端指定的连接目标。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -64,7 +43,7 @@ pub async fn read_address<T: AsyncRead + Unpin>(
             stream
                 .read_exact(&mut bytes)
                 .await
-                .context(AddrError::IPv4Unreadable)?;
+                .context("Can't read IPv4")?;
             RawAddr::V4(bytes)
         }
         consts::SOCKS5_ADDR_TYPE_IPV6 => {
@@ -73,7 +52,7 @@ pub async fn read_address<T: AsyncRead + Unpin>(
             stream
                 .read_exact(&mut bytes)
                 .await
-                .context(AddrError::IPv6Unreadable)?;
+                .context("Can't read IPv6")?;
             RawAddr::V6(bytes)
         }
         consts::SOCKS5_ADDR_TYPE_DOMAIN_NAME => {
@@ -82,23 +61,23 @@ pub async fn read_address<T: AsyncRead + Unpin>(
             stream
                 .read_exact(&mut len)
                 .await
-                .context(AddrError::DomainLenUnreadable)?;
+                .context("Can't read domain len")?;
             let mut domain = vec![0u8; len[0] as usize];
             stream
                 .read_exact(&mut domain)
                 .await
-                .context(AddrError::DomainContentUnreadable)?;
-            let domain = String::from_utf8(domain).context(AddrError::Utf8)?;
+                .context("Can't read Domain content")?;
+            let domain = String::from_utf8(domain).context("Malformed UTF-8")?;
             RawAddr::Domain(domain)
         }
-        _ => return Err(anyhow::anyhow!(AddrError::IncorrectAddressType)),
+        _ => anyhow::bail!("Unknown address type"),
     };
 
     let mut port = [0u8; 2];
     stream
         .read_exact(&mut port)
         .await
-        .context(AddrError::PortNumberUnreadable)?;
+        .context("Can't read port number")?;
     let port = u16::from_be_bytes(port);
 
     Ok(match addr {

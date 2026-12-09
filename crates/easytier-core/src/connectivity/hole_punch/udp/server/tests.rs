@@ -9,6 +9,8 @@ use std::{
 
 use async_trait::async_trait;
 
+use prost::Message as _;
+
 use super::{symmetric::send_symmetric_hole_punch_packet, *};
 use crate::{
     connectivity::hole_punch::udp::{
@@ -33,6 +35,24 @@ struct MockSocket {
     fail_next_send: AtomicUsize,
     incoming: StdMutex<VecDeque<(Vec<u8>, SocketAddr)>>,
     incoming_notify: tokio::sync::Notify,
+}
+
+impl MockSocket {
+    fn new(port: u16) -> Arc<Self> {
+        Arc::new(Self {
+            local_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            sent: tokio::sync::Mutex::new(Vec::new()),
+            fail_next_send: AtomicUsize::new(0),
+            incoming: StdMutex::new(VecDeque::new()),
+            incoming_notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn with_fail_next_send(port: u16, fail_count: usize) -> Arc<Self> {
+        let socket = Self::new(port);
+        socket.fail_next_send.store(fail_count, Ordering::Relaxed);
+        socket
+    }
 }
 
 impl VirtualUdpSocket for MockSocket {
@@ -110,13 +130,7 @@ impl UdpHolePunchRuntime for MockRuntime {
     type Socket = MockSocket;
 
     async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
-        Ok(Arc::new(MockSocket {
-            local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            sent: tokio::sync::Mutex::new(Vec::new()),
-            fail_next_send: AtomicUsize::new(0),
-            incoming: StdMutex::new(VecDeque::new()),
-            incoming_notify: tokio::sync::Notify::new(),
-        }))
+        Ok(MockSocket::new(0))
     }
 
     async fn resolve_udp_public_addr(
@@ -197,13 +211,7 @@ impl UdpHolePunchTransportSink for MockSink {
 }
 
 fn listener(port: u16, sockets: Vec<UdpPunchSocket>) -> UdpPunchListener<MockSocket> {
-    let socket = Arc::new(MockSocket {
-        local_addr: SocketAddr::from(([127, 0, 0, 1], port)),
-        sent: tokio::sync::Mutex::new(Vec::new()),
-        fail_next_send: AtomicUsize::new(0),
-        incoming: StdMutex::new(VecDeque::new()),
-        incoming_notify: tokio::sync::Notify::new(),
-    });
+    let socket = MockSocket::new(port);
     let layer = Arc::new(crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap());
     UdpPunchListener {
         socket,
@@ -216,6 +224,19 @@ fn listener(port: u16, sockets: Vec<UdpPunchSocket>) -> UdpPunchListener<MockSoc
         }),
         port_mapping_lease: None,
     }
+}
+
+async fn run_cone_sender(
+    socket: Arc<MockSocket>,
+    dest_addr: SocketAddr,
+    request: &SendPunchPacketConeRequest,
+) -> anyhow::Result<()> {
+    let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
+    let observer = layer
+        .hole_punch_observers()
+        .observe(request.transaction_id)
+        .unwrap();
+    send_cone_hole_punch_packets(socket, dest_addr, request, observer).await
 }
 
 #[tokio::test]
@@ -258,17 +279,14 @@ async fn select_listener_creates_and_finds_listener() {
     let sink = Arc::new(MockSink::default());
     let common = UdpHolePunchServerCommon::new(runtime, mock_stun(), sink);
 
-    let selected = common.select_listener(false, true).await.unwrap();
+    let mapped_addr = common.select_listener(false, true).await.unwrap();
 
+    assert_eq!(mapped_addr, SocketAddr::from(([203, 0, 113, 1], 10000)));
+    let socket = common.find_listener(&mapped_addr).await.unwrap();
     assert_eq!(
-        selected.mapped_addr,
-        SocketAddr::from(([203, 0, 113, 1], 10000))
-    );
-    assert_eq!(
-        selected.socket.local_addr().unwrap(),
+        socket.local_addr().unwrap(),
         SocketAddr::from(([127, 0, 0, 1], 10000))
     );
-    assert!(common.find_listener(&selected.mapped_addr).await.is_some());
 }
 
 #[tokio::test]
@@ -283,13 +301,7 @@ async fn select_listener_does_not_retry_failed_create_back_to_back() {
 
 #[tokio::test]
 async fn accepted_tunnel_is_forwarded_to_sink() {
-    let socket = Arc::new(MockSocket {
-        local_addr: SocketAddr::from(([127, 0, 0, 1], 10001)),
-        sent: tokio::sync::Mutex::new(Vec::new()),
-        fail_next_send: AtomicUsize::new(0),
-        incoming: StdMutex::new(VecDeque::new()),
-        incoming_notify: tokio::sync::Notify::new(),
-    });
+    let socket = MockSocket::new(10001);
     let remote_addr = SocketAddr::from(([127, 0, 0, 1], 20001));
     let session =
         UdpSession::identity_standalone(socket, remote_addr, UdpSessionKind::EasyTierMux).unwrap();
@@ -324,19 +336,19 @@ async fn selected_listener_observes_first_packet_before_cone_rpc_arrives() {
     );
     server.start().await;
     let selected = server
-        .select_punch_listener(SelectPunchListener {
-            force_new: false,
-            prefer_port_mapping: false,
-            transaction_id: Some(0),
-        })
+        .select_punch_listener(
+            BaseController::default(),
+            SelectPunchListenerRequest {
+                force_new: false,
+                prefer_port_mapping: false,
+                transaction_id: Some(0),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(selected.transaction_id, Some(0));
-    let socket = server
-        .common
-        .find_listener(&selected.listener_mapped_addr)
-        .await
-        .unwrap();
+    let mapped_addr = SocketAddr::from(selected.listener_mapped_addr.unwrap());
+    let socket = server.common.find_listener(&mapped_addr).await.unwrap();
     let source = SocketAddr::from(([198, 51, 100, 1], 33140));
     socket.incoming.lock().unwrap().push_back((
         new_hole_punch_packet(0, HOLE_PUNCH_PACKET_BODY_LEN)
@@ -354,14 +366,17 @@ async fn selected_listener_observes_first_packet_before_cone_rpc_arrives() {
     .unwrap();
     let dest_addr = SocketAddr::from(([198, 51, 100, 1], 33105));
     server
-        .send_punch_packet_cone(SendPunchPacketCone {
-            listener_mapped_addr: selected.listener_mapped_addr,
-            dest_addr,
-            transaction_id: 0,
-            packet_count_per_batch: 2,
-            packet_batch_count: 1,
-            packet_interval_ms: 0,
-        })
+        .send_punch_packet_cone(
+            BaseController::default(),
+            SendPunchPacketConeRequest {
+                listener_mapped_addr: Some(mapped_addr.into()),
+                dest_addr: Some(dest_addr.into()),
+                transaction_id: 0,
+                packet_count_per_batch: 2,
+                packet_batch_count: 1,
+                packet_interval_ms: 0,
+            },
+        )
         .await
         .unwrap();
     let sent = socket.sent.lock().await;
@@ -386,17 +401,21 @@ async fn cleanup_expires_abandoned_listener_registration() {
     );
     server.start().await;
     let selected = server
-        .select_punch_listener(SelectPunchListener {
-            force_new: false,
-            prefer_port_mapping: false,
-            transaction_id: Some(9),
-        })
+        .select_punch_listener(
+            BaseController::default(),
+            SelectPunchListenerRequest {
+                force_new: false,
+                prefer_port_mapping: false,
+                transaction_id: Some(9),
+            },
+        )
         .await
         .unwrap();
+    let mapped_addr = SocketAddr::from(selected.listener_mapped_addr.unwrap());
     assert!(
         server
             .common
-            .prepare_hole_punch(&selected.listener_mapped_addr, 9)
+            .prepare_hole_punch(&mapped_addr, 9)
             .await
             .is_err()
     );
@@ -404,7 +423,7 @@ async fn cleanup_expires_abandoned_listener_registration() {
     crate::foundation::time::sleep(PREPARED_CONE_PUNCH_TIMEOUT + Duration::from_secs(5)).await;
     server
         .common
-        .prepare_hole_punch(&selected.listener_mapped_addr, 9)
+        .prepare_hole_punch(&mapped_addr, 9)
         .await
         .unwrap();
     server.stop().await;
@@ -421,32 +440,30 @@ async fn cone_sender_adds_observed_source_during_last_batch_and_deduplicates() {
     );
     server.start().await;
     let selected = server
-        .select_punch_listener(SelectPunchListener {
-            force_new: false,
-            prefer_port_mapping: false,
-            transaction_id: None,
-        })
+        .select_punch_listener(
+            BaseController::default(),
+            SelectPunchListenerRequest {
+                force_new: false,
+                prefer_port_mapping: false,
+                transaction_id: None,
+            },
+        )
         .await
         .unwrap();
-    let socket = server
-        .common
-        .find_listener(&selected.listener_mapped_addr)
-        .await
-        .unwrap();
-    let request = SendPunchPacketCone {
-        listener_mapped_addr: selected.listener_mapped_addr,
-        dest_addr: SocketAddr::from(([198, 51, 100, 1], 33105)),
+    let mapped_addr = SocketAddr::from(selected.listener_mapped_addr.unwrap());
+    let socket = server.common.find_listener(&mapped_addr).await.unwrap();
+    let dest_addr = SocketAddr::from(([198, 51, 100, 1], 33105));
+    let request = SendPunchPacketConeRequest {
+        listener_mapped_addr: Some(mapped_addr.into()),
+        dest_addr: Some(dest_addr.into()),
         transaction_id: 9,
         packet_count_per_batch: 2,
         packet_batch_count: 1,
         packet_interval_ms: 100,
     };
-    for observed_addr in [
-        SocketAddr::from(([198, 51, 100, 1], 33140)),
-        request.dest_addr,
-    ] {
+    for observed_addr in [SocketAddr::from(([198, 51, 100, 1], 33140)), dest_addr] {
         socket.sent.lock().await.clear();
-        let send = server.send_punch_packet_cone(request.clone());
+        let send = server.send_punch_packet_cone(BaseController::default(), request);
         let observe = async {
             loop {
                 if socket.sent.lock().await.len() == 2 {
@@ -469,16 +486,10 @@ async fn cone_sender_adds_observed_source_during_last_batch_and_deduplicates() {
         .unwrap();
         result.unwrap();
         let sent = socket.sent.lock().await;
-        let expected_count = if observed_addr == request.dest_addr {
-            2
-        } else {
-            4
-        };
+        let expected_count = if observed_addr == dest_addr { 2 } else { 4 };
         assert_eq!(sent.len(), expected_count);
         assert_eq!(
-            sent.iter()
-                .filter(|(_, addr)| *addr == request.dest_addr)
-                .count(),
+            sent.iter().filter(|(_, addr)| *addr == dest_addr).count(),
             2
         );
         for (packet, _) in sent.iter() {
@@ -487,7 +498,7 @@ async fn cone_sender_adds_observed_source_during_last_batch_and_deduplicates() {
                 Some(request.transaction_id)
             );
         }
-        if observed_addr != request.dest_addr {
+        if observed_addr != dest_addr {
             assert_eq!(
                 sent.iter()
                     .filter(|(_, addr)| *addr == observed_addr)
@@ -498,7 +509,7 @@ async fn cone_sender_adds_observed_source_during_last_batch_and_deduplicates() {
     }
     let (_, observer) = server
         .common
-        .observe_hole_punch(&request.listener_mapped_addr, request.transaction_id)
+        .observe_hole_punch(&mapped_addr, request.transaction_id)
         .await
         .unwrap();
     assert_eq!(observer.source_addr(), None);
@@ -508,17 +519,12 @@ async fn cone_sender_adds_observed_source_during_last_batch_and_deduplicates() {
 
 #[tokio::test]
 async fn cancelling_cone_sender_unregisters_observed_source() {
-    let socket = Arc::new(MockSocket {
-        local_addr: SocketAddr::from(([127, 0, 0, 1], 10002)),
-        sent: tokio::sync::Mutex::new(Vec::new()),
-        fail_next_send: AtomicUsize::new(0),
-        incoming: StdMutex::new(VecDeque::new()),
-        incoming_notify: tokio::sync::Notify::new(),
-    });
+    let socket = MockSocket::new(10002);
     let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
-    let request = SendPunchPacketCone {
-        listener_mapped_addr: SocketAddr::from(([203, 0, 113, 1], 10002)),
-        dest_addr: SocketAddr::from(([198, 51, 100, 1], 33105)),
+    let dest_addr = SocketAddr::from(([198, 51, 100, 1], 33105));
+    let request = SendPunchPacketConeRequest {
+        listener_mapped_addr: Some(SocketAddr::from(([203, 0, 113, 1], 10002)).into()),
+        dest_addr: Some(dest_addr.into()),
         transaction_id: 9,
         packet_count_per_batch: 2,
         packet_batch_count: 5,
@@ -529,10 +535,9 @@ async fn cancelling_cone_sender_unregisters_observed_source() {
         .observe(request.transaction_id)
         .unwrap();
     let send_socket = socket.clone();
-    let task =
-        tokio::spawn(
-            async move { send_cone_hole_punch_packets(send_socket, &request, observer).await },
-        );
+    let task = tokio::spawn(async move {
+        send_cone_hole_punch_packets(send_socket, dest_addr, &request, observer).await
+    });
     while socket.sent.lock().await.is_empty() {
         tokio::task::yield_now().await;
     }
@@ -550,60 +555,40 @@ async fn cancelling_cone_sender_unregisters_observed_source() {
 
 #[tokio::test]
 async fn cone_packet_sender_keeps_old_batch_shape() {
-    let socket = Arc::new(MockSocket {
-        local_addr: SocketAddr::from(([127, 0, 0, 1], 10002)),
-        sent: tokio::sync::Mutex::new(Vec::new()),
-        fail_next_send: AtomicUsize::new(0),
-        incoming: StdMutex::new(VecDeque::new()),
-        incoming_notify: tokio::sync::Notify::new(),
-    });
-    let request = SendPunchPacketCone {
-        listener_mapped_addr: SocketAddr::from(([203, 0, 113, 1], 10002)),
-        dest_addr: SocketAddr::from(([198, 51, 100, 1], 20000)),
+    let socket = MockSocket::new(10002);
+    let dest_addr = SocketAddr::from(([198, 51, 100, 1], 20000));
+    let request = SendPunchPacketConeRequest {
+        listener_mapped_addr: Some(SocketAddr::from(([203, 0, 113, 1], 10002)).into()),
+        dest_addr: Some(dest_addr.into()),
         transaction_id: 9,
         packet_count_per_batch: 2,
         packet_batch_count: 3,
         packet_interval_ms: 0,
     };
 
-    let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
-    let observer = layer
-        .hole_punch_observers()
-        .observe(request.transaction_id)
-        .unwrap();
-    send_cone_hole_punch_packets(socket.clone(), &request, observer)
+    run_cone_sender(socket.clone(), dest_addr, &request)
         .await
         .unwrap();
 
     let sent = socket.sent.lock().await;
     assert_eq!(sent.len(), 6);
-    assert!(sent.iter().all(|(_, addr)| *addr == request.dest_addr));
+    assert!(sent.iter().all(|(_, addr)| *addr == dest_addr));
 }
 
 #[tokio::test]
 async fn cone_packet_sender_rejects_malformed_dest_ip() {
-    let socket = Arc::new(MockSocket {
-        local_addr: SocketAddr::from(([127, 0, 0, 1], 10004)),
-        sent: tokio::sync::Mutex::new(Vec::new()),
-        fail_next_send: AtomicUsize::new(0),
-        incoming: StdMutex::new(VecDeque::new()),
-        incoming_notify: tokio::sync::Notify::new(),
-    });
-    let request = SendPunchPacketCone {
-        listener_mapped_addr: SocketAddr::from(([203, 0, 113, 1], 10004)),
-        dest_addr: SocketAddr::from(([0, 0, 0, 0], 20000)),
+    let socket = MockSocket::new(10004);
+    let dest_addr = SocketAddr::from(([0, 0, 0, 0], 20000));
+    let request = SendPunchPacketConeRequest {
+        listener_mapped_addr: Some(SocketAddr::from(([203, 0, 113, 1], 10004)).into()),
+        dest_addr: Some(dest_addr.into()),
         transaction_id: 9,
         packet_count_per_batch: 2,
         packet_batch_count: 3,
         packet_interval_ms: 0,
     };
 
-    let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
-    let observer = layer
-        .hole_punch_observers()
-        .observe(request.transaction_id)
-        .unwrap();
-    let err = send_cone_hole_punch_packets(socket.clone(), &request, observer)
+    let err = run_cone_sender(socket.clone(), dest_addr, &request)
         .await
         .unwrap_err();
 
@@ -613,28 +598,18 @@ async fn cone_packet_sender_rejects_malformed_dest_ip() {
 
 #[tokio::test]
 async fn cone_packet_sender_continues_after_send_error() {
-    let socket = Arc::new(MockSocket {
-        local_addr: SocketAddr::from(([127, 0, 0, 1], 10005)),
-        sent: tokio::sync::Mutex::new(Vec::new()),
-        fail_next_send: AtomicUsize::new(1),
-        incoming: StdMutex::new(VecDeque::new()),
-        incoming_notify: tokio::sync::Notify::new(),
-    });
-    let request = SendPunchPacketCone {
-        listener_mapped_addr: SocketAddr::from(([203, 0, 113, 1], 10005)),
-        dest_addr: SocketAddr::from(([198, 51, 100, 1], 20000)),
+    let socket = MockSocket::with_fail_next_send(10005, 1);
+    let dest_addr = SocketAddr::from(([198, 51, 100, 1], 20000));
+    let request = SendPunchPacketConeRequest {
+        listener_mapped_addr: Some(SocketAddr::from(([203, 0, 113, 1], 10005)).into()),
+        dest_addr: Some(dest_addr.into()),
         transaction_id: 9,
         packet_count_per_batch: 2,
         packet_batch_count: 1,
         packet_interval_ms: 0,
     };
 
-    let layer = crate::socket::udp::UdpSessionLayer::new(socket.clone()).unwrap();
-    let observer = layer
-        .hole_punch_observers()
-        .observe(request.transaction_id)
-        .unwrap();
-    send_cone_hole_punch_packets(socket.clone(), &request, observer)
+    run_cone_sender(socket.clone(), dest_addr, &request)
         .await
         .unwrap();
 
@@ -664,14 +639,17 @@ async fn predictable_sender_uses_valid_boundary_ports() {
         );
         server.common.select_listener(false, false).await.unwrap();
         let result = server
-            .send_punch_packet_easy_sym_inner(SendPunchPacketEasySym {
+            .send_punch_packet_easy_sym_inner(
                 listener_mapped_addr,
-                public_ips: public_ips.clone(),
-                transaction_id: 9,
-                base_port_num,
-                max_port_num,
-                is_incremental,
-            })
+                SendPunchPacketEasySymRequest {
+                    listener_mapped_addr: Some(listener_mapped_addr.into()),
+                    public_ips: public_ips.iter().copied().map(Into::into).collect(),
+                    transaction_id: 9,
+                    base_port_num,
+                    max_port_num,
+                    is_incremental,
+                },
+            )
             .await;
         assert_eq!(result.is_ok(), !expected_ports.is_empty());
         let sent = socket.sent.lock().await;
@@ -706,14 +684,17 @@ async fn predictable_sender_keeps_packet_budget_with_multiple_public_ips() {
         Ipv4Addr::new(198, 51, 100, 2),
     ];
     server
-        .send_punch_packet_easy_sym_inner(SendPunchPacketEasySym {
+        .send_punch_packet_easy_sym_inner(
             listener_mapped_addr,
-            public_ips: public_ips.clone(),
-            transaction_id: 9,
-            base_port_num: 10000,
-            max_port_num: 50,
-            is_incremental: true,
-        })
+            SendPunchPacketEasySymRequest {
+                listener_mapped_addr: Some(listener_mapped_addr.into()),
+                public_ips: public_ips.iter().copied().map(Into::into).collect(),
+                transaction_id: 9,
+                base_port_num: 10000,
+                max_port_num: 50,
+                is_incremental: true,
+            },
+        )
         .await
         .unwrap();
 
@@ -726,13 +707,7 @@ async fn predictable_sender_keeps_packet_budget_with_multiple_public_ips() {
 
 #[tokio::test]
 async fn symmetric_packet_sender_returns_next_port_index() {
-    let socket = Arc::new(MockSocket {
-        local_addr: SocketAddr::from(([127, 0, 0, 1], 10003)),
-        sent: tokio::sync::Mutex::new(Vec::new()),
-        fail_next_send: AtomicUsize::new(0),
-        incoming: StdMutex::new(VecDeque::new()),
-        incoming_notify: tokio::sync::Notify::new(),
-    });
+    let socket = MockSocket::new(10003);
     let next_idx = send_symmetric_hole_punch_packet(
         &[10, 11, 12],
         socket.clone(),
@@ -753,13 +728,7 @@ async fn symmetric_packet_sender_returns_next_port_index() {
 
 #[tokio::test]
 async fn symmetric_packet_sender_returns_send_error() {
-    let socket = Arc::new(MockSocket {
-        local_addr: SocketAddr::from(([127, 0, 0, 1], 10006)),
-        sent: tokio::sync::Mutex::new(Vec::new()),
-        fail_next_send: AtomicUsize::new(1),
-        incoming: StdMutex::new(VecDeque::new()),
-        incoming_notify: tokio::sync::Notify::new(),
-    });
+    let socket = MockSocket::with_fail_next_send(10006, 1);
 
     let err = send_symmetric_hole_punch_packet(
         &[10],
@@ -782,28 +751,150 @@ async fn both_easy_sym_server_reports_busy_while_task_running() {
     let sink = Arc::new(MockSink::default());
     let common = Arc::new(UdpHolePunchServerCommon::new(runtime, mock_stun(), sink));
     let server = UdpBothEasySymPunchServer::new(common);
-    let request = SendPunchPacketBothEasySym {
+    let public_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let request = SendPunchPacketBothEasySymRequest {
         udp_socket_count: 1,
-        public_ip: Ipv4Addr::new(198, 51, 100, 1),
+        public_ip: Some(public_ip.into()),
         transaction_id: 9,
         dst_port_num: 20000,
         wait_time_ms: 500,
     };
 
     let first_response = server
-        .send_punch_packet_both_easy_sym(request.clone())
+        .send_punch_packet_both_easy_sym(public_ip, request)
         .await
         .unwrap();
     assert!(!first_response.is_busy);
     assert_eq!(
-        first_response.base_mapped_addr,
+        first_response.base_mapped_addr.map(SocketAddr::from),
         Some(SocketAddr::from(([203, 0, 113, 1], 10000)))
     );
 
     let busy_response = server
-        .send_punch_packet_both_easy_sym(request)
+        .send_punch_packet_both_easy_sym(public_ip, request)
         .await
         .unwrap();
     assert!(busy_response.is_busy);
     assert!(busy_response.base_mapped_addr.is_none());
+}
+
+#[test]
+fn listener_registration_fields_are_compatible_with_legacy_wire_messages() {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacySelectPunchListenerRequest {
+        #[prost(bool, tag = "1")]
+        force_new: bool,
+        #[prost(bool, tag = "2")]
+        prefer_port_mapping: bool,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacySelectPunchListenerResponse {
+        #[prost(message, optional, tag = "1")]
+        listener_mapped_addr: Option<crate::proto::common::SocketAddr>,
+    }
+
+    let request = SelectPunchListenerRequest {
+        force_new: true,
+        prefer_port_mapping: false,
+        transaction_id: Some(0),
+    };
+    assert_eq!(
+        SelectPunchListenerRequest::decode(request.encode_to_vec().as_slice())
+            .unwrap()
+            .transaction_id,
+        Some(0)
+    );
+    let legacy_request =
+        LegacySelectPunchListenerRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+    assert!(legacy_request.force_new);
+    let request =
+        SelectPunchListenerRequest::decode(legacy_request.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(request.transaction_id, None);
+
+    let mapped_addr: SocketAddr = "198.51.100.1:31001".parse().unwrap();
+    let response = SelectPunchListenerResponse {
+        listener_mapped_addr: Some(mapped_addr.into()),
+        transaction_id: Some(0),
+    };
+    let legacy_response =
+        LegacySelectPunchListenerResponse::decode(response.encode_to_vec().as_slice()).unwrap();
+    let response =
+        SelectPunchListenerResponse::decode(legacy_response.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(
+        response.listener_mapped_addr.map(SocketAddr::from),
+        Some(mapped_addr)
+    );
+    assert_eq!(response.transaction_id, None);
+}
+
+#[tokio::test]
+async fn inbound_rpc_rejects_missing_required_fields() {
+    let server = UdpHolePunchServer::new(
+        Arc::new(MockRuntime::new(Vec::new())),
+        mock_stun(),
+        Arc::new(MockSink::default()),
+        UdpSymPunchLock::default(),
+    );
+
+    assert_eq!(
+        server
+            .send_punch_packet_cone(
+                BaseController::default(),
+                SendPunchPacketConeRequest::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Rust error: send_punch_packet_for_cone request missing listener_mapped_addr"
+    );
+    assert_eq!(
+        server
+            .send_punch_packet_cone(
+                BaseController::default(),
+                SendPunchPacketConeRequest {
+                    listener_mapped_addr: Some(
+                        "198.51.100.7:31007".parse::<SocketAddr>().unwrap().into()
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Rust error: send_punch_packet_for_cone request missing dest_addr"
+    );
+    assert_eq!(
+        server
+            .send_punch_packet_hard_sym(
+                BaseController::default(),
+                SendPunchPacketHardSymRequest::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Rust error: try_punch_symmetric request missing listener_addr"
+    );
+    assert_eq!(
+        server
+            .send_punch_packet_easy_sym(
+                BaseController::default(),
+                SendPunchPacketEasySymRequest::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Rust error: send_punch_packet_easy_sym request missing listener_addr"
+    );
+    assert_eq!(
+        server
+            .send_punch_packet_both_easy_sym(
+                BaseController::default(),
+                SendPunchPacketBothEasySymRequest::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Rust error: public_ip is required"
+    );
 }

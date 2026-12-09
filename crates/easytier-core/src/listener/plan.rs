@@ -33,18 +33,10 @@ pub(crate) enum ListenerKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ListenerPlanSource {
-    Ring,
-    Configured,
-    Ipv6Shadow { original: Url },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannedListener {
     pub url: Url,
     pub kind: ListenerKind,
     pub must_succeed: bool,
-    pub source: ListenerPlanSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +313,6 @@ pub(crate) fn plan_listeners(
         url: ring_listener_url(request.self_id),
         kind: ListenerKind::Ring,
         must_succeed: true,
-        source: ListenerPlanSource::Ring,
     });
 
     for url in request.listeners {
@@ -334,7 +325,6 @@ pub(crate) fn plan_listeners(
             url: url.clone(),
             kind,
             must_succeed: true,
-            source: ListenerPlanSource::Configured,
         });
 
         if should_add_ipv6_shadow_listener(&url, request.enable_ipv6, registry) {
@@ -343,7 +333,6 @@ pub(crate) fn plan_listeners(
                     url: ipv6_url,
                     kind,
                     must_succeed: false,
-                    source: ListenerPlanSource::Ipv6Shadow { original: url },
                 }),
                 Err(message) => plan.failures.push(ListenerPlanFailure { url, message }),
             }
@@ -499,10 +488,6 @@ mod tests {
         assert_eq!(plan.listeners.len(), 3);
         assert_eq!(plan.listeners[2].url, "tcp://[::]:11010".parse().unwrap());
         assert!(!plan.listeners[2].must_succeed);
-        assert!(matches!(
-            plan.listeners[2].source,
-            ListenerPlanSource::Ipv6Shadow { .. }
-        ));
     }
 
     #[test]

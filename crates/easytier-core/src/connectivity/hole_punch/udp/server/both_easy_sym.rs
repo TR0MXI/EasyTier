@@ -11,13 +11,14 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::{
     foundation::time::Instant,
     packet::{HOLE_PUNCH_PACKET_BODY_LEN, new_hole_punch_packet},
+    proto::peer_rpc::{SendPunchPacketBothEasySymRequest, SendPunchPacketBothEasySymResponse},
     socket::udp::VirtualUdpSocket,
 };
 
 use super::{
     super::{
-        SendPunchPacketBothEasySym, SendPunchPacketBothEasySymResponse, UdpHolePunchRuntime,
-        UdpHolePunchTransportSink, UdpPunchListener, UdpResolvedPublicAddr, UdpSocketArray,
+        UdpHolePunchRuntime, UdpHolePunchTransportSink, UdpPunchListener, UdpResolvedPublicAddr,
+        UdpSocketArray,
     },
     common::{UdpHolePunchServerCommon, drain_retiring_listeners},
 };
@@ -55,7 +56,8 @@ where
     #[tracing::instrument(skip(self), ret, err)]
     pub async fn send_punch_packet_both_easy_sym(
         &self,
-        request: SendPunchPacketBothEasySym,
+        public_ip: Ipv4Addr,
+        request: SendPunchPacketBothEasySymRequest,
     ) -> anyhow::Result<SendPunchPacketBothEasySymResponse> {
         tracing::info!("send_punch_packet_both_easy_sym start");
         let busy_resp = Ok(SendPunchPacketBothEasySymResponse {
@@ -110,7 +112,7 @@ where
                 if let Err(e) = udp_array
                     .send_with_all(
                         &punch_packet,
-                        SocketAddr::V4(SocketAddrV4::new(request.public_ip, dst_port)),
+                        SocketAddr::V4(SocketAddrV4::new(public_ip, dst_port)),
                     )
                     .await
                 {
@@ -194,7 +196,7 @@ where
         *locked_task = Some(AbortOnDropHandle::new(task));
         Ok(SendPunchPacketBothEasySymResponse {
             is_busy: false,
-            base_mapped_addr: Some(cur_mapped_addr),
+            base_mapped_addr: Some(cur_mapped_addr.into()),
         })
     }
 }

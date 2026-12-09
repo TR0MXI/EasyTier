@@ -284,6 +284,7 @@ impl PeerManagerCore {
     }
 
     /// 判断是否禁用了 TCP 打洞。
+    #[cfg(feature = "tcp-hole-punch")]
     pub fn tcp_hole_punching_disabled(&self) -> bool {
         self.context.settings.flags().disable_tcp_hole_punching
     }

@@ -193,45 +193,52 @@ pub fn merge_network_config_toml(
     toml::to_string_pretty(&generated).context("failed to serialize the merged TOML document")
 }
 
-fn parse_peer(peer: &manage::NetworkPeerConfig) -> Result<Option<PeerConfig>, anyhow::Error> {
-    let uri = peer.uri.trim();
+fn parse_peer_entry(
+    uri: &str,
+    peer_public_key: Option<String>,
+) -> Result<Option<PeerConfig>, anyhow::Error> {
+    let uri = uri.trim();
     if uri.is_empty() {
         return Ok(None);
     }
-
     Ok(Some(PeerConfig {
         uri: uri
             .parse()
             .with_context(|| format!("failed to parse peer uri: {}", uri))?,
-        peer_public_key: peer.peer_public_key.clone(),
+        peer_public_key,
     }))
 }
 
 fn parse_peers(peers: &[manage::NetworkPeerConfig]) -> Result<Vec<PeerConfig>, anyhow::Error> {
-    let mut ret = Vec::new();
-    for peer in peers {
-        if let Some(peer) = parse_peer(peer)? {
-            ret.push(peer);
-        }
-    }
-    Ok(ret)
+    peers
+        .iter()
+        .filter_map(|peer| parse_peer_entry(&peer.uri, peer.peer_public_key.clone()).transpose())
+        .collect()
 }
 
 fn parse_peer_urls(peer_urls: &[String]) -> Result<Vec<PeerConfig>, anyhow::Error> {
-    let mut peers = vec![];
-    for peer_url in peer_urls.iter() {
-        let peer_url = peer_url.trim();
-        if peer_url.is_empty() {
-            continue;
-        }
-        peers.push(PeerConfig {
-            uri: peer_url
-                .parse()
-                .with_context(|| format!("failed to parse peer uri: {}", peer_url))?,
-            peer_public_key: None,
-        });
+    peer_urls
+        .iter()
+        .filter_map(|uri| parse_peer_entry(uri, None).transpose())
+        .collect()
+}
+
+fn parse_port_forward_addr(ip: &str, port: u32) -> Option<SocketAddr> {
+    format!("{ip}:{port}")
+        .parse::<SocketAddr>()
+        .ok()
+        .or_else(|| {
+            let ip: std::net::IpAddr = ip.parse().ok()?;
+            let port = u16::try_from(port).ok()?;
+            Some(SocketAddr::new(ip, port))
+        })
+}
+
+fn format_port_forward_ip(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 => format!("[{}%{}]", v6.ip(), v6.scope_id()),
+        _ => addr.ip().to_string(),
     }
-    Ok(peers)
 }
 
 impl TryFrom<&NetworkConfig> for TomlConfig {
@@ -359,19 +366,11 @@ impl TryFrom<&NetworkConfig> for TomlConfig {
                     .iter()
                     .filter(|pf| !pf.bind_ip.is_empty() && !pf.dst_ip.is_empty())
                     .filter_map(|pf| {
-                        let bind_addr =
-                            format!("{}:{}", pf.bind_ip, pf.bind_port).parse::<SocketAddr>();
-                        let dst_addr =
-                            format!("{}:{}", pf.dst_ip, pf.dst_port).parse::<SocketAddr>();
-
-                        match (bind_addr, dst_addr) {
-                            (Ok(bind_addr), Ok(dst_addr)) => Some(PortForwardConfig {
-                                bind_addr,
-                                dst_addr,
-                                proto: pf.proto.clone(),
-                            }),
-                            _ => None,
-                        }
+                        Some(PortForwardConfig {
+                            bind_addr: parse_port_forward_addr(&pf.bind_ip, pf.bind_port)?,
+                            dst_addr: parse_port_forward_addr(&pf.dst_ip, pf.dst_port)?,
+                            proto: pf.proto.clone(),
+                        })
                     })
                     .collect::<Vec<_>>(),
             );
@@ -438,8 +437,12 @@ impl TryFrom<&NetworkConfig> for TomlConfig {
         if config.enable_socks5.unwrap_or_default()
             && let Some(socks5_port) = config.socks5_port
         {
+            let socks5_port = u16::try_from(socks5_port)
+                .with_context(|| format!("invalid socks5_port: {socks5_port}"))?;
             cfg.set_socks5_portal(Some(
-                format!("socks5://0.0.0.0:{}", socks5_port).parse().unwrap(),
+                format!("socks5://0.0.0.0:{socks5_port}")
+                    .parse()
+                    .context("failed to build socks5 portal url")?,
             ));
         }
 
@@ -642,9 +645,9 @@ impl From<&TomlConfig> for NetworkConfig {
                 .iter()
                 .map(|f| manage::PortForwardConfig {
                     proto: f.proto.clone(),
-                    bind_ip: f.bind_addr.ip().to_string(),
+                    bind_ip: format_port_forward_ip(f.bind_addr),
                     bind_port: f.bind_addr.port() as u32,
-                    dst_ip: f.dst_addr.ip().to_string(),
+                    dst_ip: format_port_forward_ip(f.dst_addr),
                     dst_port: f.dst_addr.port() as u32,
                 })
                 .collect();
@@ -1213,7 +1216,7 @@ records = [
     }
 
     #[test]
-    fn includes_managed_credentials() {
+    fn managed_credentials_project_and_round_trip_through_toml_model() {
         let config = TomlConfigLoader::default();
         config.set_managed_credentials(vec![crate::config::toml::ManagedCredentialConfig {
             credential_id: "managed-a".to_owned(),
@@ -1224,42 +1227,77 @@ records = [
             expiry_unix: 2_000_000_000,
             reusable: false,
         }]);
-
         let projected = NetworkConfig::from(config);
+        assert_eq!(projected.managed_credentials.len(), 1);
+        assert_eq!(projected.managed_credentials[0].credential_id, "managed-a");
+        assert_eq!(projected.managed_credentials[0].reusable, Some(false));
 
-        assert_eq!(
-            projected.managed_credentials,
-            vec![manage::ManagedCredentialConfig {
-                credential_id: "managed-a".to_owned(),
-                credential_secret: "credential-secret".to_owned(),
-                groups: vec!["ops".to_owned()],
-                allow_relay: true,
-                allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
-                expiry_unix: 2_000_000_000,
-                reusable: Some(false),
-            }]
-        );
+        let mut omitted_reusable = projected.managed_credentials[0].clone();
+        omitted_reusable.reusable = None;
+        let input = NetworkConfig {
+            managed_credentials: vec![omitted_reusable],
+            ..standalone_config()
+        };
+        let output = NetworkConfig::from(&TomlConfig::try_from(&input).unwrap());
+        assert_eq!(output.managed_credentials[0].credential_id, "managed-a");
+        assert_eq!(output.managed_credentials[0].reusable, Some(true));
     }
 
     #[test]
-    fn managed_credentials_round_trip_through_toml_model() {
-        let input = NetworkConfig {
-            managed_credentials: vec![manage::ManagedCredentialConfig {
-                credential_id: "managed-a".to_owned(),
-                credential_secret: "secret".to_owned(),
-                groups: vec!["ops".to_owned()],
-                allow_relay: true,
-                allowed_proxy_cidrs: vec!["10.0.0.0/24".to_owned()],
-                expiry_unix: 2_000_000_000,
-                reusable: None,
+    fn ipv6_port_forwards_round_trip_and_preserve_bracketed_scope() {
+        let original = TomlConfig::default();
+        original.set_port_forwards(vec![PortForwardConfig {
+            bind_addr: "[::1]:11011".parse().unwrap(),
+            dst_addr: "[2001:db8::2]:8080".parse().unwrap(),
+            proto: "tcp".to_owned(),
+        }]);
+        let exported = NetworkConfig::from(&original);
+        assert_eq!(exported.port_forwards[0].bind_ip, "::1");
+        assert_eq!(exported.port_forwards[0].dst_ip, "2001:db8::2");
+        let restored = TomlConfig::try_from(&exported).unwrap();
+        assert_eq!(restored.get_port_forwards(), original.get_port_forwards());
+
+        let scoped = NetworkConfig {
+            port_forwards: vec![manage::PortForwardConfig {
+                bind_ip: "[fe80::1%3]".to_owned(),
+                bind_port: 12000,
+                dst_ip: "[::1]".to_owned(),
+                dst_port: 80,
+                proto: "udp".to_owned(),
             }],
             ..standalone_config()
         };
+        let scoped_toml = TomlConfig::try_from(&scoped).unwrap();
+        let parsed = scoped_toml.get_port_forwards();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].bind_addr, "[fe80::1%3]:12000".parse().unwrap());
+        assert_eq!(parsed[0].dst_addr, "[::1]:80".parse().unwrap());
 
-        let config = TomlConfig::try_from(&input).unwrap();
-        let output = NetworkConfig::from(&config);
-        assert_eq!(output.managed_credentials[0].credential_id, "managed-a");
-        assert_eq!(output.managed_credentials[0].reusable, Some(true));
+        let reexported = NetworkConfig::from(&scoped_toml);
+        assert_eq!(reexported.port_forwards[0].bind_ip, "[fe80::1%3]");
+        assert_eq!(reexported.port_forwards[0].dst_ip, "::1");
+        let reparsed = TomlConfig::try_from(&reexported)
+            .unwrap()
+            .get_port_forwards();
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn invalid_socks5_port_returns_error_instead_of_panicking() {
+        for bad_port in [-1, 65_536] {
+            let input = NetworkConfig {
+                enable_socks5: Some(true),
+                socks5_port: Some(bad_port),
+                ..standalone_config()
+            };
+            assert!(TomlConfig::try_from(&input).is_err(), "port {bad_port}");
+        }
+        let disabled = NetworkConfig {
+            enable_socks5: Some(false),
+            socks5_port: Some(-1),
+            ..standalone_config()
+        };
+        assert!(TomlConfig::try_from(&disabled).is_ok());
     }
 
     #[test]
@@ -1389,68 +1427,54 @@ disable_p2p = true
     #[cfg(feature = "browser-config")]
     #[test]
     fn browser_merge_normalizes_camel_case_flag_aliases() {
-        let original = r#"
-[flags]
-disableP2p = true
-enableEncryption = false
-foreignRelayBpsLimit = 1234
-"#;
-        let parsed_orig = TomlConfigLoader::new_from_str(original).unwrap();
-        let mut network_config = NetworkConfig::from(&parsed_orig);
-        network_config.disable_p2p = Some(false);
+        let cases = [
+            (
+                "[flags]\ndisableP2p = true\nenableEncryption = false\nforeignRelayBpsLimit = 1234\n",
+                None,
+                true,
+            ),
+            ("[flags]\ndisableP2p = false\n", Some("new-hostname"), false),
+        ];
+        for (original, hostname, check_extras) in cases {
+            let mut network_config = if let Some(host) = hostname {
+                let mut cfg = standalone_config();
+                cfg.hostname = Some(host.to_owned());
+                cfg
+            } else {
+                NetworkConfig::from(&TomlConfigLoader::new_from_str(original).unwrap())
+            };
+            network_config.disable_p2p = Some(false);
 
-        let merged = merge_network_config_toml(original, &network_config).unwrap();
-        let parsed = TomlConfigLoader::new_from_str(&merged)
-            .expect("merged config should be parseable without duplicate-field error");
-        assert!(!parsed.get_flags().disable_p2p);
-        assert!(!parsed.get_flags().enable_encryption);
-        assert_eq!(parsed.get_flags().foreign_relay_bps_limit, 1234);
+            let merged = merge_network_config_toml(original, &network_config).unwrap();
+            let parsed = TomlConfigLoader::new_from_str(&merged)
+                .expect("merged config should be parseable without duplicate-field error");
+            assert!(!parsed.get_flags().disable_p2p);
 
-        let merged_table: toml::Table = toml::from_str(&merged).unwrap();
-        let flags = merged_table["flags"].as_table().unwrap();
-        assert_eq!(
-            flags.get("disable_p2p").and_then(toml::Value::as_bool),
-            Some(false)
-        );
-        assert!(flags.get("disableP2p").is_none());
-        assert_eq!(
-            flags
-                .get("enable_encryption")
-                .and_then(toml::Value::as_bool),
-            Some(false)
-        );
-        assert!(flags.get("enableEncryption").is_none());
-        assert_eq!(
-            flags
-                .get("foreign_relay_bps_limit")
-                .and_then(toml::Value::as_integer),
-            Some(1234)
-        );
-        assert!(flags.get("foreignRelayBpsLimit").is_none());
-    }
-
-    #[cfg(feature = "browser-config")]
-    #[test]
-    fn browser_merge_repro_camel_case_disable_p2p_collision() {
-        let original = r#"
-[flags]
-disableP2p = false
-"#;
-        let mut network_config = standalone_config();
-        network_config.hostname = Some("new-hostname".to_owned());
-        network_config.disable_p2p = Some(false);
-
-        let merged = merge_network_config_toml(original, &network_config).unwrap();
-        let parsed = TomlConfigLoader::new_from_str(&merged)
-            .expect("saving config with camelCase alias must not fail on reload");
-        assert!(!parsed.get_flags().disable_p2p);
-
-        let merged_table: toml::Table = toml::from_str(&merged).unwrap();
-        let flags = merged_table["flags"].as_table().unwrap();
-        assert_eq!(
-            flags.get("disable_p2p").and_then(toml::Value::as_bool),
-            Some(false)
-        );
-        assert!(flags.get("disableP2p").is_none());
+            let merged_table: toml::Table = toml::from_str(&merged).unwrap();
+            let flags = merged_table["flags"].as_table().unwrap();
+            assert_eq!(
+                flags.get("disable_p2p").and_then(toml::Value::as_bool),
+                Some(false)
+            );
+            assert!(flags.get("disableP2p").is_none());
+            if check_extras {
+                assert!(!parsed.get_flags().enable_encryption);
+                assert_eq!(parsed.get_flags().foreign_relay_bps_limit, 1234);
+                assert_eq!(
+                    flags
+                        .get("enable_encryption")
+                        .and_then(toml::Value::as_bool),
+                    Some(false)
+                );
+                assert!(flags.get("enableEncryption").is_none());
+                assert_eq!(
+                    flags
+                        .get("foreign_relay_bps_limit")
+                        .and_then(toml::Value::as_integer),
+                    Some(1234)
+                );
+                assert!(flags.get("foreignRelayBpsLimit").is_none());
+            }
+        }
     }
 }

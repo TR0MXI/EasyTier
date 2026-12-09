@@ -56,7 +56,7 @@ pub(super) struct TcpResource {
 }
 
 pub(super) struct UdpResource {
-    pub(super) socket: Arc<DataPlaneUdpSocket>,
+    pub(super) socket: DataPlaneUdpSocket,
     pub(super) read: AsyncMutex<()>,
     pub(super) write: AsyncMutex<()>,
     pub(super) read_deadline: DataPlaneIoDeadline,
@@ -68,6 +68,32 @@ pub(super) enum ResourceIo {
     Tcp(Arc<TcpResource>),
     TcpListener(Arc<AsyncMutex<DataPlaneTcpListener>>),
     Udp(Arc<UdpResource>),
+}
+
+impl ResourceIo {
+    pub(super) fn tcp(stream: DataPlaneTcpStream) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        Self::Tcp(Arc::new(TcpResource {
+            read: AsyncMutex::new(read),
+            write: AsyncMutex::new(write),
+            read_deadline: DataPlaneIoDeadline::default(),
+            write_deadline: DataPlaneIoDeadline::default(),
+        }))
+    }
+
+    pub(super) fn tcp_listener(listener: DataPlaneTcpListener) -> Self {
+        Self::TcpListener(Arc::new(AsyncMutex::new(listener)))
+    }
+
+    pub(super) fn udp(socket: DataPlaneUdpSocket) -> Self {
+        Self::Udp(Arc::new(UdpResource {
+            socket,
+            read: AsyncMutex::new(()),
+            write: AsyncMutex::new(()),
+            read_deadline: DataPlaneIoDeadline::default(),
+            write_deadline: DataPlaneIoDeadline::default(),
+        }))
+    }
 }
 
 pub(super) struct ResourceEntry {
@@ -186,57 +212,15 @@ where
         }
     }
 
-    pub(super) fn insert_tcp_resource_locked(
+    pub(super) fn insert_resource_locked(
         resources: &mut ResourceTable,
-        stream: DataPlaneTcpStream,
-    ) -> DataPlaneResult<DataPlaneResourceId> {
-        let resource_id = Self::next_resource_id(resources)?;
-        let (read, write) = tokio::io::split(stream);
-        resources.entries.insert(
-            resource_id,
-            ResourceEntry {
-                io: ResourceIo::Tcp(Arc::new(TcpResource {
-                    read: AsyncMutex::new(read),
-                    write: AsyncMutex::new(write),
-                    read_deadline: DataPlaneIoDeadline::default(),
-                    write_deadline: DataPlaneIoDeadline::default(),
-                })),
-                pending_operations: HashSet::new(),
-            },
-        );
-        Ok(resource_id)
-    }
-
-    pub(super) fn insert_listener_resource_locked(
-        resources: &mut ResourceTable,
-        listener: DataPlaneTcpListener,
+        io: ResourceIo,
     ) -> DataPlaneResult<DataPlaneResourceId> {
         let resource_id = Self::next_resource_id(resources)?;
         resources.entries.insert(
             resource_id,
             ResourceEntry {
-                io: ResourceIo::TcpListener(Arc::new(AsyncMutex::new(listener))),
-                pending_operations: HashSet::new(),
-            },
-        );
-        Ok(resource_id)
-    }
-
-    pub(super) fn insert_udp_resource_locked(
-        resources: &mut ResourceTable,
-        socket: DataPlaneUdpSocket,
-    ) -> DataPlaneResult<DataPlaneResourceId> {
-        let resource_id = Self::next_resource_id(resources)?;
-        resources.entries.insert(
-            resource_id,
-            ResourceEntry {
-                io: ResourceIo::Udp(Arc::new(UdpResource {
-                    socket: Arc::new(socket),
-                    read: AsyncMutex::new(()),
-                    write: AsyncMutex::new(()),
-                    read_deadline: DataPlaneIoDeadline::default(),
-                    write_deadline: DataPlaneIoDeadline::default(),
-                })),
+                io,
                 pending_operations: HashSet::new(),
             },
         );

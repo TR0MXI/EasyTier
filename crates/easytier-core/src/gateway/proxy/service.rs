@@ -29,7 +29,6 @@ use super::{
     traits::{
         IcmpProxyHost, IcmpProxyRuntime, IcmpProxySocket, ProxyRuntimeError, ProxyRuntimeInfo,
         ProxyRuntimeSnapshot, TcpProxyConnectContext, TcpProxyRuntime, UdpProxyPolicy,
-        WrappedTcpDestinationRuntime,
     },
     udp_proxy_service::UdpProxyService,
     udp_socket_runtime::UdpSocketProxyRuntime,
@@ -169,23 +168,6 @@ where
                     .with_label_type(LabelType::MappedDstIp(context.mapped_dst.ip().to_string())),
             )
             .inc();
-    }
-}
-
-impl<H> WrappedTcpDestinationRuntime for CoreProxyRuntime<H>
-where
-    H: DirectConnectorHost,
-{
-    fn is_ip_local_virtual_ip(&self, ip: &IpAddr) -> bool {
-        ProxyRuntimeInfo::is_ip_local_virtual_ip(self, ip)
-    }
-
-    fn no_tun(&self) -> bool {
-        self.proxy_runtime_snapshot().no_tun
-    }
-
-    fn should_deny_tcp_proxy(&self, dst: SocketAddr) -> bool {
-        TcpProxyRuntime::should_deny_tcp_proxy(self, dst)
     }
 }
 
@@ -365,20 +347,7 @@ where
 
         if let Some(icmp) = &self.icmp {
             self.icmp_started.store(true, Ordering::Release);
-            if let Err(error) = icmp.start().await {
-                self.icmp_started.store(false, Ordering::Release);
-                if self
-                    .runtime
-                    .config
-                    .snapshot()
-                    .services
-                    .proxy
-                    .icmp_failure_is_fatal
-                {
-                    return Err(error);
-                }
-                tracing::warn!(?error, "optional ICMP proxy runtime failed to start");
-            }
+            icmp.start();
         }
 
         self.udp_started.store(true, Ordering::Release);

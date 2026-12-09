@@ -123,6 +123,25 @@ impl<I: Inet> DhcpAllocator<I> {
     }
 }
 
+fn pick_free_host<I: Inet>(
+    used: &HashSet<I>,
+    span: u128,
+    start: u128,
+    candidate: impl Fn(u128) -> Option<I>,
+) -> Option<I> {
+    let occupied = used.iter().map(Inet::address).collect::<HashSet<_>>();
+    // 已占用的候选数最多为 occupied.len()，据此限制查找次数，避免遍历整个 IPv6 子网。
+    let mut offset = start;
+    for _ in 0..(occupied.len() as u128 + 1).min(span - 1) {
+        let next = candidate(offset)?;
+        if !occupied.contains(&next.address()) {
+            return Some(next);
+        }
+        offset = if offset + 1 == span { 1 } else { offset + 1 };
+    }
+    None
+}
+
 impl DhcpAllocator<Ipv4Inet> {
     /// 根据路由快照选择下一步操作。
     pub fn evaluate(
@@ -144,22 +163,19 @@ impl DhcpAllocator<Ipv4Inet> {
             used,
             |subnet| subnet.network_length() <= 30,
             |subnet, retry| {
-                let occupied = used
-                    .iter()
-                    .map(|peer| peer.address())
-                    .collect::<HashSet<_>>();
                 let first = u32::from(subnet.first_address());
                 let span = u32::from(subnet.last_address()) - first;
+                if span <= 1 {
+                    return None;
+                }
                 // 将同时启动的分配和冲突重试分散到子网内，仍通过路由通告发现地址冲突。
-                let offset = if span > 1 && (used.is_empty() || retry) {
+                let start = if used.is_empty() || retry {
                     rng.random_range(1..span)
                 } else {
                     1
                 };
-                (offset..span).chain(1..offset).find_map(|offset| {
-                    let candidate =
-                        Ipv4Inet::new((first + offset).into(), subnet.network_length()).ok()?;
-                    (!occupied.contains(&candidate.address())).then_some(candidate)
+                pick_free_host(used, u128::from(span), u128::from(start), |offset| {
+                    Ipv4Inet::new((first + offset as u32).into(), subnet.network_length()).ok()
                 })
             },
         )
@@ -182,10 +198,6 @@ impl DhcpAllocator<Ipv6Inet> {
         used: &HashSet<Ipv6Inet>,
         rng: &mut impl Rng,
     ) -> DhcpDecision<Ipv6Inet> {
-        let used_ips = used
-            .iter()
-            .map(|peer| peer.address())
-            .collect::<HashSet<_>>();
         self.evaluate_with(
             has_routes,
             used,
@@ -197,17 +209,10 @@ impl DhcpAllocator<Ipv6Inet> {
                     return None;
                 }
                 // 保留子网首尾地址；旧版 EasyTier 会泛洪发往 IPv6 子网末地址的包。
-                let mut offset = rng.random_range(1..span);
-                // 已占用的候选数最多为 used_ips.len()，据此限制查找次数，避免遍历整个 IPv6 子网。
-                for _ in 0..(used_ips.len() as u128 + 1).min(span - 1) {
-                    let candidate =
-                        Ipv6Inet::new((first + offset).into(), subnet.network_length()).ok()?;
-                    if !used_ips.contains(&candidate.address()) {
-                        return Some(candidate);
-                    }
-                    offset = if offset + 1 == span { 1 } else { offset + 1 };
-                }
-                None
+                let start = rng.random_range(1..span);
+                pick_free_host(used, span, start, |offset| {
+                    Ipv6Inet::new((first + offset).into(), subnet.network_length()).ok()
+                })
             },
         )
     }
@@ -492,24 +497,95 @@ mod tests {
         }
     }
 
-    #[test]
-    fn waits_until_at_least_one_route_exists() {
-        let mut allocator = Ipv4Allocator::default();
-
-        assert_eq!(
-            allocator.evaluate(false, &HashSet::new()),
-            DhcpDecision::WaitForPeers
-        );
+    fn assert_simultaneous_convergence<I: Inet>(
+        mut allocators: Vec<DhcpAllocator<I>>,
+        rounds: usize,
+        min_check_round: usize,
+        mut eval: impl FnMut(
+            &mut DhcpAllocator<I>,
+            &HashSet<I>,
+            &mut rand::rngs::StdRng,
+        ) -> DhcpDecision<I>,
+    ) {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        for round in 0..rounds {
+            // 所有节点先根据上一轮的同一快照选择地址，再发布候选；同时空启动时也如此。
+            let current: Vec<_> = allocators.iter().map(DhcpAllocator::current).collect();
+            let decisions: Vec<_> = allocators
+                .iter_mut()
+                .enumerate()
+                .map(|(index, allocator)| {
+                    let used = current
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(peer, addr)| (peer != index).then_some(*addr).flatten())
+                        .collect();
+                    eval(allocator, &used, &mut rng)
+                })
+                .collect();
+            for (allocator, decision) in allocators.iter_mut().zip(decisions) {
+                if let DhcpDecision::Change { next, .. } = decision {
+                    allocator.commit(next);
+                }
+            }
+            if round >= min_check_round
+                && allocators
+                    .iter()
+                    .filter_map(DhcpAllocator::current)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    == allocators.len()
+            {
+                return;
+            }
+        }
+        panic!("simultaneous allocations did not converge");
     }
 
     #[test]
-    fn does_not_fall_back_to_a_builtin_subnet_without_assigned_ipv4() {
-        let mut allocator = Ipv4Allocator::default();
-
+    fn ipv4_allocator_handles_wait_selection_conflict_and_reset() {
+        let mut default_alloc = Ipv4Allocator::default();
         assert_eq!(
-            allocator.evaluate(true, &HashSet::new()),
+            default_alloc.evaluate(false, &HashSet::new()),
             DhcpDecision::WaitForPeers
         );
+        assert_eq!(
+            default_alloc.evaluate(true, &HashSet::new()),
+            DhcpDecision::WaitForPeers
+        );
+
+        let cases: &[(&[&str], Option<&str>, &str)] = &[
+            (
+                &["198.18.106.5/24"],
+                Some("10.126.126.0/24"),
+                "198.18.106.1/24",
+            ),
+            (&["10.1.2.1/25", "10.1.2.3/24"], None, "10.1.2.2/24"),
+            (&["10.0.0.0/31", "10.1.2.3/24"], None, "10.1.2.1/24"),
+        ];
+        for &(used, bootstrap_subnet, expected) in cases {
+            let mut allocator = bootstrap_subnet
+                .map(|s| Ipv4Allocator::new(s.parse().unwrap()))
+                .unwrap_or_default();
+            let used = used.iter().map(|s| s.parse().unwrap()).collect();
+            assert_eq!(
+                allocator.evaluate(true, &used),
+                DhcpDecision::Change {
+                    previous: None,
+                    next: Some(expected.parse().unwrap()),
+                }
+            );
+        }
+
+        let mut allocator = Ipv4Allocator::default();
+        allocator.commit(Some("10.1.2.8/24".parse().unwrap()));
+        assert_eq!(
+            allocator.evaluate(true, &HashSet::from(["10.1.2.2/24".parse().unwrap()])),
+            DhcpDecision::Unchanged
+        );
+        allocator.reset();
+        assert_eq!(allocator.current(), None);
     }
 
     #[test]
@@ -538,50 +614,6 @@ mod tests {
     }
 
     #[test]
-    fn announced_peer_subnet_takes_priority_over_bootstrap_subnet() {
-        let mut allocator = Ipv4Allocator::new("10.126.126.0/24".parse().unwrap());
-        let used = HashSet::from(["198.18.106.5/24".parse().unwrap()]);
-
-        assert_eq!(
-            allocator.evaluate(true, &used),
-            DhcpDecision::Change {
-                previous: None,
-                next: Some("198.18.106.1/24".parse().unwrap()),
-            }
-        );
-    }
-
-    #[test]
-    fn skips_ipv4_address_occupied_with_a_different_prefix() {
-        let used = HashSet::from([
-            "10.1.2.1/25".parse().unwrap(),
-            "10.1.2.3/24".parse().unwrap(),
-        ]);
-        assert_eq!(
-            Ipv4Allocator::default().evaluate(true, &used),
-            DhcpDecision::Change {
-                previous: None,
-                next: Some("10.1.2.2/24".parse().unwrap()),
-            }
-        );
-    }
-
-    #[test]
-    fn selects_usable_ipv4_subnet_alongside_point_to_point_route() {
-        let used = HashSet::from([
-            "10.0.0.0/31".parse().unwrap(),
-            "10.1.2.3/24".parse().unwrap(),
-        ]);
-        assert_eq!(
-            Ipv4Allocator::default().evaluate(true, &used),
-            DhcpDecision::Change {
-                previous: None,
-                next: Some("10.1.2.1/24".parse().unwrap()),
-            }
-        );
-    }
-
-    #[test]
     fn keeps_current_address_when_peers_stop_announcing_ipv4() {
         let mut allocator = Ipv4Allocator::new("10.126.126.0/24".parse().unwrap());
         let current = "198.18.106.1/24".parse().unwrap();
@@ -598,46 +630,14 @@ mod tests {
 
     #[test]
     fn simultaneous_dhcp_only_peers_resolve_conflicts() {
-        use rand::SeedableRng;
         let subnet = "10.126.126.0/24".parse().unwrap();
-        let mut allocators = (0..32)
-            .map(|_| Ipv4Allocator::new(subnet))
-            .collect::<Vec<_>>();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        for round in 0..30 {
-            // 所有节点先根据上一轮的同一快照选择地址，再发布候选；同时空启动时也如此。
-            let current = allocators
-                .iter()
-                .map(|allocator| allocator.current())
-                .collect::<Vec<_>>();
-            let decisions = allocators
-                .iter_mut()
-                .enumerate()
-                .map(|(index, allocator)| {
-                    let used = current
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(peer, address)| (peer != index).then_some(*address).flatten())
-                        .collect();
-                    allocator.evaluate_with_rng(true, &used, &mut rng)
-                })
-                .collect::<Vec<_>>();
-            for (allocator, decision) in allocators.iter_mut().zip(decisions) {
-                if let DhcpDecision::Change { next, .. } = decision {
-                    allocator.commit(next);
-                }
-            }
-            if round > BOOTSTRAP_WAIT_ROUNDS {
-                let addresses = allocators
-                    .iter()
-                    .filter_map(|allocator| allocator.current())
-                    .collect::<HashSet<_>>();
-                if addresses.len() == allocators.len() {
-                    return;
-                }
-            }
-        }
-        panic!("simultaneous allocations did not converge");
+        let allocators = (0..32).map(|_| Ipv4Allocator::new(subnet)).collect();
+        assert_simultaneous_convergence(
+            allocators,
+            30,
+            (BOOTSTRAP_WAIT_ROUNDS + 1) as usize,
+            |alloc, used, rng| alloc.evaluate_with_rng(true, used, rng),
+        );
     }
 
     #[test]
@@ -662,15 +662,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_current_address_when_it_is_free_in_the_selected_subnet() {
-        let mut allocator = Ipv4Allocator::default();
-        allocator.commit(Some("10.1.2.8/24".parse().unwrap()));
-        let used = HashSet::from(["10.1.2.2/24".parse().unwrap()]);
-
-        assert_eq!(allocator.evaluate(true, &used), DhcpDecision::Unchanged);
-    }
-
-    #[test]
     fn selects_an_unused_host_after_a_conflict() {
         let mut allocator = Ipv4Allocator::default();
         allocator.commit(Some("10.1.2.1/24".parse().unwrap()));
@@ -691,36 +682,17 @@ mod tests {
         assert_eq!(next.network(), previous.unwrap().network());
     }
 
-    #[test]
-    fn reset_forgets_the_previous_interface_address() {
-        let mut allocator = Ipv4Allocator::default();
-        allocator.commit(Some("10.1.2.8/24".parse().unwrap()));
-
-        allocator.reset();
-
-        assert_eq!(allocator.current(), None);
-    }
-
     #[tokio::test]
-    async fn service_bootstraps_ipv4_when_no_peer_has_one() {
-        check_service_bootstrap(true, None).await;
-    }
-
-    #[tokio::test]
-    async fn service_bootstraps_ipv4_without_other_peers() {
-        check_service_bootstrap(false, None).await;
-    }
-
-    #[tokio::test]
-    async fn service_bootstraps_ipv4_in_configured_subnet() {
+    async fn service_bootstraps_ipv4_in_default_and_configured_subnets() {
         for cidr in [
-            "192.168.100.0/24",
-            "10.20.0.0/16",
-            "192.168.100.0/30",
-            "0.0.0.0/0",
+            None,
+            Some("192.168.100.0/24"),
+            Some("10.20.0.0/16"),
+            Some("192.168.100.0/30"),
+            Some("0.0.0.0/0"),
         ] {
             for has_routes in [true, false] {
-                check_service_bootstrap(has_routes, Some(cidr)).await;
+                check_service_bootstrap(has_routes, cidr).await;
             }
         }
     }
@@ -1062,43 +1034,16 @@ mod tests {
 
     #[test]
     fn ipv6_simultaneous_conflicts_converge() {
-        use rand::SeedableRng;
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        let mut allocators = (0..32)
+        let allocators = (0..32)
             .map(|_| {
                 let mut allocator = DhcpAllocator::<Ipv6Inet>::new("fd12::/64".parse().unwrap());
                 allocator.commit(Some("fd12::1/64".parse().unwrap()));
                 allocator
             })
-            .collect::<Vec<_>>();
-        for _ in 0..20 {
-            let current = allocators
-                .iter()
-                .map(|allocator| allocator.current())
-                .collect::<Vec<_>>();
-            for (index, allocator) in allocators.iter_mut().enumerate() {
-                let used = current
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(peer, address)| (peer != index).then_some(*address).flatten())
-                    .collect();
-                if let DhcpDecision::Change { next, .. } =
-                    allocator.evaluate_with_rng(true, &used, &mut rng)
-                {
-                    allocator.commit(next);
-                }
-            }
-            if allocators
-                .iter()
-                .filter_map(|allocator| allocator.current())
-                .collect::<HashSet<_>>()
-                .len()
-                == allocators.len()
-            {
-                return;
-            }
-        }
-        panic!("IPv6 conflicts did not converge");
+            .collect();
+        assert_simultaneous_convergence(allocators, 20, 0, |alloc, used, rng| {
+            alloc.evaluate_with_rng(true, used, rng)
+        });
     }
 
     #[test]

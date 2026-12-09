@@ -116,8 +116,9 @@ mod tests {
     async fn race_staggered_respects_stagger_cap_and_cancels_losers() {
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(AtomicUsize::new(0));
+        let launch_times = Arc::new(std::sync::Mutex::new(Vec::new()));
         let errors = Arc::new(AtomicUsize::new(0));
+        let started_at = crate::foundation::time::Instant::now();
 
         struct ActiveGuard(Arc<AtomicUsize>);
         impl Drop for ActiveGuard {
@@ -133,9 +134,12 @@ mod tests {
             |idx| {
                 let active = active.clone();
                 let max_active = max_active.clone();
-                let started = started.clone();
+                let launch_times = launch_times.clone();
                 async move {
-                    started.fetch_add(1, Ordering::SeqCst);
+                    launch_times
+                        .lock()
+                        .unwrap()
+                        .push((idx, started_at.elapsed()));
                     let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(cur, Ordering::SeqCst);
                     let _guard = ActiveGuard(active);
@@ -160,7 +164,14 @@ mod tests {
 
         assert_eq!(result, Ok(2));
         assert_eq!(errors.load(Ordering::SeqCst), 1);
-        assert_eq!(started.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *launch_times.lock().unwrap(),
+            vec![
+                (0, Duration::ZERO),
+                (1, Duration::ZERO),
+                (2, Duration::from_millis(50)),
+            ]
+        );
         assert!(max_active.load(Ordering::SeqCst) <= 2);
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }

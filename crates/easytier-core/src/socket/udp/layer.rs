@@ -8,7 +8,6 @@ use std::{
     },
 };
 
-use async_trait::async_trait;
 use bytes::BytesMut;
 use dashmap::DashMap;
 use tokio::{
@@ -30,21 +29,16 @@ use super::{
         ClassifiedUdpSessionAccept, ClassifiedUdpSessionAccepts, ClassifiedUdpSessionKey,
         ClassifiedUdpSessionRegistry, PendingUdpSessionConnect, PendingUdpSessionConnects,
         UdpConnectControl, UdpHolePunchObserverMap, UdpHolePunchObserverRegistry, UdpSession,
-        UdpSessionClose, UdpSessionCodec, UdpSessionConnectError, UdpSessionConnectRequest,
-        UdpSessionConnector, UdpSessionDatagram, UdpSessionEnqueuePolicy, UdpSessionInfo,
-        UdpSessionKey, UdpSessionKind, UdpSessionProtocol, UdpSessionRegistry,
-        UdpSessionRegistryEntry, close_all_udp_sessions, close_udp_session,
+        UdpSessionClose, UdpSessionCodec, UdpSessionConnectError, UdpSessionDatagram,
+        UdpSessionEnqueuePolicy, UdpSessionInfo, UdpSessionKey, UdpSessionKind, UdpSessionProtocol,
+        UdpSessionRegistry, UdpSessionRegistryEntry, close_all_udp_sessions, close_udp_session,
         create_udp_session_rings, dispatch_payload_to_session, udp_session_registry_entry,
     },
     virtual_socket::{
         MAX_UDP_SESSION_DATAGRAM_SIZE, NoopUdpSessionStunResponder, PreferredIpv6Source,
         UdpSessionStunResponder, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
-        VirtualUdpSocketFactory,
     },
 };
-
-#[cfg(test)]
-use super::session::UdpSessionLayerControl;
 
 pub(super) const UDP_SESSION_HOLE_PUNCH_PACKET_BODY_LEN: u16 = 32;
 
@@ -65,8 +59,6 @@ pub struct UdpSessionLayer<S, R = NoopUdpSessionStunResponder> {
     pub(super) pending_connects: Arc<PendingUdpSessionConnects>,
     hole_punch_observers: UdpHolePunchObserverRegistry,
     mux_accepted_rx: TokioMutex<mpsc::Receiver<UdpSession>>,
-    #[cfg(test)]
-    _control_rx: TokioMutex<mpsc::Receiver<UdpSessionLayerControl>>,
     session_shutdown_tx: watch::Sender<bool>,
     recv_task: JoinHandle<()>,
 }
@@ -115,8 +107,6 @@ where
         let pending_connects = Arc::new(DashMap::new());
         let hole_punch_observers = Arc::new(DashMap::new());
         let (mux_accepted_tx, mux_accepted_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
-        #[cfg(test)]
-        let (control_tx, control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
         let (session_shutdown_tx, session_shutdown_rx) = watch::channel(false);
         let recv_task = tokio::spawn(
             EasyTierUdpDispatcher {
@@ -128,8 +118,6 @@ where
                 pending_connects: pending_connects.clone(),
                 hole_punch_observers: hole_punch_observers.clone(),
                 mux_accepted: mux_accepted_tx,
-                #[cfg(test)]
-                control: control_tx,
                 shutdown: session_shutdown_tx.clone(),
                 control_permits: Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
             }
@@ -149,8 +137,6 @@ where
                 shutdown: session_shutdown_rx,
             },
             mux_accepted_rx: TokioMutex::new(mux_accepted_rx),
-            #[cfg(test)]
-            _control_rx: TokioMutex::new(control_rx),
             session_shutdown_tx,
             recv_task,
         })
@@ -500,8 +486,6 @@ pub(super) struct EasyTierUdpDispatcher<S> {
     pub(super) pending_connects: Arc<PendingUdpSessionConnects>,
     pub(super) hole_punch_observers: Arc<UdpHolePunchObserverMap>,
     pub(super) mux_accepted: mpsc::Sender<UdpSession>,
-    #[cfg(test)]
-    pub(super) control: mpsc::Sender<UdpSessionLayerControl>,
     pub(super) control_permits: Arc<Semaphore>,
     pub(super) shutdown: watch::Sender<bool>,
 }
@@ -546,22 +530,12 @@ impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
                 }
                 match classify_udp_datagram(payload) {
                     UdpDatagramClassification::Stun(datagram_payload) => {
-                        #[cfg(test)]
-                        let control_payload = datagram_payload.clone();
                         spawn_stun_control_handler(
                             self.socket.clone(),
                             stun_responder.clone(),
                             self.control_permits.clone(),
                             datagram_payload,
                             remote_addr,
-                        );
-                        #[cfg(test)]
-                        dispatch_control_packet(
-                            &self.control,
-                            UdpSessionLayerControl::Stun {
-                                remote_addr,
-                                datagram: control_payload,
-                            },
                         );
                     }
                     UdpDatagramClassification::SessionPacket {
@@ -650,16 +624,12 @@ impl<S: VirtualUdpSocket> EasyTierUdpDispatcher<S> {
             EasyTierUdpPacketKind::V4HolePunch => dispatch_v4_hole_punch_control(
                 self.socket.clone(),
                 self.control_permits.clone(),
-                #[cfg(test)]
-                &self.control,
                 remote_addr,
                 &packet,
             ),
             EasyTierUdpPacketKind::V6HolePunch => dispatch_v6_hole_punch_control(
                 self.socket.clone(),
                 self.control_permits.clone(),
-                #[cfg(test)]
-                &self.control,
                 remote_addr,
                 &packet,
             ),
@@ -1069,10 +1039,9 @@ fn verify_loopback_family(remote_addr: SocketAddr, expect_v4: bool) -> bool {
     true
 }
 
-pub(super) fn dispatch_v4_hole_punch_control<S: VirtualUdpSocket>(
+fn dispatch_v4_hole_punch_control<S: VirtualUdpSocket>(
     socket: Arc<S>,
     permits: Arc<Semaphore>,
-    #[cfg(test)] control: &mpsc::Sender<UdpSessionLayerControl>,
     remote_addr: SocketAddr,
     packet: &ZCPacket,
 ) -> bool {
@@ -1084,21 +1053,12 @@ pub(super) fn dispatch_v4_hole_punch_control<S: VirtualUdpSocket>(
         return false;
     };
     spawn_hole_punch_control_handler(socket, permits, remote_addr, SocketAddr::V4(dst_addr), None);
-    #[cfg(test)]
-    dispatch_control_packet(
-        control,
-        UdpSessionLayerControl::V4HolePunch {
-            remote_addr,
-            dst_addr,
-        },
-    );
     true
 }
 
 fn dispatch_v6_hole_punch_control<S: VirtualUdpSocket>(
     socket: Arc<S>,
     permits: Arc<Semaphore>,
-    #[cfg(test)] control: &mpsc::Sender<UdpSessionLayerControl>,
     remote_addr: SocketAddr,
     packet: &ZCPacket,
 ) -> bool {
@@ -1116,81 +1076,5 @@ fn dispatch_v6_hole_punch_control<S: VirtualUdpSocket>(
         SocketAddr::V6(dst_addr),
         preferred_src,
     );
-    #[cfg(test)]
-    dispatch_control_packet(
-        control,
-        UdpSessionLayerControl::V6HolePunch {
-            remote_addr,
-            dst_addr,
-            preferred_src,
-        },
-    );
     true
-}
-
-#[cfg(test)]
-fn dispatch_control_packet(
-    control: &mpsc::Sender<UdpSessionLayerControl>,
-    packet: UdpSessionLayerControl,
-) {
-    if let Err(err) = control.try_send(packet) {
-        tracing::debug!(?err, "udp session control queue full");
-    }
-}
-
-/// 使用会话层发起 UDP 连接的拨号器。
-#[derive(Debug)]
-pub struct UdpSessionDialer<F> {
-    factory: Arc<F>,
-}
-
-impl<F> UdpSessionDialer<F>
-where
-    F: VirtualUdpSocketFactory,
-{
-    /// 使用指定的套接字工厂创建 UDP 会话拨号器。
-    pub fn new(factory: Arc<F>) -> Self {
-        Self { factory }
-    }
-}
-
-#[async_trait]
-impl<F> UdpSessionConnector for UdpSessionDialer<F>
-where
-    F: VirtualUdpSocketFactory,
-{
-    type Session = UdpSession;
-
-    async fn connect(
-        &mut self,
-        request: UdpSessionConnectRequest,
-    ) -> anyhow::Result<Self::Session> {
-        let socket = self.factory.bind_udp(request.bind).await?;
-        let layer = Arc::new(UdpSessionLayer::new_with_stun_responder(
-            socket,
-            self.factory.clone(),
-        )?);
-        let mut session = layer.open_classified_session(request.protocol, request.remote_addr)?;
-        session.keep_layer_alive(layer);
-        Ok(session)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    impl<S, R> UdpSessionLayer<S, R>
-    where
-        S: VirtualUdpSocket,
-        R: UdpSessionStunResponder<S>,
-    {
-        pub(crate) async fn recv_control(&self) -> io::Result<UdpSessionLayerControl> {
-            let mut control_rx = self._control_rx.lock().await;
-            control_rx
-                .recv()
-                .await
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "udp listener closed"))
-        }
-    }
 }

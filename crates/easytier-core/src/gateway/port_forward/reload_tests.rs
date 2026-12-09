@@ -158,27 +158,35 @@ impl UdpReloadTest {
         }
     }
 
-    async fn apply(&self, port: u16) -> PortForwardConfig {
-        let config = PortForwardConfig {
-            proto: "udp".to_owned(),
-            bind_addr: "127.0.0.1:19491".parse().unwrap(),
-            dst_addr: SocketAddr::from(([10, 144, 0, 2], port)),
-        };
+    async fn apply_configs(&self, configs: &[PortForwardConfig]) {
         self.adapter
-            .prepare(std::slice::from_ref(&config))
+            .prepare(configs)
             .await
             .unwrap()
             .unwrap()
             .commit()
             .await
             .unwrap();
+    }
+
+    async fn apply(&self, port: u16) -> PortForwardConfig {
+        let config = PortForwardConfig {
+            proto: "udp".to_owned(),
+            bind_addr: "127.0.0.1:19491".parse().unwrap(),
+            dst_addr: SocketAddr::from(([10, 144, 0, 2], port)),
+        };
+        self.apply_configs(std::slice::from_ref(&config)).await;
         config
     }
 
-    fn send(&self, payload: &[u8]) {
+    fn send_from(&self, payload: &[u8], client_addr: SocketAddr) {
         self.incoming
-            .send(Ok((payload.to_vec(), "127.0.0.1:40000".parse().unwrap())))
+            .send(Ok((payload.to_vec(), client_addr)))
             .unwrap();
+    }
+
+    fn send(&self, payload: &[u8]) {
+        self.send_from(payload, "127.0.0.1:40000".parse().unwrap());
     }
 
     async fn receive(&mut self) -> Datagram {
@@ -266,11 +274,27 @@ async fn udp_removal_waits_for_response_tasks_already_removed_from_map() {
         bind_addr: forward.bind_addr,
         dst_addr: forward.dst_addr,
     };
-    test.adapter
-        .udp_response_tasks
-        .insert(key, AbortOnDropHandle::new(task));
+    let slot = test
+        .adapter
+        .udp_client_slots
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    test.adapter.udp_clients.insert(
+        key,
+        UdpClientInfo {
+            handle: Arc::new(UdpClientHandle {
+                flow: PortForwardUdpFlow::Host(
+                    test.host.sockets.lock().unwrap()[0].upgrade().unwrap(),
+                ),
+                _slot: slot,
+            }),
+            last_active: AtomicCell::new(Instant::now()),
+            response_task: AbortOnDropHandle::new(task),
+        },
+    );
     ready.await.unwrap();
-    test.adapter.udp_response_tasks.clear();
+    test.adapter.udp_clients.clear();
     let cleanup = test.adapter.prepare(&[]).await.unwrap().unwrap().commit();
     drop(cleanup);
     let mut next = std::pin::pin!(test.adapter.prepare(&[]));
@@ -311,14 +335,8 @@ async fn udp_response_task_exit_evicts_stale_client_and_recovers_on_next_packet(
         dst_addr: forward.dst_addr,
     };
 
-    test.incoming
-        .send(Ok((b"first".to_vec(), client_addr)))
-        .unwrap();
-    let first_out = tokio::time::timeout(Duration::from_secs(1), test.sent.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first_out.0, b"first");
+    test.send_from(b"first", client_addr);
+    assert_eq!(test.receive().await.0, b"first");
     assert!(test.adapter.udp_clients.contains_key(&key));
 
     // 上游回包接收失败导致响应任务退出，必须立即清理失效的客户端条目与槽位许可。
@@ -330,35 +348,21 @@ async fn udp_response_task_exit_evicts_stale_client_and_recovers_on_next_packet(
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         while test.adapter.udp_clients.contains_key(&key)
-            || test.adapter.udp_response_tasks.contains_key(&key)
+            || test.adapter.udp_client_slots.available_permits() != MAX_ACTIVE_UDP_CLIENTS
         {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("response task exit must evict stale udp_clients and udp_response_tasks");
-    assert_eq!(
-        test.adapter.udp_client_slots.available_permits(),
-        MAX_ACTIVE_UDP_CLIENTS
-    );
+    .expect("response task exit must evict stale client entry and return slot permit");
 
     // 同一客户端再次发送报文，必须重建上游流并恢复回包转发。
-    test.incoming
-        .send(Ok((b"second".to_vec(), client_addr)))
-        .unwrap();
-    let second_out = tokio::time::timeout(Duration::from_secs(1), test.sent.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(second_out.0, b"second");
+    test.send_from(b"second", client_addr);
+    assert_eq!(test.receive().await.0, b"second");
     second_tx
         .send(Ok((b"reply".to_vec(), forward.dst_addr)))
         .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(1), test.sent.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply, (b"reply".to_vec(), client_addr));
+    assert_eq!(test.receive().await, (b"reply".to_vec(), client_addr));
 
     test.stop().await;
 }
@@ -374,14 +378,8 @@ async fn dropping_port_forward_adapter_aborts_pending_udp_response_task() {
         .push(upstream_rx);
 
     let _forward = test.apply(19386).await;
-    let client_addr: SocketAddr = "127.0.0.1:41235".parse().unwrap();
-    test.incoming
-        .send(Ok((b"hold-open".to_vec(), client_addr)))
-        .unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(1), test.sent.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    test.send_from(b"hold-open", "127.0.0.1:41235".parse().unwrap());
+    let _ = test.receive().await;
 
     let slots = test.adapter.udp_client_slots.clone();
     let sockets = test.host.sockets.lock().unwrap().clone();
@@ -399,4 +397,27 @@ async fn dropping_port_forward_adapter_aborts_pending_udp_response_task() {
     })
     .await
     .expect("dropping adapter must abort pending UDP response tasks without reference cycle");
+}
+
+#[tokio::test]
+async fn tcp_reload_does_not_evict_coaddressed_udp_clients() {
+    let mut test = UdpReloadTest::new().await;
+    let udp = PortForwardConfig {
+        proto: "udp".to_owned(),
+        bind_addr: "127.0.0.1:19491".parse().unwrap(),
+        dst_addr: "10.144.0.2:19388".parse().unwrap(),
+    };
+    let tcp = PortForwardConfig {
+        proto: "tcp".to_owned(),
+        ..udp.clone()
+    };
+    test.apply_configs(&[udp.clone(), tcp]).await;
+    test.send(b"live");
+    assert_eq!(test.receive().await, (b"live".to_vec(), udp.dst_addr));
+    assert_eq!(test.adapter.udp_clients.len(), 1);
+
+    // 移除同地址 TCP 监听器不得误清理同地址活跃 UDP 流。
+    test.apply_configs(std::slice::from_ref(&udp)).await;
+    assert_eq!(test.adapter.udp_clients.len(), 1);
+    test.stop().await;
 }

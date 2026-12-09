@@ -29,18 +29,20 @@ pub(crate) fn is_relay_data_packet_type(packet_type: u8) -> bool {
         || packet_type == PacketType::ForeignNetworkPacket as u8
 }
 
+/// 返回节点包的流量类别（对未加密外部网络封装包向下透视内层包类型）。
+pub(crate) fn packet_traffic_kind(packet: &ZCPacket) -> Option<TrafficKind> {
+    let header = packet.peer_manager_header()?;
+    if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
+        return (!header.is_encrypted())
+            .then(|| packet.foreign_network_inner_packet_type().map(traffic_kind))
+            .flatten();
+    }
+    Some(traffic_kind(header.packet_type))
+}
+
 /// 判断节点包是否属于控制面（对未加密外部网络封装包向下透视内层包类型）。
 pub(crate) fn is_control_zc_packet(packet: &ZCPacket) -> bool {
-    let Some(header) = packet.peer_manager_header() else {
-        return false;
-    };
-    if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
-        return !header.is_encrypted()
-            && packet
-                .foreign_network_inner_packet_type()
-                .is_some_and(|kind| traffic_kind(kind) == TrafficKind::Control);
-    }
-    traffic_kind(header.packet_type) == TrafficKind::Control
+    packet_traffic_kind(packet) == Some(TrafficKind::Control)
 }
 
 #[cfg(test)]

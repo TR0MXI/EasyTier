@@ -22,8 +22,7 @@ use crate::{
 pub const TCP_MTU_BYTES: usize = 2000;
 const MIN_READ_SLAB_BYTES: usize = 32 * 1024;
 
-/// 剩余可写空间小于下限时，为后续数据预留至少 `max_size` 字节的可写空间。
-pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
+fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
     if buf.capacity().saturating_sub(buf.len()) < min_size {
         buf.reserve(max_size);
     }
@@ -62,7 +61,7 @@ impl<R> FramedReader<R> {
         }
     }
 
-    fn read_headroom(buf: &BytesMut, max_packet_size: usize) -> (usize, usize) {
+    fn read_headroom(buf: &BytesMut, max_packet_size: usize) -> usize {
         let max_frame = max_packet_size.saturating_add(TCP_TUNNEL_HEADER_SIZE);
         let default_headroom = TCP_MTU_BYTES.min(max_frame).max(TCP_TUNNEL_HEADER_SIZE);
         let needed = TCPTunnelHeader::ref_from_prefix(buf)
@@ -71,8 +70,7 @@ impl<R> FramedReader<R> {
                 (header.len.get() as usize).saturating_sub(buffered_body.len())
             })
             .unwrap_or(0);
-        let min_size = needed.clamp(default_headroom, MIN_READ_SLAB_BYTES);
-        (min_size, MIN_READ_SLAB_BYTES)
+        needed.clamp(default_headroom, MIN_READ_SLAB_BYTES)
     }
 
     /// 从缓冲区提取一帧完整数据。
@@ -121,8 +119,8 @@ where
                 return Poll::Ready(Some(packet));
             }
 
-            let (min_size, alloc_size) = Self::read_headroom(this.buf, *this.max_packet_size);
-            reserve_buf(this.buf, min_size, alloc_size);
+            let min_size = Self::read_headroom(this.buf, *this.max_packet_size);
+            reserve_buf(this.buf, min_size, MIN_READ_SLAB_BYTES);
 
             match ready!(poll_read_buf(this.reader.as_mut(), cx, this.buf)) {
                 Ok(0) => {
@@ -194,12 +192,7 @@ impl<W> FramedWriter<W, TcpZCPacketToBytes> {
         writer: W,
         associate_data: Option<Box<dyn Any + Send + 'static>>,
     ) -> Self {
-        Self {
-            writer,
-            sending_bufs: BufList::new(),
-            _associate_data: associate_data,
-            converter: TcpZCPacketToBytes,
-        }
+        Self::new_with_converter_and_associate_data(writer, TcpZCPacketToBytes, associate_data)
     }
 }
 
@@ -209,8 +202,7 @@ impl<W, C: ZCPacketToBytes + Send + 'static> FramedWriter<W, C> {
         Self::new_with_converter_and_associate_data(writer, converter, None)
     }
 
-    /// 创建带自定义转换器及关联状态的写入端。
-    pub fn new_with_converter_and_associate_data(
+    fn new_with_converter_and_associate_data(
         writer: W,
         converter: C,
         associate_data: Option<Box<dyn Any + Send + 'static>>,
@@ -288,6 +280,8 @@ mod tests {
     use std::io::IoSlice;
 
     use bytes::BufMut;
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
 
@@ -318,13 +312,6 @@ mod tests {
         assert_eq!(&*slices[0], b"abc");
         assert_eq!(&*slices[1], b"defg");
     }
-}
-
-#[cfg(test)]
-mod reader_tests {
-    use super::*;
-    use futures::StreamExt;
-    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn truncated_frame_reports_eof_once() {
@@ -346,7 +333,7 @@ mod reader_tests {
         let empty = BytesMut::new();
         assert_eq!(
             FramedReader::<std::io::Cursor<&[u8]>>::read_headroom(&empty, usize::MAX),
-            (TCP_MTU_BYTES, MIN_READ_SLAB_BYTES)
+            TCP_MTU_BYTES
         );
 
         let mut large_header = BytesMut::with_capacity(TCP_TUNNEL_HEADER_SIZE);
@@ -354,7 +341,7 @@ mod reader_tests {
         large_header.extend_from_slice(&large_body_len.to_le_bytes());
         assert_eq!(
             FramedReader::<std::io::Cursor<&[u8]>>::read_headroom(&large_header, 128 * 1024),
-            (MIN_READ_SLAB_BYTES, MIN_READ_SLAB_BYTES)
+            MIN_READ_SLAB_BYTES
         );
     }
 

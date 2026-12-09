@@ -19,12 +19,7 @@ async fn sender_falls_back_to_waiting_when_channel_is_full() {
     let (tx, mut rx) = channel(1);
     let sender = MpscTunnelSender {
         sender: tx,
-        control: None,
-        heartbeat: None,
-        base_slots: None,
-        borrow_slots: None,
-        network_slots: None,
-        max_queue_delay_us: None,
+        priority: None,
     };
     sender
         .send(ZCPacket::new_with_payload(b"first"))

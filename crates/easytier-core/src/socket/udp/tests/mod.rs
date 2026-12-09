@@ -19,7 +19,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::{
     packet::stun::{Attribute, ChangeRequest, u32_to_tid},
-    packet::{UDP_TUNNEL_HEADER_SIZE, UdpPacketType, hole_punch_packet_tid},
+    packet::{UDP_TUNNEL_HEADER_SIZE, UdpPacketType, hole_punch_packet_tid, new_udp_packet},
     socket::{IpVersion, NetNamespace, SocketContext, SocketListener},
 };
 
@@ -31,71 +31,43 @@ mod batch;
 fn bind_options_constructors_describe_socket_purpose() {
     let listener_addr = SocketAddr::from(([0, 0, 0, 0], 12345));
 
-    assert_eq!(
-        UdpBindOptions::hole_punch_control(),
-        UdpBindOptions {
-            context: SocketContext::default(),
-            local_addr: None,
-            bind_device: None,
-            reuse_addr: false,
-            reuse_port: false,
-            only_v6: false,
-            purpose: UdpSocketPurpose::HolePunchControl,
-            need_protect: true,
-        }
-    );
-    assert_eq!(
-        UdpBindOptions::hole_punch_candidate(),
-        UdpBindOptions {
-            context: SocketContext::default(),
-            local_addr: None,
-            bind_device: None,
-            reuse_addr: false,
-            reuse_port: false,
-            only_v6: false,
-            purpose: UdpSocketPurpose::HolePunchCandidate,
-            need_protect: true,
-        }
-    );
-    assert_eq!(
-        UdpBindOptions::direct_connect(),
-        UdpBindOptions {
-            context: SocketContext::default(),
-            local_addr: None,
-            bind_device: None,
-            reuse_addr: false,
-            reuse_port: false,
-            only_v6: false,
-            purpose: UdpSocketPurpose::DirectConnect,
-            need_protect: true,
-        }
-    );
-    assert_eq!(
-        UdpBindOptions::port_bound_listener(listener_addr),
-        UdpBindOptions {
-            context: SocketContext::default(),
-            local_addr: Some(listener_addr),
-            bind_device: None,
-            reuse_addr: false,
-            reuse_port: false,
-            only_v6: false,
-            purpose: UdpSocketPurpose::PortBoundListener,
-            need_protect: true,
-        }
-    );
-    assert_eq!(
-        UdpBindOptions::socks5(),
-        UdpBindOptions {
-            context: SocketContext::default(),
-            local_addr: None,
-            bind_device: None,
-            reuse_addr: false,
-            reuse_port: false,
-            only_v6: false,
-            purpose: UdpSocketPurpose::Socks5,
-            need_protect: true,
-        }
-    );
+    for (actual, local_addr, purpose) in [
+        (
+            UdpBindOptions::hole_punch_control(),
+            None,
+            UdpSocketPurpose::HolePunchControl,
+        ),
+        (
+            UdpBindOptions::hole_punch_candidate(),
+            None,
+            UdpSocketPurpose::HolePunchCandidate,
+        ),
+        (
+            UdpBindOptions::direct_connect(),
+            None,
+            UdpSocketPurpose::DirectConnect,
+        ),
+        (
+            UdpBindOptions::port_bound_listener(listener_addr),
+            Some(listener_addr),
+            UdpSocketPurpose::PortBoundListener,
+        ),
+        (UdpBindOptions::socks5(), None, UdpSocketPurpose::Socks5),
+    ] {
+        assert_eq!(
+            actual,
+            UdpBindOptions {
+                context: SocketContext::default(),
+                local_addr,
+                bind_device: None,
+                reuse_addr: false,
+                reuse_port: false,
+                only_v6: false,
+                purpose,
+                need_protect: true,
+            }
+        );
+    }
     assert_eq!(
         UdpBindOptions::port_forward(listener_addr).purpose,
         UdpSocketPurpose::PortForward
@@ -111,31 +83,6 @@ fn bind_options_constructors_describe_socket_purpose() {
 }
 
 #[test]
-fn session_connect_request_keeps_peer_scoped_udp_shape() {
-    let remote_addr = SocketAddr::from(([192, 0, 2, 1], 11010));
-    let bind_addr = SocketAddr::from(([0, 0, 0, 0], 22020));
-
-    let request = UdpSessionConnectRequest::wireguard(remote_addr)
-        .with_bind(UdpBindOptions::port_bound_listener(bind_addr));
-
-    assert_eq!(request.remote_addr, remote_addr);
-    assert_eq!(request.protocol, UdpSessionProtocol::WireGuard);
-    assert_eq!(
-        request.bind,
-        UdpBindOptions {
-            context: SocketContext::default(),
-            local_addr: Some(bind_addr),
-            bind_device: None,
-            reuse_addr: false,
-            reuse_port: false,
-            only_v6: false,
-            purpose: UdpSocketPurpose::PortBoundListener,
-            need_protect: true,
-        }
-    );
-}
-
-#[test]
 fn session_listen_request_keeps_bind_options() {
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], 11010));
     let bind = UdpBindOptions::port_bound_listener(bind_addr);
@@ -144,10 +91,9 @@ fn session_listen_request_keeps_bind_options() {
 }
 
 async fn drain_session_payloads(mut rings: UdpSessionRingParts) -> usize {
+    drop(rings.session_recv_tx);
     let mut count = 0;
-    while let Ok(Some(Ok(_))) =
-        tokio::time::timeout(Duration::from_millis(10), rings.session_recv_rx.next()).await
-    {
+    while let Some(Ok(_)) = rings.session_recv_rx.next().await {
         count += 1;
     }
     count
@@ -483,6 +429,26 @@ impl AutoSackVirtualUdpSocket {
     fn sent(&self) -> Vec<(Vec<u8>, SocketAddr)> {
         self.sent.lock().unwrap().clone()
     }
+
+    fn push_incoming(&self, payload: Vec<u8>, addr: SocketAddr) {
+        self.incoming.lock().unwrap().push_back((payload, addr));
+        self.incoming_notify.notify_one();
+    }
+
+    fn extend_incoming(&self, packets: impl IntoIterator<Item = (Vec<u8>, SocketAddr)>) {
+        self.incoming.lock().unwrap().extend(packets);
+        self.incoming_notify.notify_one();
+    }
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(1), async move {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -498,21 +464,24 @@ async fn hole_punch_observer_matches_socket_transaction_and_packet_shape() {
     let other_observer = other_layer.hole_punch_observers().observe(7).unwrap();
     let mut concurrent_observer = layer.hole_punch_observers().observe(8).unwrap();
 
-    for (tid, body_len, source) in [
-        (9, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, other_addr),
-        (7, 32, other_addr),
-        (8, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, other_addr),
-        (7, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, peer_addr),
-        (7, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, other_addr),
-    ] {
-        socket.incoming.lock().unwrap().push_back((
-            crate::packet::new_hole_punch_packet(tid, body_len)
-                .into_bytes()
-                .to_vec(),
-            source,
-        ));
-    }
-    socket.incoming_notify.notify_one();
+    socket.extend_incoming(
+        [
+            (9, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, other_addr),
+            (7, 32, other_addr),
+            (8, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, other_addr),
+            (7, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, peer_addr),
+            (7, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN, other_addr),
+        ]
+        .into_iter()
+        .map(|(tid, body_len, source)| {
+            (
+                crate::packet::new_hole_punch_packet(tid, body_len)
+                    .into_bytes()
+                    .to_vec(),
+                source,
+            )
+        }),
+    );
 
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(1), observer.wait_for_source_addr())
@@ -554,23 +523,13 @@ async fn prepared_hole_punch_keeps_source_until_rpc_claims_it() {
     let registry = layer.hole_punch_observers();
     registry.prepare(0, Duration::from_secs(30)).unwrap();
     let peer_addr = SocketAddr::from(([198, 51, 100, 1], 33140));
-    socket.incoming.lock().unwrap().push_back((
+    socket.push_incoming(
         crate::packet::new_hole_punch_packet(0, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN)
             .into_bytes()
             .to_vec(),
         peer_addr,
-    ));
-    socket.incoming_notify.notify_one();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if *registry.observers.get(&0).unwrap().source.borrow() == Some(peer_addr) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    );
+    wait_until(|| *registry.observers.get(&0).unwrap().source.borrow() == Some(peer_addr)).await;
 
     let observer = registry.observe(0).unwrap();
     assert_eq!(observer.source_addr(), Some(peer_addr));
@@ -813,11 +772,10 @@ async fn wireguard_udp_session_receives_only_from_peer_addr() {
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let unexpected_addr = SocketAddr::from(([127, 0, 0, 1], 12002));
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    socket.incoming.lock().unwrap().extend([
+    socket.extend_incoming([
         (b"noise".to_vec(), unexpected_addr),
         (b"payload".to_vec(), peer_addr),
     ]);
-    socket.incoming_notify.notify_one();
     let session =
         UdpSession::identity_standalone(socket, peer_addr, UdpSessionKind::WireGuard).unwrap();
 
@@ -889,12 +847,7 @@ async fn udp_layer_routes_wireguard_packets_to_registered_wireguard_session() {
     assert_eq!(sent, vec![(b"outbound".to_vec(), peer_addr)]);
 
     let inbound = wireguard_transport_packet(b"inbound");
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((inbound.clone(), peer_addr));
-    socket.incoming_notify.notify_one();
+    socket.push_incoming(inbound.clone(), peer_addr);
 
     let mut buf = [0; 64];
     let len = tokio::time::timeout(Duration::from_secs(1), session.recv(&mut buf))
@@ -915,13 +868,7 @@ async fn udp_layer_routes_unclaimed_easy_tier_shaped_wireguard_packet_to_wiregua
         .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
         .unwrap();
     let packet = wireguard_packet_with_easy_tier_data_header(b"wireguard-collision");
-
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((packet.clone(), peer_addr));
-    socket.incoming_notify.notify_one();
+    socket.push_incoming(packet.clone(), peer_addr);
 
     let mut buf = [0; 64];
     let len = tokio::time::timeout(Duration::from_secs(1), session.recv(&mut buf))
@@ -933,7 +880,7 @@ async fn udp_layer_routes_unclaimed_easy_tier_shaped_wireguard_packet_to_wiregua
     assert_eq!(layer.active_session_count(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn udp_layer_routes_claimed_easy_tier_data_to_mux_before_wireguard_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
@@ -947,13 +894,7 @@ async fn udp_layer_routes_claimed_easy_tier_data_to_mux_before_wireguard_session
         create_test_easy_tier_mux_session(socket.clone(), key, layer.sessions.clone());
     let packet = wireguard_packet_with_easy_tier_data_header(b"mux-payload");
     let mux_payload = packet[UDP_TUNNEL_HEADER_SIZE..].to_vec();
-
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((packet, peer_addr));
-    socket.incoming_notify.notify_one();
+    socket.push_incoming(packet, peer_addr);
 
     let mut mux_buf = [0; 32];
     let len = tokio::time::timeout(Duration::from_secs(1), mux_session.recv(&mut mux_buf))
@@ -973,7 +914,7 @@ async fn udp_layer_routes_claimed_easy_tier_data_to_mux_before_wireguard_session
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn udp_layer_drops_unknown_datagram_instead_of_creating_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
@@ -988,26 +929,16 @@ async fn udp_layer_drops_unknown_datagram_instead_of_creating_session() {
         }
     });
 
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !layer
+    wait_until(|| {
+        layer
             .classified_accepts
             .get(&UdpSessionProtocol::WireGuard)
             .unwrap()
             .accept_enabled
             .load(Ordering::Relaxed)
-        {
-            tokio::task::yield_now().await;
-        }
     })
-    .await
-    .unwrap();
-
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((b"first".to_vec(), peer_addr));
-    socket.incoming_notify.notify_one();
+    .await;
+    socket.push_incoming(b"first".to_vec(), peer_addr);
 
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut accept_task)
@@ -1018,7 +949,7 @@ async fn udp_layer_drops_unknown_datagram_instead_of_creating_session() {
     assert_eq!(layer.active_classified_session_count(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn udp_layer_drops_malformed_quic_like_datagrams_instead_of_creating_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
@@ -1033,31 +964,16 @@ async fn udp_layer_drops_malformed_quic_like_datagrams_instead_of_creating_sessi
         }
     });
 
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !layer
+    wait_until(|| {
+        layer
             .classified_accepts
             .get(&UdpSessionProtocol::Quic)
             .unwrap()
             .accept_enabled
             .load(Ordering::Relaxed)
-        {
-            tokio::task::yield_now().await;
-        }
     })
-    .await
-    .unwrap();
-
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((vec![0xc0; 32], peer_addr));
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((vec![0xc0; 1200], peer_addr));
-    socket.incoming_notify.notify_one();
+    .await;
+    socket.extend_incoming([(vec![0xc0; 32], peer_addr), (vec![0xc0; 1200], peer_addr)]);
 
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut accept_task)
@@ -1084,26 +1000,16 @@ async fn udp_layer_accepts_unclaimed_easy_tier_shaped_wireguard_packet_when_enab
     });
     let packet = wireguard_packet_with_easy_tier_data_header(b"accepted-wireguard");
 
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !layer
+    wait_until(|| {
+        layer
             .classified_accepts
             .get(&UdpSessionProtocol::WireGuard)
             .unwrap()
             .accept_enabled
             .load(Ordering::Relaxed)
-        {
-            tokio::task::yield_now().await;
-        }
     })
-    .await
-    .unwrap();
-
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((packet.clone(), peer_addr));
-    socket.incoming_notify.notify_one();
+    .await;
+    socket.push_incoming(packet.clone(), peer_addr);
 
     let accepted = tokio::time::timeout(Duration::from_secs(1), accept_task)
         .await
@@ -1130,12 +1036,7 @@ async fn udp_layer_pre_enabled_classified_accept_queues_first_packet() {
     layer
         .enable_classified_accept(UdpSessionProtocol::WireGuard)
         .unwrap();
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((packet.clone(), peer_addr));
-    socket.incoming_notify.notify_one();
+    socket.push_incoming(packet.clone(), peer_addr);
 
     let accepted = tokio::time::timeout(
         Duration::from_secs(1),
@@ -1172,13 +1073,7 @@ async fn udp_layer_routes_quic_like_easytier_packet_to_existing_quic_session() {
     )
     .into_bytes()
     .to_vec();
-
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((packet.clone(), peer_addr));
-    socket.incoming_notify.notify_one();
+    socket.push_incoming(packet.clone(), peer_addr);
 
     let mut buf = [0; 64];
     let len = tokio::time::timeout(Duration::from_secs(1), session.recv(&mut buf))
@@ -1200,11 +1095,10 @@ async fn udp_layer_drops_oversized_datagram_without_stopping_portable_socket() {
     let session = layer
         .open_classified_session(UdpSessionProtocol::Quic, peer_addr)
         .unwrap();
-    socket.incoming.lock().unwrap().extend([
+    socket.extend_incoming([
         (vec![0xAA; MAX_UDP_SESSION_DATAGRAM_SIZE + 1], peer_addr),
         (b"after-oversized".to_vec(), peer_addr),
     ]);
-    socket.incoming_notify.notify_one();
 
     let mut buf = [0; 32];
     let len = tokio::time::timeout(Duration::from_secs(1), session.recv(&mut buf))
@@ -1215,7 +1109,7 @@ async fn udp_layer_drops_oversized_datagram_without_stopping_portable_socket() {
     assert_eq!(&buf[..len], b"after-oversized");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn udp_layer_keeps_easy_tier_syn_out_of_wireguard_session() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
@@ -1224,22 +1118,13 @@ async fn udp_layer_keeps_easy_tier_syn_out_of_wireguard_session() {
     let session = layer
         .open_classified_session(UdpSessionProtocol::WireGuard, peer_addr)
         .unwrap();
-    let syn = new_syn_packet(0x1122_3344, 0x5566_7788).into_bytes();
-
-    socket
-        .incoming
-        .lock()
-        .unwrap()
-        .push_back((syn.to_vec(), peer_addr));
-    socket.incoming_notify.notify_one();
-
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while layer.active_session_count() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    socket.push_incoming(
+        new_syn_packet(0x1122_3344, 0x5566_7788)
+            .into_bytes()
+            .to_vec(),
+        peer_addr,
+    );
+    wait_until(|| layer.active_session_count() > 0).await;
 
     let mut buf = [0; 16];
     assert!(
@@ -1555,25 +1440,14 @@ async fn udp_session_recv_loop_error_closes_registered_sessions() {
     assert!(weak_guard.upgrade().is_some());
     let pending_connects = Arc::new(DashMap::new());
     let classified_sessions = Arc::new(DashMap::new());
-    let classified_accepts = create_classified_udp_session_accepts();
-    let (mux_accepted_tx, _mux_accepted_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
-    let (control_tx, _control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
-
-    EasyTierUdpDispatcher {
+    let (dispatcher, _mux_accepted_rx) = make_test_dispatcher(
         socket,
-        sessions: sessions.clone(),
-        classified_sessions: classified_sessions.clone(),
-        has_classified_sessions: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        classified_accepts,
-        pending_connects: pending_connects.clone(),
-        hole_punch_observers: Arc::new(DashMap::new()),
-        mux_accepted: mux_accepted_tx,
-        control: control_tx,
-        shutdown: session_shutdown_tx,
-        control_permits: Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
-    }
-    .run(Arc::new(NoopUdpSessionStunResponder))
-    .await;
+        sessions.clone(),
+        classified_sessions.clone(),
+        pending_connects.clone(),
+        session_shutdown_tx,
+    );
+    dispatcher.run(Arc::new(NoopUdpSessionStunResponder)).await;
 
     assert!(sessions.is_empty());
     assert!(classified_sessions.is_empty());
@@ -1598,13 +1472,7 @@ async fn udp_session_recv_loop_error_closes_registered_sessions() {
     .unwrap();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while weak_guard.upgrade().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until(|| weak_guard.upgrade().is_none()).await;
     let guard = Arc::new(());
     let weak_guard = Arc::downgrade(&guard);
     session.keep_layer_alive(guard);
@@ -1786,8 +1654,8 @@ async fn udp_session_layer_routes_stun_and_hole_punch_control_packets() {
     let socket = Arc::new(MockVirtualUdpSocket::new(
         local_addr,
         vec![
-            (stun.clone(), stun_remote_addr),
-            (change_stun.clone(), change_stun_remote_addr),
+            (stun, stun_remote_addr),
+            (change_stun, change_stun_remote_addr),
             (
                 new_v4_hole_punch_packet(&dst_v4).into_bytes().to_vec(),
                 rejected_remote_addr,
@@ -1808,58 +1676,29 @@ async fn udp_session_layer_routes_stun_and_hole_punch_control_packets() {
         .reject_preferred_source
         .store(true, Ordering::Relaxed);
     let stun_responder = Arc::new(MockVirtualUdpSocketFactory::new(13000));
-    let layer =
+    let _layer =
         UdpSessionLayer::new_with_stun_responder(socket.clone(), stun_responder.clone()).unwrap();
 
-    let mut events = Vec::new();
-    for _ in 0..4 {
-        events.push(
-            tokio::time::timeout(Duration::from_secs(1), layer.recv_control())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
-    }
-    assert!(events.contains(&UdpSessionLayerControl::Stun {
-        remote_addr: stun_remote_addr,
-        datagram: BytesMut::from(stun.as_slice()),
-    }));
-    assert!(events.contains(&UdpSessionLayerControl::Stun {
-        remote_addr: change_stun_remote_addr,
-        datagram: BytesMut::from(change_stun.as_slice()),
-    }));
-    assert!(events.contains(&UdpSessionLayerControl::V4HolePunch {
-        remote_addr: v4_remote_addr,
-        dst_addr: dst_v4,
-    }));
-    assert!(events.contains(&UdpSessionLayerControl::V6HolePunch {
-        remote_addr: v6_remote_addr,
-        dst_addr: dst_v6,
-        preferred_src: Some(preferred_src),
-    }));
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let responder_sockets = stun_responder.sockets();
-            let send_attempts = socket.send_attempts();
-            let hole_punch_attempts = send_attempts
+    wait_until(|| {
+        let responder_sockets = stun_responder.sockets();
+        let hole_punch_attempts = socket
+            .send_attempts()
+            .iter()
+            .filter(|attempt| {
+                matches!(attempt.1, SocketAddr::V4(addr) if addr == dst_v4)
+                    || matches!(attempt.1, SocketAddr::V6(addr) if addr == dst_v6)
+            })
+            .count();
+        responder_sockets
+            .first()
+            .is_some_and(|socket| !socket.sent().is_empty())
+            && hole_punch_attempts == 3
+            && socket
+                .sent()
                 .iter()
-                .filter(|attempt| {
-                    matches!(attempt.1, SocketAddr::V4(addr) if addr == dst_v4)
-                        || matches!(attempt.1, SocketAddr::V6(addr) if addr == dst_v6)
-                })
-                .count();
-            if responder_sockets
-                .first()
-                .is_some_and(|socket| !socket.sent().is_empty())
-                && hole_punch_attempts == 3
-            {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
+                .any(|(_, destination)| *destination == stun_remote_addr)
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         stun_responder.bind_options(),
         vec![
@@ -1915,6 +1754,31 @@ async fn udp_session_layer_routes_stun_and_hole_punch_control_packets() {
     );
 }
 
+fn make_test_dispatcher<S: VirtualUdpSocket>(
+    socket: Arc<S>,
+    sessions: Arc<UdpSessionRegistry>,
+    classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
+    pending_connects: Arc<PendingUdpSessionConnects>,
+    shutdown: watch::Sender<bool>,
+) -> (EasyTierUdpDispatcher<S>, mpsc::Receiver<UdpSession>) {
+    let (mux_accepted, mux_accepted_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
+    (
+        EasyTierUdpDispatcher {
+            socket,
+            sessions,
+            classified_sessions,
+            has_classified_sessions: Arc::new(AtomicBool::new(false)),
+            classified_accepts: create_classified_udp_session_accepts(),
+            pending_connects,
+            hole_punch_observers: Arc::new(DashMap::new()),
+            mux_accepted,
+            shutdown,
+            control_permits: Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
+        },
+        mux_accepted_rx,
+    )
+}
+
 #[tokio::test]
 async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
@@ -1924,7 +1788,7 @@ async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
     let mut stun = vec![0; UDP_TUNNEL_HEADER_SIZE];
     stun[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
     let socket = Arc::new(AutoSackVirtualUdpSocket::new(local_addr));
-    socket.incoming.lock().unwrap().extend([
+    socket.extend_incoming([
         (stun, stun_remote_addr),
         (
             new_data_packet(conn_id, b"payload")
@@ -1934,36 +1798,22 @@ async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
             peer_addr,
         ),
     ]);
-    socket.incoming_notify.notify_one();
     let sessions = Arc::new(DashMap::new());
     let (session, _shutdown_tx) = create_test_easy_tier_mux_session(
         socket.clone(),
         UdpSessionKey::new(peer_addr, conn_id),
         sessions.clone(),
     );
-    let pending_connects = Arc::new(DashMap::new());
-    let classified_sessions = Arc::new(DashMap::new());
-    let classified_accepts = create_classified_udp_session_accepts();
-    let (mux_accepted_tx, _mux_accepted_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
-    let (control_tx, _control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
     let stun_responder = Arc::new(BlockingUdpSessionStunResponder::default());
     let (session_shutdown_tx, _) = watch::channel(false);
-    let recv_task = tokio::spawn(
-        EasyTierUdpDispatcher {
-            socket,
-            sessions,
-            classified_sessions,
-            has_classified_sessions: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            classified_accepts,
-            pending_connects,
-            hole_punch_observers: Arc::new(DashMap::new()),
-            mux_accepted: mux_accepted_tx,
-            control: control_tx,
-            shutdown: session_shutdown_tx,
-            control_permits: Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
-        }
-        .run(stun_responder.clone()),
+    let (dispatcher, _mux_accepted_rx) = make_test_dispatcher(
+        socket,
+        sessions,
+        Arc::new(DashMap::new()),
+        Arc::new(DashMap::new()),
+        session_shutdown_tx,
     );
+    let recv_task = tokio::spawn(dispatcher.run(stun_responder.clone()));
 
     tokio::time::timeout(Duration::from_secs(1), stun_responder.started.notified())
         .await
@@ -1981,228 +1831,144 @@ async fn udp_session_recv_loop_does_not_wait_for_stun_responder() {
     let _ = recv_task.await;
 }
 
-#[tokio::test]
-async fn local_hole_punch_control_is_dispatched_to_control_queue() {
-    let remote_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
-    let dst_addr = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 1234);
-    let (control_tx, mut control_rx) = mpsc::channel(1);
-    let socket = Arc::new(MockVirtualUdpSocket::new(remote_addr, vec![]));
+struct PendingSackFixture {
+    expected_addr: SocketAddr,
+    conn_id: u32,
+    magic: u64,
+    sessions: UdpSessionRegistry,
+    pending_connects: PendingUdpSessionConnects,
+    session_key: Arc<parking_lot::Mutex<Option<UdpSessionKey>>>,
+    incoming_rx: crate::socket::ring::RingSocketReceiver<UdpSessionDatagram>,
+    control_tx: mpsc::Sender<UdpConnectControl>,
+    _control_rx: mpsc::Receiver<UdpConnectControl>,
+    sack_rx: Option<watch::Receiver<Option<SocketAddr>>>,
+}
 
-    dispatch_v4_hole_punch_control(
-        socket,
-        Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY)),
-        &control_tx,
-        remote_addr,
-        &new_v4_hole_punch_packet(&dst_addr),
-    );
-
-    assert_eq!(
-        control_rx.recv().await.unwrap(),
-        UdpSessionLayerControl::V4HolePunch {
-            remote_addr,
-            dst_addr,
+impl PendingSackFixture {
+    fn new(control_cap: usize) -> Self {
+        let expected_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+        let conn_id = 0x1122_3344;
+        let magic = 0x0102_0304_0506_0708;
+        let pending_connects = DashMap::new();
+        let session_key = Arc::new(parking_lot::Mutex::new(None));
+        let rings = create_udp_session_rings();
+        let entry = udp_session_registry_entry(&rings);
+        let (control_tx, control_rx) = mpsc::channel(control_cap);
+        let (sack_tx, sack_rx) = watch::channel(None);
+        pending_connects.insert(
+            conn_id,
+            PendingUdpSessionConnect {
+                expected_addr,
+                magic,
+                session_key: session_key.clone(),
+                entry,
+                control: control_tx.clone(),
+                sack: sack_tx,
+            },
+        );
+        Self {
+            expected_addr,
+            conn_id,
+            magic,
+            sessions: DashMap::new(),
+            pending_connects,
+            session_key,
+            incoming_rx: rings.session_recv_rx,
+            control_tx,
+            _control_rx: control_rx,
+            sack_rx: Some(sack_rx),
         }
-    );
+    }
+
+    fn dispatch_sack(&self, addr: SocketAddr) {
+        dispatch_sack_packet(
+            &self.sessions,
+            &self.pending_connects,
+            addr,
+            self.conn_id,
+            &new_sack_packet(self.conn_id, self.magic),
+        );
+    }
+
+    fn dispatch_data(&self, addr: SocketAddr, payload: &[u8]) -> Option<crate::packet::ZCPacket> {
+        dispatch_data_packet(
+            &self.sessions,
+            addr,
+            self.conn_id,
+            new_data_packet(self.conn_id, payload).unwrap(),
+            Default::default(),
+        )
+    }
 }
 
 #[tokio::test]
 async fn sack_from_actual_remote_rekeys_pending_session_before_data_dispatch() {
-    let expected_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let actual_addr = SocketAddr::from(([127, 0, 0, 1], 12002));
-    let conn_id = 0x1122_3344;
-    let magic = 0x0102_0304_0506_0708;
-    let sessions = DashMap::new();
-    let pending_connects = DashMap::new();
-    let expected_key = UdpSessionKey::new(expected_addr, conn_id);
-    let actual_key = UdpSessionKey::new(actual_addr, conn_id);
-    let session_key = Arc::new(parking_lot::Mutex::new(None));
-    let rings = create_udp_session_rings();
-    let entry = udp_session_registry_entry(&rings);
-    let mut incoming_rx = rings.session_recv_rx;
-    let (control_tx, _control_rx) = mpsc::channel(1);
-    let (sack_tx, mut sack_rx) = watch::channel(None);
-    control_tx
+    let mut fx = PendingSackFixture::new(1);
+    let expected_key = UdpSessionKey::new(fx.expected_addr, fx.conn_id);
+    let actual_key = UdpSessionKey::new(actual_addr, fx.conn_id);
+    fx.control_tx
         .try_send(UdpConnectControl::HolePunch {
-            recv_addr: expected_addr,
+            recv_addr: fx.expected_addr,
         })
         .unwrap();
-    pending_connects.insert(
-        conn_id,
-        PendingUdpSessionConnect {
-            expected_addr,
-            magic,
-            session_key: session_key.clone(),
-            entry,
-            control: control_tx,
-            sack: sack_tx,
-        },
-    );
 
-    assert!(
-        dispatch_data_packet(
-            &sessions,
-            expected_addr,
-            conn_id,
-            new_data_packet(conn_id, b"pre-sack").unwrap(),
-            Default::default(),
-        )
-        .is_some()
-    );
-    dispatch_sack_packet(
-        &sessions,
-        &pending_connects,
-        actual_addr,
-        conn_id,
-        &new_sack_packet(conn_id, magic),
-    );
-    assert!(
-        dispatch_data_packet(
-            &sessions,
-            actual_addr,
-            conn_id,
-            new_data_packet(conn_id, b"payload").unwrap(),
-            Default::default(),
-        )
-        .is_none()
-    );
+    assert!(fx.dispatch_data(fx.expected_addr, b"pre-sack").is_some());
+    fx.dispatch_sack(actual_addr);
+    assert!(fx.dispatch_data(actual_addr, b"payload").is_none());
 
-    assert!(sessions.contains_key(&actual_key));
-    assert!(!sessions.contains_key(&expected_key));
-    assert!(pending_connects.is_empty());
-    assert_eq!(*session_key.lock(), Some(actual_key));
+    assert!(fx.sessions.contains_key(&actual_key));
+    assert!(!fx.sessions.contains_key(&expected_key));
+    assert!(fx.pending_connects.is_empty());
+    assert_eq!(*fx.session_key.lock(), Some(actual_key));
+    let sack_rx = fx.sack_rx.as_mut().unwrap();
     sack_rx.changed().await.unwrap();
     assert_eq!(*sack_rx.borrow_and_update(), Some(actual_addr));
 
-    let payload = futures::StreamExt::next(&mut incoming_rx)
-        .await
-        .unwrap()
-        .unwrap();
+    let payload = fx.incoming_rx.next().await.unwrap().unwrap();
     assert_eq!(payload.payload(), b"payload");
 }
 
 #[tokio::test]
 async fn replayed_sack_cannot_rekey_pending_session_after_first_success() {
-    let expected_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let first_addr = SocketAddr::from(([127, 0, 0, 1], 12002));
     let replay_addr = SocketAddr::from(([127, 0, 0, 1], 12003));
-    let conn_id = 0x1122_3344;
-    let magic = 0x0102_0304_0506_0708;
-    let sessions = DashMap::new();
-    let pending_connects = DashMap::new();
-    let expected_key = UdpSessionKey::new(expected_addr, conn_id);
-    let first_key = UdpSessionKey::new(first_addr, conn_id);
-    let replay_key = UdpSessionKey::new(replay_addr, conn_id);
-    let session_key = Arc::new(parking_lot::Mutex::new(None));
-    let rings = create_udp_session_rings();
-    let entry = udp_session_registry_entry(&rings);
-    let (control_tx, _control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
-    let (sack_tx, mut sack_rx) = watch::channel(None);
-    pending_connects.insert(
-        conn_id,
-        PendingUdpSessionConnect {
-            expected_addr,
-            magic,
-            session_key: session_key.clone(),
-            entry,
-            control: control_tx,
-            sack: sack_tx,
-        },
-    );
+    let mut fx = PendingSackFixture::new(UDP_SESSION_QUEUE_CAPACITY);
+    let expected_key = UdpSessionKey::new(fx.expected_addr, fx.conn_id);
+    let first_key = UdpSessionKey::new(first_addr, fx.conn_id);
+    let replay_key = UdpSessionKey::new(replay_addr, fx.conn_id);
 
-    dispatch_sack_packet(
-        &sessions,
-        &pending_connects,
-        first_addr,
-        conn_id,
-        &new_sack_packet(conn_id, magic),
-    );
-    dispatch_sack_packet(
-        &sessions,
-        &pending_connects,
-        replay_addr,
-        conn_id,
-        &new_sack_packet(conn_id, magic),
-    );
+    fx.dispatch_sack(first_addr);
+    fx.dispatch_sack(replay_addr);
 
-    assert!(sessions.contains_key(&first_key));
-    assert!(!sessions.contains_key(&expected_key));
-    assert!(!sessions.contains_key(&replay_key));
-    assert_eq!(*session_key.lock(), Some(first_key));
+    assert!(fx.sessions.contains_key(&first_key));
+    assert!(!fx.sessions.contains_key(&expected_key));
+    assert!(!fx.sessions.contains_key(&replay_key));
+    assert_eq!(*fx.session_key.lock(), Some(first_key));
+    let sack_rx = fx.sack_rx.as_mut().unwrap();
     sack_rx.changed().await.unwrap();
     assert_eq!(*sack_rx.borrow_and_update(), Some(first_addr));
 }
 
 #[tokio::test]
 async fn stale_sack_after_pending_removal_does_not_register_session() {
-    let expected_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let actual_addr = SocketAddr::from(([127, 0, 0, 1], 12002));
-    let conn_id = 0x1122_3344;
-    let magic = 0x0102_0304_0506_0708;
-    let sessions = DashMap::new();
-    let pending_connects = DashMap::new();
-    let rings = create_udp_session_rings();
-    let entry = udp_session_registry_entry(&rings);
-    let (control_tx, _control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
-    let (sack_tx, sack_rx) = watch::channel(None);
-    pending_connects.insert(
-        conn_id,
-        PendingUdpSessionConnect {
-            expected_addr,
-            magic,
-            session_key: Arc::new(parking_lot::Mutex::new(None)),
-            entry,
-            control: control_tx,
-            sack: sack_tx,
-        },
-    );
-    pending_connects.remove(&conn_id);
+    let fx = PendingSackFixture::new(UDP_SESSION_QUEUE_CAPACITY);
+    fx.pending_connects.remove(&fx.conn_id);
+    fx.dispatch_sack(actual_addr);
 
-    dispatch_sack_packet(
-        &sessions,
-        &pending_connects,
-        actual_addr,
-        conn_id,
-        &new_sack_packet(conn_id, magic),
-    );
-
-    assert!(sessions.is_empty());
-    assert_eq!(*sack_rx.borrow(), None);
+    assert!(fx.sessions.is_empty());
+    assert_eq!(*fx.sack_rx.as_ref().unwrap().borrow(), None);
 }
 
 #[tokio::test]
 async fn sack_after_connect_receiver_drop_removes_registered_session() {
-    let expected_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let actual_addr = SocketAddr::from(([127, 0, 0, 1], 12002));
-    let conn_id = 0x1122_3344;
-    let magic = 0x0102_0304_0506_0708;
-    let sessions = DashMap::new();
-    let pending_connects = DashMap::new();
-    let rings = create_udp_session_rings();
-    let entry = udp_session_registry_entry(&rings);
-    let (control_tx, _control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
-    let (sack_tx, sack_rx) = watch::channel(None);
-    drop(sack_rx);
-    pending_connects.insert(
-        conn_id,
-        PendingUdpSessionConnect {
-            expected_addr,
-            magic,
-            session_key: Arc::new(parking_lot::Mutex::new(None)),
-            entry,
-            control: control_tx,
-            sack: sack_tx,
-        },
-    );
+    let mut fx = PendingSackFixture::new(UDP_SESSION_QUEUE_CAPACITY);
+    fx.sack_rx.take();
+    fx.dispatch_sack(actual_addr);
 
-    dispatch_sack_packet(
-        &sessions,
-        &pending_connects,
-        actual_addr,
-        conn_id,
-        &new_sack_packet(conn_id, magic),
-    );
-
-    assert!(sessions.is_empty());
+    assert!(fx.sessions.is_empty());
 }
 
 type MockIncomingDatagrams = VecDeque<Vec<(Vec<u8>, SocketAddr)>>;
@@ -2264,24 +2030,6 @@ impl VirtualUdpSocketFactory for MockVirtualUdpSocketFactory {
         self.sockets.lock().unwrap().push(socket.clone());
         Ok(socket)
     }
-}
-
-#[tokio::test]
-async fn udp_session_dialer_binds_socket_and_returns_wireguard_session() {
-    let factory = Arc::new(MockVirtualUdpSocketFactory::new(13000));
-    let mut dialer = UdpSessionDialer::new(factory.clone());
-    let remote_addr = SocketAddr::from(([192, 0, 2, 10], 11010));
-    let bind_addr = SocketAddr::from(([127, 0, 0, 1], 14000));
-    let request = UdpSessionConnectRequest::wireguard(remote_addr)
-        .with_bind(UdpBindOptions::port_bound_listener(bind_addr));
-    let expected_bind = request.bind.clone();
-
-    let session = dialer.connect(request).await.unwrap();
-
-    assert_eq!(factory.bind_options(), vec![expected_bind]);
-    assert_eq!(session.kind(), UdpSessionKind::WireGuard);
-    assert_eq!(session.local_addr().unwrap(), bind_addr);
-    assert_eq!(session.peer_addr().unwrap(), remote_addr);
 }
 
 #[tokio::test]
@@ -2386,44 +2134,6 @@ async fn udp_session_socket_listener_accepts_easy_tier_mux_session() {
     assert_eq!(session.kind(), UdpSessionKind::EasyTierMux);
     assert_eq!(session.local_addr().unwrap(), local_addr);
     assert_eq!(session.peer_addr().unwrap(), peer_addr);
-}
-
-#[tokio::test]
-async fn udp_session_dialer_uses_factory_as_stun_responder() {
-    let remote_addr = SocketAddr::from(([192, 0, 2, 10], 11010));
-    let stun_remote_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
-    let request = UdpSessionConnectRequest::wireguard(remote_addr);
-    let expected_session_bind = request.bind.clone();
-    let factory = Arc::new(MockVirtualUdpSocketFactory::with_socket_incoming(
-        13000,
-        vec![(easytier_stun_request(true, false), stun_remote_addr)],
-    ));
-    let mut dialer = UdpSessionDialer::new(factory.clone());
-
-    let _session = dialer.connect(request).await.unwrap();
-
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let sockets = factory.sockets();
-            if sockets.len() == 2 && !sockets[1].sent().is_empty() {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        factory.bind_options(),
-        vec![
-            expected_session_bind,
-            UdpBindOptions::hole_punch_control().with_local_addr(Some(SocketAddr::V4(
-                SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)
-            )))
-        ]
-    );
-    let sockets = factory.sockets();
-    assert_eq!(sockets[1].sent()[0].1, stun_remote_addr);
 }
 
 #[tokio::test]

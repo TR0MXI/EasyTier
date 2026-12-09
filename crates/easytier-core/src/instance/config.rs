@@ -426,6 +426,15 @@ impl CoreInstanceConfig {
             },
         })
     }
+
+    /// 从已规范化的实例配置生成可发布的运行时快照。
+    #[cfg(any(test, feature = "web-client"))]
+    pub fn runtime_snapshot(&self) -> crate::config::runtime::CoreInstanceRuntimeConfig {
+        crate::config::runtime::CoreInstanceRuntimeConfig {
+            services: self.connectivity.runtime.clone(),
+            peer: std::sync::Arc::new(self.peer.snapshot.clone()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -848,18 +857,18 @@ mod host_capability_tests {
     use super::CoreInstanceHostConfig;
 
     #[test]
-    fn set_smoltcp_stack_marks_the_host_as_capable_and_dependent() {
-        let mut config = CoreInstanceHostConfig::default();
-        config.set_smoltcp_stack(true);
-        assert!(config.smoltcp_available);
-        assert!(config.requires_smoltcp);
-    }
-
-    #[test]
-    fn set_smoltcp_stack_does_not_claim_a_missing_stack() {
+    fn set_smoltcp_stack_tracks_availability_and_sticky_requirement() {
         let mut config = CoreInstanceHostConfig::default();
         config.set_smoltcp_stack(false);
         assert!(!config.smoltcp_available);
         assert!(!config.requires_smoltcp);
+
+        config.set_smoltcp_stack(true);
+        assert!(config.smoltcp_available);
+        assert!(config.requires_smoltcp);
+
+        config.set_smoltcp_stack(false);
+        assert!(!config.smoltcp_available);
+        assert!(config.requires_smoltcp);
     }
 }

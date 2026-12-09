@@ -21,27 +21,14 @@ fn test_gateway() -> Arc<DataPlaneRuntime<TestHost>> {
         crate::config::runtime::CoreRuntimeConfig::default(),
         Arc::new(PeerRuntimeSnapshot::default()),
     );
-    let host = Arc::new(TestHost::default());
-    let (packet_sender, packet_recv) = mpsc::channel(16);
-    Arc::new(DataPlaneRuntime {
-        operation: Mutex::new(()),
-        runtime_started: AtomicBool::new(false),
-        runtime_guard: DataPlaneIoGuard::new(),
+    DataPlaneRuntime::new_inner(
         runtime_config,
-        packet_io: Weak::new(),
-        transport_proxy: None,
-        host: host.clone(),
-        socket_context: SocketContext::default(),
-        runtime_tasks: Arc::new(parking_lot::Mutex::new(JoinSet::new())),
-        packet_sender,
-        packet_recv: Arc::new(Mutex::new(packet_recv)),
-        net: Arc::new(Mutex::new(None)),
-        entries: Arc::new(FlowTable::default()),
-        udp_fragments: Arc::new(parking_lot::Mutex::new(UdpFragments::default())),
-        data_plane_consumers: Arc::new(DataPlaneConsumers::new()),
-        data_plane_net_ready: tokio::sync::watch::channel(false).0,
-        pipeline_guard: Mutex::new(None),
-    })
+        Weak::new(),
+        None,
+        Arc::new(TestHost::default()),
+        SocketContext::default(),
+        16,
+    )
 }
 
 struct DataPlaneEndpoint {
@@ -833,99 +820,65 @@ async fn readiness_timeout_has_stable_error_kind() {
 }
 
 #[tokio::test]
-async fn data_plane_consumes_modified_data_when_entry_matches() {
+async fn data_plane_filters_modified_data_by_loopback_and_flow_match() {
     let gateway = test_gateway();
-
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 1)), 40000);
+    let unmatched_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 1)), 40001);
     let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 3)), 22);
-    let entry = FlowKey {
-        src: local,
-        dst: remote,
-        kind: TCP_ENTRY,
-    };
     gateway.entries.insert(
-        entry,
+        FlowKey {
+            src: local,
+            dst: remote,
+            kind: FlowKind::Tcp,
+        },
         FlowData::Tcp {
             _reservation: Arc::new(()),
         },
     );
 
+    // 匹配回环 modified 数据包必须被消费并保留原 packet_type。
     for packet_type in [
         PacketType::DataWithKcpSrcModified,
         PacketType::DataWithQuicSrcModified,
     ] {
         let mut packet = ZCPacket::new_with_payload(&build_tcp_packet(remote, local));
         packet.fill_peer_manager_hdr(1, 1, packet_type as u8);
-
-        let result = gateway.try_process_packet_from_peer(packet).await;
-        assert!(matches!(result, PeerPacketFilterResult::Consumed));
-
-        let mut receiver = gateway.packet_recv.lock().await;
-        let received = receiver.try_recv().unwrap();
+        assert!(matches!(
+            gateway.try_process_packet_from_peer(packet).await,
+            PeerPacketFilterResult::Consumed
+        ));
+        let received = gateway.packet_recv.lock().await.try_recv().unwrap();
         assert_eq!(
             received.peer_manager_header().unwrap().packet_type,
             packet_type as u8
         );
     }
-}
 
-#[tokio::test]
-async fn data_plane_passes_through_unmatched_or_malformed_modified_data() {
-    let gateway = test_gateway();
-    gateway.entries.insert(
-        FlowKey {
-            src: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 1)), 40000),
-            dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 3)), 22),
-            kind: TCP_ENTRY,
-        },
-        FlowData::Tcp {
-            _reservation: Arc::new(()),
-        },
-    );
-
-    let unmatched_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 1)), 40001);
-    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 3)), 22);
-    let mut unmatched_packet =
-        ZCPacket::new_with_payload(&build_tcp_packet(remote, unmatched_local));
-    unmatched_packet.fill_peer_manager_hdr(1, 2, PacketType::DataWithKcpSrcModified as u8);
-    let result = gateway.try_process_packet_from_peer(unmatched_packet).await;
-    assert!(matches!(result, PeerPacketFilterResult::Pass(_)));
-
-    let mut malformed_packet = ZCPacket::new_with_payload(&[0u8; 8]);
-    malformed_packet.fill_peer_manager_hdr(1, 2, PacketType::DataWithQuicSrcModified as u8);
-    let result = gateway.try_process_packet_from_peer(malformed_packet).await;
-    assert!(matches!(result, PeerPacketFilterResult::Pass(_)));
-
-    let mut receiver = gateway.packet_recv.lock().await;
-    assert!(receiver.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn data_plane_passes_through_non_loopback_modified_data_when_entry_matches() {
-    let gateway = test_gateway();
-
-    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 1)), 40000);
-    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 144, 3)), 22);
-    let entry = FlowKey {
-        src: local,
-        dst: remote,
-        kind: TCP_ENTRY,
-    };
-    gateway.entries.insert(
-        entry,
-        FlowData::Tcp {
-            _reservation: Arc::new(()),
-        },
-    );
-
-    let mut packet = ZCPacket::new_with_payload(&build_tcp_packet(remote, local));
-    packet.fill_peer_manager_hdr(1, 2, PacketType::DataWithKcpSrcModified as u8);
-
-    let result = gateway.try_process_packet_from_peer(packet).await;
-    assert!(matches!(result, PeerPacketFilterResult::Pass(_)));
-
-    let mut receiver = gateway.packet_recv.lock().await;
-    assert!(receiver.try_recv().is_err());
+    // 回环但未匹配流、回环但畸形、以及非回环即使匹配流都必须透传且不入队。
+    let pass_cases = [
+        (
+            1,
+            1,
+            PacketType::DataWithKcpSrcModified,
+            build_tcp_packet(remote, unmatched_local),
+        ),
+        (1, 1, PacketType::DataWithQuicSrcModified, vec![0u8; 8]),
+        (
+            1,
+            2,
+            PacketType::DataWithKcpSrcModified,
+            build_tcp_packet(remote, local),
+        ),
+    ];
+    for (from, to, packet_type, payload) in pass_cases {
+        let mut packet = ZCPacket::new_with_payload(&payload);
+        packet.fill_peer_manager_hdr(from, to, packet_type as u8);
+        assert!(matches!(
+            gateway.try_process_packet_from_peer(packet).await,
+            PeerPacketFilterResult::Pass(_)
+        ));
+    }
+    assert!(gateway.packet_recv.lock().await.try_recv().is_err());
 }
 
 #[tokio::test]

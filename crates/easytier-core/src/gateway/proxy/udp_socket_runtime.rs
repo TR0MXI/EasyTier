@@ -28,30 +28,25 @@ use super::{
 
 const UDP_PROXY_RECEIVE_BUFFER_SIZE: usize = 64 * 1024;
 
-struct UdpSocketNatEntry<S>
+enum SlotState<S>
 where
     S: VirtualUdpSocket,
 {
-    socket: Arc<S>,
-    receive_task: parking_lot::Mutex<Option<AbortOnDropHandle<()>>>,
-    closed: AtomicBool,
-}
-
-struct UdpSocketEntryState<S>
-where
-    S: VirtualUdpSocket,
-{
-    entry: Option<Arc<UdpSocketNatEntry<S>>>,
-    error: Option<String>,
+    Creating,
+    Ready {
+        socket: Arc<S>,
+        _receive_task: AbortOnDropHandle<()>,
+    },
+    Failed(String),
+    Closed,
 }
 
 struct UdpSocketEntrySlot<S>
 where
     S: VirtualUdpSocket,
 {
-    state: parking_lot::Mutex<UdpSocketEntryState<S>>,
+    state: parking_lot::Mutex<SlotState<S>>,
     changed: Notify,
-    closed: AtomicBool,
 }
 
 impl<S> UdpSocketEntrySlot<S>
@@ -60,53 +55,50 @@ where
 {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: parking_lot::Mutex::new(UdpSocketEntryState {
-                entry: None,
-                error: None,
-            }),
+            state: parking_lot::Mutex::new(SlotState::Creating),
             changed: Notify::new(),
-            closed: AtomicBool::new(false),
         })
     }
 
-    async fn wait_for_entry(&self) -> Result<Arc<UdpSocketNatEntry<S>>, ProxyRuntimeError> {
+    async fn wait_for_socket(&self) -> Result<Arc<S>, ProxyRuntimeError> {
         loop {
             let changed = self.changed.notified();
             {
                 let state = self.state.lock();
-                if let Some(entry) = &state.entry {
-                    return Ok(entry.clone());
-                }
-                if let Some(error) = &state.error {
-                    return Err(ProxyRuntimeError::Other(anyhow::anyhow!(error.clone())));
-                }
-                if self.closed.load(Ordering::Acquire) {
-                    return Err(ProxyRuntimeError::Other(anyhow::anyhow!(
-                        "UDP proxy socket entry was closed while being created"
-                    )));
+                match &*state {
+                    SlotState::Ready { socket, .. } => return Ok(socket.clone()),
+                    SlotState::Failed(error) => {
+                        return Err(ProxyRuntimeError::Other(anyhow::anyhow!(error.clone())));
+                    }
+                    SlotState::Closed => {
+                        return Err(ProxyRuntimeError::Other(anyhow::anyhow!(
+                            "UDP proxy socket entry was closed while being created"
+                        )));
+                    }
+                    SlotState::Creating => {}
                 }
             }
             changed.await;
         }
     }
 
-    fn fail(&self, error: &ProxyRuntimeError) {
-        self.state.lock().error = Some(error.to_string());
-        self.changed.notify_waiters();
-    }
-
-    fn cancel_creation(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.state.lock().error = Some("UDP proxy socket creation was cancelled".to_owned());
+    fn fail(&self, error: String) {
+        let mut state = self.state.lock();
+        if matches!(*state, SlotState::Creating) {
+            *state = SlotState::Failed(error);
+        }
+        drop(state);
         self.changed.notify_waiters();
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        if let Some(entry) = self.state.lock().entry.take() {
-            entry.stop();
-        }
+        let prev = std::mem::replace(&mut *self.state.lock(), SlotState::Closed);
+        drop(prev);
         self.changed.notify_waiters();
+    }
+
+    fn is_ready(&self) -> bool {
+        matches!(*self.state.lock(), SlotState::Ready { .. })
     }
 }
 
@@ -124,121 +116,45 @@ fn remove_entry_slot<S>(
     }
 }
 
-struct UdpSocketCreationGuard<S>
-where
-    S: VirtualUdpSocket,
-{
-    entries: Arc<RapidDashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
+fn spawn_receive_task<S>(
+    socket: Arc<S>,
     entry_id: UdpNatEntryId,
-    slot: Arc<UdpSocketEntrySlot<S>>,
-    armed: bool,
-}
-
-impl<S> UdpSocketCreationGuard<S>
+    response_sink: Weak<dyn UdpProxyResponseSink>,
+    receive_timeout: Duration,
+    entries: Weak<RapidDashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
+    slot: Weak<UdpSocketEntrySlot<S>>,
+) -> AbortOnDropHandle<()>
 where
-    S: VirtualUdpSocket,
+    S: VirtualUdpSocket + 'static,
 {
-    fn new(
-        entries: Arc<RapidDashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
-        entry_id: UdpNatEntryId,
-        slot: Arc<UdpSocketEntrySlot<S>>,
-    ) -> Self {
-        Self {
-            entries,
-            entry_id,
-            slot,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl<S> Drop for UdpSocketCreationGuard<S>
-where
-    S: VirtualUdpSocket,
-{
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.slot.cancel_creation();
-        remove_entry_slot(&self.entries, self.entry_id, &self.slot);
-    }
-}
-
-impl<S> UdpSocketNatEntry<S>
-where
-    S: VirtualUdpSocket,
-{
-    fn new(socket: Arc<S>) -> Arc<Self> {
-        Arc::new(Self {
-            socket,
-            receive_task: parking_lot::Mutex::new(None),
-            closed: AtomicBool::new(false),
-        })
-    }
-
-    fn start_receive_task(
-        self: &Arc<Self>,
-        entry_id: UdpNatEntryId,
-        response_sink: Weak<dyn UdpProxyResponseSink>,
-        receive_timeout: Duration,
-        entries: Weak<RapidDashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
-        slot: Weak<UdpSocketEntrySlot<S>>,
-    ) {
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-
-        let socket = self.socket.clone();
-        let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut buffer = vec![0; UDP_PROXY_RECEIVE_BUFFER_SIZE];
-            loop {
-                let (length, source) =
-                    match time::timeout(receive_timeout, socket.recv_from(&mut buffer)).await {
-                        Ok(Ok(received)) => received,
-                        Ok(Err(error)) => {
-                            tracing::error!(?error, ?entry_id, "UDP proxy receive failed");
-                            break;
-                        }
-                        Err(error) => {
-                            tracing::debug!(?error, ?entry_id, "UDP proxy receive timed out");
-                            break;
-                        }
-                    };
-
-                let Some(response_sink) = response_sink.upgrade() else {
-                    break;
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut buffer = vec![0; UDP_PROXY_RECEIVE_BUFFER_SIZE];
+        loop {
+            let (length, source) =
+                match time::timeout(receive_timeout, socket.recv_from(&mut buffer)).await {
+                    Ok(Ok(received)) => received,
+                    Ok(Err(error)) => {
+                        tracing::error!(?error, ?entry_id, "UDP proxy receive failed");
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::debug!(?error, ?entry_id, "UDP proxy receive timed out");
+                        break;
+                    }
                 };
-                response_sink
-                    .handle_socket_response(
-                        entry_id,
-                        source,
-                        Bytes::copy_from_slice(&buffer[..length]),
-                    )
-                    .await;
-            }
-            if let (Some(entries), Some(slot)) = (entries.upgrade(), slot.upgrade()) {
-                slot.close();
-                remove_entry_slot(&entries, entry_id, &slot);
-            }
-        }));
 
-        let mut receive_task = self.receive_task.lock();
-        if self.closed.load(Ordering::Acquire) {
-            drop(task);
-        } else {
-            receive_task.replace(task);
+            let Some(response_sink) = response_sink.upgrade() else {
+                break;
+            };
+            response_sink
+                .handle_socket_response(entry_id, source, Bytes::copy_from_slice(&buffer[..length]))
+                .await;
         }
-    }
-
-    fn stop(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.receive_task.lock().take();
-    }
+        if let (Some(entries), Some(slot)) = (entries.upgrade(), slot.upgrade()) {
+            slot.close();
+            remove_entry_slot(&entries, entry_id, &slot);
+        }
+    }))
 }
 
 pub struct UdpSocketProxyRuntime<F, P>
@@ -277,11 +193,11 @@ where
         }
     }
 
-    async fn ensure_socket_entry(
+    async fn ensure_socket(
         &self,
         entry_id: UdpNatEntryId,
         response_sink: Weak<dyn UdpProxyResponseSink>,
-    ) -> Result<Arc<UdpSocketNatEntry<F::Socket>>, ProxyRuntimeError> {
+    ) -> Result<(Arc<UdpSocketEntrySlot<F::Socket>>, Arc<F::Socket>), ProxyRuntimeError> {
         if self.closing.load(Ordering::Acquire) {
             return Err(ProxyRuntimeError::Other(anyhow::anyhow!(
                 "UDP proxy runtime is closing"
@@ -298,57 +214,59 @@ where
         };
         if self.closing.load(Ordering::Acquire) {
             slot.close();
-            self.remove_slot(entry_id, &slot);
+            remove_entry_slot(&self.entries, entry_id, &slot);
             return Err(ProxyRuntimeError::Other(anyhow::anyhow!(
                 "UDP proxy runtime is closing"
             )));
         }
         if !create {
-            return slot.wait_for_entry().await;
+            let socket = slot.wait_for_socket().await?;
+            return Ok((slot, socket));
         }
 
-        let mut creation =
-            UdpSocketCreationGuard::new(self.entries.clone(), entry_id, slot.clone());
+        let creation = guarden::guard! {
+            slot.fail("UDP proxy socket creation was cancelled".to_owned());
+            remove_entry_slot(&self.entries, entry_id, &slot);
+        };
 
         let socket = match self.factory.bind_udp(self.bind_options.clone()).await {
             Ok(socket) => socket,
             Err(error) => {
                 let error = ProxyRuntimeError::Other(error);
-                slot.fail(&error);
-                self.remove_slot(entry_id, &slot);
-                creation.disarm();
+                slot.fail(error.to_string());
+                remove_entry_slot(&self.entries, entry_id, &slot);
+                creation.defuse();
                 return Err(error);
             }
         };
-        let candidate = UdpSocketNatEntry::new(socket);
         {
             let mut state = slot.state.lock();
-            if slot.closed.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {
-                candidate.stop();
+            if !matches!(*state, SlotState::Creating) || self.closing.load(Ordering::Acquire) {
+                *state = SlotState::Closed;
                 drop(state);
                 slot.changed.notify_waiters();
-                self.remove_slot(entry_id, &slot);
-                creation.disarm();
+                remove_entry_slot(&self.entries, entry_id, &slot);
+                creation.defuse();
                 return Err(ProxyRuntimeError::Other(anyhow::anyhow!(
                     "UDP proxy socket entry was closed while being created"
                 )));
             }
-            candidate.start_receive_task(
+            let receive_task = spawn_receive_task(
+                socket.clone(),
                 entry_id,
                 response_sink,
                 self.receive_timeout,
                 Arc::downgrade(&self.entries),
                 Arc::downgrade(&slot),
             );
-            state.entry = Some(candidate.clone());
+            *state = SlotState::Ready {
+                socket: socket.clone(),
+                _receive_task: receive_task,
+            };
         }
         slot.changed.notify_waiters();
-        creation.disarm();
-        Ok(candidate)
-    }
-
-    fn remove_slot(&self, entry_id: UdpNatEntryId, slot: &Arc<UdpSocketEntrySlot<F::Socket>>) {
-        remove_entry_slot(&self.entries, entry_id, slot);
+        creation.defuse();
+        Ok((slot, socket))
     }
 
     pub fn close_all(&self) {
@@ -375,8 +293,7 @@ where
     }
 }
 
-#[async_trait::async_trait]
-impl<F, P> UdpProxyRuntime for UdpSocketProxyRuntime<F, P>
+impl<F, P> UdpProxyPolicy for UdpSocketProxyRuntime<F, P>
 where
     F: VirtualUdpSocketFactory,
     P: UdpProxyPolicy,
@@ -388,7 +305,14 @@ where
     fn udp_response_ipv4_mtu(&self) -> usize {
         self.policy.udp_response_ipv4_mtu()
     }
+}
 
+#[async_trait::async_trait]
+impl<F, P> UdpProxyRuntime for UdpSocketProxyRuntime<F, P>
+where
+    F: VirtualUdpSocketFactory,
+    P: UdpProxyPolicy,
+{
     async fn send_udp_to_socket(
         &self,
         entry_id: UdpNatEntryId,
@@ -396,13 +320,15 @@ where
         payload: Bytes,
         response_sink: Weak<dyn UdpProxyResponseSink>,
     ) -> Result<(), ProxyRuntimeError> {
-        let entry = self.ensure_socket_entry(entry_id, response_sink).await?;
-        if entry.closed.load(Ordering::Acquire) {
+        let (slot, socket) = self.ensure_socket(entry_id, response_sink).await?;
+        let ready = slot.is_ready();
+        drop(slot);
+        if !ready {
             return Err(ProxyRuntimeError::Other(anyhow::anyhow!(
                 "UDP proxy socket entry is closed"
             )));
         }
-        entry.socket.send_to(&payload, dst).await?;
+        socket.send_to(&payload, dst).await?;
         Ok(())
     }
 
@@ -601,7 +527,7 @@ mod tests {
         for id in ids {
             runtime.close_udp_socket(id);
         }
-        assert!(first.closed.load(Ordering::Acquire));
+        assert!(matches!(*first.state.lock(), SlotState::Closed));
         assert!(runtime.entries.is_empty());
         let capacity = runtime.entries.capacity();
         assert!(capacity >= 1024);

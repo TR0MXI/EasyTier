@@ -364,10 +364,6 @@ impl PeerConn {
         features
     }
 
-    fn get_peer_session_store(&self) -> &Arc<PeerSessionStore> {
-        &self.peer_session_store
-    }
-
     pub fn is_secure_mode_enabled(&self) -> bool {
         self.secure_mode_cfg
             .as_ref()
@@ -396,15 +392,21 @@ impl PeerConn {
     }
 
     pub fn is_hole_punched(&self) -> bool {
-        matches!(
-            self.origin,
-            PeerConnectionOrigin::TcpHolePunch | PeerConnectionOrigin::UdpHolePunch
-        )
+        match self.origin {
+            #[cfg(any(feature = "tcp-hole-punch", test))]
+            PeerConnectionOrigin::TcpHolePunch => true,
+            PeerConnectionOrigin::UdpHolePunch => true,
+            PeerConnectionOrigin::Manual
+            | PeerConnectionOrigin::Direct
+            | PeerConnectionOrigin::Listener
+            | PeerConnectionOrigin::Attached => false,
+        }
     }
 
     fn max_ping_interval(&self) -> Duration {
         match self.origin {
             // TCP 打洞连接需要较频繁地发送保活流量。
+            #[cfg(any(feature = "tcp-hole-punch", test))]
             PeerConnectionOrigin::TcpHolePunch => Duration::from_secs(1),
             // UDP 打洞连接需保活 CGNAT / 移动网常见 15–30s 映射超时，封顶 12s。
             PeerConnectionOrigin::UdpHolePunch => Duration::from_secs(12),

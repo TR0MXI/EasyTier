@@ -37,27 +37,9 @@ impl FlowKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FlowCountChange {
-    pub previous: usize,
-    pub current: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FlowInsert {
-    pub replaced: bool,
-    pub count: FlowCountChange,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FlowRemoval {
-    pub removed: bool,
-    pub count: FlowCountChange,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FlowRetain {
     pub removed: usize,
-    pub count: FlowCountChange,
+    pub current: usize,
 }
 
 pub(crate) struct FlowTable<V> {
@@ -75,21 +57,16 @@ pub(crate) struct FlowLease<V> {
     table: Arc<FlowTable<V>>,
     entry: FlowKey,
     registration: u64,
-    active: bool,
 }
 
 impl<V> FlowLease<V> {
-    pub fn register(table: Arc<FlowTable<V>>, entry: FlowKey, value: V) -> (Self, FlowInsert) {
-        let (registration, insert) = table.insert_registered(entry.clone(), value);
-        (
-            Self {
-                table,
-                entry,
-                registration,
-                active: true,
-            },
-            insert,
-        )
+    pub fn register(table: Arc<FlowTable<V>>, entry: FlowKey, value: V) -> Self {
+        let (registration, _) = table.insert_registered(entry.clone(), value);
+        Self {
+            table,
+            entry,
+            registration,
+        }
     }
 
     pub fn try_register(table: Arc<FlowTable<V>>, entry: FlowKey, value: V) -> Option<Self> {
@@ -98,17 +75,14 @@ impl<V> FlowLease<V> {
             table,
             entry,
             registration,
-            active: true,
         })
     }
 }
 
 impl<V> Drop for FlowLease<V> {
     fn drop(&mut self) {
-        if self.active {
-            self.table
-                .remove_registration(&self.entry, self.registration);
-        }
+        self.table
+            .remove_registration(&self.entry, self.registration);
     }
 }
 
@@ -155,11 +129,11 @@ impl<V> FlowTable<V> {
     }
 
     #[cfg(test)]
-    pub fn insert(&self, entry: FlowKey, value: V) -> FlowInsert {
+    pub fn insert(&self, entry: FlowKey, value: V) -> bool {
         self.insert_registered(entry, value).1
     }
 
-    fn insert_registered(&self, entry: FlowKey, value: V) -> (u64, FlowInsert) {
+    fn insert_registered(&self, entry: FlowKey, value: V) -> (u64, bool) {
         let registration = self.next_registration();
         match self.entries.entry(entry) {
             Entry::Occupied(mut occupied) => {
@@ -167,32 +141,16 @@ impl<V> FlowTable<V> {
                     registration,
                     value,
                 });
-                let count = self.count();
-                (
-                    registration,
-                    FlowInsert {
-                        replaced: true,
-                        count: FlowCountChange {
-                            previous: count,
-                            current: count,
-                        },
-                    },
-                )
+                (registration, true)
             }
             Entry::Vacant(vacant) => {
                 // 持有分片锁时先更新计数，避免清理程序观察到尚未计入总数的条目。
-                let count = self.increment_count();
+                self.count.fetch_add(1, Ordering::AcqRel);
                 vacant.insert(RegisteredFlow {
                     registration,
                     value,
                 });
-                (
-                    registration,
-                    FlowInsert {
-                        replaced: false,
-                        count,
-                    },
-                )
+                (registration, false)
             }
         }
     }
@@ -207,7 +165,7 @@ impl<V> FlowTable<V> {
             Entry::Occupied(_) => None,
             Entry::Vacant(vacant) => {
                 let registration = self.next_registration();
-                self.increment_count();
+                self.count.fetch_add(1, Ordering::AcqRel);
                 vacant.insert(RegisteredFlow {
                     registration,
                     value,
@@ -218,18 +176,12 @@ impl<V> FlowTable<V> {
     }
 
     #[cfg(test)]
-    pub fn remove(&self, entry: &FlowKey) -> FlowRemoval {
+    pub fn remove(&self, entry: &FlowKey) -> bool {
         let removed = self.entries.remove(entry).is_some();
-        let count = if removed {
-            self.decrement_count_by(1)
-        } else {
-            let count = self.count();
-            FlowCountChange {
-                previous: count,
-                current: count,
-            }
-        };
-        FlowRemoval { removed, count }
+        if removed {
+            self.decrement_count_by(1);
+        }
+        removed
     }
 
     pub fn retain(&self, mut f: impl FnMut(&FlowKey, &mut V) -> bool) -> FlowRetain {
@@ -243,7 +195,7 @@ impl<V> FlowTable<V> {
         });
         FlowRetain {
             removed,
-            count: self.decrement_count_by(removed),
+            current: self.decrement_count_by(removed),
         }
     }
 
@@ -251,54 +203,31 @@ impl<V> FlowTable<V> {
         self.retain(|_, _| false)
     }
 
-    fn increment_count(&self) -> FlowCountChange {
-        let previous = self.count.fetch_add(1, Ordering::AcqRel);
-        FlowCountChange {
-            previous,
-            current: previous + 1,
-        }
-    }
-
     fn next_registration(&self) -> u64 {
         self.next_registration.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn remove_registration(&self, entry: &FlowKey, registration: u64) -> FlowRemoval {
-        let removed = self
+    fn remove_registration(&self, entry: &FlowKey, registration: u64) {
+        if self
             .entries
             .remove_if(entry, |_, flow| flow.registration == registration)
-            .is_some();
-        let count = if removed {
-            self.decrement_count_by(1)
-        } else {
-            let count = self.count();
-            FlowCountChange {
-                previous: count,
-                current: count,
-            }
-        };
-        FlowRemoval { removed, count }
+            .is_some()
+        {
+            self.decrement_count_by(1);
+        }
     }
 
-    fn decrement_count_by(&self, delta: usize) -> FlowCountChange {
+    fn decrement_count_by(&self, delta: usize) -> usize {
         if delta == 0 {
-            let count = self.count();
-            return FlowCountChange {
-                previous: count,
-                current: count,
-            };
+            return self.count();
         }
-
         let previous = self
             .count
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 count.checked_sub(delta)
             })
             .expect("flow count underflow");
-        FlowCountChange {
-            previous,
-            current: previous - delta,
-        }
+        previous - delta
     }
 }
 
@@ -309,14 +238,6 @@ mod tests {
         net::{IpAddr, Ipv4Addr, SocketAddr},
         sync::Arc,
     };
-
-    impl<V> FlowLease<V> {
-        fn remove(mut self) -> super::FlowRemoval {
-            self.active = false;
-            self.table
-                .remove_registration(&self.entry, self.registration)
-        }
-    }
 
     #[test]
     fn entry_kind_values_preserve_native_table_identity() {
@@ -338,29 +259,20 @@ mod tests {
         let table = FlowTable::default();
         let entry = table_entry(40000);
 
-        let inserted = table.insert(entry.clone(), "first");
-        assert!(!inserted.replaced);
-        assert_eq!(inserted.count.previous, 0);
-        assert_eq!(inserted.count.current, 1);
+        assert!(!table.insert(entry.clone(), "first"));
+        assert_eq!(table.count(), 1);
         assert!(!table.is_idle());
         assert_eq!(table.with_entry(&entry, |value| *value), Some("first"));
 
-        let replaced = table.insert(entry.clone(), "second");
-        assert!(replaced.replaced);
-        assert_eq!(replaced.count.previous, 1);
-        assert_eq!(replaced.count.current, 1);
+        assert!(table.insert(entry.clone(), "second"));
+        assert_eq!(table.count(), 1);
         assert_eq!(table.with_entry(&entry, |value| *value), Some("second"));
 
-        let removed = table.remove(&entry);
-        assert!(removed.removed);
-        assert_eq!(removed.count.previous, 1);
-        assert_eq!(removed.count.current, 0);
+        assert!(table.remove(&entry));
+        assert_eq!(table.count(), 0);
         assert!(table.is_idle());
-
-        let missing = table.remove(&entry);
-        assert!(!missing.removed);
-        assert_eq!(missing.count.previous, 0);
-        assert_eq!(missing.count.current, 0);
+        assert!(!table.remove(&entry));
+        assert_eq!(table.count(), 0);
     }
 
     #[test]
@@ -376,14 +288,13 @@ mod tests {
 
         let retained = table.retain(|entry, _| entry == &second);
         assert_eq!(retained.removed, 1);
-        assert_eq!(retained.count.previous, 2);
-        assert_eq!(retained.count.current, 1);
+        assert_eq!(retained.current, 1);
         assert!(!table.contains_key(&first));
         assert!(table.contains_key(&second));
 
         let cleared = table.clear();
         assert_eq!(cleared.removed, 1);
-        assert_eq!(cleared.count.current, 0);
+        assert_eq!(cleared.current, 0);
         assert!(table.is_empty());
     }
 
@@ -392,8 +303,7 @@ mod tests {
         let table = Arc::new(FlowTable::default());
         let entry = table_entry(40000);
 
-        let (guard, insert) = FlowLease::register(table.clone(), entry.clone(), "first");
-        assert!(!insert.replaced);
+        let guard = FlowLease::register(table.clone(), entry.clone(), "first");
         assert!(table.contains_key(&entry));
         assert!(FlowLease::try_register(table.clone(), entry.clone(), "second").is_none());
         assert_eq!(table.with_entry(&entry, |value| *value), Some("first"));
@@ -402,8 +312,8 @@ mod tests {
         assert!(!table.contains_key(&entry));
 
         let guard = FlowLease::try_register(table.clone(), entry.clone(), "third").unwrap();
-        let removal = guard.remove();
-        assert!(removal.removed);
+        assert_eq!(table.count(), 1);
+        drop(guard);
         assert_eq!(table.count(), 0);
     }
 
@@ -411,9 +321,8 @@ mod tests {
     fn replaced_lease_cannot_remove_new_registration() {
         let table = Arc::new(FlowTable::default());
         let entry = table_entry(40000);
-        let (old, _) = FlowLease::register(table.clone(), entry.clone(), "old");
-        let (new, replaced) = FlowLease::register(table.clone(), entry.clone(), "new");
-        assert!(replaced.replaced);
+        let old = FlowLease::register(table.clone(), entry.clone(), "old");
+        let new = FlowLease::register(table.clone(), entry.clone(), "new");
 
         drop(old);
         assert_eq!(table.with_entry(&entry, |value| *value), Some("new"));

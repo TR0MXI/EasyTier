@@ -50,10 +50,6 @@ mod config_patch;
 pub use config_patch::ConfigPatchPersistence;
 mod lifecycle;
 mod management;
-#[cfg(feature = "web-client")]
-mod management_extension;
-#[cfg(feature = "web-client")]
-mod management_state;
 pub mod manager;
 #[cfg(feature = "web-client")]
 mod running_info;
@@ -61,11 +57,7 @@ mod running_info;
 pub use running_info::network_instance_running_info;
 mod packet_io;
 mod packet_plane;
-#[cfg(feature = "public-ipv6-provider")]
-mod public_ipv6_extension;
 mod views;
-#[cfg(feature = "vpn-portal")]
-mod vpn_portal_extension;
 #[cfg(feature = "proxy-smoltcp-stack")]
 pub use views::CoreInstanceDataPlane;
 pub use views::{CoreInstanceConnectors, CoreInstanceCredentials, CoreInstanceDiagnostics};
@@ -105,8 +97,6 @@ use crate::{
     },
 };
 pub use config::CoreInstanceHostConfig;
-#[cfg(feature = "web-client")]
-use management_state::ManagementState;
 pub use packet_io::PacketEgressHost;
 pub use packet_plane::CorePacketPlane;
 
@@ -249,7 +239,9 @@ where
 {
     instance_name: String,
     #[cfg(feature = "web-client")]
-    management: ManagementState,
+    toml_config: Option<TomlConfig>,
+    #[cfg(feature = "web-client")]
+    host_config: CoreInstanceHostConfig,
     pub(crate) instance_runtime: Arc<dyn InstanceRuntimeHost>,
     state: AtomicU8,
     latest_error: RwLock<Option<String>>,
@@ -305,12 +297,16 @@ where
             Arc::new(config.peer.snapshot.clone()),
         );
         let events = adapters.events.clone();
+        #[cfg(feature = "public-ipv6-provider")]
         let (public_ipv6_runtime, public_ipv6_provider) = PublicIpv6ProviderRuntime::assemble(
             &runtime_config,
             adapters.public_ipv6_host,
             adapters.public_ipv6_provider,
             &events,
         );
+        #[cfg(not(feature = "public-ipv6-provider"))]
+        let (public_ipv6_runtime, public_ipv6_provider) =
+            PublicIpv6ProviderRuntime::assemble(&runtime_config, (), (), &events);
         let bootstrap = ConnectivityBootstrap::new(
             &adapters.platform,
             &mut adapters.connectivity,
@@ -366,7 +362,9 @@ where
         Ok(Arc::new(Self {
             instance_name,
             #[cfg(feature = "web-client")]
-            management: ManagementState::new(toml_config, adapters.config),
+            toml_config,
+            #[cfg(feature = "web-client")]
+            host_config: adapters.config,
             instance_runtime: adapters.instance_runtime,
             state: AtomicU8::new(CoreInstanceState::Created as u8),
             latest_error: RwLock::new(None),
@@ -389,6 +387,16 @@ where
     /// 读取当前实例的生命周期状态。
     pub fn state(&self) -> CoreInstanceState {
         CoreInstanceState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "web-client")]
+    pub(crate) fn toml_config(&self) -> Option<TomlConfig> {
+        self.toml_config.clone()
+    }
+
+    #[cfg(feature = "web-client")]
+    pub(crate) fn host_config(&self) -> &CoreInstanceHostConfig {
+        &self.host_config
     }
 
     /// 接入宿主监听器已经接受的隧道，例如共享 Web 监听器按网络名分派的连接。

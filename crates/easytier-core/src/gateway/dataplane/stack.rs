@@ -87,16 +87,8 @@ impl SmoltcpPlane {
             device,
             NetConfig::new(
                 interface_config,
-                format!("{}/{}", ipv4_addr.address(), ipv4_addr.network_length())
-                    .parse()
-                    .expect("validated IPv4 prefix"),
-                vec![
-                    ipv4_addr
-                        .address()
-                        .to_string()
-                        .parse()
-                        .expect("validated IPv4 address"),
-                ],
+                smoltcp::wire::IpCidr::new(ipv4_addr.address().into(), ipv4_addr.network_length()),
+                vec![ipv4_addr.address().into()],
                 Some(BufferSize {
                     tcp_rx_size: 1024 * 512,
                     tcp_tx_size: 1024 * 512,

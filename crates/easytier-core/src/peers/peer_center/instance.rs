@@ -25,11 +25,21 @@ use crate::{
             PeerCenterRpcClientFactory, PeerCenterRpcServer, PeerInfoForGlobalMap,
             ReportPeersRequest,
         },
-        rpc_types::{self, controller::BaseController},
+        rpc_types::controller::BaseController,
     },
 };
 
-use super::{Digest, Error, server::PeerCenterServer};
+use super::{Digest, server::PeerCenterServer};
+
+const LATENCY_SHIFT_RATIO_DIVISOR: u32 = 4;
+const LATENCY_SHIFT_MIN_DELTA_MS: u32 = 20;
+
+fn latency_delta_significant(prev_ms: i32, curr_ms: i32) -> bool {
+    let delta = curr_ms.abs_diff(prev_ms);
+    let threshold =
+        (prev_ms.unsigned_abs() / LATENCY_SHIFT_RATIO_DIVISOR).max(LATENCY_SHIFT_MIN_DELTA_MS);
+    delta >= threshold
+}
 
 /// 节点中心获取本地拓扑和 RPC 能力所需的接口。
 #[async_trait::async_trait]
@@ -74,59 +84,82 @@ pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
     }
 }
 
-struct PeerCenterBase {
+#[derive(Default)]
+struct GlobalPeerMapSnapshot {
+    map: GlobalPeerMap,
+    digest: Digest,
+}
+
+/// 维护实例的全局拓扑视图。
+pub struct PeerCenterInstance {
     peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
-    my_peer_id: PeerId,
     tasks: Mutex<JoinSet<()>>,
+    global_peer_map: Arc<ArcSwap<GlobalPeerMapSnapshot>>,
 }
 
-struct PeridicJobCtx<T> {
-    my_peer_id: PeerId,
-    center_peer: AtomicCell<PeerId>,
-    job_ctx: T,
-}
+impl PeerCenterInstance {
+    /// 创建节点中心实例。
+    pub fn new(peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>) -> Self {
+        PeerCenterInstance {
+            peer_mgr,
+            tasks: Mutex::new(JoinSet::new()),
+            global_peer_map: Arc::new(ArcSwap::from_pointee(GlobalPeerMapSnapshot::default())),
+        }
+    }
 
-impl PeerCenterBase {
-    pub async fn init(&self) -> Result<(), Error> {
-        let Some(rpc_mgr) = self.peer_mgr.get_rpc_mgr().upgrade() else {
-            return Err(Error::Shutdown);
-        };
+    /// 获取全局节点连接图快照。
+    pub fn global_peer_map_snapshot(&self) -> GetGlobalPeerMapResponse {
+        let snapshot = self.global_peer_map.load();
+        GetGlobalPeerMapResponse {
+            global_peer_map: snapshot.map.map.clone(),
+            digest: Some(snapshot.digest),
+        }
+    }
+
+    /// 启动节点中心及其同步任务。
+    pub async fn init(&self) {
+        let rpc_mgr = self
+            .peer_mgr
+            .get_rpc_mgr()
+            .upgrade()
+            .expect("rpc manager must remain alive during peer center init");
         rpc_mgr.rpc_server().registry().register(
             PeerCenterRpcServer::new(PeerCenterServer::new()),
             &self.peer_mgr.network_name(),
         );
-        Ok(())
+        self.init_get_global_info_job().await;
+        self.init_report_peers_job().await;
     }
 
-    async fn select_center_peer(peer_mgr: &dyn PeerCenterPeerManagerTrait) -> Option<PeerId> {
-        peer_mgr.min_non_public_peer_id().await
+    /// 停止节点中心服务。
+    pub async fn stop(&self) {
+        let mut tasks = self.tasks.lock().await;
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
     }
 
-    async fn init_periodic_job<
-        T: Send + Sync + 'static + Clone,
-        Fut: Future<Output = Result<u32, rpc_types::error::Error>> + Send + 'static,
-    >(
+    async fn spawn_periodic_job<T, Fut>(
         &self,
         job_ctx: T,
         job_fn: impl Fn(
             Box<dyn PeerCenterRpc<Controller = BaseController> + Send>,
-            Arc<PeridicJobCtx<T>>,
+            PeerId,
+            PeerId,
+            T,
         ) -> Fut
         + Send
         + Sync
         + 'static,
-    ) {
-        let my_peer_id = self.my_peer_id;
+    ) where
+        T: Clone + Send + Sync + 'static,
+        Fut: Future<Output = u64> + Send + 'static,
+    {
+        let my_peer_id = self.peer_mgr.my_peer_id();
         let peer_mgr = self.peer_mgr.clone();
         self.tasks.lock().await.spawn(
             async move {
-                let ctx = Arc::new(PeridicJobCtx {
-                    my_peer_id,
-                    center_peer: AtomicCell::new(PeerId::default()),
-                    job_ctx,
-                });
                 loop {
-                    let Some(center_peer) = Self::select_center_peer(&peer_mgr).await else {
+                    let Some(center_peer) = peer_mgr.min_non_public_peer_id().await else {
                         tracing::trace!("no center peer found, sleep 1 second");
                         crate::foundation::time::sleep(Duration::from_secs(1)).await;
                         continue;
@@ -136,7 +169,6 @@ impl PeerCenterBase {
                         return;
                     };
 
-                    ctx.center_peer.store(center_peer);
                     tracing::trace!(?center_peer, "run periodic job");
                     let stub = rpc_mgr
                         .rpc_client()
@@ -145,17 +177,10 @@ impl PeerCenterBase {
                             center_peer,
                             peer_mgr.network_name(),
                         );
-                    let ret = job_fn(stub, ctx.clone()).await;
-
-                    let Ok(sleep_time_ms) = ret else {
-                        tracing::error!("periodic job to center server rpc failed: {:?}", ret);
-                        crate::foundation::time::sleep(Duration::from_secs(3)).await;
-                        continue;
-                    };
-
+                    let sleep_time_ms =
+                        job_fn(stub, my_peer_id, center_peer, job_ctx.clone()).await;
                     if sleep_time_ms > 0 {
-                        crate::foundation::time::sleep(Duration::from_millis(sleep_time_ms as u64))
-                            .await;
+                        crate::foundation::time::sleep(Duration::from_millis(sleep_time_ms)).await;
                     }
                 }
             }
@@ -163,160 +188,86 @@ impl PeerCenterBase {
         );
     }
 
-    pub fn new(peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>) -> Self {
-        let my_peer_id = peer_mgr.my_peer_id();
-        PeerCenterBase {
-            peer_mgr,
-            my_peer_id,
-            tasks: Mutex::new(JoinSet::new()),
-        }
-    }
-
-    async fn stop(&self) {
-        let mut tasks = self.tasks.lock().await;
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-    }
-}
-
-/// 维护实例的全局拓扑视图。
-pub struct PeerCenterInstance {
-    peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
-
-    client: Arc<PeerCenterBase>,
-    global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
-    global_peer_map_digest: Arc<AtomicCell<Digest>>,
-}
-
-impl PeerCenterInstance {
-    /// 创建节点中心实例。
-    pub fn new(peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>) -> Self {
-        PeerCenterInstance {
-            peer_mgr: peer_mgr.clone(),
-            client: Arc::new(PeerCenterBase::new(peer_mgr.clone())),
-            global_peer_map: Arc::new(ArcSwap::from_pointee(GlobalPeerMap::default())),
-            global_peer_map_digest: Arc::new(AtomicCell::new(Digest::default())),
-        }
-    }
-
-    /// 获取全局节点连接图快照。
-    pub fn global_peer_map_snapshot(&self) -> GetGlobalPeerMapResponse {
-        GetGlobalPeerMapResponse {
-            global_peer_map: self.global_peer_map.load().map.clone(),
-            digest: Some(self.global_peer_map_digest.load()),
-        }
-    }
-
-    /// 启动节点中心及其同步任务。
-    pub async fn init(&self) {
-        self.client.init().await.unwrap();
-        self.init_get_global_info_job().await;
-        self.init_report_peers_job().await;
-    }
-
-    /// 停止节点中心服务。
-    pub async fn stop(&self) {
-        self.client.stop().await;
-    }
-
     async fn init_get_global_info_job(&self) {
         struct Ctx {
-            global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
-            global_peer_map_digest: Arc<AtomicCell<Digest>>,
+            global_peer_map: Arc<ArcSwap<GlobalPeerMapSnapshot>>,
+            last_fetched_digest: AtomicCell<Digest>,
             last_center_peer: AtomicCell<PeerId>,
         }
 
         let ctx = Arc::new(Ctx {
             global_peer_map: self.global_peer_map.clone(),
-            global_peer_map_digest: self.global_peer_map_digest.clone(),
+            last_fetched_digest: AtomicCell::new(Digest::default()),
             last_center_peer: AtomicCell::new(PeerId::default()),
         });
 
-        self.client
-            .init_periodic_job(ctx, |client, ctx| async move {
-                let current_center = ctx.center_peer.load();
-                if ctx.job_ctx.last_center_peer.swap(current_center) != current_center {
-                    ctx.job_ctx.global_peer_map_digest.store(Digest::default());
-                }
+        self.spawn_periodic_job(ctx, |client, _my_peer_id, current_center, ctx| async move {
+            if ctx.last_center_peer.swap(current_center) != current_center {
+                ctx.last_fetched_digest.store(Digest::default());
+            }
 
-                let ret = client
-                    .get_global_peer_map(
-                        BaseController::default(),
-                        GetGlobalPeerMapRequest {
-                            digest: ctx.job_ctx.global_peer_map_digest.load(),
-                        },
-                    )
-                    .await;
+            let ret = client
+                .get_global_peer_map(
+                    BaseController::default(),
+                    GetGlobalPeerMapRequest {
+                        digest: ctx.last_fetched_digest.load(),
+                    },
+                )
+                .await;
 
-                let Ok(resp) = ret else {
-                    tracing::error!(
-                        "get global info from center server got error result: {:?}",
-                        ret
-                    );
-                    return Ok(10000);
-                };
-
-                if resp == GetGlobalPeerMapResponse::default() {
-                    // 摘要相同，无须更新。
-                    return Ok(15000);
-                }
-
-                tracing::debug!(
-                    peer_count = resp.global_peer_map.len(),
-                    digest = ?resp.digest,
-                    "get global info from center server"
+            let Ok(resp) = ret else {
+                tracing::error!(
+                    "get global info from center server got error result: {:?}",
+                    ret
                 );
-                tracing::trace!(
-                    global_peer_map = ?resp.global_peer_map,
-                    digest = ?resp.digest,
-                    "global peer map snapshot updated"
-                );
+                return 10000;
+            };
 
-                ctx.job_ctx.global_peer_map.store(Arc::new(GlobalPeerMap {
+            if resp == GetGlobalPeerMapResponse::default() {
+                // 摘要相同，无须更新。
+                return 15000;
+            }
+
+            tracing::debug!(
+                peer_count = resp.global_peer_map.len(),
+                digest = ?resp.digest,
+                "get global info from center server"
+            );
+            tracing::trace!(
+                global_peer_map = ?resp.global_peer_map,
+                digest = ?resp.digest,
+                "global peer map snapshot updated"
+            );
+
+            let digest = resp.digest.unwrap_or_default();
+            ctx.global_peer_map.store(Arc::new(GlobalPeerMapSnapshot {
+                map: GlobalPeerMap {
                     map: resp.global_peer_map,
-                }));
-                ctx.job_ctx
-                    .global_peer_map_digest
-                    .store(resp.digest.unwrap_or_default());
+                },
+                digest,
+            }));
+            ctx.last_fetched_digest.store(digest);
 
-                Ok(15000)
-            })
-            .await;
+            15000
+        })
+        .await;
     }
 
     async fn init_report_peers_job(&self) {
-        const LATENCY_SHIFT_RATIO_DIVISOR: u32 = 4;
-        const LATENCY_SHIFT_MIN_DELTA_MS: u32 = 20;
-
-        fn latency_delta_significant(prev_ms: i32, curr_ms: i32) -> bool {
-            let delta = curr_ms.abs_diff(prev_ms);
-            let threshold = (prev_ms.unsigned_abs() / LATENCY_SHIFT_RATIO_DIVISOR)
-                .max(LATENCY_SHIFT_MIN_DELTA_MS);
-            delta >= threshold
-        }
-
         fn latency_shifted_significantly(
             prev: &BTreeMap<PeerId, i32>,
             curr: &BTreeMap<PeerId, i32>,
         ) -> bool {
-            if prev.len() != curr.len() {
-                return true;
-            }
-            for (peer_id, &curr_ms) in curr {
-                let Some(&prev_ms) = prev.get(peer_id) else {
-                    return true;
-                };
-                if latency_delta_significant(prev_ms, curr_ms) {
-                    return true;
-                }
-            }
-            false
+            prev.len() != curr.len()
+                || curr.iter().any(|(peer_id, &curr_ms)| {
+                    prev.get(peer_id)
+                        .is_none_or(|&prev_ms| latency_delta_significant(prev_ms, curr_ms))
+                })
         }
 
         struct Ctx {
             peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
             last_report_peers: Mutex<BTreeMap<PeerId, i32>>,
-
             last_center_peer: AtomicCell<PeerId>,
             last_report_time: AtomicCell<Instant>,
         }
@@ -327,48 +278,46 @@ impl PeerCenterInstance {
             last_report_time: AtomicCell::new(Instant::now()),
         });
 
-        self.client
-            .init_periodic_job(ctx, |client, ctx| async move {
-                let my_node_id = ctx.my_peer_id;
-                let peers = ctx.job_ctx.peer_mgr.list_peers().await;
-                let peer_latencies: BTreeMap<PeerId, i32> = peers
-                    .direct_peers
-                    .iter()
-                    .map(|(&peer_id, info)| (peer_id, info.latency_ms))
-                    .collect();
-                let job_ctx = &ctx.job_ctx;
+        self.spawn_periodic_job(ctx, |client, my_peer_id, center_peer, ctx| async move {
+            let peers = ctx.peer_mgr.list_peers().await;
+            let peer_latencies: BTreeMap<PeerId, i32> = peers
+                .direct_peers
+                .iter()
+                .map(|(&peer_id, info)| (peer_id, info.latency_ms))
+                .collect();
 
-                // 中心节点变化、距上次报告超过 60 秒、邻居集合变化或任意直连有效延迟显著变化时报告。
-                let prev = job_ctx.last_report_peers.lock().await;
-                let unchanged = ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
-                    && job_ctx.last_report_time.load().elapsed().as_secs() < 60
-                    && !latency_shifted_significantly(&prev, &peer_latencies);
-                drop(prev);
-                if unchanged {
-                    return Ok(5000);
-                }
+            // 中心节点变化、距上次报告超过 60 秒、邻居集合变化或任意直连有效延迟显著变化时报告。
+            let unchanged = {
+                let prev = ctx.last_report_peers.lock().await;
+                center_peer == ctx.last_center_peer.load()
+                    && ctx.last_report_time.load().elapsed().as_secs() < 60
+                    && !latency_shifted_significantly(&prev, &peer_latencies)
+            };
+            if unchanged {
+                return 5000;
+            }
 
-                let ret = client
-                    .report_peers(
-                        BaseController::default(),
-                        ReportPeersRequest {
-                            my_peer_id: my_node_id,
-                            peer_infos: Some(peers),
-                        },
-                    )
-                    .await;
+            let ret = client
+                .report_peers(
+                    BaseController::default(),
+                    ReportPeersRequest {
+                        my_peer_id,
+                        peer_infos: Some(peers),
+                    },
+                )
+                .await;
 
-                if ret.is_ok() {
-                    ctx.job_ctx.last_center_peer.store(ctx.center_peer.load());
-                    *ctx.job_ctx.last_report_peers.lock().await = peer_latencies;
-                    ctx.job_ctx.last_report_time.store(Instant::now());
-                } else {
-                    tracing::error!("report peers to center server got error result: {:?}", ret);
-                }
+            if ret.is_ok() {
+                ctx.last_center_peer.store(center_peer);
+                *ctx.last_report_peers.lock().await = peer_latencies;
+                ctx.last_report_time.store(Instant::now());
+            } else {
+                tracing::error!("report peers to center server got error result: {:?}", ret);
+            }
 
-                Ok(5000)
-            })
-            .await;
+            5000
+        })
+        .await;
     }
 
     /// 取得根据全局拓扑计算的链路代价。
@@ -376,9 +325,9 @@ impl PeerCenterInstance {
         struct RouteCostCalculatorImpl {
             my_peer_id: PeerId,
             peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
-            global_peer_map: Arc<ArcSwap<GlobalPeerMap>>,
+            global_peer_map: Arc<ArcSwap<GlobalPeerMapSnapshot>>,
 
-            global_peer_map_snapshot: Arc<GlobalPeerMap>,
+            global_peer_map_snapshot: Arc<GlobalPeerMapSnapshot>,
             cached_local_costs: parking_lot::Mutex<BTreeMap<PeerId, (Option<i32>, bool)>>,
         }
 
@@ -396,6 +345,7 @@ impl PeerCenterInstance {
                 }
                 self.global_peer_map_snapshot
                     .map
+                    .map
                     .get(&src)
                     .and_then(|src_peer_info| src_peer_info.direct_peers.get(&dst))
                     .map(|info| info.latency_ms)
@@ -412,9 +362,7 @@ impl PeerCenterInstance {
                     match (prev_cost, curr_cost) {
                         (None, None) => {}
                         (Some(prev_ms), Some(curr_ms)) => {
-                            let delta = curr_ms.abs_diff(prev_ms);
-                            let threshold = (prev_ms.unsigned_abs() / 4).max(20);
-                            if delta >= threshold {
+                            if latency_delta_significant(prev_ms, curr_ms) {
                                 return true;
                             }
                         }
@@ -452,7 +400,7 @@ impl PeerCenterInstance {
             my_peer_id: self.peer_mgr.my_peer_id(),
             peer_mgr: self.peer_mgr.clone(),
             global_peer_map: self.global_peer_map.clone(),
-            global_peer_map_snapshot: Arc::new(GlobalPeerMap::default()),
+            global_peer_map_snapshot: Arc::new(GlobalPeerMapSnapshot::default()),
             cached_local_costs: parking_lot::Mutex::new(BTreeMap::new()),
         })
     }
@@ -482,13 +430,16 @@ mod tests {
             .or_default()
             .direct_peers
             .insert(2, DirectConnectedPeerInfo { latency_ms: 17 });
-        center.global_peer_map.store(Arc::new(map));
+        center
+            .global_peer_map
+            .store(Arc::new(GlobalPeerMapSnapshot { map, digest: 42 }));
+        let snap = center.global_peer_map_snapshot();
+        assert_eq!(snap.digest, Some(42));
+        assert_eq!(snap.global_peer_map[&1].direct_peers[&2].latency_ms, 17);
         assert_eq!(calculator.calculate_cost(1, 2), 500);
-        calculator.end_update();
         assert!(calculator.need_update());
         calculator.begin_update();
         assert_eq!(calculator.calculate_cost(1, 2), 17);
-        calculator.end_update();
         assert!(!calculator.need_update());
     }
 }

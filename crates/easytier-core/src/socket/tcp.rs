@@ -167,13 +167,21 @@ pub struct TcpConnectOptions {
 }
 
 impl TcpConnectOptions {
-    /// 生成节点直连使用的选项。
-    pub fn direct_connect(remote_addr: SocketAddr) -> Self {
+    fn new(
+        remote_addr: SocketAddr,
+        local_addr: Option<SocketAddr>,
+        purpose: TcpSocketPurpose,
+    ) -> Self {
         Self {
             remote_addr,
-            bind: TcpBindOptions::default(),
-            purpose: TcpSocketPurpose::DirectConnect,
+            bind: TcpBindOptions::default().with_local_addr(local_addr),
+            purpose,
         }
+    }
+
+    /// 生成节点直连使用的选项。
+    pub fn direct_connect(remote_addr: SocketAddr) -> Self {
+        Self::new(remote_addr, None, TcpSocketPurpose::DirectConnect)
     }
 
     /// 更新套接字用途。
@@ -184,53 +192,37 @@ impl TcpConnectOptions {
 
     /// 生成打洞使用的选项。
     pub fn hole_punch(remote_addr: SocketAddr, local_addr: Option<SocketAddr>) -> Self {
-        Self {
-            remote_addr,
-            bind: TcpBindOptions::default().with_local_addr(local_addr),
-            purpose: TcpSocketPurpose::HolePunch,
-        }
+        Self::new(remote_addr, local_addr, TcpSocketPurpose::HolePunch)
     }
 
     /// 生成手动拨号使用的选项。
     pub fn manual_connect(remote_addr: SocketAddr, local_addr: Option<SocketAddr>) -> Self {
-        Self {
-            remote_addr,
-            bind: TcpBindOptions::default().with_local_addr(local_addr),
-            purpose: TcpSocketPurpose::ManualConnect,
-        }
+        Self::new(remote_addr, local_addr, TcpSocketPurpose::ManualConnect)
     }
 
     /// 生成代理 NAT 使用的选项。
     pub fn proxy_nat(remote_addr: SocketAddr) -> Self {
-        Self {
-            remote_addr,
-            bind: TcpBindOptions::default(),
-            purpose: TcpSocketPurpose::ProxyNat,
-        }
+        Self::new(remote_addr, None, TcpSocketPurpose::ProxyNat)
     }
 
     /// 生成 STUN 探测使用的选项。
     pub fn stun_probe(remote_addr: SocketAddr, local_addr: SocketAddr) -> Self {
-        Self {
-            remote_addr,
-            bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-            purpose: TcpSocketPurpose::StunProbe,
-        }
+        Self::new(remote_addr, Some(local_addr), TcpSocketPurpose::StunProbe)
     }
 
     /// 生成 SOCKS5 使用的选项。
     pub fn socks5(remote_addr: SocketAddr) -> Self {
-        Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::Socks5)
+        Self::new(remote_addr, None, TcpSocketPurpose::Socks5)
     }
 
     /// 生成端口转发使用的选项。
     pub fn port_forward(remote_addr: SocketAddr) -> Self {
-        Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::PortForward)
+        Self::new(remote_addr, None, TcpSocketPurpose::PortForward)
     }
 
     /// 生成用户数据面使用的选项。
     pub fn data_plane(remote_addr: SocketAddr) -> Self {
-        Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::DataPlane)
+        Self::new(remote_addr, None, TcpSocketPurpose::DataPlane)
     }
 
     /// 替换本地绑定参数。
@@ -292,68 +284,48 @@ pub struct TcpListenOptions {
 }
 
 impl TcpListenOptions {
+    fn new(local_addr: SocketAddr, purpose: TcpListenPurpose, need_protect: bool) -> Self {
+        Self {
+            bind: TcpBindOptions::default()
+                .with_need_protect(need_protect)
+                .with_local_addr(Some(local_addr)),
+            purpose,
+        }
+    }
+
     /// 生成节点直连使用的选项。
     pub fn direct_connect(local_addr: SocketAddr) -> Self {
-        Self {
-            bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-            purpose: TcpListenPurpose::DirectConnect,
-        }
+        Self::new(local_addr, TcpListenPurpose::DirectConnect, true)
     }
 
     /// 生成打洞使用的选项。
     pub fn hole_punch(local_addr: SocketAddr) -> Self {
-        Self {
-            bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-            purpose: TcpListenPurpose::HolePunch,
-        }
+        Self::new(local_addr, TcpListenPurpose::HolePunch, true)
     }
 
     /// 生成手动拨号使用的选项。
     pub fn manual_connect(local_addr: SocketAddr) -> Self {
-        Self {
-            bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-            purpose: TcpListenPurpose::ManualConnect,
-        }
+        Self::new(local_addr, TcpListenPurpose::ManualConnect, true)
     }
 
     /// 生成代理 NAT 使用的选项。
     pub fn proxy_nat(local_addr: SocketAddr) -> Self {
-        Self {
-            bind: TcpBindOptions::default()
-                .with_need_protect(false)
-                .with_local_addr(Some(local_addr)),
-            purpose: TcpListenPurpose::ProxyNat,
-        }
+        Self::new(local_addr, TcpListenPurpose::ProxyNat, false)
     }
 
     /// 生成 SOCKS5 使用的选项。
     pub fn socks5(local_addr: SocketAddr) -> Self {
-        Self {
-            bind: TcpBindOptions::default()
-                .with_need_protect(false)
-                .with_local_addr(Some(local_addr)),
-            purpose: TcpListenPurpose::Socks5,
-        }
+        Self::new(local_addr, TcpListenPurpose::Socks5, false)
     }
 
     /// 生成端口转发使用的选项。
     pub fn port_forward(local_addr: SocketAddr) -> Self {
-        Self {
-            bind: TcpBindOptions::default()
-                .with_need_protect(false)
-                .with_local_addr(Some(local_addr)),
-            purpose: TcpListenPurpose::PortForward,
-        }
+        Self::new(local_addr, TcpListenPurpose::PortForward, false)
     }
 
     /// 生成保留端口的监听选项。
     pub fn port_lease(local_addr: SocketAddr) -> Self {
-        Self {
-            bind: TcpBindOptions::default()
-                .with_need_protect(false)
-                .with_local_addr(Some(local_addr)),
-            purpose: TcpListenPurpose::PortLease,
-        }
+        Self::new(local_addr, TcpListenPurpose::PortLease, false)
     }
 
     /// 替换本地绑定参数。
@@ -471,7 +443,7 @@ pub(crate) fn is_retryable_tcp_io_error(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::VecDeque,
         pin::Pin,
@@ -483,20 +455,28 @@ mod tests {
 
     use super::*;
 
-    struct MockTcpSocket {
+    pub(crate) struct MockTcpSocket {
         stream: DuplexStream,
         local_addr: SocketAddr,
         peer_addr: SocketAddr,
     }
 
     impl MockTcpSocket {
-        fn new(local_addr: SocketAddr, peer_addr: SocketAddr) -> Self {
-            let (stream, _) = tokio::io::duplex(64);
+        pub(crate) fn with_stream(
+            stream: DuplexStream,
+            local_addr: SocketAddr,
+            peer_addr: SocketAddr,
+        ) -> Self {
             Self {
                 stream,
                 local_addr,
                 peer_addr,
             }
+        }
+
+        fn new(local_addr: SocketAddr, peer_addr: SocketAddr) -> Self {
+            let (stream, _) = tokio::io::duplex(64);
+            Self::with_stream(stream, local_addr, peer_addr)
         }
     }
 
@@ -598,158 +578,134 @@ mod tests {
     }
 
     #[test]
-    fn tcp_connect_options_preserve_socket_purpose() {
-        let remote_addr = SocketAddr::from(([127, 0, 0, 1], 11010));
-        let local_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+    fn tcp_options_constructors_and_protection_defaults() {
+        let remote = SocketAddr::from(([127, 0, 0, 1], 11010));
+        let local = SocketAddr::from(([0, 0, 0, 0], 11010));
 
-        assert_eq!(
-            TcpConnectOptions::direct_connect(remote_addr),
-            TcpConnectOptions {
-                remote_addr,
-                bind: TcpBindOptions::default(),
-                purpose: TcpSocketPurpose::DirectConnect,
-            }
-        );
-        assert_eq!(
-            TcpConnectOptions::hole_punch(remote_addr, Some(local_addr)),
-            TcpConnectOptions {
-                remote_addr,
-                bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-                purpose: TcpSocketPurpose::HolePunch,
-            }
-        );
-        assert_eq!(
-            TcpConnectOptions::manual_connect(remote_addr, Some(local_addr)),
-            TcpConnectOptions {
-                remote_addr,
-                bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-                purpose: TcpSocketPurpose::ManualConnect,
-            }
-        );
-        assert_eq!(
-            TcpConnectOptions::proxy_nat(remote_addr),
-            TcpConnectOptions {
-                remote_addr,
-                bind: TcpBindOptions::default(),
-                purpose: TcpSocketPurpose::ProxyNat,
-            }
-        );
-        assert_eq!(
-            TcpConnectOptions::stun_probe(remote_addr, local_addr),
-            TcpConnectOptions {
-                remote_addr,
-                bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-                purpose: TcpSocketPurpose::StunProbe,
-            }
-        );
-        assert_eq!(
-            TcpConnectOptions::socks5(remote_addr).purpose,
-            TcpSocketPurpose::Socks5
-        );
-        assert_eq!(
-            TcpConnectOptions::port_forward(remote_addr).purpose,
-            TcpSocketPurpose::PortForward
-        );
-        assert_eq!(
-            TcpConnectOptions::data_plane(remote_addr).purpose,
-            TcpSocketPurpose::DataPlane
-        );
-    }
+        for (actual, expected_local, purpose) in [
+            (
+                TcpConnectOptions::direct_connect(remote),
+                None,
+                TcpSocketPurpose::DirectConnect,
+            ),
+            (
+                TcpConnectOptions::hole_punch(remote, Some(local)),
+                Some(local),
+                TcpSocketPurpose::HolePunch,
+            ),
+            (
+                TcpConnectOptions::manual_connect(remote, Some(local)),
+                Some(local),
+                TcpSocketPurpose::ManualConnect,
+            ),
+            (
+                TcpConnectOptions::proxy_nat(remote),
+                None,
+                TcpSocketPurpose::ProxyNat,
+            ),
+            (
+                TcpConnectOptions::stun_probe(remote, local),
+                Some(local),
+                TcpSocketPurpose::StunProbe,
+            ),
+            (
+                TcpConnectOptions::socks5(remote),
+                None,
+                TcpSocketPurpose::Socks5,
+            ),
+            (
+                TcpConnectOptions::port_forward(remote),
+                None,
+                TcpSocketPurpose::PortForward,
+            ),
+            (
+                TcpConnectOptions::data_plane(remote),
+                None,
+                TcpSocketPurpose::DataPlane,
+            ),
+        ] {
+            assert_eq!(
+                actual,
+                TcpConnectOptions {
+                    remote_addr: remote,
+                    bind: TcpBindOptions::default().with_local_addr(expected_local),
+                    purpose,
+                }
+            );
+            assert!(actual.bind.need_protect);
+        }
 
-    #[test]
-    fn tcp_listen_options_preserve_socket_purpose() {
-        let local_addr = SocketAddr::from(([0, 0, 0, 0], 11010));
+        for (actual, purpose, need_protect) in [
+            (
+                TcpListenOptions::direct_connect(local),
+                TcpListenPurpose::DirectConnect,
+                true,
+            ),
+            (
+                TcpListenOptions::hole_punch(local),
+                TcpListenPurpose::HolePunch,
+                true,
+            ),
+            (
+                TcpListenOptions::manual_connect(local),
+                TcpListenPurpose::ManualConnect,
+                true,
+            ),
+            (
+                TcpListenOptions::proxy_nat(local),
+                TcpListenPurpose::ProxyNat,
+                false,
+            ),
+            (
+                TcpListenOptions::socks5(local),
+                TcpListenPurpose::Socks5,
+                false,
+            ),
+            (
+                TcpListenOptions::port_forward(local),
+                TcpListenPurpose::PortForward,
+                false,
+            ),
+            (
+                TcpListenOptions::port_lease(local),
+                TcpListenPurpose::PortLease,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                actual,
+                TcpListenOptions {
+                    bind: TcpBindOptions::default()
+                        .with_need_protect(need_protect)
+                        .with_local_addr(Some(local)),
+                    purpose,
+                }
+            );
+        }
 
-        assert_eq!(
-            TcpListenOptions::socks5(local_addr).purpose,
-            TcpListenPurpose::Socks5
-        );
-        assert_eq!(
-            TcpListenOptions::port_forward(local_addr).purpose,
-            TcpListenPurpose::PortForward
-        );
-        assert_eq!(
-            TcpListenOptions::port_lease(local_addr).purpose,
-            TcpListenPurpose::PortLease
-        );
+        let default_bind = TcpBindOptions::default();
+        assert_eq!(default_bind.reuse_addr, None);
+        assert!(default_bind.need_protect);
 
-        assert_eq!(
-            TcpListenOptions::direct_connect(local_addr),
-            TcpListenOptions {
-                bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-                purpose: TcpListenPurpose::DirectConnect,
-            }
-        );
-        assert_eq!(
-            TcpListenOptions::hole_punch(local_addr),
-            TcpListenOptions {
-                bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-                purpose: TcpListenPurpose::HolePunch,
-            }
-        );
-        assert_eq!(
-            TcpListenOptions::manual_connect(local_addr),
-            TcpListenOptions {
-                bind: TcpBindOptions::default().with_local_addr(Some(local_addr)),
-                purpose: TcpListenPurpose::ManualConnect,
-            }
-        );
-        assert_eq!(
-            TcpListenOptions::proxy_nat(local_addr),
-            TcpListenOptions {
-                bind: TcpBindOptions::default()
-                    .with_need_protect(false)
-                    .with_local_addr(Some(local_addr)),
-                purpose: TcpListenPurpose::ProxyNat,
-            }
-        );
-    }
-
-    #[test]
-    fn tcp_bind_options_preserve_socket_configuration() {
-        let local_addr = SocketAddr::from(([0, 0, 0, 0], 0));
-        let options = TcpBindOptions::default()
-            .with_local_addr(Some(local_addr))
+        let configured = TcpBindOptions::default()
+            .with_local_addr(Some(local))
             .with_socket_mark(Some(7))
             .with_bind_device(Some("eth0".to_owned()))
             .with_reuse_addr(true)
             .with_reuse_port(true)
             .with_only_v6(true);
-
         assert_eq!(
-            options,
+            configured,
             TcpBindOptions {
                 context: SocketContext::default().with_socket_mark(Some(7)),
                 need_protect: true,
-                local_addr: Some(local_addr),
+                local_addr: Some(local),
                 bind_device: Some("eth0".to_owned()),
                 reuse_addr: Some(true),
                 reuse_port: true,
                 only_v6: true,
             }
         );
-    }
-
-    #[test]
-    fn tcp_bind_default_delegates_reuse_addr_policy_to_host() {
-        assert_eq!(TcpBindOptions::default().reuse_addr, None);
-        assert!(TcpBindOptions::default().need_protect);
-    }
-
-    #[test]
-    fn tcp_constructor_protection_defaults_match_endpoint_role() {
-        let remote = SocketAddr::from(([192, 0, 2, 1], 11010));
-        let local = SocketAddr::from(([0, 0, 0, 0], 11010));
-
-        assert!(TcpConnectOptions::direct_connect(remote).bind.need_protect);
-        assert!(TcpConnectOptions::proxy_nat(remote).bind.need_protect);
-        assert!(TcpListenOptions::direct_connect(local).bind.need_protect);
-        assert!(TcpListenOptions::hole_punch(local).bind.need_protect);
-        assert!(TcpListenOptions::manual_connect(local).bind.need_protect);
-        assert!(!TcpListenOptions::proxy_nat(local).bind.need_protect);
-        assert!(!TcpListenOptions::socks5(local).bind.need_protect);
-        assert!(!TcpListenOptions::port_forward(local).bind.need_protect);
-        assert!(!TcpListenOptions::port_lease(local).bind.need_protect);
     }
 
     #[test]
