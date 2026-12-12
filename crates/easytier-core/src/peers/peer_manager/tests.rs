@@ -368,7 +368,11 @@ async fn full_host_packet_queue_does_not_block_peer_packet_processing() {
         .send(HostPacket::copy_from_payload(b"queued"))
         .await
         .unwrap();
-    let processor = NicPacketProcessor { nic_channel };
+    let stats = StatsManager::new();
+    let processor = NicPacketProcessor::new(nic_channel, &stats, "host-queue");
+    let labels = LabelSet::new().with_label_type(LabelType::NetworkName("host-queue".into()));
+    let full = stats.get_counter(MetricName::TunHostChannelFull, labels.clone());
+    let closed = stats.get_counter(MetricName::TunHostChannelClosed, labels);
     let mut packet = ZCPacket::new_with_payload(b"next");
     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
 
@@ -381,6 +385,15 @@ async fn full_host_packet_queue_does_not_block_peer_packet_processing() {
     assert!(result.is_ok(), "a full host queue blocked the peer router");
     assert!(matches!(result.unwrap(), PeerPacketFilterResult::Consumed));
     assert_eq!(nic_receiver.try_recv().unwrap().payload(), b"queued");
+    assert_eq!((full.get(), closed.get()), (1, 0));
+    drop(nic_receiver);
+    let mut packet = ZCPacket::new_with_payload(b"closed");
+    packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+    assert!(matches!(
+        processor.process_sync(packet),
+        PeerPacketFilterResult::Consumed
+    ));
+    assert_eq!((full.get(), closed.get()), (1, 1));
 }
 
 #[test]
@@ -1567,6 +1580,7 @@ async fn builtin_delivery_keeps_its_registration_priority() {
         .packet_io
         .register_peer_filter(Arc::new(Capture(first)));
     let (rpc, mut rpc_rx) = mpsc::unbounded_channel();
+    let nic = NicPacketProcessor::new(nic, &StatsManager::new(), "pipeline");
     init_packet_process_pipeline(pipeline, nic, rpc).await;
     let (last, mut last_rx) = mpsc::unbounded_channel();
     let last = core.packet_io.register_peer_filter(Arc::new(Capture(last)));

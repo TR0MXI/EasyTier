@@ -131,6 +131,25 @@ pub enum MetricName {
 
     /// Sends rejected because a peer connection's ordinary send queue was full
     PeerSendQueueFull,
+
+    /// 宿主收包队列已满导致的丢包数。
+    TunHostChannelFull,
+    /// 宿主收包队列已关闭导致的丢包数。
+    TunHostChannelClosed,
+    /// 实例从网卡读取的包数。
+    TunReadPackets,
+    /// 实例从网卡读取的非空批次数。
+    TunReadBatches,
+    /// 网卡读取错误次数。
+    TunReadErrors,
+    /// 实例成功刷入网卡的包数。
+    TunWritePackets,
+    /// 实例成功刷入网卡的非空批次数。
+    TunWriteBatches,
+    /// 网卡写入错误次数。
+    TunWriteErrors,
+    /// 共享网卡按成员及失败原因统计的丢包数。
+    SharedTunMemberDrop,
 }
 
 impl MetricName {
@@ -216,6 +235,15 @@ impl MetricName {
             MetricName::TcpProxyConnect => "tcp_proxy_connect",
 
             MetricName::PeerSendQueueFull => "peer_send_queue_full",
+            MetricName::TunHostChannelFull => "tun_host_channel_full",
+            MetricName::TunHostChannelClosed => "tun_host_channel_closed",
+            MetricName::TunReadPackets => "tun_read_packets",
+            MetricName::TunReadBatches => "tun_read_batches",
+            MetricName::TunReadErrors => "tun_read_errors",
+            MetricName::TunWritePackets => "tun_write_packets",
+            MetricName::TunWriteBatches => "tun_write_batches",
+            MetricName::TunWriteErrors => "tun_write_errors",
+            MetricName::SharedTunMemberDrop => "shared_tun_member_drop",
         }
     }
 }

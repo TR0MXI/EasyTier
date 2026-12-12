@@ -290,12 +290,25 @@ async fn failed_claim_update_closes_all_members_and_allows_recreation() {
     let first_closed = Arc::new(Notify::new());
     let second_closed = Arc::new(Notify::new());
     let first_id = uuid::Uuid::new_v4();
-    let first = registry.create_member(dev_name.clone(), config(), first_id, first_closed.clone());
+    let first = registry.create_member(
+        dev_name.clone(),
+        config(),
+        first_id,
+        first_closed.clone(),
+        easytier_core::instance::TunMetrics::new(
+            &easytier_core::foundation::stats::StatsManager::new(),
+            "shared-test".into(),
+        ),
+    );
     let second = registry.create_member(
         dev_name.clone(),
         config(),
         uuid::Uuid::new_v4(),
         second_closed.clone(),
+        easytier_core::instance::TunMetrics::new(
+            &easytier_core::foundation::stats::StatsManager::new(),
+            "shared-test".into(),
+        ),
     );
     let first_tunnel = first.create_dev().await.unwrap();
     let second_tunnel = second.create_dev().await.unwrap();
@@ -357,6 +370,10 @@ async fn failed_claim_update_closes_all_members_and_allows_recreation() {
         config(),
         first_id,
         Arc::new(Notify::new()),
+        easytier_core::instance::TunMetrics::new(
+            &easytier_core::foundation::stats::StatsManager::new(),
+            "shared-test".into(),
+        ),
     );
     let replacement_tunnel = replacement.create_dev().await.unwrap();
     replacement.link_up().await.unwrap();
@@ -532,12 +549,20 @@ fn shared_tun_claim_cleanup_outlives_member_runtime() {
         config(),
         uuid::Uuid::new_v4(),
         Arc::new(Notify::new()),
+        easytier_core::instance::TunMetrics::new(
+            &easytier_core::foundation::stats::StatsManager::new(),
+            "shared-test".into(),
+        ),
     );
     let second = registry.create_member(
         dev_name.clone(),
         config(),
         uuid::Uuid::new_v4(),
         Arc::new(Notify::new()),
+        easytier_core::instance::TunMetrics::new(
+            &easytier_core::foundation::stats::StatsManager::new(),
+            "shared-test".into(),
+        ),
     );
     let member_runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let observer_runtime = Builder::new_current_thread().enable_all().build().unwrap();

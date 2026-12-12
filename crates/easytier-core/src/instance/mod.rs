@@ -98,7 +98,7 @@ use crate::{
 };
 pub use config::CoreInstanceHostConfig;
 pub use packet_io::PacketEgressHost;
-pub use packet_plane::CorePacketPlane;
+pub use packet_plane::{CorePacketPlane, TunMetrics};
 
 /// 核心实例的生命周期阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

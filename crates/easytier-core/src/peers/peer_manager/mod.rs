@@ -65,7 +65,7 @@ use super::{
     },
     traffic_metrics::{TrafficMetricRecorder, route_peer_info_instance_id},
 };
-use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName};
+use crate::foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager};
 use crate::proto::peer_rpc::{
     ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerIdentityType,
     PeerInfoForGlobalMap,
@@ -182,9 +182,21 @@ pub(crate) async fn close_untrusted_credential_peers<F>(
 
 struct NicPacketProcessor {
     nic_channel: HostPacketSender,
+    channel_full: CounterHandle,
+    channel_closed: CounterHandle,
 }
 
 impl NicPacketProcessor {
+    fn new(nic_channel: HostPacketSender, stats: &StatsManager, network_name: &str) -> Self {
+        let labels =
+            LabelSet::new().with_label_type(LabelType::NetworkName(network_name.to_owned()));
+        Self {
+            nic_channel,
+            channel_full: stats.get_counter(MetricName::TunHostChannelFull, labels.clone()),
+            channel_closed: stats.get_counter(MetricName::TunHostChannelClosed, labels),
+        }
+    }
+
     fn process_sync(&self, packet: ZCPacket) -> PeerPacketFilterResult {
         let hdr = packet.peer_manager_header().unwrap();
         if hdr.packet_type == PacketType::Data as u8 && !hdr.is_not_send_to_tun() {
@@ -203,10 +215,11 @@ impl NicPacketProcessor {
                 .nic_channel
                 .try_send(HostPacket::from_core_packet(packet))
             {
-                tracing::trace!(
-                    ?error,
-                    "dropping packet because nic channel cannot accept it"
-                );
+                use tokio::sync::mpsc::error::TrySendError;
+                match error {
+                    TrySendError::Full(_) => self.channel_full.inc(),
+                    TrySendError::Closed(_) => self.channel_closed.inc(),
+                }
             }
             PeerPacketFilterResult::Consumed
         } else {
@@ -270,13 +283,13 @@ impl PeerPacketFilter for PeerRpcPacketProcessor {
 
 async fn init_packet_process_pipeline(
     peer_packet_process_pipeline: &PeerPacketPipeline,
-    nic_channel: HostPacketSender,
+    nic: NicPacketProcessor,
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
 ) {
     // 处理虚拟网卡的 IP 包和以太网帧。
     pipeline::append(
         peer_packet_process_pipeline,
-        PipelineEntry::permanent(Arc::new(NicPacketProcessor { nic_channel })),
+        PipelineEntry::permanent(Arc::new(nic)),
     );
 
     // 处理节点 RPC 包。

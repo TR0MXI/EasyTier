@@ -1,10 +1,12 @@
+mod io;
+pub(super) use io::TUN_BATCH_LIMIT;
+pub use io::{TunDeviceIo, TunStream};
+
 use std::{
     collections::BTreeSet,
-    io,
     net::{Ipv4Addr, Ipv6Addr},
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
 };
 
 use crate::common::{
@@ -16,235 +18,26 @@ use crate::common::{
 
 use easytier_core::{
     host::packet::{HostPacket, HostPacketReceiver},
-    instance::CorePacketPlane,
-    packet::{TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
-    tunnel::{
-        StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
-        framed::{FramedWriter, ZCPacketToBytes},
-        wrapper::TunnelWrapper,
-    },
+    instance::{CorePacketPlane, TunMetrics},
+    packet::ZCPacket,
+    tunnel::{Tunnel, ZCPacketSink, ZCPacketStream},
 };
 
-use byteorder::{NativeEndian, NetworkEndian, WriteBytesExt as _};
-use bytes::{Buf, BytesMut};
 use cidr::{Ipv4Inet, Ipv6Inet};
-use futures::{SinkExt, Stream, StreamExt, ready};
+use futures::{SinkExt, StreamExt};
 use tokio::{
-    io::AsyncWrite,
     sync::{Mutex, Notify},
     task::JoinSet,
 };
-use tokio_util::bytes::Bytes;
 #[cfg(target_os = "windows")]
 use tokio_util::task::AbortOnDropHandle;
-use tun_rs::AsyncDevice;
 
 #[cfg(target_os = "windows")]
 use crate::common::ifcfg::RegistryManager;
 
 use super::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMember};
 
-const TUN_READ_SIZE: usize = 2500;
-const TUN_BLOCK_SIZE: usize = 4096;
-const TUN_TX_BATCH_LIMIT: usize = 32;
-
-pub struct TunStream {
-    device: Arc<AsyncDevice>,
-    buf: BytesMut,
-    prefix_len: usize,
-    read_size: usize,
-    block_size: usize,
-}
-
-impl TunStream {
-    pub fn new(device: Arc<AsyncDevice>, has_packet_info: bool) -> Self {
-        Self::with_mtu(device, has_packet_info, 0)
-    }
-
-    pub fn with_mtu(device: Arc<AsyncDevice>, has_packet_info: bool, mtu: u32) -> Self {
-        let offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
-        let prefix_len = if has_packet_info { offset - 4 } else { offset };
-        let bounded_mtu = usize::from(u16::try_from(mtu).unwrap_or(u16::MAX));
-        let read_size = TUN_READ_SIZE.max(bounded_mtu + 64);
-        let required = prefix_len + read_size + TAIL_RESERVED_SIZE;
-        let block_size = TUN_BLOCK_SIZE.max(required.next_power_of_two());
-        Self {
-            device,
-            buf: BytesMut::new(),
-            prefix_len,
-            read_size,
-            block_size,
-        }
-    }
-}
-
-impl Stream for TunStream {
-    type Item = StreamItem;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
-        let this = self.get_mut();
-        let prefix = this.prefix_len;
-        let end = prefix + this.read_size;
-        let required = end + TAIL_RESERVED_SIZE;
-        if this.buf.capacity() < required {
-            // Discard the unused suffix so reserve can reclaim a full slab
-            // once downstream has released its packets.
-            this.buf.clear();
-            this.buf.reserve(this.block_size);
-        }
-        // Keep the initialized suffix across packets and Pending polls.
-        this.buf.resize(required, 0);
-        let n = match ready!(this.device.poll_recv(cx, &mut this.buf[prefix..end])) {
-            Ok(0) => return Poll::Ready(None),
-            Ok(n) => n,
-            Err(err) => {
-                tracing::error!(%err, "tun stream error");
-                return Poll::Ready(None);
-            }
-        };
-        let len = prefix + n;
-        if len < ZCPacketType::NIC.get_packet_offsets().payload_offset {
-            return Poll::Ready(Some(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "short TUN packet information header",
-            )
-            .into())));
-        }
-        let mut packet = this.buf.split_to(len + TAIL_RESERVED_SIZE);
-        packet.truncate(len);
-        packet[..prefix].fill(0);
-        Poll::Ready(Some(Ok(ZCPacket::new_from_buf(packet, ZCPacketType::NIC))))
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-enum PacketProtocol {
-    #[default]
-    IPv4,
-    IPv6,
-    Other,
-}
-
-// Note: the protocol in the packet information header is platform dependent.
-impl PacketProtocol {
-    #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
-    fn into_pi_field(self) -> Result<u16, io::Error> {
-        use nix::libc;
-        match self {
-            PacketProtocol::IPv4 => Ok(libc::ETH_P_IP as u16),
-            PacketProtocol::IPv6 => Ok(libc::ETH_P_IPV6 as u16),
-            PacketProtocol::Other => Err(io::Error::other("neither an IPv4 nor IPv6 packet")),
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    fn into_pi_field(self) -> Result<u16, io::Error> {
-        use nix::libc;
-        match self {
-            PacketProtocol::IPv4 => Ok(libc::PF_INET as u16),
-            PacketProtocol::IPv6 => Ok(libc::PF_INET6 as u16),
-            PacketProtocol::Other => Err(io::Error::other("neither an IPv4 nor IPv6 packet")),
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn into_pi_field(self) -> Result<u16, io::Error> {
-        unimplemented!()
-    }
-}
-
-/// Infer the protocol based on the first nibble in the packet buffer.
-fn infer_proto(buf: &[u8]) -> PacketProtocol {
-    match buf.first().map(|b| b >> 4) {
-        Some(4) => PacketProtocol::IPv4,
-        Some(6) => PacketProtocol::IPv6,
-        _ => PacketProtocol::Other,
-    }
-}
-
-struct TunZCPacketToBytes {
-    has_packet_info: bool,
-}
-
-impl TunZCPacketToBytes {
-    pub fn new(has_packet_info: bool) -> Self {
-        Self { has_packet_info }
-    }
-
-    pub fn fill_packet_info(
-        &self,
-        mut buf: &mut [u8],
-        proto: PacketProtocol,
-    ) -> Result<(), io::Error> {
-        // flags is always 0
-        buf.write_u16::<NativeEndian>(0)?;
-        // write the protocol as network byte order
-        buf.write_u16::<NetworkEndian>(proto.into_pi_field()?)?;
-        Ok(())
-    }
-}
-
-impl ZCPacketToBytes for TunZCPacketToBytes {
-    fn zcpacket_into_bytes(&self, zc_packet: ZCPacket) -> Result<Bytes, TunnelError> {
-        let payload_offset = zc_packet.payload_offset();
-        let mut inner = zc_packet.inner();
-        // we have peer manager header, so payload offset must larger than 4
-        assert!(payload_offset >= 4);
-
-        let ret = if self.has_packet_info {
-            inner.advance(payload_offset - 4);
-            let proto = infer_proto(&inner[4..]);
-            self.fill_packet_info(&mut inner[0..4], proto)?;
-            inner
-        } else {
-            inner.advance(payload_offset);
-            inner
-        };
-
-        tracing::debug!(?ret, ?payload_offset, "convert zc packet to tun packet");
-
-        Ok(ret.into())
-    }
-}
-
-struct TunAsyncWrite(Arc<AsyncDevice>);
-
-impl AsyncWrite for TunAsyncWrite {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let n = ready!(self.0.poll_send(cx, buf))?;
-        if n != buf.len() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "incomplete TUN packet write",
-            )));
-        }
-        Poll::Ready(Ok(n))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
-fn tun_tunnel(device: AsyncDevice, has_packet_info: bool, mtu: u32) -> Box<dyn Tunnel> {
-    let device = Arc::new(device);
-    Box::new(TunnelWrapper::new(
-        TunStream::with_mtu(device.clone(), has_packet_info, mtu),
-        FramedWriter::new_with_converter(
-            TunAsyncWrite(device),
-            TunZCPacketToBytes::new(has_packet_info),
-        ),
-        None,
-    ))
-}
+const TUN_TX_BATCH_LIMIT: usize = TUN_BATCH_LIMIT;
 
 pub struct VirtualNicConfig {
     dev_name: String,
@@ -287,6 +80,15 @@ impl Drop for VirtualNic {
         #[cfg(target_os = "windows")]
         self.clear_windows_device();
     }
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(mobile)))]
+fn should_fallback_from_offload(err: &std::io::Error) -> bool {
+    use nix::libc::{EINVAL, ENOPROTOOPT, ENOSYS, EOPNOTSUPP};
+    matches!(
+        err.raw_os_error(),
+        Some(EOPNOTSUPP | ENOPROTOOPT | EINVAL | ENOSYS)
+    )
 }
 
 impl VirtualNic {
@@ -528,8 +330,28 @@ impl VirtualNic {
         Ok(())
     }
 
+    // try_clone reopens /dev/net/tun and attaches by name, so the caller must
+    // still hold the same network namespace guard as for the first queue.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(mobile)))]
+    fn attach_tun_queues(first: tun_rs::AsyncDevice, queue_count: usize, mtu: u32) -> TunDeviceIo {
+        let mut devices = Vec::with_capacity(queue_count);
+        devices.push(first);
+        for _ in 1..queue_count {
+            match devices[0].try_clone() {
+                Ok(dev) => devices.push(dev),
+                Err(err) => {
+                    tracing::warn!(%err, queues = devices.len(), "cannot attach another Linux TUN queue");
+                    break;
+                }
+            }
+        }
+        TunDeviceIo::new_multi_queue(devices, false, mtu)
+    }
+
     #[cfg(any(not(mobile), target_os = "macos"))]
-    async fn create_tun(&mut self) -> Result<AsyncDevice, Error> {
+    async fn create_tun(&mut self, _queue_count: usize) -> Result<TunDeviceIo, Error> {
+        let mtu = self.config.mtu();
+        #[cfg(not(target_os = "linux"))]
         let builder = tun_rs::DeviceBuilder::new().enable(true);
 
         // FreeBSD specific: Check and restore TUN interfaces before creating new one
@@ -544,14 +366,7 @@ impl VirtualNic {
         }
 
         #[cfg(target_os = "linux")]
-        let builder = {
-            Self::ensure_tun_device_node().await;
-            if self.config.dev_name.is_empty() {
-                builder
-            } else {
-                builder.name(&self.config.dev_name)
-            }
-        };
+        Self::ensure_tun_device_node().await;
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let builder = builder.associate_route(false).packet_information(true);
@@ -584,7 +399,43 @@ impl VirtualNic {
         };
 
         let _g = self.config.net_ns.guard();
-        Ok(builder.build_async()?)
+        #[cfg(target_os = "linux")]
+        let builder = {
+            let build = || {
+                let builder = tun_rs::DeviceBuilder::new().enable(true);
+                if self.config.dev_name.is_empty() {
+                    builder
+                } else {
+                    builder.name(&self.config.dev_name)
+                }
+            };
+            #[cfg(all(not(target_env = "ohos"), not(mobile)))]
+            {
+                if _queue_count > 1 {
+                    match build().offload(true).multi_queue(true).build_async() {
+                        Ok(first) => return Ok(Self::attach_tun_queues(first, _queue_count, mtu)),
+                        Err(err) if should_fallback_from_offload(&err) => {
+                            tracing::warn!(%err, "Linux multi-queue TUN unsupported, retrying with one queue");
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                match build().offload(true).build_async() {
+                    Ok(device) => return Ok(TunDeviceIo::new(device, false, mtu)),
+                    Err(err) if should_fallback_from_offload(&err) => {
+                        tracing::warn!(%err, "Linux TUN offload unsupported, retrying without offload");
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            build()
+        };
+        let has_packet_info = cfg!(any(target_os = "macos", target_os = "freebsd"));
+        Ok(TunDeviceIo::new(
+            builder.build_async()?,
+            has_packet_info,
+            mtu,
+        ))
     }
 
     #[cfg(any(mobile, all(test, unix)))]
@@ -596,17 +447,17 @@ impl VirtualNic {
     pub async fn create_dev_for_mobile(
         &mut self,
         tun_fd: std::os::fd::RawFd,
-    ) -> Result<Box<dyn Tunnel>, Error> {
+    ) -> Result<TunDeviceIo, Error> {
         tracing::debug!(%tun_fd);
         // The VPN service owns tun_fd. Give the device an independent fd so
         // cancellation, setup errors and shutdown cannot close the service's fd.
         // SAFETY: fcntl checks the raw fd and returns EBADF for an invalid descriptor.
         let fd = unsafe { nix::libc::fcntl(tun_fd, nix::libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(std::io::Error::last_os_error().into());
         }
         // SAFETY: the descriptor is a newly owned duplicate of the VPN TUN.
-        let dev = unsafe { AsyncDevice::from_fd(fd) }?;
+        let dev = unsafe { tun_rs::AsyncDevice::from_fd(fd) }?;
         let has_packet_info = cfg!(any(
             target_os = "ios",
             all(target_os = "macos", feature = "macos-ne")
@@ -616,24 +467,40 @@ impl VirtualNic {
 
         self.set_mobile_tun_fd_name(tun_fd);
 
-        Ok(tun_tunnel(dev, has_packet_info, self.config.mtu()))
+        Ok(TunDeviceIo::new(dev, has_packet_info, self.config.mtu()))
     }
 
     #[cfg(all(mobile, not(target_os = "macos")))]
-    pub async fn create_dev(&mut self) -> Result<Box<dyn Tunnel>, Error> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+    pub async fn create_dev(&mut self) -> Result<TunDeviceIo, Error> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
             "a VPN service file descriptor is required",
         )
         .into())
     }
 
     #[cfg(any(not(mobile), target_os = "macos"))]
-    pub async fn create_dev(&mut self) -> Result<Box<dyn Tunnel>, Error> {
-        let dev = self.create_tun().await?;
+    pub async fn create_dev(&mut self) -> Result<TunDeviceIo, Error> {
+        self.create_dev_with_queues(1).await
+    }
+
+    #[cfg(any(not(mobile), target_os = "macos"))]
+    async fn create_dev_with_queues(&mut self, queue_count: usize) -> Result<TunDeviceIo, Error> {
+        let tun = self.create_tun(queue_count).await?;
+        let dev = tun.device();
+        #[cfg(target_os = "macos")]
+        io::tune_utun_buffers(dev);
 
         #[cfg(not(target_os = "freebsd"))]
         let ifname = dev.name()?;
+
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(mobile)))]
+        {
+            let queues = tun.queue_count();
+            let offload = dev.tcp_gso();
+            let udp_gso = dev.udp_gso();
+            tracing::info!(%ifname, queues, offload, udp_gso, "created Linux TUN device");
+        }
 
         #[cfg(target_os = "freebsd")]
         let mut ifname = dev.name()?;
@@ -679,7 +546,6 @@ impl VirtualNic {
             self.ifcfg.set_mtu(ifname.as_str(), self.config.mtu).await?;
         }
 
-        let has_packet_info = cfg!(any(target_os = "macos", target_os = "freebsd"));
         self.ifname = Some(ifname.to_owned());
 
         #[cfg(target_os = "windows")]
@@ -705,7 +571,7 @@ impl VirtualNic {
             }
         }
 
-        Ok(tun_tunnel(dev, has_packet_info, self.config.mtu()))
+        Ok(tun)
     }
 
     pub fn ifname(&self) -> &str {
@@ -874,7 +740,32 @@ macro_rules! delegate_nic_backend {
     };
 }
 
+enum NicIo {
+    Device(TunDeviceIo),
+    Member(Box<dyn Tunnel>),
+}
+
 impl NicBackend {
+    async fn create_dev(&self) -> Result<NicIo, Error> {
+        match self {
+            Self::Dedicated(nic) => {
+                let mut nic = nic.lock().await;
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(mobile)))]
+                let device = {
+                    // Two readers parallelize encryption while preserving GRO density and limiting contention on one PeerConn.
+                    let queues = tokio::runtime::Handle::current()
+                        .metrics()
+                        .num_workers()
+                        .clamp(1, 2);
+                    nic.create_dev_with_queues(queues).await?
+                };
+                #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(mobile))))]
+                let device = nic.create_dev().await?;
+                Ok(NicIo::Device(device))
+            }
+            Self::Shared(member) => member.create_dev().await.map(NicIo::Member),
+        }
+    }
     pub(crate) async fn shared_ipv4_addresses(
         &self,
     ) -> Option<Arc<arc_swap::ArcSwap<BTreeSet<Ipv4Inet>>>> {
@@ -885,14 +776,22 @@ impl NicBackend {
     }
 
     #[cfg(mobile)]
-    pub async fn create_dev_for_mobile(
+    async fn create_dev_for_mobile(
         &self,
         tun_fd: std::os::fd::RawFd,
         replace_tun_fd: bool,
-    ) -> Result<Box<dyn Tunnel>, Error> {
+    ) -> Result<NicIo, Error> {
         match self {
-            Self::Dedicated(nic) => nic.lock().await.create_dev_for_mobile(tun_fd).await,
-            Self::Shared(member) => member.create_dev_for_mobile(tun_fd, replace_tun_fd).await,
+            Self::Dedicated(nic) => nic
+                .lock()
+                .await
+                .create_dev_for_mobile(tun_fd)
+                .await
+                .map(NicIo::Device),
+            Self::Shared(member) => member
+                .create_dev_for_mobile(tun_fd, replace_tun_fd)
+                .await
+                .map(NicIo::Member),
         }
     }
 
@@ -935,7 +834,6 @@ impl NicBackend {
     }
 
     delegate_nic_backend! {
-        pub async fn create_dev(&self) -> Result<Box<dyn Tunnel>, Error>;
         pub async fn link_up(&self) -> Result<(), Error>;
         pub async fn add_route(&self, address: Ipv4Addr, cidr: u8) -> Result<(), Error>;
         pub async fn add_route_with_cost(&self, address: Ipv4Addr, cidr: u8, cost: Option<i32>) -> Result<(), Error>;
@@ -953,6 +851,7 @@ impl NicBackend {
 pub struct NicCtx {
     global_ctx: ArcGlobalCtx,
     packet_plane: Arc<CorePacketPlane>,
+    metrics: TunMetrics,
     peer_packet_receiver: Arc<Mutex<HostPacketReceiver>>,
 
     close_notifier: Arc<Notify>,
@@ -985,6 +884,7 @@ impl NicCtx {
     fn new_with_backend(
         global_ctx: ArcGlobalCtx,
         packet_plane: Arc<CorePacketPlane>,
+        metrics: TunMetrics,
         peer_packet_receiver: Arc<Mutex<HostPacketReceiver>>,
         close_notifier: Arc<Notify>,
         backend: NicBackend,
@@ -992,6 +892,7 @@ impl NicCtx {
         NicCtx {
             global_ctx: global_ctx.clone(),
             packet_plane,
+            metrics,
             peer_packet_receiver,
 
             close_notifier,
@@ -1018,6 +919,7 @@ impl NicCtx {
             net_ns: NetNS::new(None),
             ..nic_config
         };
+        let metrics = packet_plane.tun_metrics();
         // Only an explicitly configured name opts into sharing.
         let backend = if cfg!(mobile) || !global_ctx.get_flags().dev_name.is_empty() {
             NicBackend::Shared(registry.lock().await.create_member(
@@ -1025,6 +927,7 @@ impl NicCtx {
                 nic_config,
                 global_ctx.get_id(),
                 close_notifier.clone(),
+                metrics.clone(),
             ))
         } else {
             NicBackend::Dedicated(Arc::new(Mutex::new(VirtualNic::new(nic_config))))
@@ -1033,6 +936,7 @@ impl NicCtx {
         Self::new_with_backend(
             global_ctx,
             packet_plane,
+            metrics,
             peer_packet_receiver,
             close_notifier,
             backend,
@@ -1146,14 +1050,21 @@ impl NicCtx {
     ) -> Result<(), Error> {
         // read from nic and write to corresponding tunnel
         let packet_plane = self.packet_plane.clone();
+        let metrics = self.metrics.clone();
         let close_notifier = self.close_notifier.clone();
         self.tasks.spawn(async move {
-            while let Some(ret) = stream.next().await {
-                if ret.is_err() {
-                    tracing::error!("read from nic failed: {:?}", ret);
-                    break;
-                }
-                Self::do_forward_nic_to_peers(ret.unwrap(), packet_plane.as_ref()).await;
+            while let Some(result) = stream.next().await {
+                let packet = match result {
+                    Ok(packet) => packet,
+                    Err(err) => {
+                        metrics.read_errors.inc();
+                        tracing::error!(?err, "read from nic failed");
+                        break;
+                    }
+                };
+                metrics.read_packets.inc();
+                metrics.read_batches.inc();
+                Self::do_forward_nic_to_peers(packet, packet_plane.as_ref()).await;
             }
             close_notifier.notify_one();
             tracing::error!("nic closed when recving from it");
@@ -1164,39 +1075,107 @@ impl NicCtx {
 
     fn do_forward_peers_to_nic(&mut self, mut sink: Pin<Box<dyn ZCPacketSink>>) {
         let channel = self.peer_packet_receiver.clone();
+        let metrics = self.metrics.clone();
         let close_notifier = self.close_notifier.clone();
         self.tasks.spawn(async move {
             // unlock until coroutine finished
             let mut channel = channel.lock().await;
             let mut batch = Vec::with_capacity(TUN_TX_BATCH_LIMIT);
             while channel.recv_many(&mut batch, TUN_TX_BATCH_LIMIT).await > 0 {
-                let mut fed_any = false;
+                let mut fed = 0;
                 for packet in batch.drain(..) {
                     tracing::trace!(
                         "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
                         packet
                     );
                     if let Err(err) = sink.feed(packet.into_tun_packet()).await {
+                        metrics.write_errors.inc();
                         tracing::error!(?err, "do_forward_tunnel_to_nic sink feed error");
                         continue;
                     }
-                    fed_any = true;
+                    fed += 1;
                 }
-                if fed_any && let Err(err) = sink.flush().await {
+                if fed == 0 {
+                    continue;
+                }
+                if let Err(err) = sink.flush().await {
+                    metrics.write_errors.inc();
                     tracing::error!(?err, "do_forward_tunnel_to_nic sink flush error");
+                    continue;
                 }
+                metrics.write_packets.add(fed);
+                metrics.write_batches.inc();
             }
             close_notifier.notify_one();
             tracing::error!("nic closed when sending to it");
         });
     }
 
-    fn start_tunnel_forwarding(&mut self, tunnel: Box<dyn Tunnel>) -> Result<(), Error> {
-        let (stream, sink) = tunnel.split();
-
-        self.do_forward_nic_to_peers_task(stream)?;
-        self.do_forward_peers_to_nic(sink);
-
+    fn start_tunnel_forwarding(&mut self, io: NicIo) -> Result<(), Error> {
+        let device = match io {
+            NicIo::Member(tunnel) => {
+                let (stream, sink) = tunnel.split();
+                self.do_forward_nic_to_peers_task(stream)?;
+                self.do_forward_peers_to_nic(sink);
+                return Ok(());
+            }
+            NicIo::Device(device) => device,
+        };
+        let (readers, mut writer) = device.split_queues();
+        for mut reader in readers {
+            let plane = self.packet_plane.clone();
+            let metrics = self.metrics.clone();
+            let closed = self.close_notifier.clone();
+            self.tasks.spawn(async move {
+                let mut batch = Vec::with_capacity(TUN_BATCH_LIMIT);
+                loop {
+                    let result = reader.read_batch(&mut batch, TUN_BATCH_LIMIT).await;
+                    if reader.errors != 0 {
+                        metrics.read_errors.add(std::mem::take(&mut reader.errors));
+                    }
+                    match result {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            metrics.read_packets.add(n as u64);
+                            metrics.read_batches.inc();
+                        }
+                        Err(err) => {
+                            metrics.read_errors.inc();
+                            tracing::error!(?err, "TUN read failed");
+                            break;
+                        }
+                    }
+                    for packet in batch.drain(..) {
+                        Self::do_forward_nic_to_peers(packet, &plane).await;
+                    }
+                }
+                closed.notify_one();
+            });
+        }
+        let metrics = self.metrics.clone();
+        let channel = self.peer_packet_receiver.clone();
+        let closed = self.close_notifier.clone();
+        self.tasks.spawn(async move {
+            let mut channel = channel.lock().await;
+            let mut host = Vec::with_capacity(TUN_TX_BATCH_LIMIT);
+            let mut packets = Vec::with_capacity(TUN_TX_BATCH_LIMIT);
+            while channel.recv_many(&mut host, TUN_TX_BATCH_LIMIT).await > 0 {
+                packets.extend(host.drain(..).map(HostPacket::into_tun_packet));
+                let outcome = writer.write_batch(&mut packets).await;
+                if outcome.written != 0 {
+                    metrics.write_packets.add(outcome.written);
+                    metrics.write_batches.inc();
+                }
+                if outcome.errors != 0 {
+                    metrics.write_errors.add(outcome.errors);
+                }
+                if let Some(err) = outcome.fatal {
+                    tracing::error!(?err, "TUN write failed");
+                    break;
+                }
+            }
+            closed.notify_one();
+        });
         Ok(())
     }
 
@@ -1648,6 +1627,101 @@ mod tests {
 
     use super::{NicCtx, VirtualNic};
 
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(mobile)))]
+    #[test]
+    fn offload_fallback_only_for_unsupported_device_features() {
+        use nix::libc;
+        let fallback =
+            |code| super::should_fallback_from_offload(&std::io::Error::from_raw_os_error(code));
+        for code in [
+            libc::EOPNOTSUPP,
+            libc::ENOPROTOOPT,
+            libc::EINVAL,
+            libc::ENOSYS,
+        ] {
+            assert!(fallback(code));
+        }
+        for code in [
+            libc::EPERM,
+            libc::EACCES,
+            libc::EBUSY,
+            libc::ENOENT,
+            libc::ENODEV,
+        ] {
+            assert!(!fallback(code));
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_metrics_count_reads_and_only_successfully_flushed_batches() {
+        use std::sync::Arc;
+
+        use easytier_core::{
+            host::packet::{HostPacket, HostPacketChannelSink, HostPacketReceiver},
+            packet::ZCPacket,
+            process_runtime::CoreProcessRuntime,
+            tunnel::TunnelError,
+        };
+        use tokio::sync::{Mutex, Notify, mpsc};
+
+        use super::TUN_TX_BATCH_LIMIT;
+        use crate::instance::{
+            composition::{NativeCoreInstance, runtime_core_host_adapters},
+            config::test_core_instance_config,
+            shared_virtual_nic::SharedVirtualNicRegistry,
+        };
+
+        let global_ctx = get_mock_global_ctx();
+        let (host, _rx) = mpsc::channel(1);
+        let core = NativeCoreInstance::new(
+            test_core_instance_config(&global_ctx),
+            runtime_core_host_adapters(
+                global_ctx.clone(),
+                CoreProcessRuntime::new(),
+                Arc::new(HostPacketChannelSink::new(host)),
+            ),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel(TUN_TX_BATCH_LIMIT + 1);
+        for _ in 0..=TUN_TX_BATCH_LIMIT {
+            tx.try_send(HostPacket::copy_from_payload(b"packet"))
+                .unwrap();
+        }
+        drop(tx);
+        let mut nic = NicCtx::new(
+            global_ctx,
+            core.packet_plane(),
+            Arc::new(Mutex::new(HostPacketReceiver::new(rx))),
+            Arc::new(Notify::new()),
+            Arc::new(Mutex::new(SharedVirtualNicRegistry::new())),
+        )
+        .await;
+        let stream = futures::stream::iter([
+            Ok(ZCPacket::new_with_payload(&[])),
+            Err(TunnelError::Shutdown),
+        ]);
+        nic.do_forward_nic_to_peers_task(Box::pin(stream)).unwrap();
+        // The final packet is alone in the second batch; fail its flush.
+        let sink = futures::sink::unfold(0, |n, _: ZCPacket| async move {
+            if n == TUN_TX_BATCH_LIMIT {
+                Err(TunnelError::Shutdown)
+            } else {
+                Ok(n + 1)
+            }
+        });
+        nic.do_forward_peers_to_nic(Box::pin(sink));
+        while let Some(task) = nic.tasks.join_next().await {
+            task.unwrap();
+        }
+        let metrics = core.packet_plane().tun_metrics();
+        assert_eq!(metrics.read_packets.get(), 1);
+        assert_eq!(metrics.read_batches.get(), 1);
+        assert_eq!(metrics.read_errors.get(), 1);
+        assert_eq!(metrics.write_packets.get(), TUN_TX_BATCH_LIMIT as u64);
+        assert_eq!(metrics.write_batches.get(), 1);
+        assert_eq!(metrics.write_errors.get(), 1);
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn mobile_tun_preserves_datagrams_and_service_fd() {
@@ -1657,7 +1731,6 @@ mod tests {
         };
 
         use easytier_core::packet::ZCPacket;
-        use futures::{SinkExt, StreamExt};
 
         let (service, peer) = UnixDatagram::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -1673,17 +1746,20 @@ mod tests {
                 (nix::libc::AF_INET, [0x45, 1, 2]),
                 (nix::libc::AF_INET6, [0x60, 3, 4]),
             ];
-            for (_, payload) in packets {
-                tx.feed(ZCPacket::new_with_payload(&payload)).await.unwrap();
-            }
-            tx.flush().await.unwrap();
+            let mut batch = packets
+                .iter()
+                .map(|(_, p)| ZCPacket::new_with_payload(p))
+                .collect();
+            let outcome = tx.write_batch(&mut batch).await;
+            assert_eq!((outcome.written, outcome.errors), (2, 0));
             for (family, payload) in packets {
                 let mut wire = [0; 16];
                 let n = peer.recv(&mut wire).unwrap();
                 assert_eq!(&wire[..4], &family.to_be_bytes());
                 assert_eq!(&wire[4..n], &payload);
                 peer.send(&wire[..n]).unwrap();
-                assert_eq!(rx.next().await.unwrap().unwrap().payload(), payload);
+                assert_eq!(rx.read_batch(&mut batch, 32).await.unwrap(), 1);
+                assert_eq!(batch.pop().unwrap().payload(), payload);
             }
         }
         service.send(b"still open").unwrap();
@@ -1882,6 +1958,7 @@ mod tests {
                 VirtualNicConfig::new("mobile-test".to_owned(), 1500, net_ns.clone()),
                 uuid::Uuid::from_u128(id),
                 Arc::new(Notify::new()),
+                core.packet_plane().tun_metrics(),
             )
         });
         let (mut other_stream, _other_sink) = members[0].create_dev().await.unwrap().split();
@@ -1889,6 +1966,7 @@ mod tests {
         let mut nic = NicCtx::new_with_backend(
             global_ctx.clone(),
             core.packet_plane(),
+            core.packet_plane().tun_metrics(),
             Arc::new(Mutex::new(HostPacketReceiver::new(packet_receiver))),
             Arc::new(Notify::new()),
             NicBackend::Shared(members[1].clone()),

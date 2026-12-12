@@ -15,7 +15,7 @@ use tokio::{
 };
 
 use crate::common::error::Error;
-use easytier_core::tunnel::Tunnel;
+use easytier_core::{instance::TunMetrics, tunnel::Tunnel};
 
 use super::virtual_nic::{VirtualNic, VirtualNicConfig};
 
@@ -375,9 +375,9 @@ impl SharedVirtualNic {
 
         // AsyncDevice registers with the current I/O driver when it is created,
         // so moving only the dispatcher would still tie it to the first member.
-        let tunnel = self.nic.lock().await.create_dev().await?;
+        let device = self.nic.lock().await.create_dev().await?;
         let dispatcher = SharedVirtualNicDispatcher::start(
-            tunnel,
+            dispatcher::DispatcherTun::Device(device),
             self.member_tunnel_table.clone(),
             self.valid.clone(),
             self.ipv4_addresses.clone(),
@@ -516,6 +516,7 @@ fn ignore_added_ifcfg_already_exists(result: Result<(), Error>) -> Result<(), Er
 }
 
 struct SharedVirtualNicMemberRegistration {
+    metrics: TunMetrics,
     member_id: SharedVirtualNicMemberId,
     registration_id: SharedVirtualNicMemberRegistrationId,
     shared_nic: Arc<Mutex<SharedVirtualNic>>,
@@ -524,8 +525,12 @@ struct SharedVirtualNicMemberRegistration {
 
 impl SharedVirtualNicMemberRegistration {
     fn register_tunnel(&self, close_notifier: Arc<Notify>) -> Result<Box<dyn Tunnel>, Error> {
-        self.member_tunnel_table
-            .register(self.member_id, self.registration_id, close_notifier)
+        self.member_tunnel_table.register(
+            self.member_id,
+            self.registration_id,
+            close_notifier,
+            self.metrics.clone(),
+        )
     }
 }
 
@@ -569,6 +574,7 @@ impl SharedVirtualNicMember {
         shared_nic: Arc<Mutex<SharedVirtualNic>>,
         close_notifier: Arc<Notify>,
         member_tunnel_table: SharedVirtualNicMemberTunnelTable,
+        metrics: TunMetrics,
     ) -> Self {
         let registration_id = uuid::Uuid::new_v4();
         Self {
@@ -577,6 +583,7 @@ impl SharedVirtualNicMember {
             shared_nic: shared_nic.clone(),
             close_notifier,
             registration: Arc::new(SharedVirtualNicMemberRegistration {
+                metrics,
                 member_id,
                 registration_id,
                 shared_nic: shared_nic.clone(),
@@ -907,6 +914,7 @@ impl SharedVirtualNicRegistry {
         config: VirtualNicConfig,
         member_id: SharedVirtualNicMemberId,
         close_notifier: Arc<Notify>,
+        metrics: TunMetrics,
     ) -> SharedVirtualNicMember {
         let configured_mtu = config.mtu();
         let entry = self.get_or_create_entry(dev_name, config);
@@ -916,6 +924,7 @@ impl SharedVirtualNicRegistry {
             entry.nic(),
             close_notifier,
             entry.member_tunnel_table(),
+            metrics,
         )
     }
 }

@@ -1,5 +1,5 @@
 //! 与节点管理器共同启停的会话、凭证和流量回收任务。
-use super::{PeerManagerCore, init_packet_process_pipeline};
+use super::{NicPacketProcessor, PeerManagerCore, init_packet_process_pipeline};
 use super::{RecentTrafficTracker, close_untrusted_credential_peers};
 use crate::events::CoreEventSink;
 use crate::foundation::time::Instant;
@@ -203,7 +203,11 @@ impl PeerManagerCore {
 
         init_packet_process_pipeline(
             &self.packet_io.peer_packet_process_pipeline,
-            self.packet_io.nic_channel.clone(),
+            NicPacketProcessor::new(
+                self.packet_io.nic_channel.clone(),
+                &self.stats_manager(),
+                &self.network_name,
+            ),
             self.peer_rpc_tspt.packet_sender(),
         )
         .await;

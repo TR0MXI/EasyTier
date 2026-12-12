@@ -394,6 +394,10 @@ fn create_member(
         virtual_nic_config(mtu, netns),
         uuid::Uuid::new_v4(),
         Arc::new(Notify::new()),
+        easytier_core::instance::TunMetrics::new(
+            &easytier_core::foundation::stats::StatsManager::new(),
+            dev_name.to_owned(),
+        ),
     )
 }
 

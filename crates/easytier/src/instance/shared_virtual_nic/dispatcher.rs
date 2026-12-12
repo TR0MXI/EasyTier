@@ -12,7 +12,9 @@ use std::{
 
 use arc_swap::ArcSwap;
 use cidr::{Inet, Ipv4Inet, Ipv6Inet};
-use futures::{Sink, SinkExt, Stream, StreamExt, future::poll_fn, task::noop_waker_ref};
+use futures::{FutureExt, Sink, Stream, future::poll_fn, task::noop_waker_ref};
+#[cfg(test)]
+use futures::{SinkExt, StreamExt};
 use smoltcp::wire::{
     Icmpv4Message, Icmpv4Packet, Icmpv6Message, Icmpv6Packet, IpAddress, IpProtocol, Ipv4Packet,
     Ipv6Packet, TcpPacket, UdpPacket,
@@ -25,10 +27,12 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::common::error::Error;
 #[cfg(any(mobile, all(test, unix)))]
 use crate::instance::virtual_nic::VirtualNic;
+use crate::instance::virtual_nic::{TUN_BATCH_LIMIT, TunDeviceIo};
 use easytier_core::{
+    instance::TunMetrics,
     packet::ZCPacket,
     tunnel::{
-        Tunnel, ZCPacketSink, ZCPacketStream,
+        Tunnel,
         ring::{RingSink, RingStream, RingTunnel, create_ring_socket_pair, split_ring_socket},
     },
 };
@@ -39,6 +43,7 @@ use super::{
 };
 
 const MEMBER_TUNNEL_BUFFER_SIZE: usize = 1024;
+const TUN_BATCH_BYTES: usize = 64 * 1024;
 const FLOW_OWNER_LIMIT: usize = 4096;
 // Match the core UDP proxy's idle lifetime; reclaim lazily under table pressure.
 const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -79,10 +84,23 @@ pub(super) struct SharedVirtualNicMemberTunnelTable {
 }
 
 struct SharedVirtualNicMemberTunnelEntry {
+    deferred: Option<ZCPacket>,
+    metrics: TunMetrics,
     registration_id: SharedVirtualNicMemberRegistrationId,
     stream: RingStream,
     sink: RingSink,
     close_notifier: Arc<Notify>,
+}
+
+impl SharedVirtualNicMemberTunnelEntry {
+    fn poll_packet(&mut self, cx: &mut Context<'_>) -> Poll<Option<ZCPacket>> {
+        if let Some(packet) = self.deferred.take() {
+            return Poll::Ready(Some(packet));
+        }
+        Pin::new(&mut self.stream)
+            .poll_next(cx)
+            .map(|item| item.and_then(Result::ok))
+    }
 }
 
 impl SharedVirtualNicMemberTunnelTable {
@@ -99,6 +117,7 @@ impl SharedVirtualNicMemberTunnelTable {
         member_id: SharedVirtualNicMemberId,
         registration_id: SharedVirtualNicMemberRegistrationId,
         close_notifier: Arc<Notify>,
+        metrics: TunMetrics,
     ) -> Result<Box<dyn Tunnel>, Error> {
         let control_sender = self
             .control_sender()
@@ -106,6 +125,8 @@ impl SharedVirtualNicMemberTunnelTable {
         let (member_socket, dispatcher_socket) = create_ring_socket_pair(MEMBER_TUNNEL_BUFFER_SIZE);
         let (stream, sink) = split_ring_socket(dispatcher_socket);
         let entry = SharedVirtualNicMemberTunnelEntry {
+            deferred: None,
+            metrics,
             registration_id,
             stream,
             sink,
@@ -513,20 +534,72 @@ pub(super) struct SharedVirtualNicDispatcher {
     control_sender: mpsc::UnboundedSender<SharedVirtualNicControl>,
 }
 
+pub(super) enum DispatcherTun {
+    Device(TunDeviceIo),
+    #[cfg(test)]
+    Test(
+        Pin<Box<dyn easytier_core::tunnel::ZCPacketStream>>,
+        Pin<Box<dyn easytier_core::tunnel::ZCPacketSink>>,
+    ),
+}
+
+impl DispatcherTun {
+    async fn read_batch(&mut self, batch: &mut Vec<ZCPacket>) -> anyhow::Result<usize> {
+        match self {
+            Self::Device(device) => {
+                let n = device.reader.read_batch(batch, TUN_BATCH_LIMIT).await?;
+                let dropped = std::mem::take(&mut device.reader.errors);
+                if dropped != 0 {
+                    tracing::debug!(dropped, "shared TUN read errors");
+                }
+                Ok(n)
+            }
+            #[cfg(test)]
+            Self::Test(stream, _) => match stream.next().await {
+                Some(packet) => {
+                    batch.push(packet?);
+                    Ok(1)
+                }
+                None => Ok(0),
+            },
+        }
+    }
+
+    async fn write_batch(&mut self, batch: &mut Vec<ZCPacket>) -> anyhow::Result<()> {
+        match self {
+            Self::Device(device) => {
+                let outcome = device.writer.write_batch(batch).await;
+                if let Some(err) = outcome.fatal {
+                    return Err(err.into());
+                }
+                if outcome.errors != 0 {
+                    tracing::debug!(dropped = outcome.errors, "shared TUN write errors");
+                }
+            }
+            #[cfg(test)]
+            Self::Test(_, sink) => {
+                for packet in batch.drain(..) {
+                    sink.feed(packet).await?;
+                }
+                sink.flush().await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SharedVirtualNicDispatcher {
     pub(super) fn start(
-        tunnel: Box<dyn Tunnel>,
+        tun: DispatcherTun,
         member_tunnel_table: SharedVirtualNicMemberTunnelTable,
         valid: Arc<AtomicBool>,
         ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
     ) -> Self {
-        let (tun_stream, tun_sink) = tunnel.split();
         let (control_sender, control_receiver) = mpsc::unbounded_channel();
         member_tunnel_table.attach_dispatcher(control_sender.clone());
 
         let task = SharedVirtualNicDispatcherTask {
-            tun_stream: Some(tun_stream),
-            tun_sink: Some(tun_sink),
+            tun: Some(tun),
             #[cfg(any(mobile, all(test, unix)))]
             mobile: None,
             control_receiver,
@@ -556,8 +629,7 @@ impl SharedVirtualNicDispatcher {
         member_tunnel_table.attach_dispatcher(control_sender.clone());
 
         let task = SharedVirtualNicDispatcherTask {
-            tun_stream: None,
-            tun_sink: None,
+            tun: None,
             mobile: Some(SharedVirtualNicMobileTun { nic, tun_fd }),
             control_receiver,
             member_tunnel_table: task_member_tunnel_table,
@@ -659,8 +731,7 @@ impl SharedVirtualNicDispatcher {
 }
 
 struct SharedVirtualNicDispatcherTask {
-    tun_stream: Option<Pin<Box<dyn ZCPacketStream>>>,
-    tun_sink: Option<Pin<Box<dyn ZCPacketSink>>>,
+    tun: Option<DispatcherTun>,
     #[cfg(any(mobile, all(test, unix)))]
     mobile: Option<SharedVirtualNicMobileTun>,
     control_receiver: mpsc::UnboundedReceiver<SharedVirtualNicControl>,
@@ -678,9 +749,9 @@ struct SharedVirtualNicMobileTun {
 
 impl SharedVirtualNicDispatcherTask {
     async fn run(mut self) {
-        loop {
-            // Ring polling is synchronous, including packets dropped before TUN I/O.
-            tokio::task::consume_budget().await;
+        let mut tx_batch = Vec::with_capacity(TUN_BATCH_LIMIT);
+        let mut rx_batch = Vec::with_capacity(TUN_BATCH_LIMIT);
+        while let Some(tun) = self.tun.as_mut() {
             tokio::select! {
                 control = self.control_receiver.recv() => {
                     match control {
@@ -699,38 +770,31 @@ impl SharedVirtualNicDispatcherTask {
                         None => break,
                     }
                 }
-                (member_id, packet) = self.state.next_member_packet() => {
-                    let Some(packet) = packet else {
-                        self.state.close_member(member_id);
-                        continue;
-                    };
-                    let Some(packet) = self.state.prepare_member_packet_to_tun(member_id, packet) else {
-                        continue;
-                    };
-                    let Some(sink) = self.tun_sink.as_mut() else {
-                        break;
-                    };
-                    if let Err(err) = async {
-                        tokio::time::timeout(DISPATCHER_TUN_WRITE_TIMEOUT, sink.send(packet)).await??;
-                        Ok::<(), Error>(())
-                    }.await {
-                        tracing::error!(?err, "shared virtual nic write to tun failed");
-                        break;
+                first = self.state.next_member_packet() => {
+                    self.state.drain_member_batch(first, &mut tx_batch).await;
+                    if tx_batch.is_empty() { continue; }
+                    match tokio::time::timeout(DISPATCHER_TUN_WRITE_TIMEOUT, tun.write_batch(&mut tx_batch)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::error!(?err, "shared virtual nic write to tun failed");
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::error!("shared virtual nic write to tun timed out");
+                            break;
+                        }
                     }
                 }
-                packet = async {
-                    match self.tun_stream.as_mut() {
-                        Some(stream) => stream.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match packet {
-                        Some(Ok(packet)) => self.state.forward_tun_packet_to_member(packet),
-                        Some(Err(err)) => {
+                result = tun.read_batch(&mut rx_batch) => {
+                    match result {
+                        Ok(0) => break,
+                        Ok(_) => for packet in rx_batch.drain(..) {
+                            self.state.forward_tun_packet_to_member(packet);
+                        },
+                        Err(err) => {
                             tracing::error!(?err, "shared virtual nic read from tun failed");
                             break;
                         }
-                        None => break,
                     }
                 }
 
@@ -767,9 +831,7 @@ impl SharedVirtualNicDispatcherTask {
             .await
             .create_dev_for_mobile(tun_fd)
             .await?;
-        let (tun_stream, tun_sink) = tunnel.split();
-        self.tun_stream = Some(tun_stream);
-        self.tun_sink = Some(tun_sink);
+        self.tun = Some(DispatcherTun::Device(tunnel));
         tracing::info!(fd = tun_fd, "opened shared virtual nic mobile tun");
         Ok(())
     }
@@ -784,8 +846,7 @@ impl SharedVirtualNicDispatcherTask {
             return true;
         };
         mobile.tun_fd = update.tun_fd;
-        self.tun_stream.take();
-        self.tun_sink.take();
+        self.tun.take();
         match self.open_tun().await {
             Ok(()) => {
                 let _ = update.ack.send(Ok(()));
@@ -801,8 +862,7 @@ impl SharedVirtualNicDispatcherTask {
     }
 
     fn cleanup(&mut self, invalidate: bool) {
-        self.tun_stream.take();
-        self.tun_sink.take();
+        self.tun.take();
         if invalidate {
             self.valid.store(false, Ordering::Release);
             self.ipv4_addresses.store(Arc::new(BTreeSet::new()));
@@ -908,20 +968,59 @@ impl SharedVirtualNicDispatcherState {
             // Resume after the last ready member, wrapping once to keep busy members fair.
             let last = self.last_polled_member;
             for (member_id, entry) in self.members.range_mut((Excluded(last), Unbounded)) {
-                if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(cx) {
+                if let Poll::Ready(packet) = entry.poll_packet(cx) {
                     self.last_polled_member = *member_id;
-                    return Poll::Ready((*member_id, packet.and_then(Result::ok)));
+                    return Poll::Ready((*member_id, packet));
                 }
             }
             for (member_id, entry) in self.members.range_mut((Unbounded, Included(last))) {
-                if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(cx) {
+                if let Poll::Ready(packet) = entry.poll_packet(cx) {
                     self.last_polled_member = *member_id;
-                    return Poll::Ready((*member_id, packet.and_then(Result::ok)));
+                    return Poll::Ready((*member_id, packet));
                 }
             }
             Poll::Pending
         })
         .await
+    }
+
+    async fn drain_member_batch(
+        &mut self,
+        mut next: (SharedVirtualNicMemberId, Option<ZCPacket>),
+        batch: &mut Vec<ZCPacket>,
+    ) {
+        let mut bytes = 0;
+        let mut last_served = next.0;
+        for i in 0..TUN_BATCH_LIMIT {
+            // Charge even dropped packets: a full NAT table never reaches device I/O.
+            tokio::task::consume_budget().await;
+            let (id, packet) = next;
+            if let Some(packet) = packet {
+                let len = packet.payload_len();
+                if bytes != 0 && bytes + len > TUN_BATCH_BYTES {
+                    // Looking ahead must not cost this member its next turn.
+                    self.last_polled_member = last_served;
+                    if let Some(entry) = self.members.get_mut(&id) {
+                        entry.deferred = Some(packet);
+                    }
+                    break;
+                }
+                bytes += len;
+                if let Some(packet) = self.prepare_member_packet_to_tun(id, packet) {
+                    batch.push(packet);
+                }
+            } else {
+                self.close_member(id);
+            }
+            if bytes >= TUN_BATCH_BYTES || i + 1 == TUN_BATCH_LIMIT {
+                break;
+            }
+            last_served = id;
+            let Some(ready) = self.next_member_packet().now_or_never() else {
+                break;
+            };
+            next = ready;
+        }
     }
 
     fn close_all(&mut self) {
@@ -949,6 +1048,9 @@ impl SharedVirtualNicDispatcherState {
                 .is_some_and(|sources| sources.owns_source(key.dst))
             && !self.nat_table.reserve_reply(member_id, key)
         {
+            if let Some(entry) = self.members.get(&member_id) {
+                entry.metrics.flow_reservation_failed.inc();
+            }
             return None;
         }
         self.nat_table.translate_reply(member_id, &mut packet);
@@ -1025,7 +1127,10 @@ impl SharedVirtualNicDispatcherState {
         };
         // Check queue capacity before allocating a flow, and never await a slow member.
         match Pin::new(&mut entry.sink).poll_ready(&mut Context::from_waker(noop_waker_ref())) {
-            Poll::Pending => return false,
+            Poll::Pending => {
+                entry.metrics.member_full.inc();
+                return false;
+            }
             Poll::Ready(Err(_)) => {
                 self.close_member(member_id);
                 return false;
@@ -1056,6 +1161,7 @@ impl SharedVirtualNicDispatcherState {
             .nat_table
             .prepare_packet(member_id, source_owner, key, &mut packet, translated_src)
         {
+            entry.metrics.flow_reservation_failed.inc();
             return false;
         }
         self.send_to_member(member_id, packet)
@@ -1532,7 +1638,6 @@ mod tests {
     use easytier_core::tunnel::{
         TunnelError, ring::create_ring_tunnel_pair, wrapper::TunnelWrapper,
     };
-    use futures::FutureExt;
     const IPV4_HEADER_MIN_LEN: usize = 20;
     const IPV6_HEADER_LEN: usize = 40;
     const TCP_HEADER_MIN_LEN: usize = 20;
@@ -1856,12 +1961,21 @@ mod tests {
         }
     }
 
+    fn test_metrics() -> TunMetrics {
+        TunMetrics::new(
+            &easytier_core::foundation::stats::StatsManager::new(),
+            "shared-test".into(),
+        )
+    }
+
     fn member_channel(capacity: usize) -> (SharedVirtualNicMemberTunnelEntry, TestMember) {
         let (member, dispatcher) = create_ring_socket_pair(capacity);
         let (stream, sink) = split_ring_socket(dispatcher);
         let (member_stream, member_sink) = split_ring_socket(member);
         (
             SharedVirtualNicMemberTunnelEntry {
+                deferred: None,
+                metrics: test_metrics(),
                 registration_id: uuid::Uuid::from_u128(1),
                 stream,
                 sink,
@@ -1885,6 +1999,70 @@ mod tests {
             member
         });
         (state, endpoints)
+    }
+
+    #[tokio::test]
+    async fn member_batch_drains_round_robin_and_defers_over_budget_packet() {
+        let mut state = SharedVirtualNicDispatcherState::default();
+        let (left, mut a) = member_channel(8);
+        let (right, mut b) = member_channel(8);
+        state.register(uuid::Uuid::from_u128(1), left);
+        state.register(uuid::Uuid::from_u128(2), right);
+        for seq in [1, 3] {
+            a._sink
+                .force_send(ZCPacket::new_with_payload(&[seq]))
+                .unwrap();
+            b._sink
+                .force_send(ZCPacket::new_with_payload(&[seq + 1]))
+                .unwrap();
+        }
+        let mut batch = Vec::new();
+        let first = state.next_member_packet().await;
+        state.drain_member_batch(first, &mut batch).await;
+        assert_eq!(
+            batch.drain(..).map(|p| p.payload()[0]).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        for _ in 0..2 {
+            a._sink
+                .force_send(ZCPacket::new_with_payload(&vec![0; 40_000]))
+                .unwrap();
+            b._sink
+                .force_send(ZCPacket::new_with_payload(&vec![0; 30_000]))
+                .unwrap();
+        }
+        for size in [40_000, 30_000, 40_000, 30_000] {
+            let first = state.next_member_packet().await;
+            state.drain_member_batch(first, &mut batch).await;
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch.pop().unwrap().payload_len(), size);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn shared_device_skips_bad_pi_and_writes_following_packet() -> anyhow::Result<()> {
+        use std::os::{fd::IntoRawFd, unix::net::UnixDatagram};
+        let (socket, peer) = UnixDatagram::pair()?;
+        // SAFETY: the datagram endpoint is moved into the device.
+        let device = unsafe { tun_rs::AsyncDevice::from_fd(socket.into_raw_fd()) }?;
+        device.set_ignore_packet_info(false);
+        let mut tun = DispatcherTun::Device(TunDeviceIo::new(device, true, 1500));
+        let mut batch = vec![
+            ZCPacket::new_with_payload(&[0x10]),
+            ZCPacket::new_with_payload(&[0x45, 7]),
+        ];
+        tun.write_batch(&mut batch).await?;
+        assert!(batch.is_empty());
+        peer.set_nonblocking(true)?;
+        let mut wire = [0; 16];
+        let n = peer.recv(&mut wire)?;
+        assert_eq!(&wire[..n], &[0, 0, 0, 2, 0x45, 7]);
+        peer.send(&[0])?;
+        peer.send(&wire[..n])?;
+        assert_eq!(tun.read_batch(&mut batch).await?, 1);
+        assert_eq!(batch[0].payload(), &[0x45, 7]);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1964,8 +2142,7 @@ mod tests {
         let (tun_stream, tun_sink) = tunnel.split();
         let (control_sender, control_receiver) = mpsc::unbounded_channel();
         let task = SharedVirtualNicDispatcherTask {
-            tun_stream: Some(tun_stream),
-            tun_sink: Some(tun_sink),
+            tun: Some(DispatcherTun::Test(tun_stream, tun_sink)),
             #[cfg(any(mobile, all(test, unix)))]
             mobile: None,
             control_receiver,
@@ -2024,8 +2201,7 @@ mod tests {
                 )))),
                 tun_fd: -1,
             }),
-            tun_stream: Some(tun_stream),
-            tun_sink: Some(tun_sink),
+            tun: Some(DispatcherTun::Test(tun_stream, tun_sink)),
             control_receiver,
             member_tunnel_table,
             valid,
@@ -2052,7 +2228,12 @@ mod tests {
             let member_id = uuid::Uuid::from_u128(id);
             let close_notifier = Arc::new(Notify::new());
             let member_tunnel = member_tunnel_table
-                .register(member_id, uuid::Uuid::new_v4(), close_notifier.clone())
+                .register(
+                    member_id,
+                    uuid::Uuid::new_v4(),
+                    close_notifier.clone(),
+                    test_metrics(),
+                )
                 .unwrap();
             dispatcher
                 .update_sources(member_id, &SharedIfConfigClaims::default())
@@ -2126,8 +2307,9 @@ mod tests {
         let (tunnel, writing) = stalled_tun_for_test();
         let member_tunnel_table = SharedVirtualNicMemberTunnelTable::default();
         let valid = Arc::new(AtomicBool::new(true));
+        let (stream, sink) = tunnel.split();
         let dispatcher = SharedVirtualNicDispatcher::start(
-            tunnel,
+            DispatcherTun::Test(stream, sink),
             member_tunnel_table.clone(),
             valid.clone(),
             Arc::default(),
@@ -3034,15 +3216,21 @@ mod tests {
         let ipv4_addresses = Arc::new(ArcSwap::from_pointee(BTreeSet::from(["10.50.0.2/24"
             .parse()
             .unwrap()])));
+        let (stream, sink) = tunnel.split();
         let dispatcher = SharedVirtualNicDispatcher::start(
-            Box::new(tunnel),
+            DispatcherTun::Test(stream, sink),
             member_tunnel_table.clone(),
             valid.clone(),
             ipv4_addresses.clone(),
         );
         let close_notifier = Arc::new(Notify::new());
         let _member_tunnel = member_tunnel_table
-            .register(member_id, uuid::Uuid::from_u128(1), close_notifier.clone())
+            .register(
+                member_id,
+                uuid::Uuid::from_u128(1),
+                close_notifier.clone(),
+                test_metrics(),
+            )
             .unwrap();
         let empty_claims = SharedIfConfigClaims::default();
         dispatcher
@@ -3073,15 +3261,21 @@ mod tests {
         let tunnel = TunnelWrapper::new(tun_stream, tun_sink, None);
         let member_tunnel_table = SharedVirtualNicMemberTunnelTable::default();
         let valid = Arc::new(AtomicBool::new(true));
+        let (stream, sink) = tunnel.split();
         let dispatcher = SharedVirtualNicDispatcher::start(
-            Box::new(tunnel),
+            DispatcherTun::Test(stream, sink),
             member_tunnel_table.clone(),
             valid.clone(),
             Arc::default(),
         );
         let close_notifier = Arc::new(Notify::new());
         let _member_tunnel = member_tunnel_table
-            .register(member_id, uuid::Uuid::from_u128(1), close_notifier.clone())
+            .register(
+                member_id,
+                uuid::Uuid::from_u128(1),
+                close_notifier.clone(),
+                test_metrics(),
+            )
             .unwrap();
         let empty_claims = SharedIfConfigClaims::default();
         dispatcher
@@ -3283,6 +3477,7 @@ mod tests {
                     shared_nic.clone(),
                     Arc::new(Notify::new()),
                     table,
+                    test_metrics(),
                 );
                 shared_nic
                     .lock()
@@ -3465,6 +3660,9 @@ mod tests {
         let native = Ipv4Addr::new(10, 231, 1, 1);
         let remote = Ipv4Addr::new(10, 231, 1, 2);
         let mut state = SharedVirtualNicDispatcherState::default();
+        let (entry, _member) = member_channel(8);
+        let metrics = entry.metrics.clone();
+        state.register(member_id, entry);
         state
             .source_table
             .update_member_sources(member_id, member_sources(&["10.231.1.1/24"]));
@@ -3489,6 +3687,16 @@ mod tests {
                 .is_none()
         );
         assert_eq!(state.nat_table.entries.len(), FLOW_OWNER_LIMIT);
+        assert_eq!(metrics.flow_reservation_failed.get(), 1);
+        assert!(!state.send_packet(transport_packet(
+            native,
+            remote,
+            IpProtocol::Udp,
+            new_port,
+            5678
+        )));
+        assert_eq!(metrics.flow_reservation_failed.get(), 2);
+        assert_eq!(metrics.member_full.get(), 0);
 
         for entry in state.nat_table.entries.values_mut() {
             entry.last_active = Instant::now() - FLOW_IDLE_TIMEOUT - Duration::from_secs(1);
@@ -3690,6 +3898,12 @@ mod tests {
             )));
         }
         assert!(!state.send_packet(ipv4_udp_packet(active_ip, remote)));
+        assert_eq!(state.members[&slow].metrics.member_full.get(), 1);
+        assert_eq!(
+            state.members[&slow].metrics.flow_reservation_failed.get(),
+            0
+        );
+        assert_eq!(state.members[&active].metrics.member_full.get(), 0);
         assert_eq!(state.nat_table.entries.len(), 1);
         let (ack, mut receiver) = oneshot::channel();
         state.handle_control(SharedVirtualNicControl::UpdateSources {
