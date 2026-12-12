@@ -4223,7 +4223,25 @@ pub async fn acl_rule_test_subnet_proxy(
         );
     }
 
-    // 测试 ICMP 到子网代理（应该被拒绝，因为 Any 协议被拒绝）
+    // 带端口约束的 Any 规则不会匹配无端口的 ICMP，ICMP 命中 allow_all 应保持可达
+    wait_for_condition(
+        || async { ping_test(network.namespace("net_a"), "10.1.2.4", None).await },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // 追加显式拒绝 ICMP 到子网代理的规则，验证 Forward 链拦截 ICMP
+    acl.acl_v1.as_mut().unwrap().chains[0].rules.push(Rule {
+        name: "deny_subnet_icmp".to_string(),
+        priority: 200,
+        enabled: true,
+        action: Action::Drop as i32,
+        protocol: Protocol::Icmp as i32,
+        destination_ips: vec!["10.1.2.0/24".to_string()],
+        ..Default::default()
+    });
+    reload_instance_acl(&insts[2], Some(&acl)).await;
+
     let ping_network = network.clone();
     tokio::spawn(async move {
         wait_for_condition(

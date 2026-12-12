@@ -693,6 +693,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_ipv6_lease_reclaim_requires_previous_owner_unreachable_and_matching_inst_id() {
+        let client_inst_id = uuid::Uuid::from_u128(0x3333);
+        let other_inst_id = uuid::Uuid::from_u128(0x4444);
+        let client_route =
+            |peer_id: PeerId, inst_id: uuid::Uuid, reachable: bool| PublicIpv6PeerRouteInfo {
+                peer_id,
+                inst_id: Some(inst_id),
+                is_provider: false,
+                prefix: None,
+                lease: None,
+                reachable,
+            };
+        let route_control = TestRouteControl::new(
+            1,
+            vec![
+                provider_peer(1, "2001:db8::/64", true),
+                client_route(2, client_inst_id, true),
+                client_route(3, client_inst_id, true),
+                client_route(4, other_inst_id, true),
+            ],
+        );
+        let service = test_service(
+            Arc::new(TestRuntime::new(false)),
+            std::sync::Weak::new(),
+            route_control.clone(),
+        );
+        let server = service.rpc_server();
+
+        let initial = server
+            .acquire_lease(
+                BaseController::default(),
+                AcquireIpv6PublicAddrLeaseRequest {
+                    peer_id: 2,
+                    inst_id: Some(client_inst_id.into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(initial.error_msg.is_none());
+        assert!(initial.leased_addr.is_some());
+
+        // 原持有者仍在线可达时，即使新 peer 声明相同 inst_id 也不得抢占。
+        let while_online = server
+            .acquire_lease(
+                BaseController::default(),
+                AcquireIpv6PublicAddrLeaseRequest {
+                    peer_id: 3,
+                    inst_id: Some(client_inst_id.into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            while_online.error_msg.as_deref(),
+            Some("lease owner mismatch")
+        );
+
+        // 原持有者离线不可达后，路由 inst_id 不匹配的节点仍不得接管。
+        *route_control.peers.lock() = vec![
+            provider_peer(1, "2001:db8::/64", true),
+            client_route(2, client_inst_id, false),
+            client_route(3, client_inst_id, true),
+            client_route(4, other_inst_id, true),
+        ];
+        let mismatched_inst = server
+            .acquire_lease(
+                BaseController::default(),
+                AcquireIpv6PublicAddrLeaseRequest {
+                    peer_id: 4,
+                    inst_id: Some(client_inst_id.into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mismatched_inst.error_msg.as_deref(),
+            Some("lease owner mismatch")
+        );
+
+        // renew_lease 始终要求与当前持有者 peer_id 一致。
+        let renew_before_reclaim = server
+            .renew_lease(
+                BaseController::default(),
+                RenewIpv6PublicAddrLeaseRequest {
+                    peer_id: 3,
+                    inst_id: Some(client_inst_id.into()),
+                    leased_addr: initial.leased_addr,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            renew_before_reclaim.error_msg.as_deref(),
+            Some("lease owner mismatch")
+        );
+
+        // 同 inst_id 实例重连（原 peer 不可达，新 peer 在路由中匹配同 inst_id）可复用原地址。
+        let reclaimed = server
+            .acquire_lease(
+                BaseController::default(),
+                AcquireIpv6PublicAddrLeaseRequest {
+                    peer_id: 3,
+                    inst_id: Some(client_inst_id.into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reclaimed.error_msg.is_none());
+        assert!(reclaimed.reused);
+        assert_eq!(reclaimed.leased_addr, initial.leased_addr);
+        let (_, leases) = service.local_provider_state().unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].peer_id, 3);
+    }
+
+    #[tokio::test]
     async fn lease_released_during_host_lookup_stays_released() {
         let gate = Arc::new(tokio::sync::Notify::new());
         let mut runtime = TestRuntime::new(false);

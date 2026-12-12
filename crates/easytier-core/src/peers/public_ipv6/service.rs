@@ -148,14 +148,21 @@ impl PublicIpv6Service {
         Self::selected_provider_from_snapshot(&self.route_control.peer_route_snapshot())
     }
 
-    fn local_provider(&self) -> Result<PublicIpv6Provider, &'static str> {
-        let provider = self
-            .selected_provider()
+    fn local_provider_from_snapshot(
+        &self,
+        peers: &[PublicIpv6PeerRouteInfo],
+    ) -> Result<PublicIpv6Provider, &'static str> {
+        let provider = Self::selected_provider_from_snapshot(peers)
             .ok_or("no active ipv6 public address provider")?;
         if provider.peer_id != self.my_peer_id() {
             return Err("this peer is not the selected ipv6 public address provider");
         }
         Ok(provider)
+    }
+
+    fn local_provider(&self) -> Result<PublicIpv6Provider, &'static str> {
+        let peers = self.route_control.peer_route_snapshot();
+        self.local_provider_from_snapshot(&peers)
     }
 
     fn set_client_state_locked(
@@ -372,13 +379,30 @@ impl PublicIpv6Service {
         let _lease_guard = self.lease_op_lock.lock().await;
         let provider = {
             let mut current = self.provider_state.lock();
-            let provider = self.local_provider().map_err(str::to_owned)?;
+            let peers = self.route_control.peer_route_snapshot();
+            let provider = self
+                .local_provider_from_snapshot(&peers)
+                .map_err(str::to_owned)?;
             let now = crate::foundation::time::Instant::now();
             if let Some(existing) =
                 Self::active_provider_lease_mut(&mut current, &provider, &requester_inst_id, now)
             {
                 if existing.peer_id != requester_peer_id {
-                    return Err("lease owner mismatch".to_string());
+                    // 仅允许同一实例在旧 peer_id 离线不可达后以新 peer_id 接管原租约，
+                    // 同时要求新 peer_id 的路由记录声明相同 inst_id，防止其他节点抢占或伪造。
+                    let can_reclaim = !renew_only
+                        && !peers
+                            .iter()
+                            .any(|info| info.peer_id == existing.peer_id && info.reachable)
+                        && peers.iter().any(|info| {
+                            info.peer_id == requester_peer_id
+                                && info.reachable
+                                && info.inst_id == Some(requester_inst_id)
+                        });
+                    if !can_reclaim {
+                        return Err("lease owner mismatch".to_string());
+                    }
+                    existing.peer_id = requester_peer_id;
                 }
                 if requested_addr.is_some() && requested_addr != Some(existing.addr) {
                     return Err("requested lease does not match the active allocation".to_string());
