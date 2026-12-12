@@ -1,6 +1,6 @@
 [package]
 name = "easytier-gui"
-version = "2.7.3"
+version = "2.7.4"
 description = "EasyTier GUI"
 edition.workspace = true
 rust-version.workspace = true

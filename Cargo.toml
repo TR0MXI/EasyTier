@@ -46,14 +46,14 @@ crossbeam-utils = "0.8.23"
 dashmap = "6.2.1"
 delegate = "0.13.5"
 derive_more = { version = "2.1.1", features = ["full"] }
-easytier = { path = "crates/easytier", version = "2.7.3", default-features = false }
-easytier-management = { path = "crates/easytier-management", version = "2.7.3", default-features = false }
-easytier-core = { path = "crates/easytier-core", version = "2.7.3", default-features = false }
+easytier = { path = "crates/easytier", version = "2.7.4", default-features = false }
+easytier-management = { path = "crates/easytier-management", version = "2.7.4", default-features = false }
+easytier-core = { path = "crates/easytier-core", version = "2.7.4", default-features = false }
 easytier-ffi = { path = "bindings/easytier-ffi", version = "0.1.0", default-features = false }
-easytier-proto = { path = "crates/easytier-proto", version = "2.7.3", default-features = false }
-easytier-discovery = { path = "crates/easytier-discovery", version = "2.7.3" }
-easytier-smoltcp = { path = "crates/easytier-smoltcp", version = "2.7.3" }
-easytier-utils = { path = "crates/easytier-utils", version = "2.7.3" }
+easytier-proto = { path = "crates/easytier-proto", version = "2.7.4", default-features = false }
+easytier-discovery = { path = "crates/easytier-discovery", version = "2.7.4" }
+easytier-smoltcp = { path = "crates/easytier-smoltcp", version = "2.7.4" }
+easytier-utils = { path = "crates/easytier-utils", version = "2.7.4" }
 educe = "0.8.2"
 futures = { version = "0.3.34", default-features = false }
 gethostname = "1.1.0"

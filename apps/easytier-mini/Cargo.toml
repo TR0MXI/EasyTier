@@ -1,6 +1,6 @@
 [package]
 name = "easytier-mini"
-version = "2.7.3"
+version = "2.7.4"
 edition.workspace = true
 rust-version.workspace = true
 description = "Minimal native EasyTier node with TCP/UDP tunnels, TUN and UDP hole punching."
